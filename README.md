@@ -624,7 +624,7 @@ passes it to the agents, so it does not need to be set inside the containers.
 ```bash
 export OPENCODE_API_KEY=...
 node orchestrator/run.mjs --task "..." \
-  --researcher-model opencode-go:deepseek-v4-flash::high \
+  --researcher-model opencode-go:deepseek-v4.1-flash::high \
   --advisor-model opencode-go:minimax-m3
 ```
 
@@ -636,7 +636,7 @@ settings with `like`; other fields override the clone:
 
 ```json
 { "id": "opencode-go", "models": [
-  { "id": "deepseek-v4.1-flash", "like": "deepseek-v4-flash", "input": ["text", "image"] }
+  { "id": "deepseek-v4.2-flash", "like": "deepseek-v4.1-flash", "input": ["text", "image"] }
 ] }
 ```
 

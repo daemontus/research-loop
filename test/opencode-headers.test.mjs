@@ -61,7 +61,7 @@ async function requestHeadersFor(modelId, { provider = "opencode-go", sessionId 
 }
 
 describe("OpenCode client identification", () => {
-  for (const modelId of ["deepseek-v4-flash", "minimax-m3", "gpt-5.6-luna"]) {
+  for (const modelId of ["deepseek-v4.1-flash", "minimax-m3", "gpt-5.6-luna"]) {
     it(`sends session + identity headers (opencode-go:${modelId})`, async () => {
       const h = await requestHeadersFor(modelId);
       assert.equal(h["x-opencode-session"], "sid-1");
@@ -100,14 +100,14 @@ describe("built-in catalog extension (pi_config.json `like`)", () => {
     configPath,
     JSON.stringify({
       providers: [
-        { id: "opencode-go", models: [{ id: "deepseek-v9-test", like: "deepseek-v4-flash" }] },
+        { id: "opencode-go", models: [{ id: "deepseek-v9-test", like: "deepseek-v4.1-flash" }] },
       ],
     }),
   );
 
   it("clones a catalog model under a new id and keeps the catalog", () => {
     const { models } = buildModels({ configPath, apiKey: "k", providerId: "opencode-go" });
-    const base = models.getModel("opencode-go", "deepseek-v4-flash");
+    const base = models.getModel("opencode-go", "deepseek-v4.1-flash");
     const added = models.getModel("opencode-go", "deepseek-v9-test");
     assert.ok(base && added);
     assert.equal(added.provider, "opencode-go");
@@ -123,7 +123,7 @@ describe("built-in catalog extension (pi_config.json `like`)", () => {
       const creds = await resolveCredentials("opencode-go:deepseek-v9-test::high", configPath);
       assert.equal(creds.apiKey, "sk-test");
       assert.equal(creds.extraModel?.id, "deepseek-v9-test");
-      const plain = await resolveCredentials("opencode-go:deepseek-v4-flash", configPath);
+      const plain = await resolveCredentials("opencode-go:deepseek-v4.1-flash", configPath);
       assert.equal(plain.extraModel, undefined, "catalog models need no definition");
       const unknown = await resolveCredentials("opencode-go:nope", configPath);
       assert.match(unknown.error, /not in pi-ai's 'opencode-go' catalog/);

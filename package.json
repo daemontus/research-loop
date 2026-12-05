@@ -11,8 +11,8 @@
     "vendor:ui": "mkdir -p control-plane/ui/vendor && cp node_modules/marked/lib/marked.umd.js control-plane/ui/vendor/marked.umd.js && cp node_modules/dompurify/dist/purify.min.js control-plane/ui/vendor/purify.min.js"
   },
   "dependencies": {
-    "@earendil-works/pi-agent-core": "^0.84.2",
-    "@earendil-works/pi-ai": "^0.84.2",
+    "@earendil-works/pi-agent-core": "^1.8.0",
+    "@earendil-works/pi-ai": "^1.8.0",
     "typebox": "1.3.7"
   },
   "allowScripts": {

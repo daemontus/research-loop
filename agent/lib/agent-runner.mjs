@@ -255,18 +255,22 @@ export class AgentSession {
         return stream;
       },
       toolExecution: "sequential",
-      shouldStopAfterTurn: () => {
-        if (session.controlState.pendingHandoff) return true;
-        const stop = lastAssistantStopReason(session.agent?.state?.messages || []);
-        if (isCompactionTrigger(stop) || String(stop).toLowerCase() === "aborted") return true;
+      // pi-agent-core >= 1.x: `finishTurn` replaces `shouldStopAfterTurn`;
+      // returning { action: "end" } stops the run after this turn.
+      finishTurn: (turn) => {
+        const end = { action: "end" };
+        if (session.controlState.pendingHandoff) return end;
+        const stop =
+          turn?.message?.stopReason ?? lastAssistantStopReason(session.agent?.state?.messages || []);
+        if (isCompactionTrigger(stop) || String(stop).toLowerCase() === "aborted") return end;
         // Stop mid-phase when the prompt approaches the context window, so the
         // runner can compact before the next request instead of letting the
         // provider reject it.
-        if (session.#shouldStopToCompact()) return true;
+        if (session.#shouldStopToCompact()) return end;
         if (session.maxTurnsPerPhase > 0 && session.phaseTurns >= session.maxTurnsPerPhase) {
-          return true;
+          return end;
         }
-        return false;
+        return undefined;
       },
     });
     for (const message of this.pendingSteer) agent.steer(message);
