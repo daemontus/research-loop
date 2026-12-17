@@ -12,6 +12,10 @@ import {
   buildCompactionUserMessage,
   buildSandboxSnapshot,
   compactMessages,
+  trimToCharBudget,
+  TOOL_OUTPUT_CLIPPED,
+  COMPACTION_NOTE_SHRUNK,
+  MESSAGES_DROPPED_PREFIX,
   isCompactionMarker,
   isCompactionTrigger,
   lastAssistantReasoning,
@@ -123,6 +127,72 @@ describe("compactMessages", () => {
     assert.equal(out[5].content[0].text, TOOL_OUTPUT_OMITTED);
   });
 
+  it("keeps (clipped) results of the last turn and strips older ones", () => {
+    const call = (id) => ({
+      role: "assistant",
+      content: [{ type: "toolCall", id, name: "list_goals", arguments: {} }],
+      stopReason: "toolUse",
+      timestamp: 1,
+    });
+    const result = (id, text) => ({ ...toolResult(id, text), toolCallId: id });
+    const messages = [
+      user("bootstrap"),
+      call("a"),
+      result("a", "OLD"),
+      call("b"),
+      result("b", "G1 G2 G3"),
+    ];
+    const out = compactMessages(messages);
+    assert.equal(out[2].content[0].text, TOOL_OUTPUT_OMITTED);
+    assert.equal(out[4].content[0].text, "G1 G2 G3");
+
+    const big = compactMessages([user("b"), call("c"), result("c", "z".repeat(20000))]);
+    const text = big[2].content[0].text;
+    assert.ok(text.length < 9000);
+    assert.ok(text.includes(TOOL_OUTPUT_CLIPPED));
+
+    const none = compactMessages(messages, { keepRecentToolResults: false });
+    assert.equal(none[4].content[0].text, TOOL_OUTPUT_OMITTED);
+  });
+
+  it("shrinks earlier compaction notes to their marker line", () => {
+    const out = compactMessages([
+      user("bootstrap"),
+      user(`${COMPACTION_MARKER_PREFIX}1]\n\nlots of stale snapshot and reasoning`),
+      assistant("r"),
+    ]);
+    assert.equal(out[1].content[0].text, `${COMPACTION_MARKER_PREFIX}1]\n${COMPACTION_NOTE_SHRUNK}`);
+    assert.equal(isCompactionMarker(out[1]), true);
+  });
+
+  it("drops the oldest messages to fit a size budget", () => {
+    const call = (id) => ({
+      role: "assistant",
+      content: [{ type: "text", text: "t".repeat(1000) }, { type: "toolCall", id, name: "bash", arguments: {} }],
+      stopReason: "toolUse",
+      timestamp: 1,
+    });
+    const result = (id) => ({ ...toolResult(id, "r"), toolCallId: id });
+    const messages = [user("bootstrap")];
+    for (let i = 0; i < 20; i++) messages.push(call(`c${i}`), result(`c${i}`));
+    const out = trimToCharBudget(messages, 5000);
+    assert.equal(out[0].content[0].text, "bootstrap");
+    assert.ok(out[1].content[0].text.startsWith(MESSAGES_DROPPED_PREFIX));
+    assert.notEqual(out[2].role, "toolResult", "kept tail must not start with an orphaned result");
+    assert.equal(out.at(-1).toolCallId, "c19");
+    assert.ok(JSON.stringify(out).length <= 5000);
+    // Injected context before the bootstrap stays too.
+    const withSystem = trimToCharBudget([{ role: "system", content: "ctx" }, ...messages], 5000);
+    assert.equal(withSystem[0].role, "system");
+    assert.equal(withSystem[1].content[0].text, "bootstrap");
+    assert.ok(withSystem[2].content[0].text.startsWith(MESSAGES_DROPPED_PREFIX));
+    // Under budget: untouched.
+    assert.equal(trimToCharBudget(messages, 10_000_000), messages);
+    // Tiny budget: the last turn still stays.
+    const tiny = trimToCharBudget(messages, 10);
+    assert.equal(tiny.at(-2).content.at(-1).id, "c19");
+  });
+
   it("previousSessionStartIndex finds last marker", () => {
     const messages = [
       user("a"),
@@ -190,6 +260,9 @@ describe("helpers", () => {
     assert.ok(text.includes("list_goals / read_goal"));
     assert.ok(text.includes("Continue with your current step"));
     assert.ok(!text.includes("GOALS.md"), "there is no goals file any more");
+    const withGoals = buildCompactionUserMessage({ compactionIndex: 1, stopReason: "length", goalSnapshot: "- [ ] G3" });
+    assert.ok(withGoals.includes("Goal tree"));
+    assert.ok(withGoals.includes("- [ ] G3"));
   });
 
   it("lastAssistantStopReason and lastAssistantReasoning", () => {

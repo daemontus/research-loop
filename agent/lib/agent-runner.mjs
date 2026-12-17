@@ -20,6 +20,7 @@ import {
   buildCompactionUserMessage,
   buildSandboxSnapshot,
   compactMessages,
+  messageChars,
   pruneToolCalls,
   isCompactionTrigger,
   lastAssistantErrorDetail,
@@ -150,6 +151,15 @@ export class AgentSession {
     // Safety cap on proximity-triggered compactions within a run, so a prompt
     // that cannot be shrunk enough does not compact forever.
     this.maxProximityCompactions = opts.maxProximityCompactions ?? 20;
+    // Compactions in a row that did not bring the prompt back under the
+    // threshold; each one compacts to a smaller budget, and after this many
+    // the phase stops with an error instead of compacting forever.
+    this.maxCompactionsWithoutProgress = opts.maxCompactionsWithoutProgress ?? 3;
+    this.compactionsWithoutProgress = 0;
+    this.compactionFailure = null;
+    // Optional async () => string with the current goal tree, put into the
+    // compaction note so the agent does not depend on re-reading it.
+    this.goalSnapshot = typeof opts.goalSnapshot === "function" ? opts.goalSnapshot : null;
     // pi-ai's own quick retries inside each attempt; kept low so they do not
     // multiply with the outage backoff below.
     this.maxProviderRetries = opts.maxProviderRetries ?? 2;
@@ -169,6 +179,9 @@ export class AgentSession {
     this.contextWindow = Number(opts.model?.contextWindow) || 0;
     this.maxOutputTokens = Number(opts.model?.maxTokens) || 0;
     this.lastInputTokens = 0;
+    // Serialized size of the history the last reported prompt was built from,
+    // used to turn a token budget into a character budget.
+    this.lastPromptChars = 0;
 
     this.totalTurns = 0;
     this.phaseTurns = 0;
@@ -331,7 +344,14 @@ export class AgentSession {
             (msg.usage.input || 0) +
             (msg.usage.cacheRead || 0) +
             (msg.usage.cacheWrite || 0);
-          if (promptTokens > 0) session.lastInputTokens = promptTokens;
+          if (promptTokens > 0) {
+            session.lastInputTokens = promptTokens;
+            const history = session.agent?.state?.messages || [];
+            session.lastPromptChars = history
+              .filter((m) => m !== msg)
+              .reduce((n, m) => n + messageChars(m), 0);
+            if (!session.#shouldStopToCompact()) session.compactionsWithoutProgress = 0;
+          }
         }
         if (isCompactionTrigger(msg?.stopReason)) session.lengthStops += 1;
       }
@@ -532,8 +552,9 @@ export class AgentSession {
 
   /** Replace the agent with a fresh one holding compacted history (no prompt). */
   #compactAgentHistory(messages) {
-    const compacted = compactMessages(messages);
+    const compacted = compactMessages(messages, { maxChars: this.#compactionCharBudget() });
     this.compacted += 1;
+    this.compactionsWithoutProgress += 1;
     this.agent = this.makeAgent();
     this.wire(this.agent);
     this.agent.state.messages = compacted;
@@ -625,9 +646,65 @@ export class AgentSession {
     return true;
   }
 
-  /** Output-token headroom reserved for the next request when compacting. */
+  /**
+   * Output-token headroom reserved for the next request when compacting.
+   * Capped at a quarter of the window: a configured `maxTokens` close to (or
+   * above) the context window would otherwise make every prompt look "near
+   * the limit" and compact after every turn. pi-ai clamps the requested
+   * output to the remaining window anyway.
+   */
   #outputReserve() {
-    return (this.maxOutputTokens || 8192) + 4096;
+    const out = this.maxOutputTokens || 8192;
+    const capped = this.contextWindow > 0 ? Math.min(out, Math.floor(this.contextWindow / 4)) : out;
+    return capped + 4096;
+  }
+
+  /**
+   * Character budget for compacted history: aim for half of the usable window,
+   * halved again for every compaction in a row that did not help. 0 (no
+   * budget) when the window or the prompt size is unknown.
+   */
+  #compactionCharBudget() {
+    if (!(this.contextWindow > 0) || !(this.lastInputTokens > 0) || !(this.lastPromptChars > 0)) return 0;
+    const usable = this.contextWindow - this.#outputReserve();
+    const targetTokens =
+      Math.max(usable * 0.5, this.contextWindow * 0.1) / 2 ** this.compactionsWithoutProgress;
+    // The reported prompt also counts the system prompt and tool schemas, so
+    // this ratio underestimates chars per token: the budget errs small.
+    const charsPerToken = this.lastPromptChars / this.lastInputTokens;
+    return Math.max(1000, Math.floor(targetTokens * charsPerToken));
+  }
+
+  /** Whether compacting again is pointless; records the failure if so. */
+  #compactionStalled() {
+    if (this.compactionsWithoutProgress < this.maxCompactionsWithoutProgress) return false;
+    const msg =
+      `context compaction made no progress after ${this.compactionsWithoutProgress} attempts in a row ` +
+      `(last prompt ~${this.lastInputTokens} tokens, context window ${this.contextWindow}, ` +
+      `output reserve ${this.#outputReserve()}); check the model's contextWindow/maxTokens configuration`;
+    if (!this.compactionFailure) {
+      this.compactionFailure = msg;
+      this.agentWarnings.push(msg);
+      this.transcript.write("system", { content: msg });
+    }
+    return true;
+  }
+
+  /** Current goal tree for the compaction note ("" if unavailable). */
+  async #readGoalSnapshot() {
+    if (!this.goalSnapshot) return "";
+    let timer;
+    try {
+      const timeout = new Promise((resolve) => {
+        timer = setTimeout(() => resolve(""), 5000);
+      });
+      const text = await Promise.race([Promise.resolve().then(() => this.goalSnapshot()), timeout]);
+      return typeof text === "string" ? text : "";
+    } catch {
+      return "";
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   /**
@@ -644,6 +721,7 @@ export class AgentSession {
   /** Compact before prompting if the last reported prompt is near the window. */
   #maybeCompactProactively() {
     if (!this.#shouldStopToCompact()) return;
+    if (this.#compactionStalled()) return;
     const reserve = this.#outputReserve();
     const warning =
       `proactive-compaction: last prompt ~${this.lastInputTokens} tokens; ` +
@@ -666,8 +744,9 @@ export class AgentSession {
     }
     const before = this.agent.state.messages;
     const partialReasoning = lastAssistantReasoning(before);
-    const compactedMsgs = compactMessages(before);
+    const compactedMsgs = compactMessages(before, { maxChars: this.#compactionCharBudget() });
     this.compacted += 1;
+    this.compactionsWithoutProgress += 1;
     const warning = `compaction:${this.compacted} (${label}) at turn ${this.totalTurns}`;
     this.agentWarnings.push(warning);
     this.transcript.write("system", { content: warning });
@@ -676,10 +755,12 @@ export class AgentSession {
       stopReason,
       sandboxSnapshot: buildSandboxSnapshot(this.sandbox, fs, path),
       partialReasoning,
+      goalSnapshot: await this.#readGoalSnapshot(),
     });
     this.agent = this.makeAgent();
     this.wire(this.agent);
     this.agent.state.messages = compactedMsgs;
+    this.lastInputTokens = 0;
     await this.agent.prompt(compactionText);
     this.#armPhaseTimer();
     return true;
@@ -693,6 +774,7 @@ export class AgentSession {
       return false;
     }
     if (this.maxTurnsPerPhase > 0 && this.phaseTurns >= this.maxTurnsPerPhase) return false;
+    if (this.#compactionStalled()) return false;
     return this.#compactNow(stopReason, "length");
   }
 
@@ -708,6 +790,7 @@ export class AgentSession {
       return false;
     }
     if (this.maxTurnsPerPhase > 0 && this.phaseTurns >= this.maxTurnsPerPhase) return false;
+    if (this.#compactionStalled()) return false;
     if (this.phaseRetries.proximity >= this.maxProximityCompactions) {
       this.agentWarnings.push(`proximity-compaction cap (${this.maxProximityCompactions})`);
       return false;
@@ -775,6 +858,7 @@ export class AgentSession {
     this.controlState.pendingHandoff = null;
     this.pauseInterrupted = false;
     this.phaseStart = this.pauseGate.activeNow();
+    this.compactionFailure = null;
     this.#maybeCompactProactively();
     this.#armPhaseTimer();
     let promptError = null;
@@ -798,7 +882,7 @@ export class AgentSession {
       this.#clearPhaseTimer();
     }
     return {
-      error: promptError,
+      error: promptError || this.compactionFailure,
       stopReason: lastAssistantStopReason(this.agent?.state?.messages || []),
     };
   }

@@ -22,7 +22,7 @@ function makeFaux() {
   return { faux, models, model: models.getModel("faux", "m1") };
 }
 
-function makeSession({ role, tmp, faux, models, model, responses }) {
+function makeSession({ role, tmp, faux, models, model, responses, extra = {} }) {
   const sandbox = path.join(tmp, role);
   fs.mkdirSync(sandbox, { recursive: true });
   const controlState = { pendingHandoff: null };
@@ -49,6 +49,7 @@ function makeSession({ role, tmp, faux, models, model, responses }) {
     maxTurnsPerPhase: 10,
     abortTimeoutMs: 10000,
     providerErrorBackoffMs: 0,
+    ...extra,
   });
   faux.setResponses(responses);
   return session;
@@ -310,5 +311,92 @@ describe("end-to-end loop (faux provider)", () => {
       stats.warnings.some((w) => w.startsWith("compaction:")),
       "should record a compaction warning",
     );
+  });
+
+  it("does not compact every turn when maxTokens is as large as the context window", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rl-reserve-"));
+    const rFaux = makeFaux();
+    // maxTokens == contextWindow used to make the output reserve alone exceed
+    // the window, so every turn ended in a compaction.
+    const model = { ...rFaux.model, contextWindow: 20000, maxTokens: 20000 };
+    fs.mkdirSync(path.join(tmp, "researcher"), { recursive: true });
+    fs.writeFileSync(path.join(tmp, "researcher", "notes.md"), "notes");
+    const researcher = makeSession({
+      role: "researcher",
+      tmp,
+      faux: rFaux.faux,
+      models: rFaux.models,
+      model,
+      responses: [
+        fauxAssistantMessage([fauxText("Reading."), fauxToolCall("read_file", { path: "notes.md" })], { stopReason: "toolUse" }),
+        fauxAssistantMessage([fauxText("Again."), fauxToolCall("read_file", { path: "notes.md" })], { stopReason: "toolUse" }),
+        workResponse("G1"),
+      ],
+    });
+    await researcher.start();
+    const { error } = await researcher.runPrompt("start");
+    assert.equal(error, null);
+    assert.equal(researcher.takeHandoff()?.kind, "submit_result");
+    assert.equal(researcher.stats().compacted, 0, "small prompts must not compact");
+  });
+
+  it("keeps the latest tool output and the goal tree visible after compaction", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rl-keep-latest-"));
+    const rFaux = makeFaux();
+    const model = { ...rFaux.model, contextWindow: 10000, maxTokens: 100 };
+    fs.mkdirSync(path.join(tmp, "researcher"), { recursive: true });
+    fs.writeFileSync(path.join(tmp, "researcher", "notes.md"), "LATEST-TOOL-OUTPUT-MARKER");
+    let seen = null;
+    const researcher = makeSession({
+      role: "researcher",
+      tmp,
+      faux: rFaux.faux,
+      models: rFaux.models,
+      model,
+      extra: { goalSnapshot: async () => "- [~] G2.4 — GOAL-TREE-MARKER" },
+      responses: [
+        fauxAssistantMessage(
+          [fauxText("Dumping data."), fauxToolCall("bash", { command: "python3 -c \"print('x'*60000)\"" })],
+          { stopReason: "toolUse" },
+        ),
+        fauxAssistantMessage([fauxText("Inspecting."), fauxToolCall("read_file", { path: "notes.md" })], { stopReason: "toolUse" }),
+        (context) => {
+          seen = JSON.stringify(context.messages);
+          return workResponse("G1");
+        },
+      ],
+    });
+    await researcher.start();
+    const { error } = await researcher.runPrompt("start");
+    assert.equal(error, null);
+    assert.equal(researcher.stats().proximityCompactions, 1);
+    assert.ok(seen, "the model should be asked again after compaction");
+    assert.ok(seen.includes("LATEST-TOOL-OUTPUT-MARKER"), "the newest tool result must survive compaction");
+    assert.ok(seen.includes("GOAL-TREE-MARKER"), "the compaction note should carry the goal tree");
+    assert.ok(!seen.includes("x".repeat(1000)), "the old giant tool output should be gone");
+  });
+
+  it("stops with an error instead of compacting forever when compaction cannot help", async () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "rl-stall-"));
+    const rFaux = makeFaux();
+    const model = { ...rFaux.model, contextWindow: 10000, maxTokens: 100 };
+    fs.mkdirSync(path.join(tmp, "researcher"), { recursive: true });
+    fs.writeFileSync(path.join(tmp, "researcher", "notes.md"), "notes");
+    const readTurn = () =>
+      fauxAssistantMessage([fauxText("Reading."), fauxToolCall("read_file", { path: "notes.md" })], { stopReason: "toolUse" });
+    const researcher = makeSession({
+      role: "researcher",
+      tmp,
+      faux: rFaux.faux,
+      models: rFaux.models,
+      model,
+      responses: [readTurn(), readTurn(), readTurn(), readTurn(), readTurn(), readTurn(), workResponse("G1")],
+    });
+    await researcher.start();
+    // The bootstrap prompt alone is larger than the window: compaction keeps it,
+    // so it can never get under the threshold.
+    const { error } = await researcher.runPrompt(`start ${"y".repeat(60000)}`);
+    assert.match(String(error), /compaction made no progress/);
+    assert.ok(researcher.stats().compacted <= 3, `compacted ${researcher.stats().compacted} times`);
   });
 });

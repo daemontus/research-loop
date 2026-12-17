@@ -236,6 +236,10 @@ async function main() {
       sandbox,
       transcript: agentTranscript,
       controlState,
+      // The goal tree goes into every compaction note, so a compacted agent
+      // never depends on re-reading it with a tool call.
+      goalSnapshot:
+        kind === "skills" ? null : async () => (await broker.goals())?.markdown || "",
       // The model spec's ::effort wins over the run-wide --thinking fallback.
       thinkingLevel: resolved.effort || job.thinkingLevel || "off",
       maxTurnsPerPhase: job.maxTurnsPerPhase ?? 1000,

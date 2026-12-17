@@ -1,6 +1,31 @@
 {
   "providers": [
     {
+      "id": "opencode-go",
+      "models": [
+        {
+          "id": "subq-savant-1.4-free",
+          "like": "gpt-5.6-luna",
+          "compat": {
+            "sessionAffinityFormat": "openai-nosession",
+            "supportsMidConvoSystemMessages": false,
+            "supportsAdditionalTools": false
+          },
+          "thinkingLevelMap": {
+            "off": null,
+            "minimal": null,
+            "low": "low",
+            "medium": null,
+            "high": "high",
+            "xhigh": null,
+            "max": "max"
+          },
+          "contextWindow": 4194304,
+          "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+        }
+      ]
+    },
+    {
       "id": "psyche",
       "name": "psyche",
       "baseUrl": "https://ai.infra.sybila.fi.muni.cz/api-15000/v1",
@@ -9,7 +34,7 @@
         { "id": "qwen3.8-flash-next", "input": ["text", "image"], "reasoning": true, "maxTokens": 262144  },
         { "id": "inkling-2-mini", "input": ["text", "image"], "reasoning": true, "maxTokens": 262144  },
         { "id": "qwen3.8-27b", "input": ["text", "image"], "reasoning": true, "maxTokens": 262144  },
-        { "id": "qwen4-25b-a3b", "input": ["text", "image"], "reasoning": true, "maxTokens": 262144  }
+        { "id": "qwen4-35b-a3b", "input": ["text", "image"], "reasoning": true, "maxTokens": 262144  }
       ]
     },
     {

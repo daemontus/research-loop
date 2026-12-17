@@ -2,10 +2,15 @@
  * Context compaction for the research-loop agent when it hits a length stop.
  *
  * Compaction rules (applied to AgentMessage[] before restarting the turn loop):
- * 1. Strip all tool-result bodies (any session).
+ * 1. Strip tool-result bodies, except the results of the most recent assistant
+ *    turn (clipped): those usually have not been seen by the model yet, and
+ *    stripping them makes an agent that compacts every turn blind.
  * 2. Strip thinking/reasoning from every session except the previous one
  *    (messages after the last compaction marker, or all messages if none yet).
- * 3. Inject a compaction user message; the original bootstrap stays in history.
+ * 3. Shrink earlier compaction notes to their marker line.
+ * 4. With a size budget, drop the oldest messages (the bootstrap stays) until
+ *    the history fits, so repeated compactions actually reduce the prompt.
+ * 5. Inject a compaction user message; the original bootstrap stays in history.
  *
  * The full unredacted transcript is kept separately by the caller.
  */
@@ -16,6 +21,15 @@ export const TOOL_OUTPUT_OMITTED =
   "[tool output omitted during context compaction; re-run the tool if you still need the data]";
 
 export const TOOL_ARGS_OMITTED = "[older tool-call arguments truncated during context compaction]";
+
+export const TOOL_OUTPUT_CLIPPED = "[tool output clipped during context compaction; re-run the tool for the rest]";
+
+export const COMPACTION_NOTE_SHRUNK = "[earlier compaction note shortened]";
+
+export const MESSAGES_DROPPED_PREFIX = "[context compaction removed ";
+
+/** Longest text kept for one recent tool result that survives compaction. */
+export const RECENT_TOOL_RESULT_MAX_CHARS = 8000;
 
 /** Maximum length kept for any single string inside older tool-call arguments. */
 const MAX_TOOL_ARG_STRING = 500;
@@ -127,26 +141,148 @@ export function stripAssistantReasoning(message) {
 }
 
 /**
+ * Ids of the tool calls made by the last assistant message (whose results the
+ * model has usually not seen yet when compaction runs).
+ * @param {any[]} messages
+ */
+export function lastTurnToolCallIds(messages) {
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const msg = messages[i];
+    if (msg?.role !== "assistant") continue;
+    const ids = new Set();
+    for (const c of Array.isArray(msg.content) ? msg.content : []) {
+      if (c?.type === "toolCall" && c.id) ids.add(c.id);
+    }
+    return ids;
+  }
+  return new Set();
+}
+
+/**
+ * Keep a tool result's text (clipped), dropping images.
+ * @param {any} message
+ * @param {number} [maxChars]
+ */
+export function clipToolResultContent(message, maxChars = RECENT_TOOL_RESULT_MAX_CHARS) {
+  if (!message || message.role !== "toolResult") return message;
+  const content = Array.isArray(message.content) ? message.content : [];
+  const text = content
+    .filter((c) => c?.type === "text")
+    .map((c) => c.text || "")
+    .join("\n");
+  const hadOther = content.some((c) => c?.type !== "text");
+  if (!hadOther && text.length <= maxChars) return message;
+  let clipped = text.length > maxChars ? `${text.slice(0, maxChars)}\n${TOOL_OUTPUT_CLIPPED}` : text;
+  if (hadOther) clipped = `${clipped}${clipped ? "\n" : ""}[non-text tool output omitted during context compaction]`;
+  return { ...message, content: [{ type: "text", text: clipped }] };
+}
+
+/**
+ * Reduce an earlier compaction note to its marker line (its snapshot and
+ * partial reasoning are stale once a newer compaction happens).
+ * @param {any} message
+ */
+export function shrinkCompactionNote(message) {
+  if (!isCompactionMarker(message)) return message;
+  const text = userMessageText(message);
+  const firstLine = text.split("\n", 1)[0];
+  if (text === firstLine || text === `${firstLine}\n${COMPACTION_NOTE_SHRUNK}`) return message;
+  return { ...message, content: [{ type: "text", text: `${firstLine}\n${COMPACTION_NOTE_SHRUNK}` }] };
+}
+
+/** Rough serialized size of a message, used for the compaction budget. */
+export function messageChars(message) {
+  try {
+    return JSON.stringify(message)?.length || 0;
+  } catch {
+    return 0;
+  }
+}
+
+/**
+ * Drop the oldest messages until the history fits `maxChars`. The head (every
+ * message before the first assistant reply: injected system context and the
+ * bootstrap prompt) and the last assistant turn always stay; the
+ * kept tail never starts with an orphaned tool result. A short note says how
+ * many messages were removed.
+ *
+ * @param {any[]} messages
+ * @param {number} maxChars
+ */
+export function trimToCharBudget(messages, maxChars) {
+  const list = Array.isArray(messages) ? messages : [];
+  if (!(maxChars > 0) || list.length < 3) return list;
+  const sizes = list.map(messageChars);
+  const total = sizes.reduce((a, b) => a + b, 0);
+  if (total <= maxChars) return list;
+
+  let headEnd = list.findIndex((m) => m?.role === "assistant");
+  if (headEnd <= 0) return list;
+  const headSize = sizes.slice(0, headEnd).reduce((a, b) => a + b, 0);
+
+  // Latest point the kept tail may start at: the last assistant message.
+  let latestStart = list.length - 1;
+  for (let i = list.length - 1; i >= headEnd; i--) {
+    if (list[i]?.role === "assistant") {
+      latestStart = i;
+      break;
+    }
+  }
+  const noteReserve = 200;
+  let budget = maxChars - headSize - noteReserve;
+  let start = list.length;
+  while (start - 1 >= headEnd && (start > latestStart || budget - sizes[start - 1] >= 0)) {
+    start -= 1;
+    budget -= sizes[start];
+  }
+  // Never begin with a tool result whose call was dropped.
+  while (start < list.length && list[start]?.role === "toolResult") start += 1;
+  if (start <= headEnd) return list;
+  const dropped = start - headEnd;
+  const note = {
+    role: "user",
+    content: [
+      {
+        type: "text",
+        text:
+          `${MESSAGES_DROPPED_PREFIX}${dropped} older message${dropped === 1 ? "" : "s"} to fit the context window; ` +
+          "the goal tree and the workspace hold the durable state]",
+      },
+    ],
+    timestamp: list[start]?.timestamp ?? Date.now(),
+  };
+  return [...list.slice(0, headEnd), note, ...list.slice(start)];
+}
+
+/**
  * Compact conversation for a new session after a length stop.
  *
  * @param {any[]} messages
+ * @param {{ maxChars?: number, keepRecentToolResults?: boolean }} [opts]
  * @returns {any[]}
  */
-export function compactMessages(messages) {
+export function compactMessages(messages, opts = {}) {
   const list = Array.isArray(messages) ? messages : [];
   const keepReasoningFrom = previousSessionStartIndex(list);
-  return list.map((msg, index) => {
+  const recentIds = opts.keepRecentToolResults === false ? new Set() : lastTurnToolCallIds(list);
+  const stripped = list.map((msg, index) => {
     // Tool-call arguments (file bodies, etc.) are truncated for every session:
     // they are the dominant source of unbounded growth and are recoverable from
     // the workspace. Reasoning is only dropped from sessions older than the
-    // previous one.
-    let next = stripToolResultContent(msg);
+    // previous one. Results of the last turn are kept (clipped): the model has
+    // not read them yet.
+    let next =
+      msg?.role === "toolResult" && recentIds.has(msg.toolCallId)
+        ? clipToolResultContent(msg)
+        : stripToolResultContent(msg);
     next = stripAssistantToolArgs(next);
+    next = shrinkCompactionNote(next);
     if (index < keepReasoningFrom) {
       next = stripAssistantReasoning(next);
     }
     return next;
   });
+  return trimToCharBudget(stripped, Number(opts.maxChars) || 0);
 }
 
 export const TOOL_CALLS_PRUNED = "[tool calls removed when the plan was accepted]";
@@ -207,6 +343,7 @@ export function buildCompactionUserMessage({
   stopReason,
   sandboxSnapshot = "",
   partialReasoning = "",
+  goalSnapshot = "",
 }) {
   const lines = [
     `${COMPACTION_MARKER_PREFIX}${compactionIndex}]`,
@@ -214,12 +351,18 @@ export function buildCompactionUserMessage({
     "Context compaction occurred.",
     "",
     `The previous session stopped because of an output/context limit (stopReason: ${stopReason}).`,
-    "Tool outputs were removed from chat history to free context. Files on disk are",
-    "unchanged: inspect the workspace (and list_goals / read_goal) before re-running tools.",
+    "Older tool outputs were removed from chat history to free context (results of the",
+    "latest tool calls were kept, possibly clipped). Files on disk are unchanged: inspect",
+    "the workspace (and list_goals / read_goal) before re-running tools.",
     "Reasoning from sessions older than the previous one was also dropped.",
     "",
     "Continue with your current step; do not restart finished work.",
   ];
+  if (goalSnapshot && String(goalSnapshot).trim()) {
+    const goals = String(goalSnapshot).trim();
+    const clippedGoals = goals.length > 12000 ? `${goals.slice(0, 12000)}\n… (clipped; call list_goals for the rest)` : goals;
+    lines.push("", "Goal tree (current, from list_goals):", clippedGoals);
+  }
   if (sandboxSnapshot && String(sandboxSnapshot).trim()) {
     lines.push("", "Workspace snapshot:", String(sandboxSnapshot).trim());
   }
