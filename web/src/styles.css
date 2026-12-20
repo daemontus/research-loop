@@ -186,6 +186,10 @@ textarea,
   background: color-mix(in srgb, #b58900 25%, transparent);
 }
 
+.badge.status-reviewer_skill_review {
+  background: color-mix(in srgb, #2aa198 22%, transparent);
+}
+
 .badge.status-aborted {
   background: color-mix(in srgb, var(--error) 12%, transparent);
   text-decoration: line-through;

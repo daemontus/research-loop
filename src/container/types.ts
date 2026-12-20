@@ -20,6 +20,13 @@ export const SCRATCH_MOUNT = "/scratch";
 /** Where a reviewer's persistent Notes directory is mounted, when it has one. */
 export const NOTES_MOUNT = "/notes";
 /**
+ * Where a Session's skills are mounted, read-only, in every Agent's Container:
+ * a host copy of the skills the Session was given (ticket 10). The directory is
+ * `<data dir>/sessions/<sessionId>/skills` and is bound in by path, so a skill
+ * added to it while a Container runs is visible inside at once.
+ */
+export const SKILLS_MOUNT = "/skills";
+/**
  * Where the harness helpers (the static ripgrep) are mounted, read-only, in
  * every Container. It is first on the Container's `PATH`, so it can never
  * shadow an image binary that lives anywhere else.
@@ -65,6 +72,8 @@ export interface ContainerView {
   scratch: string;
   /** Host path of the reviewer's persistent Notes, mounted at `/notes` (absent for other Agents). */
   notes?: string;
+  /** Host path of the Session's skills, mounted read-only at `/skills`. */
+  skills?: string;
 }
 
 /** Options for one exec inside a Container. */
@@ -136,6 +145,13 @@ export interface ContainerSpec {
   /** The reviewer's persistent Notes: mounted writable at `/notes` (reviewers only). */
   notes?: { host: string };
   /**
+   * The Session's skills (ticket 10): mounted **read-only** at `/skills`.
+   * Every Agent of the Session gets the same host directory, so a skill the
+   * reviewer approves installing at runtime appears inside a running Container
+   * as soon as its files are copied there.
+   */
+  skills?: { host: string };
+  /**
    * The harness helper directory (ticket 08): mounted read-only at
    * `/usr/local/lib/pat-a-mat/bin`, first on the Container's `PATH`, with its
    * login-shell drop-in at `/etc/profile.d/zz-pat-a-mat-helpers.sh`.
@@ -159,8 +175,9 @@ export interface ContainerSpec {
 /**
  * Every mount a Container of this spec gets, in the order Podman applies them.
  * The Sandbox comes first, then the Cache path views that mount inside it, then
- * the Agent's scratch space, the reviewer's Notes, the harness helpers and —
- * when the Environment asked for it — the nested-Podman configuration.
+ * the Agent's scratch space, the reviewer's Notes, the Session's read-only
+ * skills, the harness helpers and — when the Environment asked for it — the
+ * nested-Podman configuration.
  */
 export function containerMounts(spec: ContainerSpec): Mount[] {
   const mounts: Mount[] = [
@@ -172,6 +189,9 @@ export function containerMounts(spec: ContainerSpec): Mount[] {
   mounts.push({ container: SCRATCH_MOUNT, host: spec.scratch.host, readOnly: false });
   if (spec.notes !== undefined) {
     mounts.push({ container: NOTES_MOUNT, host: spec.notes.host, readOnly: false });
+  }
+  if (spec.skills !== undefined) {
+    mounts.push({ container: SKILLS_MOUNT, host: spec.skills.host, readOnly: true });
   }
   if (spec.helpers !== undefined) {
     mounts.push({ container: HELPERS_MOUNT, host: spec.helpers.host, readOnly: true });

@@ -5,6 +5,7 @@ import {
   fetchProviders,
   fetchSecrets,
   fetchSessions,
+  fetchSkills,
   launchSession,
   uploadArchive,
   type Environment,
@@ -12,6 +13,7 @@ import {
   type SandboxSourceSpec,
   type Secret,
   type Session,
+  type Skill,
 } from "../api.ts";
 import { statusLabel, timeLabel } from "../format.ts";
 
@@ -52,6 +54,8 @@ export function SessionsView({ token, onOpen }: Props): JSX.Element {
   const [archiveFile, setArchiveFile] = useState<File | null>(null);
   const [secrets, setSecrets] = useState<Secret[]>([]);
   const [granted, setGranted] = useState<string[]>([]);
+  const [skills, setSkills] = useState<Skill[]>([]);
+  const [chosenSkills, setChosenSkills] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [launchError, setLaunchError] = useState<string | null>(null);
 
@@ -119,6 +123,21 @@ export function SessionsView({ token, onOpen }: Props): JSX.Element {
       on ? (current.includes(name) ? current : [...current, name]) : current.filter((entry) => entry !== name),
     );
   }, []);
+
+  // The Skill library, for the launch form's multi-select (ticket 10).
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchSkills(token, controller.signal)
+      .then((list) => {
+        if (controller.signal.aborted) return;
+        setSkills(list);
+        setChosenSkills((current) => current.filter((name) => list.some((entry) => entry.name === name)));
+      })
+      .catch(() => {
+        // A Session can still be launched without skills.
+      });
+    return () => controller.abort();
+  }, [token]);
 
   // The Environments the Operator may launch in; the built-in `default` is the
   // choice until they pick another.
@@ -218,12 +237,14 @@ export function SessionsView({ token, onOpen }: Props): JSX.Element {
           source,
           environment: environmentId,
           ...(granted.length === 0 ? {} : { secrets: granted }),
+          ...(chosenSkills.length === 0 ? {} : { skills: chosenSkills }),
         });
       })()
         .then((session) => {
           setPrompt("");
           setPromptFile(null);
           setGranted([]);
+          setChosenSkills([]);
           setSessions((current) => [session, ...(current ?? []).filter((item) => item.id !== session.id)]);
           onOpen(session.id);
         })
@@ -232,7 +253,21 @@ export function SessionsView({ token, onOpen }: Props): JSX.Element {
         })
         .finally(() => setBusy(false));
     },
-    [archiveFile, cloneBranch, cloneUrl, environmentId, granted, hostPath, model, onOpen, prompt, sourceKind, sourceReady, token],
+    [
+      archiveFile,
+      chosenSkills,
+      cloneBranch,
+      cloneUrl,
+      environmentId,
+      granted,
+      hostPath,
+      model,
+      onOpen,
+      prompt,
+      sourceKind,
+      sourceReady,
+      token,
+    ],
   );
 
   return (
@@ -415,6 +450,30 @@ export function SessionsView({ token, onOpen }: Props): JSX.Element {
               </>
             )}
           </fieldset>
+          <label htmlFor="launch-skills">Skills installed into /skills</label>
+          {skills.length === 0 ? (
+            <p className="muted" data-testid="launch-skills-empty">
+              No skills in the library yet. Add one on the Skills page to launch with it.
+            </p>
+          ) : (
+            <select
+              id="launch-skills"
+              data-testid="launch-skills"
+              name="skills"
+              multiple
+              value={chosenSkills}
+              size={Math.min(6, Math.max(2, skills.length))}
+              onChange={(event) =>
+                setChosenSkills(Array.from(event.target.selectedOptions, (option) => option.value))
+              }
+            >
+              {skills.map((skill) => (
+                <option key={skill.name} value={skill.name}>
+                  {skill.name} — {skill.description}
+                </option>
+              ))}
+            </select>
+          )}
           <button type="submit" disabled={busy || prompt.trim() === "" || model.trim() === "" || !sourceReady}>
             {busy ? "Launching…" : "Launch"}
           </button>

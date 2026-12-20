@@ -53,6 +53,7 @@ export class ManagedContainer implements Container {
       sandbox: this.#spec.sandbox.host,
       scratch: this.#spec.scratch.host,
       ...(this.#spec.notes === undefined ? {} : { notes: this.#spec.notes.host }),
+      ...(this.#spec.skills === undefined ? {} : { skills: this.#spec.skills.host }),
     };
   }
 

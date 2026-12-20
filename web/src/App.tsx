@@ -7,6 +7,7 @@ import { SecretsView } from "./views/SecretsView.tsx";
 import { SessionView } from "./views/SessionView.tsx";
 import { SessionsView } from "./views/SessionsView.tsx";
 import { SettingsView } from "./views/SettingsView.tsx";
+import { SkillsView } from "./views/SkillsView.tsx";
 import { TranscriptView } from "./views/TranscriptView.tsx";
 
 /**
@@ -18,6 +19,7 @@ import { TranscriptView } from "./views/TranscriptView.tsx";
  *   #/secrets                         the named Secrets an Operator grants to a Session
  *   #/environments                    Environments: Dockerfiles, descriptions, Cache paths
  *   #/settings                        the Operator's settings (Import roots)
+ *   #/skills                          the Skill library (ticket 10)
  *
  * Ticket 11 replaces this minimal Dashboard with the three-level lazy one,
  * with real routes and a WebSocket instead of polling.
@@ -27,6 +29,7 @@ type Route =
   | { view: "providers" }
   | { view: "secrets" }
   | { view: "environments" }
+  | { view: "skills" }
   | { view: "settings" }
   | { view: "session"; sessionId: string }
   | { view: "transcript"; sessionId: string; slot: string };
@@ -36,6 +39,7 @@ function parseHash(hash: string): Route {
   if (parts[0] === "providers") return { view: "providers" };
   if (parts[0] === "secrets") return { view: "secrets" };
   if (parts[0] === "environments") return { view: "environments" };
+  if (parts[0] === "skills") return { view: "skills" };
   if (parts[0] === "settings") return { view: "settings" };
   if (parts[0] === "sessions" && parts[1] !== undefined && parts[1] !== "") {
     const sessionId = decodeURIComponent(parts[1]);
@@ -51,6 +55,7 @@ function routeHash(route: Route): string {
   if (route.view === "providers") return "#/providers";
   if (route.view === "secrets") return "#/secrets";
   if (route.view === "environments") return "#/environments";
+  if (route.view === "skills") return "#/skills";
   if (route.view === "settings") return "#/settings";
   if (route.view === "session") return `#/sessions/${encodeURIComponent(route.sessionId)}`;
   if (route.view === "transcript") {
@@ -179,6 +184,8 @@ export function App(): JSX.Element {
           <SecretsView token={token} />
         ) : route.view === "environments" ? (
           <EnvironmentsView token={token} />
+        ) : route.view === "skills" ? (
+          <SkillsView token={token} />
         ) : route.view === "settings" ? (
           <SettingsView token={token} />
         ) : route.view === "session" ? (
@@ -234,6 +241,14 @@ export function App(): JSX.Element {
               onClick={() => navigate({ view: "environments" })}
             >
               Environments
+            </button>
+            <button
+              type="button"
+              className="link"
+              data-testid="nav-skills"
+              onClick={() => navigate({ view: "skills" })}
+            >
+              Skills
             </button>
             <button
               type="button"

@@ -69,9 +69,10 @@ export type WorkflowName = Static<typeof WorkflowName>;
 
 /**
  * A Session's status. For a one-shot Session it is also the Workflow's state:
- * the worker is working, the reviewer is reviewing, the Session waits for the
- * Operator's Final approval, or it has ended — completed, failed or `aborted`
- * (the Operator stopped it).
+ * the worker is working, the reviewer is reviewing the result, the reviewer
+ * is deciding a skill proposal (`reviewer_skill_review`, ticket 10), the
+ * Session waits for the Operator's Final approval, or it has ended —
+ * completed, failed or `aborted` (the Operator stopped it).
  *
  * `completed`, `failed` and `aborted` are terminal: a Session in one of them
  * never runs again. Pausing is not a status but the `paused` flag of a
@@ -81,6 +82,7 @@ export const SessionStatus = Type.Union(
   [
     Type.Literal("worker_working"),
     Type.Literal("reviewer_reviewing"),
+    Type.Literal("reviewer_skill_review"),
     Type.Literal("awaiting_final_approval"),
     Type.Literal("completed"),
     Type.Literal("failed"),
@@ -119,6 +121,28 @@ export const AgentStatus = Type.Union(
 );
 export type AgentStatus = Static<typeof AgentStatus>;
 
+/**
+ * A skill's name: one safe path segment. It becomes `/skills/<name>` in every
+ * Container of a Session and `<data dir>/skills/<name>` in the Skill library,
+ * so it may not hold a separator, be empty, or hold `..`.
+ */
+export const SkillName = Type.String({
+  pattern: "^(?!.*\\.\\.)[a-z0-9][a-z0-9._-]{0,63}$",
+  maxLength: 64,
+  description: "a skill's name: one safe path segment, e.g. `brand-guidelines` (no `/`, no `..`)",
+  $id: "SkillName",
+});
+
+/** A skill installed into one Session's `/skills` view: its name and the content hash of that copy (ticket 10). */
+export const SessionSkill = Type.Object(
+  {
+    name: SkillName,
+    contentHash: Type.String({ pattern: "^[0-9a-f]{64}$" }),
+  },
+  { $id: "SessionSkill", additionalProperties: false },
+);
+export type SessionSkill = Static<typeof SessionSkill>;
+
 /** One Agent of a Session, as the API reports it. */
 export const AgentSummary = Type.Object(
   {
@@ -156,6 +180,11 @@ export const Session = Type.Object(
       description:
         "the Secrets granted to the Session, by name (ticket 09). Values are never part of a Session: an Agent's " +
         "tool execs get them as environment variables, and their literal values are redacted from tool output",
+    }),
+    skills: Type.Array(SessionSkill, {
+      description:
+        "the skills installed into the Session's read-only /skills view (ticket 10): the skills chosen at launch " +
+        "and any the reviewer approved installing at runtime, with the content hash of the copy the Session got",
     }),
     error: Type.Union([Type.String(), Type.Null()], { description: "why the Session failed, when it did" }),
     createdAt: Type.String({ format: "date-time" }),
@@ -229,6 +258,131 @@ export const SetSecretValueRequest = Type.Object(
   { $id: "SetSecretValueRequest", additionalProperties: false },
 );
 export type SetSecretValueRequest = Static<typeof SetSecretValueRequest>;
+
+// ---------------------------------------------------------------------------
+// Skills (ticket 10)
+// ---------------------------------------------------------------------------
+
+/** Where a skill came from: skills.sh, a local folder, or the Factory's own bundle (ticket 30). */
+export const SkillSourceKind = Type.Union(
+  [Type.Literal("skills.sh"), Type.Literal("local"), Type.Literal("bundled")],
+  { $id: "SkillSourceKind" },
+);
+export type SkillSourceKind = Static<typeof SkillSourceKind>;
+
+/** A skill's origin: its kind, the source it was installed from and, for skills.sh, the skill selected. */
+export const SkillSource = Type.Object(
+  {
+    kind: SkillSourceKind,
+    ref: Type.String({
+      description:
+        "skills.sh: the package as given (e.g. `anthropics/skills`); local: the host folder it was copied from; " +
+        "bundled: the Factory's own name for it",
+    }),
+    skill: Type.Optional(
+      Type.String({ description: "skills.sh only: the skill selected inside the package (`--skill`), if one was named" }),
+    ),
+  },
+  { $id: "SkillSource", additionalProperties: false },
+);
+export type SkillSource = Static<typeof SkillSource>;
+
+/**
+ * One skill in the Skill library (ticket 10): the pinned copy of an Agent
+ * Skill folder under `<data dir>/skills/<name>`, with what the Factory knows
+ * about it. The copy is immutable by discipline: a pinned skill is not replaced
+ * by an install unless the Operator says so (`repin`).
+ */
+export const Skill = Type.Object(
+  {
+    name: SkillName,
+    description: Type.String({ description: "the one-line description from the skill's SKILL.md frontmatter" }),
+    source: SkillSource,
+    version: Type.String({
+      description:
+        "the resolved version: for a skills.sh skill the CLI's recorded commit (else its content hash); for a " +
+        "local skill its content hash",
+    }),
+    contentHash: Type.String({
+      pattern: "^[0-9a-f]{64}$",
+      description: "SHA-256 of the library copy's files (sorted relative paths and bytes)",
+    }),
+    pinned: Type.Boolean({
+      description: "true when the skill is pinned: an install of the same name is refused until `repin` is given",
+    }),
+    installedAt: Type.String({ format: "date-time" }),
+    updatedAt: Type.String({ format: "date-time" }),
+  },
+  { $id: "Skill", additionalProperties: false },
+);
+export type Skill = Static<typeof Skill>;
+
+/** `GET /api/skills`: every skill in the library, by name. */
+export const SkillListResponse = Type.Object(
+  { skills: Type.Array(Skill) },
+  { $id: "SkillListResponse", additionalProperties: false },
+);
+export type SkillListResponse = Static<typeof SkillListResponse>;
+
+/** Where `POST /api/skills` installs a skill from: a local host folder or a skills.sh package. */
+export const SkillInstallSource = Type.Union(
+  [
+    Type.Object(
+      {
+        kind: Type.Literal("local"),
+        path: Type.String({
+          minLength: 1,
+          maxLength: 4096,
+          description: "an absolute path of a host folder holding a skill (a SKILL.md and its files)",
+        }),
+      },
+      { $id: "LocalSkillSource", additionalProperties: false },
+    ),
+    Type.Object(
+      {
+        kind: Type.Literal("skills.sh"),
+        ref: Type.String({
+          minLength: 1,
+          maxLength: 500,
+          description: "a skills.sh package, e.g. `anthropics/skills` or a URL",
+        }),
+        skill: Type.Optional(
+          Type.String({
+            minLength: 1,
+            maxLength: 100,
+            description: "the skill inside the package when it holds several (`--skill`)",
+          }),
+        ),
+      },
+      { $id: "RegistrySkillSource", additionalProperties: false },
+    ),
+  ],
+  { $id: "SkillInstallSource" },
+);
+export type SkillInstallSource = Static<typeof SkillInstallSource>;
+
+/**
+ * `POST /api/skills`: install a skill into the library. Installing a name that
+ * is pinned is `409 skill_pinned` unless `repin` is true.
+ */
+export const InstallSkillRequest = Type.Object(
+  {
+    source: SkillInstallSource,
+    pin: Type.Optional(Type.Boolean({ description: "pin the installed skill (default: keep the existing pin)" })),
+    repin: Type.Optional(
+      Type.Boolean({ description: "replace a pinned skill of the same name (default false)" }),
+    ),
+  },
+  { $id: "InstallSkillRequest", additionalProperties: false },
+);
+export type InstallSkillRequest = Static<typeof InstallSkillRequest>;
+
+/** `PUT /api/skills/{name}/pin`: pin or unpin a skill. */
+export const PinSkillRequest = Type.Object(
+  { pinned: Type.Boolean({ description: "true to pin the skill, false to unpin it" }) },
+  { $id: "PinSkillRequest", additionalProperties: false },
+);
+export type PinSkillRequest = Static<typeof PinSkillRequest>;
 
 /**
  * Where a new Sandbox's content comes from (`LaunchSessionRequest.source`,
@@ -305,6 +459,14 @@ export const LaunchSessionRequest = Type.Object(
         description:
           "the names of the Secrets granted to the Session (ticket 09): every tool exec of every Agent of it " +
           "gets them as environment variables, and their literal values are redacted from tool output",
+      }),
+    ),
+    skills: Type.Optional(
+      Type.Array(SkillName, {
+        maxItems: 50,
+        description:
+          "the skills of the Skill library to install into the Session's read-only /skills view before its " +
+          "Agents start (ticket 10); a name that is not in the library is `400 unknown_skill`",
       }),
     ),
   },
@@ -515,6 +677,9 @@ export const TranscriptPurpose = Type.Union(
     Type.Literal("review"),
     Type.Literal("changes-requested"),
     Type.Literal("nudge"),
+    Type.Literal("skill-review"),
+    Type.Literal("skill-approved"),
+    Type.Literal("skill-rejected"),
   ],
   { $id: "TranscriptPurpose" },
 );

@@ -125,7 +125,7 @@ function podmanCommand(env: NodeJS.ProcessEnv): string {
 class PodmanContainer implements Container {
   readonly name: string;
   readonly mounts: readonly Mount[];
-  readonly view: { sandbox: string; scratch: string; notes?: string };
+  readonly view: { sandbox: string; scratch: string; notes?: string; skills?: string };
   #spec: ContainerSpec;
   #binary: string;
   #env: NodeJS.ProcessEnv;
@@ -144,6 +144,7 @@ class PodmanContainer implements Container {
       sandbox: spec.sandbox.host,
       scratch: spec.scratch.host,
       ...(spec.notes === undefined ? {} : { notes: spec.notes.host }),
+      ...(spec.skills === undefined ? {} : { skills: spec.skills.host }),
     };
     this.mounts = containerMounts(spec);
   }

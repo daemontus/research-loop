@@ -2,7 +2,8 @@
  * Paths inside an Agent's Container view.
  *
  * An Agent's tools may reach the Sandbox at `/sandbox`, its own scratch space
- * at `/scratch` and — for a reviewer only — its persistent Notes at `/notes`.
+ * at `/scratch`, the Session's skills at `/skills` (read-only: mutating tools
+ * refuse it) and — for a reviewer only — its persistent Notes at `/notes`.
  * Every tool resolves the path the model wrote into a Container path and the
  * host directory mounted there, and refuses anything outside those roots.
  * Relative paths are resolved against `/sandbox` (only `bash` uses a
@@ -11,7 +12,7 @@
 import path from "node:path";
 import { posix } from "node:path";
 
-import { NOTES_MOUNT, SANDBOX_MOUNT, SCRATCH_MOUNT, type ContainerView } from "../container/types.ts";
+import { NOTES_MOUNT, SANDBOX_MOUNT, SCRATCH_MOUNT, SKILLS_MOUNT, type ContainerView } from "../container/types.ts";
 
 /** The Sandbox mount point inside every Container. */
 export const SANDBOX_DIR = SANDBOX_MOUNT;
@@ -19,6 +20,8 @@ export const SANDBOX_DIR = SANDBOX_MOUNT;
 export const SCRATCH_DIR = SCRATCH_MOUNT;
 /** The Notes mount point inside a reviewer's Container. */
 export const NOTES_DIR = NOTES_MOUNT;
+/** The read-only Session skills mount point inside every Container. */
+export const SKILLS_DIR = SKILLS_MOUNT;
 
 /** A path resolved to both the Container view and the host directory behind it. */
 export interface AgentPath {
@@ -27,7 +30,7 @@ export interface AgentPath {
   /** The same path on the host, under the mount's host directory. */
   host: string;
   /** Which root it lives under. */
-  root: typeof SANDBOX_DIR | typeof SCRATCH_DIR | typeof NOTES_DIR;
+  root: typeof SANDBOX_DIR | typeof SCRATCH_DIR | typeof NOTES_DIR | typeof SKILLS_DIR;
   /** The path relative to its root ("" for the root itself). */
   relative: string;
 }
@@ -36,9 +39,10 @@ function underRoot(normalized: string, root: string): boolean {
   return normalized === root || normalized.startsWith(`${root}/`);
 }
 
-/** The roots an Agent may reach: `/sandbox`, `/scratch`, and `/notes` only when mounted. */
+/** The roots an Agent may reach: `/sandbox`, `/scratch`, `/skills` when mounted, and `/notes` only when mounted. */
 export function agentRoots(view: ContainerView): string[] {
   const roots: string[] = [SANDBOX_DIR, SCRATCH_DIR];
+  if (view.skills !== undefined) roots.push(SKILLS_DIR);
   if (view.notes !== undefined) roots.push(NOTES_DIR);
   return roots;
 }
@@ -57,11 +61,12 @@ export function resolveAgentPath(view: ContainerView, input: string | undefined,
   if (raw === "") raw = ".";
   if (!raw.startsWith("/")) raw = posix.join(SANDBOX_DIR, raw);
 
-  // The Notes mount is only accessible to an Agent whose Container has one.
+  // The Notes and skills mounts are only accessible when the Container has one.
   const roots: Array<{ dir: string; host: string }> = [
     { dir: SANDBOX_DIR, host: view.sandbox },
     { dir: SCRATCH_DIR, host: view.scratch },
   ];
+  if (view.skills !== undefined) roots.push({ dir: SKILLS_DIR, host: view.skills });
   if (view.notes !== undefined) roots.push({ dir: NOTES_DIR, host: view.notes });
 
   // Resolve the root before normalising so `/sandbox/../notes` cannot escape.

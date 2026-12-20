@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type FormEvent, type JSX } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type JSX } from "react";
 
 import {
   buildEnvironment,
@@ -112,9 +112,14 @@ export function EnvironmentsView({ token }: Props): JSX.Element {
   }, []);
 
   // A new Environment opens its form without a draft: the first one is the
-  // built-in default, which the Operator can edit (but not delete).
+  // built-in default, which the Operator can edit (but not delete). Only once,
+  // on the first load: clicking "New Environment" clears the draft, and that
+  // must leave the new-Environment form open rather than re-opening the first.
+  const openedFirst = useRef(false);
   useEffect(() => {
+    if (openedFirst.current) return;
     if (environments === null || draft.id !== null || environments.length === 0) return;
+    openedFirst.current = true;
     const first = environments.find((entry) => entry.builtIn) ?? environments[0];
     if (first !== undefined) open(first);
   }, [draft.id, environments, open]);

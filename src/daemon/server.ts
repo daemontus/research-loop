@@ -27,7 +27,9 @@ import {
   EnvironmentBuildRequest,
   FinalApprovalRequest,
   HealthResponse,
+  InstallSkillRequest,
   LaunchSessionRequest,
+  PinSkillRequest,
   ProviderLimitsRequest,
   SessionControlRequest,
   SetProviderKeyRequest,
@@ -361,6 +363,85 @@ async function handleSecrets(
   sendApiError(res, 404, "not_found", `no API route ${method} ${pathname}`);
 }
 
+/**
+ * The Skill library routes (ticket 10): install a skill from a local folder or
+ * from skills.sh (through the `skills` CLI on the host), list, pin, unpin and
+ * remove them.
+ *
+ *   GET    /api/skills             -> 200 { skills: [Skill] }
+ *   POST   /api/skills             -> 201 Skill   (body InstallSkillRequest)
+ *   GET    /api/skills/{name}      -> 200 Skill
+ *   DELETE /api/skills/{name}      -> 204
+ *   PUT    /api/skills/{name}/pin  -> 200 Skill   (body { pinned })
+ *
+ * Failures: `400 invalid_skill` (not a usable skill folder or SKILL.md),
+ * `400 invalid_request` (bad body or source value), `404 not_found`,
+ * `409 skill_pinned` (installing a pinned skill without `repin: true`),
+ * `502 skill_install_failed` (the `skills` CLI failed, timed out or reported
+ * something unusable) and `503 skills_cli_unavailable` (no `skills` CLI and no
+ * `npx` to run it with).
+ */
+async function handleSkills(
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  parts: string[],
+  factory: Factory,
+): Promise<void> {
+  const method = req.method ?? "GET";
+  const pathname = url.pathname;
+  const skills = factory.skills;
+
+  if (parts.length === 2) {
+    if (READ_METHODS.has(method)) {
+      sendJson(res, 200, { skills: skills.list() });
+      return;
+    }
+    if (method === "POST") {
+      const request = validateBody(InstallSkillRequest, await readJsonBody(req));
+      const options = {
+        ...(request.pin === undefined ? {} : { pin: request.pin }),
+        ...(request.repin === undefined ? {} : { repin: request.repin }),
+      };
+      const skill =
+        request.source.kind === "local"
+          ? skills.installLocal({ path: request.source.path, ...options })
+          : await skills.installRegistry({
+              ref: request.source.ref,
+              ...(request.source.skill === undefined ? {} : { skill: request.source.skill }),
+              ...options,
+            });
+      sendJson(res, 201, skill, { Location: `/api/skills/${encodeURIComponent(skill.name)}` });
+      return;
+    }
+    return methodNotAllowed(res, req, pathname);
+  }
+
+  const name = decodeSegment(parts[2] ?? "");
+  if (parts.length === 3) {
+    if (READ_METHODS.has(method)) {
+      sendJson(res, 200, skills.get(name));
+      return;
+    }
+    if (method === "DELETE") {
+      skills.delete(name);
+      res.writeHead(204, { "Cache-Control": "no-store" });
+      res.end();
+      return;
+    }
+    return methodNotAllowed(res, req, pathname);
+  }
+
+  if (parts.length === 4 && parts[3] === "pin") {
+    if (method !== "PUT") return methodNotAllowed(res, req, pathname);
+    const request = validateBody(PinSkillRequest, await readJsonBody(req));
+    sendJson(res, 200, skills.pin(name, request.pinned));
+    return;
+  }
+
+  sendApiError(res, 404, "not_found", `no API route ${method} ${pathname}`);
+}
+
 /** Route one `/api/*` request. Every route here has already passed token auth. */
 async function handleApi(
   req: IncomingMessage,
@@ -431,6 +512,10 @@ async function handleApi(
 
   if (parts[1] === "secrets") {
     return await handleSecrets(req, res, url, parts, factory);
+  }
+
+  if (parts[1] === "skills") {
+    return await handleSkills(req, res, url, parts, factory);
   }
 
   if (parts[1] === "sessions") {

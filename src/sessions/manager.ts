@@ -77,6 +77,8 @@ import {
 import { SandboxError, type Checkpoint, type ExportResult, type Overlay, type ReviewView } from "../sandbox/types.ts";
 import type { SandboxSource } from "../sandbox/types.ts";
 import { SettingsService } from "../settings.ts";
+import { SkillsService, sessionSkillsDir, sweepSessionSkillDirs } from "../skills/service.ts";
+import { isValidSkillName, type SkillListing } from "../skills/skill-files.ts";
 import { UploadStore } from "../uploads.ts";
 import {
   TERMINAL_SESSION_STATUSES,
@@ -99,17 +101,27 @@ import { bindControlTools, newControlState, type ControlState, type Handoff } fr
 import { SessionGate } from "./gate.ts";
 import {
   ACCEPT_RESULT,
+  APPROVE_SKILL_INSTALL,
   ONE_SHOT_CONTROL_TOOLS,
   ONE_SHOT_SLOTS,
   ONE_SHOT_WORKFLOW,
+  PROPOSE_SKILL_INSTALL,
+  REJECT_SKILL_INSTALL,
   REQUEST_RESULT_CHANGES,
   REVIEWER_SYSTEM_PROMPT,
   SUBMIT_RESULT,
   WORKER_SYSTEM_PROMPT,
   changesRequestedMessage,
   nudgeMessage,
+  reviewerSkillProposalMessage,
   reviewerTaskMessage,
+  skillApprovedMessage,
+  skillInstallFailedMessage,
+  skillProposalOf,
+  skillRejectedMessage,
+  stringParam,
   workerTaskMessage,
+  type SkillProposal,
 } from "./one-shot.ts";
 
 /** How many turns in a row may end without a control tool before a phase fails. */
@@ -219,6 +231,8 @@ export interface FactoryOptions {
   secrets?: SecretsService;
   /** The Environments; defaults to the ones in the store, built by the ContainerRuntime. */
   environments?: EnvironmentService;
+  /** The Skill library; defaults to `<home>/skills` with the `skills` CLI on the host. */
+  skills?: SkillsService;
   log?: (line: string) => void;
 }
 
@@ -299,6 +313,7 @@ function toSession(row: SessionRow, agents: AgentSummary[]): Session {
     environment: row.environment,
     image: row.image,
     secrets: row.secrets,
+    skills: row.skills.map((entry) => ({ name: entry.name, contentHash: entry.contentHash })),
     error: row.error,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -482,6 +497,7 @@ export class Factory {
   #uploads: UploadStore;
   #environments: EnvironmentService;
   #secrets: SecretsService;
+  #skills: SkillsService;
   #helpers: HarnessHelpers | null | undefined;
   #nestedConfig: string | null = null;
 
@@ -515,6 +531,19 @@ export class Factory {
         log: this.#log,
       });
     this.#environments.ensureBuiltin();
+    this.#skills =
+      options.skills ??
+      new SkillsService({
+        home: this.#home,
+        store: this.#store,
+        env: this.#env,
+        log: this.#log,
+      });
+  }
+
+  /** The Skill library: installed skills, pins, and each Session's `/skills` view. */
+  get skills(): SkillsService {
+    return this.#skills;
   }
 
   /** The Environments: their Dockerfiles, descriptions, Cache paths and build state. */
@@ -609,6 +638,10 @@ export class Factory {
     // is created: a name with no stored Secret is a 400 and leaves no Session
     // and no Sandbox behind. Only the names are kept.
     const grants = this.#secrets.requireGranted(request.secrets ?? []);
+    // The skills the Session is launched with, checked before anything is
+    // created: a name that is not in the Skill library is a 400 and leaves no
+    // Session, no Sandbox and no `/skills` copy behind.
+    const chosenSkills = this.#skills.requireForLaunch(request.skills ?? []);
 
     for (const { slot } of ONE_SHOT_SLOTS) {
       resolveModel(request.model, { slot, env: this.#env, providers: this.#providers });
@@ -637,6 +670,10 @@ export class Factory {
         },
         { log: this.#log, derivedPaths: derivedPathsOf(environment) },
       );
+      // The Session's `/skills` view: one copy of each chosen skill in
+      // `<home>/sessions/<sessionId>/skills`, bound read-only into every
+      // Agent's Container at `/skills` (ticket 10).
+      this.#skills.prepareSession(sessionId, chosenSkills);
     } catch (error) {
       removeTree(sessionDir);
       throw sourceError(error);
@@ -655,6 +692,7 @@ export class Factory {
         environment: environment.id,
         image: image.tag,
         secrets: grants,
+        skills: chosenSkills.map((skill) => ({ name: skill.name, contentHash: skill.contentHash })),
       });
       for (const { slot, role } of ONE_SHOT_SLOTS) {
         this.#store.createAgent({ id: newAgentId(), sessionId, slot, role, model: request.model, status: "idle" });
@@ -668,6 +706,7 @@ export class Factory {
         `environment ${environment.id} [${image.tag}], ` +
         `source ${request.source?.kind ?? "empty"}` +
         `${grants.length === 0 ? "" : `, Secrets granted: ${grants.join(", ")}`}` +
+        `${chosenSkills.length === 0 ? "" : `, skills: ${chosenSkills.map((skill) => skill.name).join(", ")}`}` +
         `${autoApproveFinal ? ", final approval auto-approved" : ""})`,
     );
     this.#startRun(sessionId, new SessionGate(false), image, environment, grants);
@@ -771,6 +810,17 @@ export class Factory {
     } catch (error) {
       this.#log(`factory: could not clean up orphaned Sandbox views: ${errorMessage(error)}`);
     }
+    // A Session that is not being resumed has no `/skills` view: the copies of
+    // its skills go (a completed, failed or aborted Session's view from before
+    // a crash or a kill would otherwise linger).
+    try {
+      const swept = sweepSessionSkillDirs(this.#home, new Set(unfinished.map((row) => row.id)));
+      if (swept.length > 0) {
+        this.#log(`factory: removed the /skills view of ${swept.length} finished Session(s): ${swept.join(", ")}`);
+      }
+    } catch (error) {
+      this.#log(`factory: could not sweep finished Sessions' /skills views: ${errorMessage(error)}`);
+    }
     if (unfinished.length === 0) return;
     for (const row of unfinished) {
       if (this.#running.has(row.id)) continue;
@@ -789,6 +839,7 @@ export class Factory {
         const safe = this.#secrets.redactAll(message);
         this.#log(`session ${row.id}: cannot be resumed: ${safe}`);
         this.#store.setSessionStatus(row.id, "failed", `the Session could not be resumed: ${safe}`);
+        this.#skills.removeSessionSkills(row.id);
         continue;
       }
       this.#log(
@@ -898,6 +949,7 @@ export class Factory {
     if (running === undefined) {
       // No run in this process: end the Session here.
       await this.#discardRun(sessionId);
+      this.#skills.removeSessionSkills(sessionId);
       this.#store.setSessionStatus(sessionId, "aborted", null);
       return this.getSession(sessionId);
     }
@@ -1038,6 +1090,11 @@ export class Factory {
       const workerOverlay = sandbox.openOverlay({ id: "worker", label: "worker" });
       running.workerOverlay = workerOverlay;
       sandbox.openNotes(notesName);
+      // The skills this Session's `/skills` view holds (the ones chosen at
+      // launch and any the reviewer has approved since): a copy that is missing
+      // is restored from the library when the library still has it, and what
+      // is actually there is listed in every Agent's system prompt.
+      const skillsListing = this.#skills.ensureSessionSkills(sessionId, row.skills);
       const agents = new Map<string, AgentRun>();
       for (const { slot, role } of ONE_SHOT_SLOTS) {
         const agentRow = this.#store.getAgent(sessionId, slot);
@@ -1049,6 +1106,7 @@ export class Factory {
             // view before its phase starts; this placeholder is never mounted.
             sandboxHost: role === "worker" ? workerOverlay.view : path.join(root, "views", "pending"),
             ...(role === "reviewer" ? { notesHost: sandbox.openNotes(notesName) } : {}),
+            skillsListing,
           }),
         );
       }
@@ -1066,49 +1124,158 @@ export class Factory {
         });
       };
 
-      // The worker's first round.
-      let round = 1;
-      let submission = await this.#phase(running, {
-        agent: worker,
-        status: "worker_working",
-        legal: [SUBMIT_RESULT],
-        purpose: "task",
-        round: 1,
-        opening: () => workerTaskMessage(row.prompt),
-      });
-      let checkpoint = await freezeSubmission(round);
+      // The one-shot Workflow's loop. Each worker phase ends with one of its
+      // two legal control tools: a result submission, or a skill proposal
+      // that the reviewer decides in a `reviewer_skill_review` phase before
+      // the worker carries on. Every causal chain has its own counter
+      // (worker handoffs, skill-review verdicts, result submissions), so a
+      // replayed transcript after a restart lands in the same phase: the
+      // counters follow the handoffs the transcript already holds.
+      const skillReviewViewId = "skillreview";
+      const runSkillReview = async (roundNumber: number, proposal: SkillProposal): Promise<Handoff> => {
+        this.#checkStopped(running);
+        const current = this.#store.getSession(sessionId);
+        const spec: PhaseSpec = {
+          agent: reviewer,
+          status: "reviewer_skill_review",
+          legal: [APPROVE_SKILL_INSTALL, REJECT_SKILL_INSTALL],
+          purpose: "skill-review",
+          round: roundNumber,
+          opening: () =>
+            reviewerSkillProposalMessage(proposal, roundNumber, {
+              library: this.#skills.find(proposal.name),
+              inSession: current?.skills.some((entry) => entry.name === proposal.name) ?? false,
+            }),
+        };
+        // A verdict already in the transcript is replayed without touching the
+        // reviewer's Container (nothing to ask the model).
+        const known = inspectPhase(reviewer.entries, {
+          slot: reviewer.slot,
+          legal: spec.legal,
+          purpose: spec.purpose,
+          round: spec.round,
+        });
+        if (known.handoff !== null) return await this.#phase(running, spec);
+        // A skill review reads the proposal, not the Sandbox: the reviewer
+        // gets a throw-away Overlay view over the current stack (its writes
+        // vanish), removed with its Container when the decision is in.
+        const overlay = sandbox.openOverlay({ id: skillReviewViewId, label: "skill review" });
+        try {
+          this.#pointSandboxAt(reviewer, overlay.view, environment);
+          return await this.#phase(running, spec);
+        } finally {
+          await reviewer.container.remove();
+          sandbox.discardOverlay(overlay);
+        }
+      };
+
+      let workerRound = 0;
+      let skillReviewRound = 0;
+      let reviewRound = 0;
+      let workerPurpose: "task" | "changes-requested" | "skill-approved" | "skill-rejected" = "task";
+      let changes: Handoff | null = null;
+      let skillOutcome:
+        | { installed: true; name: string; description: string }
+        | { installed: false; name: string; error: string }
+        | { installed: false; name: string; reason: string }
+        | null = null;
+      const openingForWorker = (): string => {
+        if (workerPurpose === "task") return workerTaskMessage(row.prompt);
+        if (workerPurpose === "changes-requested") {
+          return changesRequestedMessage(changes as Handoff);
+        }
+        const outcome = skillOutcome;
+        if (workerPurpose === "skill-approved") {
+          if (outcome !== null && outcome.installed) {
+            return skillApprovedMessage({ name: outcome.name, description: outcome.description });
+          }
+          return skillInstallFailedMessage(
+            outcome?.name ?? "",
+            outcome !== null && "error" in outcome ? outcome.error : "unknown error",
+          );
+        }
+        return skillRejectedMessage(
+          outcome?.name ?? "",
+          outcome !== null && "reason" in outcome ? outcome.reason : "(no reason given)",
+        );
+      };
+      let submission: Handoff | null = null;
+      let checkpoint: Checkpoint | null = null;
+      let stage: "worker" | "review" = "worker";
       for (;;) {
         this.#checkStopped(running);
+        if (stage === "worker") {
+          workerRound += 1;
+          const purpose = workerPurpose;
+          const handoff = await this.#phase(running, {
+            agent: worker,
+            status: "worker_working",
+            legal: [SUBMIT_RESULT, PROPOSE_SKILL_INSTALL],
+            purpose,
+            round: workerRound,
+            opening: openingForWorker,
+          });
+          if (handoff.tool === PROPOSE_SKILL_INSTALL) {
+            const proposed = skillProposalOf(handoff.params);
+            skillReviewRound += 1;
+            const verdict = await runSkillReview(skillReviewRound, proposed);
+            if (verdict.tool === APPROVE_SKILL_INSTALL) {
+              const outcome = await this.#installSkillForSession(running, proposed);
+              skillOutcome = outcome.ok
+                ? { installed: true, name: outcome.name, description: outcome.description }
+                : { installed: false, name: proposed.name, error: outcome.error };
+              workerPurpose = "skill-approved";
+              this.#log(
+                `session ${sessionId}: the reviewer approved installing the skill ${proposed.name}` +
+                  (outcome.ok ? "; it is in the Session's /skills view" : `; the install failed: ${outcome.error}`),
+              );
+            } else {
+              const reason = stringParam(verdict.params.reason, "(no reason given)");
+              skillOutcome = { installed: false, name: proposed.name, reason };
+              workerPurpose = "skill-rejected";
+              this.#log(`session ${sessionId}: the reviewer rejected installing the skill ${proposed.name}: ${reason}`);
+            }
+            continue;
+          }
+          // submit_result: freeze the worker's Overlay into a Checkpoint and
+          // hand it to the reviewer.
+          submission = handoff;
+          reviewRound += 1;
+          checkpoint = await freezeSubmission(reviewRound);
+          stage = "review";
+          continue;
+        }
+        if (submission === null || checkpoint === null) {
+          throw new Error("the one-shot Workflow reached a review with nothing submitted");
+        }
         // Every review round gets a fresh Review view on the Checkpoint and
         // the same persistent Notes directory.
+        const round = reviewRound;
         const view: ReviewView = sandbox.openReviewView(checkpoint, { notes: notesName });
-        this.#pointSandboxAt(reviewer, view.view, environment);
-        const verdict = await this.#phase(running, {
-          agent: reviewer,
-          status: "reviewer_reviewing",
-          legal: [ACCEPT_RESULT, REQUEST_RESULT_CHANGES],
-          purpose: "review",
-          round,
-          opening: () => reviewerTaskMessage(row.prompt, submission, round),
-        });
-        // The reviewer's Container holds the view mount: remove it, then
-        // discard the view (its writes vanish with the upper directory).
-        await reviewer.container.remove();
-        sandbox.discardView(view);
+        let verdict: Handoff;
+        try {
+          this.#pointSandboxAt(reviewer, view.view, environment);
+          verdict = await this.#phase(running, {
+            agent: reviewer,
+            status: "reviewer_reviewing",
+            legal: [ACCEPT_RESULT, REQUEST_RESULT_CHANGES],
+            purpose: "review",
+            round,
+            opening: () => reviewerTaskMessage(row.prompt, submission as Handoff, round),
+          });
+        } finally {
+          // The reviewer's Container holds the view mount: remove it, then
+          // discard the view (its writes vanish with the upper directory).
+          await reviewer.container.remove();
+          sandbox.discardView(view);
+        }
         if (verdict.tool === ACCEPT_RESULT) break;
-        round += 1;
-        if (round > MAX_REVIEW_ROUNDS) {
+        if (reviewRound >= MAX_REVIEW_ROUNDS) {
           throw new Error(`the reviewer asked for changes ${MAX_REVIEW_ROUNDS} times; the Session is giving up`);
         }
-        submission = await this.#phase(running, {
-          agent: worker,
-          status: "worker_working",
-          legal: [SUBMIT_RESULT],
-          purpose: "changes-requested",
-          round,
-          opening: () => changesRequestedMessage(verdict),
-        });
-        checkpoint = await freezeSubmission(round);
+        changes = verdict;
+        workerPurpose = "changes-requested";
+        stage = "worker";
       }
 
       // The reviewer accepted: the Notes are deleted, and the worker's
@@ -1213,6 +1380,16 @@ export class Factory {
       } catch (error) {
         this.#log(`session ${sessionId}: could not clean up its Cache path overlays: ${errorMessage(error)}`);
       }
+      // The Session's `/skills` view goes when it is over (completed, failed or
+      // aborted). A graceful Factory shutdown keeps it for the resumed Session,
+      // like the worker's Overlay and the shared caches.
+      if (completed || running.aborted || !running.closed) {
+        try {
+          this.#skills.removeSessionSkills(sessionId);
+        } catch (error) {
+          this.#log(`session ${sessionId}: could not remove its /skills view: ${errorMessage(error)}`);
+        }
+      }
       for (const agent of running.agents) {
         const current = this.#store.getAgent(sessionId, agent.slot);
         if (current?.status === "working" || current?.status === "queued") {
@@ -1252,6 +1429,92 @@ export class Factory {
         this.#store.setAgentStatus(sessionId, agent.slot, "idle");
       }
     }
+    this.#skills.removeSessionSkills(sessionId);
+  }
+
+  /**
+   * A Workflow-level check of one `propose_skill_install` call (ticket 10):
+   * the name must be a safe skill name, there must be a reason, the Session
+   * must not already have that skill, and a skill that is not in the library
+   * needs a skills.sh source in `from`. A refusal is a `Correction:` tool
+   * result and changes nothing.
+   */
+  #validateSkillProposal(running: RunningSession, params: Record<string, unknown>): string | null {
+    const name = typeof params.name === "string" ? params.name.trim() : "";
+    const reason = typeof params.reason === "string" ? params.reason.trim() : "";
+    const from = typeof params.from === "string" ? params.from.trim() : "";
+    if (name === "") return "give the skill's name in `name`.";
+    if (!isValidSkillName(name)) {
+      return (
+        `the skill name ${JSON.stringify(name)} is not a safe name: use lower-case letters, digits, dot, ` +
+        'underscore or dash, at most 64 characters, starting with a letter or digit, and no "..".'
+      );
+    }
+    if (reason === "") return "say why the Session needs the skill in `reason`.";
+    if (from !== "") {
+      if (from.startsWith("-")) return "the skills.sh source in `from` must not start with \"-\".";
+      if (from.length > 500) return "the skills.sh source in `from` is too long (at most 500 characters).";
+      // eslint-disable-next-line no-control-regex
+      if (/[\u0000-\u001f\u007f]/.test(from)) return "the skills.sh source in `from` must not hold control characters.";
+    }
+    const row = this.#store.getSession(running.id);
+    const hasCopy = fs.existsSync(path.join(sessionSkillsDir(this.#home, running.id), name, "SKILL.md"));
+    if ((row?.skills.some((entry) => entry.name === name) ?? false) && hasCopy) {
+      return `this Session already has the skill ${name} at /skills/${name}; there is nothing to propose.`;
+    }
+    if (this.#skills.find(name) === null && from === "") {
+      return (
+        `there is no skill named ${name} in the Skill library; give its skills.sh source in \`from\` ` +
+        '(for example "owner/repo" or "owner/repo@skill"), or propose a skill that is already in the library.'
+      );
+    }
+    return null;
+  }
+
+  /**
+   * Install a skill the reviewer approved for one Session: the library copy
+   * when the library has it, else the skills.sh source the worker named; its
+   * files are copied into the Session's `/skills` view (visible in the running
+   * Containers at once) and recorded on the Session. Never throws: a failure
+   * is reported to the worker.
+   */
+  async #installSkillForSession(
+    running: RunningSession,
+    proposal: SkillProposal,
+  ): Promise<{ ok: true; name: string; description: string } | { ok: false; error: string }> {
+    let skill = this.#skills.find(proposal.name);
+    if (skill === null) {
+      if (proposal.from === undefined) {
+        return {
+          ok: false,
+          error: `there is no skill named ${proposal.name} in the Skill library and no skills.sh source was given`,
+        };
+      }
+      let ref = proposal.from;
+      let selector: string | undefined;
+      const at = proposal.from.lastIndexOf("@");
+      if (at > 0 && !proposal.from.slice(at + 1).includes("/")) {
+        ref = proposal.from.slice(0, at);
+        selector = proposal.from.slice(at + 1);
+      }
+      try {
+        skill = await this.#skills.installRegistry({ ref, ...(selector === undefined ? {} : { skill: selector }) });
+      } catch (error) {
+        return { ok: false, error: errorMessage(error) };
+      }
+      if (skill.name !== proposal.name) {
+        return {
+          ok: false,
+          error: `the skills.sh source ${proposal.from} installed the skill ${skill.name}, not ${proposal.name}`,
+        };
+      }
+    }
+    try {
+      this.#skills.addSessionSkill(running.id, skill);
+    } catch (error) {
+      return { ok: false, error: errorMessage(error) };
+    }
+    return { ok: true, name: skill.name, description: skill.description };
   }
 
   #openAgent(
@@ -1262,7 +1525,7 @@ export class Factory {
     role: AgentRole,
     environment: Environment,
     caches: SessionCaches,
-    views: { sandboxHost: string; notesHost?: string },
+    views: { sandboxHost: string; notesHost?: string; skillsListing: readonly SkillListing[] },
   ): AgentRun {
     const sessionId = running.id;
     const slot = agentRow.slot;
@@ -1287,6 +1550,10 @@ export class Factory {
         scratch: { host: path.join(agentDir, "scratch") },
         ...(views.notesHost === undefined ? {} : { notes: { host: views.notesHost } }),
         ...(agentCaches.mounts.length === 0 ? {} : { caches: agentCaches.mounts }),
+        // The Session's skills, mounted read-only at /skills (ticket 10). The
+        // host directory is bound in by path, so a skill installed into it at
+        // runtime is visible inside a running Container at once.
+        skills: { host: sessionSkillsDir(this.#home, sessionId) },
         ...(helpers === null ? {} : { helpers: { host: helpers.dir } }),
         ...(environment.nestedPodman ? { nestedPodman: { config: this.#nestedPodmanConfig() } } : {}),
       },
@@ -1344,13 +1611,20 @@ export class Factory {
         state: control,
         toolCallsInCurrentTurn: () => conversationRef.current?.toolCallsInCurrentTurn() ?? 0,
         onIllegal: ({ tool, reason }) => this.#log(`session ${sessionId}: ${slot} called ${tool} illegally: ${reason}`),
+        validateTool: (tool, params) =>
+          tool === PROPOSE_SKILL_INSTALL ? this.#validateSkillProposal(running, params) : null,
       }),
     ];
     const conversation = this.#runtime.open({
       slot,
       // The Environment's agent-facing description (ticket 08) is part of every
-      // Agent's system prompt, with its Cache paths and nested-Podman flag.
-      systemPrompt: systemPromptFor(role === "worker" ? WORKER_SYSTEM_PROMPT : REVIEWER_SYSTEM_PROMPT, environment),
+      // Agent's system prompt, with its Cache paths and nested-Podman flag; the
+      // Session's skills are listed next to it (ticket 10).
+      systemPrompt: systemPromptFor(
+        role === "worker" ? WORKER_SYSTEM_PROMPT : REVIEWER_SYSTEM_PROMPT,
+        environment,
+        views.skillsListing,
+      ),
       model,
       tools,
       ...(history.length === 0 ? {} : { history }),

@@ -24,7 +24,7 @@ import {
   type GrepRequest,
 } from "./grep.ts";
 import { DEFAULT_READ_LINES, MAX_TOOL_OUTPUT, formatLineRange, truncateMiddle } from "./output.ts";
-import { agentRoots, resolveAgentPath, type AgentPath } from "./paths.ts";
+import { SKILLS_DIR, agentRoots, resolveAgentPath, type AgentPath } from "./paths.ts";
 import { defineTool, textResult, type ToolResultBody } from "./tool.ts";
 import { Redactor } from "../secrets/redact.ts";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
@@ -209,6 +209,15 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
   let ripgrep: boolean | null = null;
 
   const resolve = (input: string | undefined): AgentPath => resolveAgentPath(container.view, input);
+
+  /** `/skills` is mounted read-only: a mutating tool refuses it with a clear error. */
+  const refuseSkillsWrite = (resolved: AgentPath, input: string | undefined): void => {
+    if (resolved.root !== SKILLS_DIR) return;
+    throw new Error(
+      `${input ?? resolved.container} is in ${SKILLS_DIR}, the Session's read-only skill view: it cannot be written, ` +
+        "edited or deleted. Copy what you need into /sandbox or /scratch instead.",
+    );
+  };
 
   /**
    * Does ripgrep run inside this Container? Checked once per Container by
@@ -441,6 +450,7 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
       }),
       execute: async (params, context) => {
         const resolved = resolve(params.path);
+        refuseSkillsWrite(resolved, params.path);
         try {
           await writeInContainer(container, resolved.container, params.content, context.signal);
         } catch (error) {
@@ -468,6 +478,7 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
       }),
       execute: async (params, context) => {
         const resolved = resolve(params.path);
+        refuseSkillsWrite(resolved, params.path);
         const display = params.path;
         const info = await probe(container, resolved.container, context.signal);
         if (!info.exists) throw new Error(`no such file: ${display}`);

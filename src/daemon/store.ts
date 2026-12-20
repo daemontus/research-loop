@@ -17,7 +17,7 @@ import { Value } from "typebox/value";
 import { ConfigRecord } from "../schema.ts";
 
 /** Schema version written by this build. */
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 7;
 
 const MIGRATIONS: string[] = [
   // 1: the configuration records and the Factory's own metadata.
@@ -125,6 +125,26 @@ const MIGRATIONS: string[] = [
     updated_at TEXT NOT NULL
   );
   `,
+  // 7: the Skill library and the skills installed into each Session (ticket
+  // 10). A skill's files live under `<data dir>/skills/<name>`; its row holds
+  // the metadata and the content hash of that copy. A Session records the
+  // skills it was given, by name and content hash, so recovery rebuilds the
+  // same `/skills` view and a runtime install survives a restart.
+  `
+  CREATE TABLE skills (
+    name TEXT PRIMARY KEY,
+    description TEXT NOT NULL,
+    source_kind TEXT NOT NULL,
+    source_ref TEXT NOT NULL,
+    source_skill TEXT,
+    version TEXT NOT NULL,
+    content_hash TEXT NOT NULL,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    installed_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  ALTER TABLE sessions ADD COLUMN skills TEXT NOT NULL DEFAULT '[]';
+  `,
 ];
 
 /** A Session as stored. */
@@ -142,9 +162,45 @@ export interface SessionRow {
   image: string | null;
   /** The names of the Secrets granted to the Session; never their values. */
   secrets: string[];
+  /** The skills installed into the Session's /skills view, with their content hashes. */
+  skills: SessionSkillRow[];
   error: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+/** One skill installed into a Session's `/skills` view, as stored. */
+export interface SessionSkillRow {
+  name: string;
+  contentHash: string;
+}
+
+/** A Skill library entry as stored. Its files are a folder under `<data dir>/skills/<name>`. */
+export interface SkillRow {
+  name: string;
+  description: string;
+  sourceKind: string;
+  sourceRef: string;
+  sourceSkill: string | null;
+  version: string;
+  contentHash: string;
+  pinned: boolean;
+  installedAt: string;
+  updatedAt: string;
+}
+
+/** What is needed to record a Skill library entry. */
+export interface NewSkill {
+  name: string;
+  description: string;
+  sourceKind: string;
+  sourceRef: string;
+  sourceSkill?: string | null;
+  version: string;
+  contentHash: string;
+  pinned: boolean;
+  installedAt?: string;
+  updatedAt?: string;
 }
 
 /** One Secret's metadata: its name and when it was stored and last changed. No value. */
@@ -268,6 +324,8 @@ export interface NewSession {
   image?: string | null;
   /** The names of the Secrets granted to the Session (never their values). */
   secrets?: readonly string[];
+  /** The skills installed into the Session's /skills view. */
+  skills?: readonly SessionSkillRow[];
 }
 
 /** What is needed to record a new Agent. */
@@ -298,8 +356,22 @@ interface RawSession {
   environment: string;
   image: string | null;
   secrets: string;
+  skills: string;
   error: string | null;
   created_at: string;
+  updated_at: string;
+}
+
+interface RawSkill {
+  name: string;
+  description: string;
+  source_kind: string;
+  source_ref: string;
+  source_skill: string | null;
+  version: string;
+  content_hash: string;
+  pinned: number;
+  installed_at: string;
   updated_at: string;
 }
 
@@ -378,7 +450,9 @@ function toProviderModelRow(row: RawProviderModel): ProviderModelRow {
 }
 
 const SESSION_COLUMNS =
-  "SELECT id, workflow, prompt, model, auto_approve_final, status, paused, environment, image, secrets, error, created_at, updated_at";
+  "SELECT id, workflow, prompt, model, auto_approve_final, status, paused, environment, image, secrets, skills, error, created_at, updated_at";
+const SKILL_COLUMNS =
+  "SELECT name, description, source_kind, source_ref, source_skill, version, content_hash, pinned, installed_at, updated_at";
 const ENVIRONMENT_COLUMNS =
   "SELECT id, name, description, cache_paths, nested_podman, built_in, image, image_id, built_hash, built_at, build_log, build_error, created_at, updated_at";
 const AGENT_COLUMNS = "SELECT id, session_id, slot, role, model, status, created_at, updated_at";
@@ -394,6 +468,40 @@ function parseSecretNames(raw: string | null | undefined): string[] {
   }
 }
 
+function parseSessionSkills(raw: string | null | undefined): SessionSkillRow[] {
+  if (raw === null || raw === undefined || raw.trim() === "") return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out: SessionSkillRow[] = [];
+    for (const entry of parsed) {
+      if (typeof entry !== "object" || entry === null) continue;
+      const record = entry as { name?: unknown; contentHash?: unknown };
+      if (typeof record.name === "string" && typeof record.contentHash === "string") {
+        out.push({ name: record.name, contentHash: record.contentHash });
+      }
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
+function toSkillRow(row: RawSkill): SkillRow {
+  return {
+    name: row.name,
+    description: row.description,
+    sourceKind: row.source_kind,
+    sourceRef: row.source_ref,
+    sourceSkill: row.source_skill,
+    version: row.version,
+    contentHash: row.content_hash,
+    pinned: row.pinned === 1,
+    installedAt: row.installed_at,
+    updatedAt: row.updated_at,
+  };
+}
+
 function toSessionRow(row: RawSession): SessionRow {
   return {
     id: row.id,
@@ -406,6 +514,7 @@ function toSessionRow(row: RawSession): SessionRow {
     environment: row.environment ?? "default",
     image: row.image ?? null,
     secrets: parseSecretNames(row.secrets),
+    skills: parseSessionSkills(row.skills),
     error: row.error,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -586,9 +695,9 @@ export class FactoryStore {
     this.#db
       .prepare(
         `INSERT INTO sessions
-           (id, workflow, prompt, model, auto_approve_final, status, paused, environment, image, secrets, error,
-            created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+           (id, workflow, prompt, model, auto_approve_final, status, paused, environment, image, secrets, skills,
+            error, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
       )
       .run(
         session.id,
@@ -601,6 +710,7 @@ export class FactoryStore {
         session.environment ?? "default",
         session.image ?? null,
         JSON.stringify([...(session.secrets ?? [])]),
+        JSON.stringify([...(session.skills ?? [])]),
         now,
         now,
       );
@@ -635,6 +745,13 @@ export class FactoryStore {
     this.#db
       .prepare("UPDATE sessions SET paused = ?, updated_at = ? WHERE id = ?")
       .run(paused ? 1 : 0, new Date().toISOString(), id);
+  }
+
+  /** Record the skills installed into a Session's /skills view. */
+  setSessionSkills(id: string, skills: readonly SessionSkillRow[]): void {
+    this.#db
+      .prepare("UPDATE sessions SET skills = ?, updated_at = ? WHERE id = ?")
+      .run(JSON.stringify([...skills]), new Date().toISOString(), id);
   }
 
   // -- Agents -------------------------------------------------------------
@@ -790,6 +907,87 @@ export class FactoryStore {
     const result = this.#db
       .prepare("DELETE FROM provider_models WHERE provider_id = ? AND model_id = ?")
       .run(providerId, modelId);
+    return Number(result.changes) > 0;
+  }
+
+  // -- Skill library (ticket 10) ------------------------------------------
+
+  /** Record (or replace) one Skill library entry. The files are the caller's business. */
+  putSkill(skill: NewSkill): SkillRow {
+    const now = new Date().toISOString();
+    const existing = this.getSkill(skill.name);
+    const row = {
+      name: skill.name,
+      description: skill.description,
+      sourceKind: skill.sourceKind,
+      sourceRef: skill.sourceRef,
+      sourceSkill: skill.sourceSkill ?? null,
+      version: skill.version,
+      contentHash: skill.contentHash,
+      pinned: skill.pinned,
+      installedAt: skill.installedAt ?? existing?.installedAt ?? now,
+      updatedAt: skill.updatedAt ?? now,
+    };
+    this.#db
+      .prepare(
+        `INSERT INTO skills
+           (name, description, source_kind, source_ref, source_skill, version, content_hash, pinned, installed_at,
+            updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(name) DO UPDATE SET
+           description = excluded.description,
+           source_kind = excluded.source_kind,
+           source_ref = excluded.source_ref,
+           source_skill = excluded.source_skill,
+           version = excluded.version,
+           content_hash = excluded.content_hash,
+           pinned = excluded.pinned,
+           installed_at = excluded.installed_at,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        row.name,
+        row.description,
+        row.sourceKind,
+        row.sourceRef,
+        row.sourceSkill,
+        row.version,
+        row.contentHash,
+        row.pinned ? 1 : 0,
+        row.installedAt,
+        row.updatedAt,
+      );
+    const stored = this.getSkill(skill.name);
+    if (stored === null) throw new Error(`the skill ${skill.name} was not stored`);
+    return stored;
+  }
+
+  /** One Skill library entry, or null. */
+  getSkill(name: string): SkillRow | null {
+    const row = this.#db.prepare(`${SKILL_COLUMNS} FROM skills WHERE name = ?`).get(name) as unknown as
+      | RawSkill
+      | undefined;
+    return row === undefined ? null : toSkillRow(row);
+  }
+
+  /** Every Skill library entry, by name. */
+  listSkills(): SkillRow[] {
+    const rows = this.#db.prepare(`${SKILL_COLUMNS} FROM skills ORDER BY name`).all() as unknown as RawSkill[];
+    return rows.map(toSkillRow);
+  }
+
+  /** Pin or unpin a skill. */
+  setSkillPinned(name: string, pinned: boolean): SkillRow | null {
+    if (this.getSkill(name) === null) return null;
+    this.#db
+      .prepare("UPDATE skills SET pinned = ?, updated_at = ? WHERE name = ?")
+      .run(pinned ? 1 : 0, new Date().toISOString(), name);
+    return this.getSkill(name);
+  }
+
+  /** Delete a Skill library entry. */
+  deleteSkill(name: string): boolean {
+    const result = this.#db.prepare("DELETE FROM skills WHERE name = ?").run(name);
     return Number(result.changes) > 0;
   }
 

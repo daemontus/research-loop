@@ -58,6 +58,13 @@ export interface BindControlToolsOptions {
   toolCallsInCurrentTurn: () => number;
   /** Called with every illegal move, for the daemon log. */
   onIllegal?: (detail: { tool: string; reason: string }) => void;
+  /**
+   * A Workflow's own check of a control tool's arguments, run only when the
+   * call is otherwise legal (right Role, right state, alone in its turn). A
+   * returned reason refuses the call with the same `Correction:` tool result an
+   * illegal move gets, and changes nothing.
+   */
+  validateTool?: (tool: string, params: Record<string, unknown>) => string | null;
 }
 
 /** A fresh control state, before any phase has begun. */
@@ -101,7 +108,7 @@ export function bindControlTools(specs: readonly ControlToolSpec[], options: Bin
       description: spec.description,
       parameters: spec.parameters,
       execute: async (params): Promise<ToolResultBody> => {
-        const reason = invalidReason(spec, options);
+        const reason = invalidReason(spec, options) ?? options.validateTool?.(spec.name, params) ?? null;
         if (reason !== null) {
           options.onIllegal?.({ tool: spec.name, reason });
           const legal = options.state.legal.length === 0 ? "none" : options.state.legal.join(", ");

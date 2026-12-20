@@ -24,10 +24,17 @@ export interface ApiError {
 export type SessionStatus =
   | "worker_working"
   | "reviewer_reviewing"
+  | "reviewer_skill_review"
   | "awaiting_final_approval"
   | "completed"
   | "failed"
   | "aborted";
+
+/** A skill installed into a Session's read-only /skills view (ticket 10). */
+export interface SessionSkill {
+  name: string;
+  contentHash: string;
+}
 
 export interface AgentSummary {
   id: string;
@@ -56,6 +63,8 @@ export interface Session {
   image: string | null;
   /** The Secrets granted to the Session, by name. Never their values. */
   secrets: string[];
+  /** The skills installed into the Session's /skills view (ticket 10). */
+  skills: SessionSkill[];
   error: string | null;
   createdAt: string;
   updatedAt: string;
@@ -71,7 +80,14 @@ export interface TranscriptEntry {
   slot: string;
   role: "system" | "user" | "assistant" | "toolResult";
   source: "system-prompt" | "factory" | "agent" | "tool";
-  purpose?: "task" | "review" | "changes-requested" | "nudge";
+  purpose?:
+    | "task"
+    | "review"
+    | "changes-requested"
+    | "nudge"
+    | "skill-review"
+    | "skill-approved"
+    | "skill-rejected";
   message: unknown;
 }
 
@@ -136,6 +152,75 @@ export interface ProviderLimits {
   throttle: ThrottlePolicy;
   outage: OutageRetryPolicy;
   perModel: Record<string, LimitOverrides>;
+}
+
+/** Where a skill came from (ticket 10). */
+export interface SkillSource {
+  kind: "skills.sh" | "local" | "bundled";
+  ref: string;
+  /** skills.sh only: the skill selected inside the package. */
+  skill?: string;
+}
+
+/** One skill in the Skill library. */
+export interface Skill {
+  name: string;
+  description: string;
+  source: SkillSource;
+  version: string;
+  contentHash: string;
+  pinned: boolean;
+  installedAt: string;
+  updatedAt: string;
+}
+
+/** `GET /api/skills`: every skill in the library, by name. */
+export async function fetchSkills(token: string, signal?: AbortSignal): Promise<Skill[]> {
+  const body = await request<{ skills: Skill[] }>(token, "/api/skills", signal === undefined ? {} : { signal });
+  return body.skills;
+}
+
+/** `POST /api/skills` with a local host folder. */
+export async function addLocalSkill(
+  token: string,
+  path: string,
+  options: { pin?: boolean; repin?: boolean } = {},
+): Promise<Skill> {
+  return await request<Skill>(token, "/api/skills", {
+    method: "POST",
+    body: JSON.stringify({ source: { kind: "local", path }, ...options }),
+  });
+}
+
+/** `POST /api/skills` from skills.sh (the daemon runs the `skills` CLI on the host). */
+export async function installSkillFromRegistry(
+  token: string,
+  ref: string,
+  options: { skill?: string; pin?: boolean; repin?: boolean } = {},
+): Promise<Skill> {
+  const source: { kind: "skills.sh"; ref: string; skill?: string } = { kind: "skills.sh", ref };
+  if (options.skill !== undefined && options.skill.trim() !== "") source.skill = options.skill.trim();
+  return await request<Skill>(token, "/api/skills", {
+    method: "POST",
+    body: JSON.stringify({
+      source,
+      ...(options.pin === undefined ? {} : { pin: options.pin }),
+      ...(options.repin === undefined ? {} : { repin: options.repin }),
+    }),
+  });
+}
+
+/** `PUT /api/skills/{name}/pin`: pin or unpin a skill. */
+export async function pinSkill(token: string, name: string, pinned: boolean): Promise<Skill> {
+  return await request<Skill>(token, `/api/skills/${encodeURIComponent(name)}/pin`, {
+    method: "PUT",
+    body: JSON.stringify({ pinned }),
+  });
+}
+
+/** `DELETE /api/skills/{name}`: remove a skill from the library. */
+export async function removeSkill(token: string, name: string): Promise<void> {
+  await request<null>(token, `/api/skills/${encodeURIComponent(name)}`, { method: "DELETE" });
 }
 
 /** A configured Provider. The API key is never here — only `hasKey` and the mask. */
