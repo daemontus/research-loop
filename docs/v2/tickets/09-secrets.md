@@ -9,7 +9,7 @@
 - The literal values are redacted from all tool output before it is stored, sent to the LLM, or shown in the UI.
 
 **Acceptance criteria**
-- [ ] End-to-end test: an Agent can use a granted Secret (`echo -n $X | wc -c` gives the right length), but the transcript, the faux provider's received messages and the API all show a redaction marker instead of the value.
-- [ ] An ungranted Secret is absent from the exec environment.
-- [ ] Secret values are never returned by the API.
+- [x] End-to-end test: an Agent can use a granted Secret (`echo -n $X | wc -c` gives the right length), but the transcript, the faux provider's received messages and the API all show a redaction marker instead of the value.
+- [x] An ungranted Secret is absent from the exec environment.
+- [x] Secret values are never returned by the API.
 
