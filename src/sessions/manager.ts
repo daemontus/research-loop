@@ -54,7 +54,7 @@ import {
 import { isDerivedPath } from "../sandbox/format.ts";
 import { SessionCaches, derivedPathsOf, ensureCacheMountPoints } from "./caches.ts";
 import { systemPromptFor } from "./environment-prompt.ts";
-import type { AgentRow, FactoryStore, HumanMessageRow, SessionRow } from "../daemon/store.ts";
+import type { AgentRow, FactoryStore, HumanMessageRow, SessionRow, UsageRow } from "../daemon/store.ts";
 import { conflict, errorMessage, notFound, FactoryError } from "../errors.ts";
 import { resolveModel } from "../models/model.ts";
 import type { AgentHooks } from "../providers/limits.ts";
@@ -107,7 +107,6 @@ import {
   tokenTotal,
   type TokenCounts,
 } from "../usage/cost.ts";
-import type { UsageRow } from "../daemon/store.ts";
 import {
   DEFAULT_TRANSCRIPT_PAGE,
   MAX_TRANSCRIPT_PAGE,
