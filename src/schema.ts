@@ -152,6 +152,11 @@ export const Session = Type.Object(
     image: Type.Union([Type.String(), Type.Null()], {
       description: "the Environment image reference the Session runs in (null only for a Session recorded before ticket 08)",
     }),
+    secrets: Type.Array(Type.String(), {
+      description:
+        "the Secrets granted to the Session, by name (ticket 09). Values are never part of a Session: an Agent's " +
+        "tool execs get them as environment variables, and their literal values are redacted from tool output",
+    }),
     error: Type.Union([Type.String(), Type.Null()], { description: "why the Session failed, when it did" }),
     createdAt: Type.String({ format: "date-time" }),
     updatedAt: Type.String({ format: "date-time" }),
@@ -160,6 +165,70 @@ export const Session = Type.Object(
   { $id: "Session", additionalProperties: false },
 );
 export type Session = Static<typeof Session>;
+
+// ---------------------------------------------------------------------------
+// Secrets (ticket 09)
+// ---------------------------------------------------------------------------
+
+/**
+ * A Secret's name. It is also the environment variable name its value is
+ * injected as into a Session's tool execs, so it must be usable as one:
+ * a letter or underscore, then letters, digits or underscores.
+ */
+export const SecretName = Type.String({
+  pattern: "^[A-Za-z_][A-Za-z0-9_]{0,63}$",
+  description: "the Secret's name, e.g. `OPENALEX_KEY`; also the environment variable it is injected as",
+  $id: "SecretName",
+});
+
+/**
+ * A named Secret, as the API reports it. **The value is never part of it** —
+ * no route of the API returns a Secret's value, not even masked: `envVar` is
+ * the only thing derived from it, and it is the name itself.
+ */
+export const Secret = Type.Object(
+  {
+    name: SecretName,
+    envVar: Type.String({
+      description: "the environment variable a Session's tool execs get the value as (today: the name itself)",
+    }),
+    createdAt: Type.Union([Type.String({ format: "date-time" }), Type.Null()], {
+      description: "when the Factory first stored it (null for a value written into the secrets file by hand)",
+    }),
+    updatedAt: Type.Union([Type.String({ format: "date-time" }), Type.Null()], {
+      description: "when its value was last set",
+    }),
+  },
+  { $id: "Secret", additionalProperties: false },
+);
+export type Secret = Static<typeof Secret>;
+
+/** `GET /api/secrets`: every stored Secret's metadata, by name. Never a value. */
+export const SecretListResponse = Type.Object(
+  { secrets: Type.Array(Secret) },
+  { $id: "SecretListResponse", additionalProperties: false },
+);
+export type SecretListResponse = Static<typeof SecretListResponse>;
+
+/**
+ * `POST /api/secrets`: store a new named Secret. The value goes into the
+ * owner-only secrets file and is never returned by anything.
+ */
+export const CreateSecretRequest = Type.Object(
+  {
+    name: SecretName,
+    value: Type.String({ minLength: 1, maxLength: 8192, description: "the value to store; write-only" }),
+  },
+  { $id: "CreateSecretRequest", additionalProperties: false },
+);
+export type CreateSecretRequest = Static<typeof CreateSecretRequest>;
+
+/** `PUT /api/secrets/{name}`: replace a stored Secret's value (write-only). */
+export const SetSecretValueRequest = Type.Object(
+  { value: Type.String({ minLength: 1, maxLength: 8192, description: "the new value; write-only" }) },
+  { $id: "SetSecretValueRequest", additionalProperties: false },
+);
+export type SetSecretValueRequest = Static<typeof SetSecretValueRequest>;
 
 /**
  * Where a new Sandbox's content comes from (`LaunchSessionRequest.source`,
@@ -230,9 +299,18 @@ export const LaunchSessionRequest = Type.Object(
         description: "the id of the Environment the Session runs in; the built-in `default` Environment when absent",
       }),
     ),
+    secrets: Type.Optional(
+      Type.Array(SecretName, {
+        maxItems: 50,
+        description:
+          "the names of the Secrets granted to the Session (ticket 09): every tool exec of every Agent of it " +
+          "gets them as environment variables, and their literal values are redacted from tool output",
+      }),
+    ),
   },
   { $id: "LaunchSessionRequest", additionalProperties: false },
 );
+
 export type LaunchSessionRequest = Static<typeof LaunchSessionRequest>;
 
 // ---------------------------------------------------------------------------

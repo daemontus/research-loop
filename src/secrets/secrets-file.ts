@@ -135,6 +135,15 @@ export class SecretFile {
     return Object.keys(this.#read().secrets).sort();
   }
 
+  /**
+   * Every secret, by name — the whole store in one read, for a caller that
+   * needs several values at once (ticket 09's Secrets and its redaction). The
+   * copy is the caller's own: changing it changes nothing here.
+   */
+  entries(): Record<string, string> {
+    return { ...this.#read().secrets };
+  }
+
   /** Set a secret, creating the file on first use. */
   set(name: string, value: string): void {
     if (name.trim() === "") throw new SecretsFileError("a secret needs a name");

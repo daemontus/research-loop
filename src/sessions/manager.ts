@@ -25,6 +25,16 @@
  * — one phase per Agent turn, a control handoff that moves the state machine
  * on, a nudge when a turn ends without one — is what ticket 18's generic
  * engine will re-express.
+ *
+ * **Secrets (ticket 09).** A Session records the **names** of the Secrets it
+ * was granted; a value is never stored on the Session, in SQLite, in a launch
+ * request or in a log line. The values are read from the owner-only secrets
+ * file when they are needed: each tool exec of each Agent of the Session gets
+ * them as environment variables (`Container.exec(argv, {env})`, and nowhere
+ * else), and their literal values are redacted from all tool output before it
+ * is stored, sent to the LLM or returned by the API. Recovery re-reads the
+ * grant names from the Session row, so a restarted daemon injects the same
+ * Secrets.
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -49,7 +59,10 @@ import { conflict, errorMessage, notFound, FactoryError } from "../errors.ts";
 import { resolveModel } from "../models/model.ts";
 import type { AgentHooks } from "../providers/limits.ts";
 import { ProviderService } from "../providers/service.ts";
+import { containerWithSecretEnv, secretEnvOf } from "../secrets/exec-env.ts";
+import { Redactor, type SecretValue } from "../secrets/redact.ts";
 import { SecretFile } from "../secrets/secrets-file.ts";
+import { SecretsService } from "../secrets/service.ts";
 import { PiAgentRuntime } from "../runtime/pi-agent-runtime.ts";
 import type { AgentConversation, AgentRuntime } from "../runtime/types.ts";
 import { removeTree } from "../sandbox/fuse.ts";
@@ -158,6 +171,8 @@ interface RunningSession {
   workerOverlay: Overlay | null;
   /** The Session's Cache path overlays (ticket 08). */
   caches: SessionCaches | null;
+  /** The names of the Secrets granted to the Session (always names, never values). */
+  grants: string[];
   done: Promise<void>;
 }
 
@@ -200,6 +215,8 @@ export interface FactoryOptions {
   containers?: ContainerRuntime;
   /** The Provider records; defaults to the ones in the store, with `<home>/secrets.json`. */
   providers?: ProviderService;
+  /** The named Secrets; defaults to the ones in `<home>/secrets.json`. */
+  secrets?: SecretsService;
   /** The Environments; defaults to the ones in the store, built by the ContainerRuntime. */
   environments?: EnvironmentService;
   log?: (line: string) => void;
@@ -281,6 +298,7 @@ function toSession(row: SessionRow, agents: AgentSummary[]): Session {
     paused: row.paused,
     environment: row.environment,
     image: row.image,
+    secrets: row.secrets,
     error: row.error,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -463,6 +481,7 @@ export class Factory {
   #settings: SettingsService;
   #uploads: UploadStore;
   #environments: EnvironmentService;
+  #secrets: SecretsService;
   #helpers: HarnessHelpers | null | undefined;
   #nestedConfig: string | null = null;
 
@@ -470,14 +489,19 @@ export class Factory {
     this.#home = path.resolve(options.home);
     this.#store = options.store;
     this.#env = options.env ?? process.env;
-    this.#log = options.log ?? (() => {});
+    const rawLog = options.log ?? (() => {});
+    const secretFile = new SecretFile(path.join(this.#home, "secrets.json"));
+    this.#secrets = options.secrets ?? new SecretsService({ secrets: secretFile, store: this.#store, log: rawLog });
+    // No line the Factory logs may carry a Secret's value: every line passes
+    // the redactor of all stored Secrets first.
+    this.#log = (line: string): void => rawLog(this.#secrets.redactAll(line));
     this.#runtime = options.runtime ?? new PiAgentRuntime();
     this.#containers = options.containers ?? new PodmanRuntime({ env: this.#env, log: this.#log });
     this.#providers =
       options.providers ??
       new ProviderService({
         store: this.#store,
-        secrets: new SecretFile(path.join(this.#home, "secrets.json")),
+        secrets: secretFile,
         log: this.#log,
       });
     this.#settings = new SettingsService(this.#store);
@@ -501,6 +525,19 @@ export class Factory {
   /** The Provider records: keys, model metadata and Provider limits. */
   get providers(): ProviderService {
     return this.#providers;
+  }
+
+  /** The named Secrets: their values (in the owner-only file), names and metadata. */
+  get secrets(): SecretsService {
+    return this.#secrets;
+  }
+
+  /**
+   * Redact every stored Secret's value from text — for the daemon log and for
+   * API error bodies, which are not tied to one Session's grants.
+   */
+  redactAll(text: string): string {
+    return this.#secrets.redactAll(text);
   }
 
   /** The Operator's settings: the Import roots a host-path source may copy from. */
@@ -568,6 +605,11 @@ export class Factory {
       throw invalid(`this build runs only the ${ONE_SHOT_WORKFLOW} Workflow (got ${JSON.stringify(workflow)})`);
     }
 
+    // The Secrets the Operator grants to this Session, checked before anything
+    // is created: a name with no stored Secret is a 400 and leaves no Session
+    // and no Sandbox behind. Only the names are kept.
+    const grants = this.#secrets.requireGranted(request.secrets ?? []);
+
     for (const { slot } of ONE_SHOT_SLOTS) {
       resolveModel(request.model, { slot, env: this.#env, providers: this.#providers });
     }
@@ -612,6 +654,7 @@ export class Factory {
         status,
         environment: environment.id,
         image: image.tag,
+        secrets: grants,
       });
       for (const { slot, role } of ONE_SHOT_SLOTS) {
         this.#store.createAgent({ id: newAgentId(), sessionId, slot, role, model: request.model, status: "idle" });
@@ -623,9 +666,11 @@ export class Factory {
     this.#log(
       `session ${sessionId}: launched (${workflow}, model ${request.model}, ` +
         `environment ${environment.id} [${image.tag}], ` +
-        `source ${request.source?.kind ?? "empty"}${autoApproveFinal ? ", final approval auto-approved" : ""})`,
+        `source ${request.source?.kind ?? "empty"}` +
+        `${grants.length === 0 ? "" : `, Secrets granted: ${grants.join(", ")}`}` +
+        `${autoApproveFinal ? ", final approval auto-approved" : ""})`,
     );
-    this.#startRun(sessionId, new SessionGate(false), image, environment);
+    this.#startRun(sessionId, new SessionGate(false), image, environment, grants);
     return this.getSession(sessionId);
   }
 
@@ -741,8 +786,9 @@ export class Factory {
         // Nothing to run in: the Session cannot be resumed, and saying so is
         // better than picking another Environment behind the Operator's back.
         const message = errorMessage(error);
-        this.#log(`session ${row.id}: cannot be resumed: ${message}`);
-        this.#store.setSessionStatus(row.id, "failed", `the Session could not be resumed: ${message}`);
+        const safe = this.#secrets.redactAll(message);
+        this.#log(`session ${row.id}: cannot be resumed: ${safe}`);
+        this.#store.setSessionStatus(row.id, "failed", `the Session could not be resumed: ${safe}`);
         continue;
       }
       this.#log(
@@ -758,7 +804,10 @@ export class Factory {
       } catch (error) {
         this.#log(`session ${row.id}: could not clean up its Containers: ${errorMessage(error)}`);
       }
-      this.#startRun(row.id, new SessionGate(row.paused), image, environment);
+      // The Secrets the Session was granted are names on its row: the values
+      // are read from the secrets file again as its Agents' tools run, so a
+      // restarted Factory injects exactly the same ones.
+      this.#startRun(row.id, new SessionGate(row.paused), image, environment, row.secrets);
     }
   }
 
@@ -920,7 +969,13 @@ export class Factory {
   }
 
   /** Start the run of one Session. Never two runs for one Session. */
-  #startRun(sessionId: string, gate: SessionGate, image: EnvironmentImage, environment: Environment): void {
+  #startRun(
+    sessionId: string,
+    gate: SessionGate,
+    image: EnvironmentImage,
+    environment: Environment,
+    grants: readonly string[],
+  ): void {
     if (this.#running.has(sessionId)) return;
     const running: RunningSession = {
       id: sessionId,
@@ -933,6 +988,7 @@ export class Factory {
       store: null,
       workerOverlay: null,
       caches: null,
+      grants: [...grants],
       done: Promise.resolve(),
     };
     this.#running.set(sessionId, running);
@@ -1235,11 +1291,17 @@ export class Factory {
         ...(environment.nestedPodman ? { nestedPodman: { config: this.#nestedPodmanConfig() } } : {}),
       },
     });
-    const transcript = new TranscriptWriter(transcriptPath(this.#home, sessionId, slot), {
-      sessionId,
-      agentId: agentRow.id,
-      slot,
-    });
+    // The Session's granted Secrets as they are right now: their values are
+    // read from the owner-only secrets file, never from the Session record.
+    const grantedSecrets = (): SecretValue[] => this.#secrets.values(running.grants);
+    const transcript = new TranscriptWriter(
+      transcriptPath(this.#home, sessionId, slot),
+      { sessionId, agentId: agentRow.id, slot },
+      // The last line of defence: nothing a granted Secret holds can be stored
+      // in a transcript, whether it came from a tool, the Operator's prompt or
+      // the Agent itself.
+      { redact: (): Redactor => new Redactor(grantedSecrets()) },
+    );
     if (transcript.repairedTornTail) {
       this.#log(`session ${sessionId}: the ${slot} transcript ended in a half-written line; it was dropped`);
     }
@@ -1266,8 +1328,17 @@ export class Factory {
     });
     const control = newControlState();
     const conversationRef: { current: AgentConversation | null } = { current: null };
+    // A Session's grants are Session-wide: the worker and the reviewer both
+    // get them, on every tool exec, and nowhere else (never in the Container's
+    // own environment). The values are looked up per exec, so a replaced value
+    // applies to the next call and a deleted Secret stops being injected.
+    const agentToolsContainer = containerWithSecretEnv(container, () => secretEnvOf(grantedSecrets()));
     const tools: AgentTool[] = [
-      ...makeGenericTools({ container, log: this.#log }),
+      ...makeGenericTools({
+        container: agentToolsContainer,
+        log: this.#log,
+        redact: (): Redactor => new Redactor(grantedSecrets()),
+      }),
       ...bindControlTools(ONE_SHOT_CONTROL_TOOLS, {
         slot,
         state: control,
@@ -1459,7 +1530,10 @@ export class Factory {
   }
 
   #fail(running: RunningSession, message: string): void {
-    this.#setStatus(running, "failed", message);
-    this.#log(`session ${running.id}: failed: ${message}`);
+    // The Session's `error` is stored and served by the API: a Secret's value
+    // must not reach it, whatever an exception message happened to carry.
+    const safe = this.#secrets.redactAll(message);
+    this.#setStatus(running, "failed", safe);
+    this.#log(`session ${running.id}: failed: ${safe}`);
   }
 }

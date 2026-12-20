@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState, type FormEvent, type JSX } from "reac
 import { fetchHealth, forgetToken, storeToken, storedToken, type Health } from "./api.ts";
 import { EnvironmentsView } from "./views/EnvironmentsView.tsx";
 import { ProvidersView } from "./views/ProvidersView.tsx";
+import { SecretsView } from "./views/SecretsView.tsx";
 import { SessionView } from "./views/SessionView.tsx";
 import { SessionsView } from "./views/SessionsView.tsx";
 import { SettingsView } from "./views/SettingsView.tsx";
@@ -14,6 +15,7 @@ import { TranscriptView } from "./views/TranscriptView.tsx";
  *   #/sessions/<id>                   one Session
  *   #/sessions/<id>/agents/<slot>     one Agent's transcript
  *   #/providers                       Providers, their keys, limits and models
+ *   #/secrets                         the named Secrets an Operator grants to a Session
  *   #/environments                    Environments: Dockerfiles, descriptions, Cache paths
  *   #/settings                        the Operator's settings (Import roots)
  *
@@ -23,6 +25,7 @@ import { TranscriptView } from "./views/TranscriptView.tsx";
 type Route =
   | { view: "sessions" }
   | { view: "providers" }
+  | { view: "secrets" }
   | { view: "environments" }
   | { view: "settings" }
   | { view: "session"; sessionId: string }
@@ -31,6 +34,7 @@ type Route =
 function parseHash(hash: string): Route {
   const parts = hash.replace(/^#\/?/, "").split("/").filter((part) => part !== "");
   if (parts[0] === "providers") return { view: "providers" };
+  if (parts[0] === "secrets") return { view: "secrets" };
   if (parts[0] === "environments") return { view: "environments" };
   if (parts[0] === "settings") return { view: "settings" };
   if (parts[0] === "sessions" && parts[1] !== undefined && parts[1] !== "") {
@@ -45,6 +49,7 @@ function parseHash(hash: string): Route {
 
 function routeHash(route: Route): string {
   if (route.view === "providers") return "#/providers";
+  if (route.view === "secrets") return "#/secrets";
   if (route.view === "environments") return "#/environments";
   if (route.view === "settings") return "#/settings";
   if (route.view === "session") return `#/sessions/${encodeURIComponent(route.sessionId)}`;
@@ -170,6 +175,8 @@ export function App(): JSX.Element {
           <SessionsView token={token} onOpen={(sessionId) => navigate({ view: "session", sessionId })} />
         ) : route.view === "providers" ? (
           <ProvidersView token={token} />
+        ) : route.view === "secrets" ? (
+          <SecretsView token={token} />
         ) : route.view === "environments" ? (
           <EnvironmentsView token={token} />
         ) : route.view === "settings" ? (
@@ -211,6 +218,14 @@ export function App(): JSX.Element {
               onClick={() => navigate({ view: "providers" })}
             >
               Providers
+            </button>
+            <button
+              type="button"
+              className="link"
+              data-testid="nav-secrets"
+              onClick={() => navigate({ view: "secrets" })}
+            >
+              Secrets
             </button>
             <button
               type="button"

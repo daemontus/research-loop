@@ -8,7 +8,9 @@
  *
  * Containers see a clean environment: the daemon never passes its own
  * environment (so no Provider keys, no Factory token) — only the `--env`
- * values listed in the start command.
+ * values listed in the start command. The one thing added per call is a
+ * Session's granted Secrets, and they go on the **exec** (`ExecOptions.env`),
+ * never into the Container's own configuration (ticket 09).
  */
 
 /** Where the Sandbox is mounted inside every Container. */
@@ -71,6 +73,14 @@ export interface ExecOptions {
   stdin?: string;
   /** Working directory inside the Container. */
   cwd?: string;
+  /**
+   * Extra environment variables for **this exec only** — how a Session's
+   * granted Secrets reach its Agents' tools (ticket 09). They are never part of
+   * the Container's own environment (`ContainerSpec` has no field for them), so
+   * `podman inspect` and the Container's main process never hold them, and a
+   * later exec without them does not inherit them.
+   */
+  env?: Record<string, string>;
   /** Kill the exec after this many milliseconds (default 120000). */
   timeoutMs?: number;
   /** Stop reading past this many bytes of output (default 8 MiB). */

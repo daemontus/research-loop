@@ -127,6 +127,18 @@ export function SessionView({ token, sessionId, onOpenTranscript, onBack }: Prop
               <dd>{session.workflow}</dd>
               <dt>Model</dt>
               <dd>{session.model}</dd>
+              <dt>Secrets granted</dt>
+              <dd data-testid="session-secrets">
+                {session.secrets.length === 0 ? (
+                  <span className="muted">none</span>
+                ) : (
+                  session.secrets.map((name) => (
+                    <code key={name} className="secret-name" data-testid="session-secret" data-secret-name={name}>
+                      {name}
+                    </code>
+                  ))
+                )}
+              </dd>
               <dt>Launched</dt>
               <dd>{session.createdAt}</dd>
               <dt>Final approval</dt>

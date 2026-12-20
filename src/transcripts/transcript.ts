@@ -16,6 +16,14 @@
  * therefore read as *complete* newline-terminated entries: whatever follows
  * the last complete line (a half-written entry) is ignored, and the writer cuts
  * it off before appending, so the next entry starts on a fresh line.
+ *
+ * **Secrets (ticket 09).** The writer is given the redactor of the Secrets
+ * granted to the Session and applies it to every message before the line is
+ * written, so no stored entry — and therefore no transcript page the API serves
+ * and no history a restarted Agent replays — can hold a granted Secret's
+ * literal value. Tool output is already redacted at the tool (and before any
+ * truncation); this is the last line of defence, and the one that also covers
+ * the prompt, the system prompt and anything else written into a conversation.
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -23,6 +31,7 @@ import path from "node:path";
 
 import type { TranscriptEntry, TranscriptPage, TranscriptRole } from "../schema.ts";
 import type { RecordedMessage } from "../runtime/types.ts";
+import { Redactor } from "../secrets/redact.ts";
 
 /** What a caller hands the writer for one message. */
 export type TranscriptRecord = RecordedMessage;
@@ -47,6 +56,15 @@ export interface TranscriptMeta {
 /** Where an Agent's transcript lives, under the Factory's data directory. */
 export function transcriptPath(home: string, sessionId: string, slot: string): string {
   return path.join(home, "sessions", sessionId, "agents", slot, "transcript.jsonl");
+}
+
+/** Options for the writer. */
+export interface TranscriptWriterOptions {
+  /**
+   * Redacts the Secrets granted to the Session from every message before it
+   * is written. Absent when the Session was granted none.
+   */
+  redact?: () => Redactor;
 }
 
 /** What reading a transcript file found. */
@@ -131,10 +149,12 @@ export class TranscriptWriter {
   #fd: number;
   #seq: number;
   #closed = false;
+  #redact: () => Redactor;
 
-  constructor(file: string, meta: TranscriptMeta) {
+  constructor(file: string, meta: TranscriptMeta, options: TranscriptWriterOptions = {}) {
     this.file = path.resolve(file);
     this.meta = meta;
+    this.#redact = options.redact ?? ((): Redactor => Redactor.none);
     fs.mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 });
     const scan = scanTranscript(this.file);
     this.existing = scan.entries;
@@ -150,10 +170,11 @@ export class TranscriptWriter {
     return this.#seq;
   }
 
-  /** Append one message. Returns the entry as stored. */
+  /** Append one message. Returns the entry as stored (with any granted Secret value redacted). */
   append(record: TranscriptRecord): TranscriptEntry {
     if (this.#closed) throw new Error(`transcript ${this.file} is closed`);
     this.#seq += 1;
+    const message = this.#redact().deep(record.message);
     const entry: TranscriptEntry = {
       seq: this.#seq,
       id: crypto.randomUUID(),
@@ -164,7 +185,7 @@ export class TranscriptWriter {
       role: roleOf(record.message),
       source: record.source,
       ...(record.purpose === undefined ? {} : { purpose: record.purpose }),
-      message: record.message,
+      message,
     };
     fs.writeSync(this.#fd, `${JSON.stringify(entry)}\n`);
     return entry;

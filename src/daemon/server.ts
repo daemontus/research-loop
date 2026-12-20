@@ -18,9 +18,12 @@ import { errorMessage, FactoryError } from "../errors.ts";
 import { ARCHIVE_LIMITS } from "../sandbox/tar.ts";
 import type { Factory } from "../sessions/manager.ts";
 import { Factory as SessionFactory } from "../sessions/manager.ts";
+import { SecretFile } from "../secrets/secrets-file.ts";
+import { SecretsService } from "../secrets/service.ts";
 import {
   CreateEnvironmentRequest,
   CreateProviderRequest,
+  CreateSecretRequest,
   EnvironmentBuildRequest,
   FinalApprovalRequest,
   HealthResponse,
@@ -28,6 +31,7 @@ import {
   ProviderLimitsRequest,
   SessionControlRequest,
   SetProviderKeyRequest,
+  SetSecretValueRequest,
   UpdateProviderRequest,
   ModelMetadataPatch,
   UpdateEnvironmentRequest,
@@ -294,6 +298,69 @@ async function handleEnvironments(
   sendApiError(res, 404, "not_found", `no API route ${method} ${pathname}`);
 }
 
+/**
+ * The Secret routes (ticket 09): the Operator's named Secrets.
+ *
+ * **No response of these routes ever carries a value.** `GET /api/secrets` and
+ * `GET /api/secrets/{name}` answer the `Secret` metadata (name, the environment
+ * variable it maps to, timestamps); creating or replacing a value answers the
+ * same metadata. The value goes into the owner-only secrets file and is read
+ * again only when a Session's tool exec needs it.
+ *
+ *   GET    /api/secrets           -> 200 { secrets: [Secret] }
+ *   POST   /api/secrets           -> 201 Secret   (body { name, value })
+ *   GET    /api/secrets/{name}    -> 200 Secret
+ *   PUT    /api/secrets/{name}    -> 200 Secret   (body { value })
+ *   DELETE /api/secrets/{name}    -> 204
+ */
+async function handleSecrets(
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  parts: string[],
+  factory: Factory,
+): Promise<void> {
+  const method = req.method ?? "GET";
+  const pathname = url.pathname;
+  const secrets = factory.secrets;
+
+  if (parts.length === 2) {
+    if (READ_METHODS.has(method)) {
+      sendJson(res, 200, { secrets: secrets.list() });
+      return;
+    }
+    if (method === "POST") {
+      const request = validateBody(CreateSecretRequest, await readJsonBody(req));
+      const secret = secrets.create({ name: request.name, value: request.value });
+      sendJson(res, 201, secret, { Location: `/api/secrets/${encodeURIComponent(secret.name)}` });
+      return;
+    }
+    return methodNotAllowed(res, req, pathname);
+  }
+
+  const name = decodeSegment(parts[2] ?? "");
+  if (parts.length === 3) {
+    if (READ_METHODS.has(method)) {
+      sendJson(res, 200, secrets.get(name));
+      return;
+    }
+    if (method === "PUT") {
+      const request = validateBody(SetSecretValueRequest, await readJsonBody(req));
+      sendJson(res, 200, secrets.setValue(name, request.value));
+      return;
+    }
+    if (method === "DELETE") {
+      secrets.delete(name);
+      res.writeHead(204, { "Cache-Control": "no-store" });
+      res.end();
+      return;
+    }
+    return methodNotAllowed(res, req, pathname);
+  }
+
+  sendApiError(res, 404, "not_found", `no API route ${method} ${pathname}`);
+}
+
 /** Route one `/api/*` request. Every route here has already passed token auth. */
 async function handleApi(
   req: IncomingMessage,
@@ -360,6 +427,10 @@ async function handleApi(
 
   if (parts[1] === "providers") {
     return await handleProviders(req, res, url, parts, factory);
+  }
+
+  if (parts[1] === "secrets") {
+    return await handleSecrets(req, res, url, parts, factory);
   }
 
   if (parts[1] === "sessions") {
@@ -458,7 +529,14 @@ async function handleApi(
 
 /** Start the Factory daemon and resolve once it is listening. */
 export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
-  const log = options.log ?? (() => {});
+  const rawLog = options.log ?? (() => {});
+  // Every line the daemon logs passes the redactor of the stored Secrets (see
+  // `Factory.redactAll`): a Secret's value must never reach the log, whatever
+  // an exception or a tool result happened to carry.
+  let redact = (text: string): string => text;
+  const log = (line: string): void => {
+    rawLog(redact(line));
+  };
   const paths = resolvePaths(options.home);
   const store = new FactoryStore(paths.database);
   const token = loadOrCreateToken(paths.token, options.env);
@@ -472,7 +550,9 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
     store.setSetting("factory.version", JSON.stringify({ version: VERSION }));
   }
 
-  const factory = new SessionFactory({ home: paths.home, store, env, log });
+  const secrets = new SecretsService({ secrets: new SecretFile(paths.secrets), store, log });
+  const factory = new SessionFactory({ home: paths.home, store, env, log, secrets });
+  redact = (text: string): string => factory.redactAll(text);
   // The built-in faux Provider of tests and demos is a real record, so its
   // limits can be edited like any other Provider's.
   factory.providers.ensureBuiltinProviders();
@@ -512,8 +592,9 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
         sendApiError(res, error.status, error.code, error.message);
         return;
       }
-      log(`api error on ${req.method ?? "?"} ${pathname}: ${errorMessage(error)}`);
-      sendApiError(res, 500, "internal_error", errorMessage(error));
+      const message = factory.redactAll(errorMessage(error));
+      log(`api error on ${req.method ?? "?"} ${pathname}: ${message}`);
+      sendApiError(res, 500, "internal_error", message);
     });
   });
 

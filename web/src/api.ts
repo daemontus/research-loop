@@ -54,6 +54,8 @@ export interface Session {
   environment: string;
   /** The image reference the Session runs in. */
   image: string | null;
+  /** The Secrets granted to the Session, by name. Never their values. */
+  secrets: string[];
   error: string | null;
   createdAt: string;
   updatedAt: string;
@@ -158,6 +160,18 @@ export interface CatalogProviderSummary {
   baseUrl: string | null;
   modelCount: number;
   configured: boolean;
+}
+
+/**
+ * A named Secret, as the API reports it. **The value is never here** — the
+ * value fields of the Dashboard are write-only.
+ */
+export interface Secret {
+  name: string;
+  /** The environment variable a Session's tool execs get the value as (the name itself). */
+  envVar: string;
+  createdAt: string | null;
+  updatedAt: string | null;
 }
 
 /** Where a new Sandbox's content comes from (ticket 07). */
@@ -460,6 +474,8 @@ export async function launchSession(
     autoApproveFinal?: boolean;
     source?: SandboxSourceSpec;
     environment?: string;
+    /** The Secrets granted to the Session, by name. */
+    secrets?: string[];
   },
   signal?: AbortSignal,
 ): Promise<Session> {
@@ -468,6 +484,33 @@ export async function launchSession(
     body: JSON.stringify(request_),
     ...(signal === undefined ? {} : { signal }),
   });
+}
+
+/** `GET /api/secrets`: every stored Secret's metadata. The API never returns a value. */
+export async function fetchSecrets(token: string, signal?: AbortSignal): Promise<Secret[]> {
+  const body = await request<{ secrets: Secret[] }>(token, "/api/secrets", signal === undefined ? {} : { signal });
+  return body.secrets;
+}
+
+/** `POST /api/secrets`: store a new named Secret. The value is write-only. */
+export async function createSecret(token: string, name: string, value: string): Promise<Secret> {
+  return await request<Secret>(token, "/api/secrets", {
+    method: "POST",
+    body: JSON.stringify({ name, value }),
+  });
+}
+
+/** `PUT /api/secrets/{name}`: replace a stored Secret's value. The value is write-only. */
+export async function setSecretValue(token: string, name: string, value: string): Promise<Secret> {
+  return await request<Secret>(token, `/api/secrets/${encodeURIComponent(name)}`, {
+    method: "PUT",
+    body: JSON.stringify({ value }),
+  });
+}
+
+/** `DELETE /api/secrets/{name}`: delete a named Secret. */
+export async function deleteSecret(token: string, name: string): Promise<void> {
+  await request<null>(token, `/api/secrets/${encodeURIComponent(name)}`, { method: "DELETE" });
 }
 
 /** `GET /api/settings`: the Operator's settings (the Import roots). */

@@ -16,6 +16,8 @@ export interface DaemonPaths {
   database: string;
   /** The owner-only file holding the API token. */
   token: string;
+  /** The owner-only secrets file: Provider API keys and the named Secrets (ticket 09). */
+  secrets: string;
 }
 
 /** The data directory used when neither the flag nor the environment says otherwise. */
@@ -40,5 +42,6 @@ export function resolvePaths(home: string): DaemonPaths {
     home: absolute,
     database: path.join(absolute, "factory.db"),
     token: path.join(absolute, "token"),
+    secrets: path.join(absolute, "secrets.json"),
   };
 }

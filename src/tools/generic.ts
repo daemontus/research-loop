@@ -26,6 +26,7 @@ import {
 import { DEFAULT_READ_LINES, MAX_TOOL_OUTPUT, formatLineRange, truncateMiddle } from "./output.ts";
 import { agentRoots, resolveAgentPath, type AgentPath } from "./paths.ts";
 import { defineTool, textResult, type ToolResultBody } from "./tool.ts";
+import { Redactor } from "../secrets/redact.ts";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 
 /** Most bytes `read_file` will pull out of a Container. */
@@ -180,6 +181,12 @@ export interface GenericToolsOptions {
   supportsImage?: boolean;
   /** Where the tools report what they did. */
   log?: (line: string) => void;
+  /**
+   * The redactor of the Secrets granted to the Session, resolved for each tool
+   * call (a value replaced or a Secret deleted applies to the next call).
+   * Absent when the Session has no grants.
+   */
+  redact?: () => Redactor;
 }
 
 /**
@@ -190,6 +197,8 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
   const { container } = options;
   const log = options.log ?? (() => {});
   const supportsImage = options.supportsImage ?? true;
+  // The Secrets granted to the Session, as they are right now.
+  const redactor = (): Redactor => options.redact?.() ?? Redactor.none;
   // The Container's view is read on every call: a reviewer gets a fresh view
   // directory for each review round.
   const rootsText = () => {
@@ -248,8 +257,16 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
           timeoutMs,
           ...(context.signal === undefined ? {} : { signal: context.signal }),
         });
-        const stdout = result.stdout.toString("utf8");
-        const combined = [stdout, result.stderr].filter((part) => part !== "").join("\n");
+        const redact = redactor();
+        // Redaction comes before any cut: the runtime's own byte cap can split a
+        // value, and `truncateMiddle` would otherwise keep half of one.
+        let stdout = result.stdout.toString("utf8");
+        let stderr = result.stderr;
+        if (result.truncated) {
+          stdout = redact.capped(stdout);
+          stderr = redact.capped(stderr);
+        }
+        const combined = redact.text([stdout, stderr].filter((part) => part !== "").join("\n"));
         const body = truncateMiddle(combined);
         if (result.aborted) return textResult(truncateMiddle(["command aborted", body].filter(Boolean).join("\n")));
         if (result.exitCode === 0 && !result.timedOut && !result.truncated) return textResult(body || "(no output)");
@@ -257,8 +274,8 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
           ? `command timed out after ${timeoutMs}ms`
           : result.truncated
             ? "command produced too much output and was stopped"
-            : `command failed: ${failureText(result)}`;
-        return textResult(truncateMiddle([header, body].filter(Boolean).join("\n")));
+            : `command failed: ${failureText({ ...result, stderr: redact.text(result.stderr) })}`;
+        return textResult(truncateMiddle(redact.text([header, body].filter(Boolean).join("\n"))));
       },
     }),
   );
@@ -288,7 +305,8 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
           .split("\n")
           .filter((line) => line !== "")
           .sort();
-        return textResult(names.join("\n"));
+        // A file name can hold a Secret's value; the listing is redacted like the rest.
+        return textResult(redactor().text(names.join("\n")));
       },
     }),
   );
@@ -325,7 +343,9 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
         if (bytes.subarray(0, 8192).includes(0)) {
           return textResult(`[binary file (${bytes.length} bytes); use bash (file, xxd, strings, ...) to inspect it]`);
         }
-        const formatted = formatLineRange(display, bytes.toString("utf8"), {
+        // Redact the raw file text first: `formatLineRange` shortens long lines
+        // and stops at a budget, and either cut could split a value.
+        const formatted = formatLineRange(redactor().text(display), redactor().text(bytes.toString("utf8")), {
           ...(params.offset === undefined ? {} : { offset: params.offset }),
           ...(params.limit === undefined ? {} : { limit: params.limit }),
           maxChars: MAX_TOOL_OUTPUT,
@@ -390,7 +410,20 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
         } else {
           outcome = walkGrep(resolved.host, request, limit);
         }
-        return textResult(formatMatches(display, info.isDirectory, outcome, limit, params.pattern));
+        // Redact before `formatMatches` clips a match to its line budget: a
+        // match that holds a value is replaced whole, never cut in half.
+        const redact = redactor();
+        const redacted = {
+          matches: outcome.matches.map((match) => ({
+            file: redact.text(match.file),
+            line: match.line,
+            text: redact.text(match.text),
+          })),
+          more: outcome.more,
+        };
+        return textResult(
+          formatMatches(redact.text(display), info.isDirectory, redacted, limit, redact.text(params.pattern)),
+        );
       },
     }),
   );
@@ -445,7 +478,11 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
           "utf8",
         );
         const at = occurrenceLines(content, params.oldString);
-        if (at.length === 0) throw new Error(explainNoMatch(content, params.oldString, display));
+        if (at.length === 0) {
+          // The diagnostic quotes the file: it is redacted before it is quoted.
+          const redact = redactor();
+          throw new Error(explainNoMatch(redact.text(content), redact.text(params.oldString), redact.text(display)));
+        }
         if (at.length > 1 && params.replaceAll !== true) {
           throw new Error(
             `oldString appears ${at.length} times in ${display} (at lines ${lineList(at)}); include more ` +
@@ -512,5 +549,35 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
     );
   }
 
-  return tools;
+  // Every tool's result and every error it throws passes the redactor once
+  // more on the way out: the last thing the tools do before the text reaches
+  // the Agent, the model and the transcript.
+  return tools.map((tool) => withRedaction(tool, redactor));
+}
+
+/**
+ * Wrap a tool so that whatever it returns or throws is redacted: the text
+ * blocks of its result and the message of its error. A Session with no granted
+ * Secrets (`Redactor.none`) is untouched.
+ */
+function withRedaction(tool: AgentTool, redactor: () => Redactor): AgentTool {
+  const execute = tool.execute;
+  return {
+    ...tool,
+    execute: async (toolCallId, params, signal, onUpdate) => {
+      const redact = redactor();
+      if (!redact.active) return await execute(toolCallId, params, signal, onUpdate);
+      try {
+        const result = await execute(toolCallId, params, signal, onUpdate);
+        return {
+          ...result,
+          content: result.content.map((block) =>
+            block.type === "text" ? { ...block, text: redact.text(block.text) } : block,
+          ),
+        };
+      } catch (error) {
+        throw new Error(redact.text(error instanceof Error ? error.message : String(error)));
+      }
+    },
+  };
 }

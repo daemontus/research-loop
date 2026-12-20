@@ -17,7 +17,7 @@ import { Value } from "typebox/value";
 import { ConfigRecord } from "../schema.ts";
 
 /** Schema version written by this build. */
-export const SCHEMA_VERSION = 5;
+export const SCHEMA_VERSION = 6;
 
 const MIGRATIONS: string[] = [
   // 1: the configuration records and the Factory's own metadata.
@@ -113,6 +113,18 @@ const MIGRATIONS: string[] = [
   ALTER TABLE sessions ADD COLUMN environment TEXT NOT NULL DEFAULT 'default';
   ALTER TABLE sessions ADD COLUMN image TEXT;
   `,
+  // 6: Secret grants (ticket 09). A Session records the **names** of the
+  // Secrets it was granted — never a value: values live only in the owner-only
+  // secrets file. `secret_meta` keeps each named Secret's timestamps, again
+  // with no value.
+  `
+  ALTER TABLE sessions ADD COLUMN secrets TEXT NOT NULL DEFAULT '[]';
+  CREATE TABLE secret_meta (
+    name TEXT PRIMARY KEY,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  `,
 ];
 
 /** A Session as stored. */
@@ -128,7 +140,16 @@ export interface SessionRow {
   environment: string;
   /** The Environment image reference the Session ran in, when it has one. */
   image: string | null;
+  /** The names of the Secrets granted to the Session; never their values. */
+  secrets: string[];
   error: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** One Secret's metadata: its name and when it was stored and last changed. No value. */
+export interface SecretMetaRow {
+  name: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -245,6 +266,8 @@ export interface NewSession {
   environment?: string;
   /** The Environment image reference the Session runs in. */
   image?: string | null;
+  /** The names of the Secrets granted to the Session (never their values). */
+  secrets?: readonly string[];
 }
 
 /** What is needed to record a new Agent. */
@@ -274,6 +297,7 @@ interface RawSession {
   paused: number;
   environment: string;
   image: string | null;
+  secrets: string;
   error: string | null;
   created_at: string;
   updated_at: string;
@@ -354,10 +378,21 @@ function toProviderModelRow(row: RawProviderModel): ProviderModelRow {
 }
 
 const SESSION_COLUMNS =
-  "SELECT id, workflow, prompt, model, auto_approve_final, status, paused, environment, image, error, created_at, updated_at";
+  "SELECT id, workflow, prompt, model, auto_approve_final, status, paused, environment, image, secrets, error, created_at, updated_at";
 const ENVIRONMENT_COLUMNS =
   "SELECT id, name, description, cache_paths, nested_podman, built_in, image, image_id, built_hash, built_at, build_log, build_error, created_at, updated_at";
 const AGENT_COLUMNS = "SELECT id, session_id, slot, role, model, status, created_at, updated_at";
+
+function parseSecretNames(raw: string | null | undefined): string[] {
+  if (raw === null || raw === undefined || raw.trim() === "") return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((entry): entry is string => typeof entry === "string");
+  } catch {
+    return [];
+  }
+}
 
 function toSessionRow(row: RawSession): SessionRow {
   return {
@@ -370,6 +405,7 @@ function toSessionRow(row: RawSession): SessionRow {
     paused: row.paused === 1,
     environment: row.environment ?? "default",
     image: row.image ?? null,
+    secrets: parseSecretNames(row.secrets),
     error: row.error,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -500,6 +536,48 @@ export class FactoryStore {
     return rows.map((row) => ({ key: row.key, value: row.value, updatedAt: row.updated_at }));
   }
 
+  // -- Secret metadata (ticket 09) ----------------------------------------
+
+  /**
+   * Record that a named Secret's value was set: the name and the times only.
+   * A Secret's value is never written to SQLite; it lives in the secrets file.
+   */
+  touchSecretMeta(name: string): SecretMetaRow {
+    const existing = this.secretMeta(name);
+    const now = new Date().toISOString();
+    const row: SecretMetaRow = { name, createdAt: existing?.createdAt ?? now, updatedAt: now };
+    this.#db
+      .prepare(
+        `INSERT INTO secret_meta (name, created_at, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(name) DO UPDATE SET updated_at = excluded.updated_at`,
+      )
+      .run(row.name, row.createdAt, row.updatedAt);
+    return row;
+  }
+
+  /** One named Secret's timestamps, or null when the Factory did not record them. */
+  secretMeta(name: string): SecretMetaRow | null {
+    const row = this.#db.prepare("SELECT name, created_at, updated_at FROM secret_meta WHERE name = ?").get(name) as
+      | { name: string; created_at: string; updated_at: string }
+      | undefined;
+    return row === undefined ? null : { name: row.name, createdAt: row.created_at, updatedAt: row.updated_at };
+  }
+
+  /** Every named Secret's timestamps, ordered by name. */
+  listSecretMeta(): SecretMetaRow[] {
+    const rows = this.#db.prepare("SELECT name, created_at, updated_at FROM secret_meta ORDER BY name").all() as Array<{
+      name: string;
+      created_at: string;
+      updated_at: string;
+    }>;
+    return rows.map((row) => ({ name: row.name, createdAt: row.created_at, updatedAt: row.updated_at }));
+  }
+
+  /** Forget a deleted Secret's timestamps. */
+  deleteSecretMeta(name: string): void {
+    this.#db.prepare("DELETE FROM secret_meta WHERE name = ?").run(name);
+  }
+
   // -- Sessions -----------------------------------------------------------
 
   /** Record a new Session. */
@@ -508,9 +586,9 @@ export class FactoryStore {
     this.#db
       .prepare(
         `INSERT INTO sessions
-           (id, workflow, prompt, model, auto_approve_final, status, paused, environment, image, error,
+           (id, workflow, prompt, model, auto_approve_final, status, paused, environment, image, secrets, error,
             created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
       )
       .run(
         session.id,
@@ -522,6 +600,7 @@ export class FactoryStore {
         session.paused === true ? 1 : 0,
         session.environment ?? "default",
         session.image ?? null,
+        JSON.stringify([...(session.secrets ?? [])]),
         now,
         now,
       );

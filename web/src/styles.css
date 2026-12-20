@@ -431,3 +431,78 @@ label.check input {
   margin: 1.1rem 0 0.3rem;
   font-size: 0.95rem;
 }
+
+/* Secrets (ticket 09): the grant warning, the write-only value fields and the
+   Secret list. */
+.warning {
+  margin: 0.5rem 0;
+  padding: 0.6rem 0.75rem;
+  border: 1px solid color-mix(in srgb, #b58900 55%, transparent);
+  border-left-width: 4px;
+  border-radius: 0.4rem;
+  background: color-mix(in srgb, #b58900 12%, transparent);
+  font-size: 0.9rem;
+}
+
+fieldset.secret-grants {
+  margin: 0.5rem 0 0;
+  padding: 0.5rem 0.75rem 0.75rem;
+  border: 1px solid color-mix(in srgb, var(--fg) 12%, transparent);
+  border-radius: 0.5rem;
+}
+
+fieldset.secret-grants legend {
+  padding: 0 0.3rem;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+label.secret-grant {
+  display: flex;
+  gap: 0.4rem;
+  align-items: center;
+  font-size: 0.9rem;
+}
+
+label.secret-grant input {
+  width: auto;
+}
+
+.secret-list {
+  list-style: none;
+  margin: 0.5rem 0 0;
+  padding: 0;
+  display: grid;
+  gap: 0.9rem;
+}
+
+.secret-list li {
+  padding-bottom: 0.9rem;
+  border-bottom: 1px solid color-mix(in srgb, var(--fg) 10%, transparent);
+}
+
+.secret-list li:last-child {
+  border-bottom: none;
+}
+
+.secret-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: baseline;
+}
+
+.secret-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin-top: 0.4rem;
+}
+
+.secret-row input {
+  flex: 1 1 12rem;
+}
+
+code.secret-name {
+  margin-right: 0.35rem;
+}

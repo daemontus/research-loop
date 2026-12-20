@@ -3,12 +3,14 @@ import { useCallback, useEffect, useState, type ChangeEvent, type FormEvent, typ
 import {
   fetchEnvironments,
   fetchProviders,
+  fetchSecrets,
   fetchSessions,
   launchSession,
   uploadArchive,
   type Environment,
   type Provider,
   type SandboxSourceSpec,
+  type Secret,
   type Session,
 } from "../api.ts";
 import { statusLabel, timeLabel } from "../format.ts";
@@ -48,6 +50,8 @@ export function SessionsView({ token, onOpen }: Props): JSX.Element {
   const [cloneBranch, setCloneBranch] = useState("");
   const [hostPath, setHostPath] = useState("");
   const [archiveFile, setArchiveFile] = useState<File | null>(null);
+  const [secrets, setSecrets] = useState<Secret[]>([]);
+  const [granted, setGranted] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [launchError, setLaunchError] = useState<string | null>(null);
 
@@ -92,6 +96,29 @@ export function SessionsView({ token, onOpen }: Props): JSX.Element {
       });
     return () => controller.abort();
   }, [token]);
+
+  // The Secrets the Operator may grant to this Session (ticket 09). A grant is
+  // by name; the value never leaves the daemon.
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchSecrets(token, controller.signal)
+      .then((list) => {
+        if (controller.signal.aborted) return;
+        setSecrets(list);
+        setGranted((current) => current.filter((name) => list.some((entry) => entry.name === name)));
+      })
+      .catch(() => {
+        // A Session can still be launched without granting anything.
+      });
+    return () => controller.abort();
+  }, [token]);
+
+  /** Tick or untick one Secret for the next launch. */
+  const toggleGrant = useCallback((name: string, on: boolean) => {
+    setGranted((current) =>
+      on ? (current.includes(name) ? current : [...current, name]) : current.filter((entry) => entry !== name),
+    );
+  }, []);
 
   // The Environments the Operator may launch in; the built-in `default` is the
   // choice until they pick another.
@@ -190,11 +217,13 @@ export function SessionsView({ token, onOpen }: Props): JSX.Element {
           model: trimmedModel,
           source,
           environment: environmentId,
+          ...(granted.length === 0 ? {} : { secrets: granted }),
         });
       })()
         .then((session) => {
           setPrompt("");
           setPromptFile(null);
+          setGranted([]);
           setSessions((current) => [session, ...(current ?? []).filter((item) => item.id !== session.id)]);
           onOpen(session.id);
         })
@@ -203,7 +232,7 @@ export function SessionsView({ token, onOpen }: Props): JSX.Element {
         })
         .finally(() => setBusy(false));
     },
-    [archiveFile, cloneBranch, cloneUrl, environmentId, hostPath, model, onOpen, prompt, sourceKind, sourceReady, token],
+    [archiveFile, cloneBranch, cloneUrl, environmentId, granted, hostPath, model, onOpen, prompt, sourceKind, sourceReady, token],
   );
 
   return (
@@ -355,6 +384,37 @@ export function SessionsView({ token, onOpen }: Props): JSX.Element {
               <option key={entry.id} value={`${selectedProvider?.id ?? ""}/${entry.id}`} />
             ))}
           </datalist>
+          <fieldset className="secret-grants" data-testid="launch-secrets">
+            <legend>Secrets to grant</legend>
+            {secrets.length === 0 ? (
+              <p className="muted" data-testid="launch-secrets-empty">
+                No Secrets stored yet. Add one on the Secrets page to grant it to a Session.
+              </p>
+            ) : (
+              <>
+                <p className="warning" data-testid="launch-secrets-warning" role="note">
+                  <strong>Agents can read every Secret you grant.</strong> A granted Secret is an environment
+                  variable in the Agents&apos; tool execs: an Agent can print it, copy it into the Sandbox or
+                  send it anywhere. Its literal value is redacted from tool output, but the Agent can still use
+                  it. Grant only what this Session needs, and prefer a key you can rotate and cap.
+                </p>
+                {secrets.map((secret) => (
+                  <label key={secret.name} className="secret-grant">
+                    <input
+                      type="checkbox"
+                      data-testid="launch-secret"
+                      data-secret-name={secret.name}
+                      name="secrets"
+                      value={secret.name}
+                      checked={granted.includes(secret.name)}
+                      onChange={(event) => toggleGrant(secret.name, event.target.checked)}
+                    />
+                    <code>{secret.name}</code>
+                  </label>
+                ))}
+              </>
+            )}
+          </fieldset>
           <button type="submit" disabled={busy || prompt.trim() === "" || model.trim() === "" || !sourceReady}>
             {busy ? "Launching…" : "Launch"}
           </button>

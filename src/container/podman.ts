@@ -9,7 +9,9 @@
  *
  * The Container's environment is built from nothing: no host variable is ever
  * passed, only the explicit `--env` values below. Provider keys and the
- * Factory token therefore never reach a Container.
+ * Factory token therefore never reach a Container. A Session's granted Secrets
+ * (ticket 09) are the one addition, and they go on the **exec** — see
+ * `PodmanContainer.exec`.
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -86,6 +88,8 @@ cgroups = "disabled"
 `;
 
 const PODMAN_GLOBAL_ARGS = ["--log-level=error"];
+/** An environment variable name for `--env NAME` (a Secret's own name is validated where it is stored). */
+const ENV_NAME_PATTERN = /^[A-Za-z_][A-Za-z0-9_]*$/;
 const BUILD_LOCK_TIMEOUT_MS = 120_000;
 /** Most build output one build may produce before the runtime stops it. */
 const BUILD_LOG_CAP = 16 * 1024 * 1024;
@@ -124,14 +128,16 @@ class PodmanContainer implements Container {
   readonly view: { sandbox: string; scratch: string; notes?: string };
   #spec: ContainerSpec;
   #binary: string;
+  #env: NodeJS.ProcessEnv;
   #starting: Promise<void> | null = null;
   #started = false;
   #removed = false;
   #log: (line: string) => void;
 
-  constructor(spec: ContainerSpec, binary: string, log: (line: string) => void) {
+  constructor(spec: ContainerSpec, binary: string, env: NodeJS.ProcessEnv, log: (line: string) => void) {
     this.#spec = spec;
     this.#binary = binary;
+    this.#env = env;
     this.#log = log;
     this.name = containerName(spec.sessionId, spec.slot);
     this.view = {
@@ -142,8 +148,23 @@ class PodmanContainer implements Container {
     this.mounts = containerMounts(spec);
   }
 
-  async #podman(args: string[], options: { stdin?: string; timeoutMs?: number; signal?: AbortSignal } = {}): Promise<ProcessResult> {
-    return runProcess(this.#binary, [...PODMAN_GLOBAL_ARGS, ...args], options);
+  async #podman(
+    args: string[],
+    options: {
+      stdin?: string;
+      timeoutMs?: number;
+      signal?: AbortSignal;
+      maxOutputBytes?: number;
+      env?: NodeJS.ProcessEnv;
+    } = {},
+  ): Promise<ProcessResult> {
+    return runProcess(this.#binary, [...PODMAN_GLOBAL_ARGS, ...args], {
+      env: options.env ?? this.#env,
+      ...(options.stdin === undefined ? {} : { stdin: options.stdin }),
+      ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+      ...(options.maxOutputBytes === undefined ? {} : { maxOutputBytes: options.maxOutputBytes }),
+    });
   }
 
   ensureStarted(): Promise<void> {
@@ -203,16 +224,41 @@ class PodmanContainer implements Container {
     this.#log(`container ${this.name} started (${this.#spec.image})`);
   }
 
+  /**
+   * One command inside the Container.
+   *
+   * Extra environment variables (`options.env`, a Session's granted Secrets)
+   * go on this exec and nowhere else. Two things matter about how they are
+   * passed:
+   *
+   * - `--env NAME` (no `=VALUE`): Podman takes the value from its own client
+   *   process's environment, so the value is **not on the command line**. A
+   *   command line is world-readable through `ps` and `/proc/<pid>/cmdline`;
+   *   the child's environment (`/proc/<pid>/environ`) is readable only by its
+   *   owner — the Operator who already owns the secrets file.
+   * - The value lives in that one `podman` child process for the length of one
+   *   exec and nowhere else: no file to clean up, nothing written into the
+   *   Container's state, and no later exec inherits it.
+   */
   async exec(argv: string[], options: ExecOptions = {}): Promise<ExecResult> {
     await this.ensureStarted();
     const args = ["exec", "-i"];
     if (options.cwd !== undefined) args.push("-w", options.cwd);
+    const extraEnv: Record<string, string> = {};
+    for (const [name, value] of Object.entries(options.env ?? {})) {
+      if (!ENV_NAME_PATTERN.test(name)) {
+        throw new Error(`an exec environment variable must be a plain name (got ${JSON.stringify(name)})`);
+      }
+      args.push("--env", name);
+      extraEnv[name] = value;
+    }
     args.push(this.name, ...argv);
     const result = await this.#podman(args, {
-      stdin: options.stdin,
-      timeoutMs: options.timeoutMs,
-      signal: options.signal,
+      ...(options.stdin === undefined ? {} : { stdin: options.stdin }),
+      ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
       ...(options.maxOutputBytes === undefined ? {} : { maxOutputBytes: options.maxOutputBytes }),
+      ...(Object.keys(extraEnv).length === 0 ? {} : { env: { ...this.#env, ...extraEnv } }),
     });
     return {
       exitCode: result.code,
@@ -391,7 +437,7 @@ ${log}`.trim(),
   }
 
   create(spec: ContainerSpec): Container {
-    return new PodmanContainer(spec, this.#binary, this.#log);
+    return new PodmanContainer(spec, this.#binary, this.#env, this.#log);
   }
 
   async removeSessionContainers(sessionId: string): Promise<string[]> {
