@@ -12,7 +12,7 @@
   - the Checkpoint is integrated, and the stack is flattened when the Session completes.
 
 **Acceptance criteria**
-- [ ] Seam-2 tests cover the following, and the suite also runs against the macOS check script's assumptions (documented):
+- [x] Seam-2 tests cover the following, and the suite also runs against the macOS check script's assumptions (documented):
   - Overlay isolation between two Agents;
   - Checkpoints being immutable;
   - review-view writes being discarded;
@@ -20,6 +20,6 @@
   - integration (applied or Conflict, including deletions);
   - flattening;
   - usage numbers.
-- [ ] The one-shot end-to-end test from ticket 03 still passes on the new store, and a reviewer can no longer change what it reviews.
-- [ ] No full copies of the Sandbox are made anywhere (asserted via usage).
+- [x] The one-shot end-to-end test from ticket 03 still passes on the new store, and a reviewer can no longer change what it reviews.
+- [x] No full copies of the Sandbox are made anywhere (asserted via usage).
 
