@@ -1363,7 +1363,10 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
   `test/dashboard-skills.test.ts`), **199 existing + 1 updated assertion**
   (`test/session-e2e.test.ts` now expects `Legal control tools for you now:
   submit_result, propose_skill_install.` because the worker's legal list grew);
-  `cd v1 && npm test` still 229. No test touches the network.
+  `cd v1 && npm test` still 229. No test touches the network. Full `npm test`
+  runs took ~232 s on a quieter host and ~353–379 s under load (~5); the new
+  `test/skills-e2e.test.ts` is ~10 s and `test/dashboard-skills.test.ts` ~1.3 s
+  of test time (plus the global setup/teardown).
   - **Where the code is:** `src/skills/skill-files.ts` (`parseSkillFrontmatter`,
     `copySkillFolder`, `readSkillFolder`, `hashSkillFolder`, `isValidSkillName`,
     `SKILL_LIMITS`, `SkillListing`), `src/skills/cli.ts` (`createSkillsCli`,
