@@ -3152,6 +3152,17 @@ $ node --test --test-global-setup=test/global-setup.ts test/dashboard-lifecycle.
   (the daemon's `GET /api/settings` then reports 1.5)
 ```
 
+**Suite time.** 239 tests (224 from tickets 01–11 plus 15 new: 8 in
+`test/idle-monitor.test.ts`, 6 in `test/container-lifecycle.test.ts`, 1 in
+`test/dashboard-lifecycle.test.ts`) with `--test-concurrency=2`: **266 s** at
+load ~0.2, **523–527 s** at load 24–29 (this host carried other users' load
+during ticket 12; T11's 224-test suite measured 212 s at load ~1–2, so the new
+tests add roughly 40–50 s). Two consecutive green full runs were made at load
+24 and 29 (239/239 each); two earlier runs at a load spike of 13–26 failed
+only in pre-existing timing-sensitive tests (`provider-limits.test.ts`'
+45 s `queued` waits and `recovery.test.ts`'s 2.5 s crash window), each of which
+passed when re-run alone.
+
 **What was checked by hand** (`bin/pat-a-mat.ts serve` on a temporary
 `PAT_A_MAT_HOME`, `PUT /api/settings {"idleGraceSeconds": 1}`):
 

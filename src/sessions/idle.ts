@@ -46,8 +46,6 @@ export interface IdleEntry {
    * (an Agent that has a live Job, ticket 24). Absent means "still idle".
    */
   isIdle?: () => boolean;
-  /** How long the Agent had been idle when it was watched (for the log line). */
-  since?: number;
 }
 
 /** Options for the idle monitor. */
