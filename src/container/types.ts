@@ -15,6 +15,8 @@
 export const SANDBOX_MOUNT = "/sandbox";
 /** Where an Agent's own scratch space is mounted inside every Container. */
 export const SCRATCH_MOUNT = "/scratch";
+/** Where a reviewer's persistent Notes directory is mounted, when it has one. */
+export const NOTES_MOUNT = "/notes";
 
 /** A path inside the Container and the host directory mounted there. */
 export interface Mount {
@@ -28,10 +30,12 @@ export interface Mount {
 
 /** What an Agent's Container mounts. */
 export interface ContainerView {
-  /** Host path of the Sandbox, mounted at `/sandbox`. */
+  /** Host path of the Sandbox view, mounted at `/sandbox`. */
   sandbox: string;
   /** Host path of the Agent's scratch space, mounted at `/scratch`. */
   scratch: string;
+  /** Host path of the reviewer's persistent Notes, mounted at `/notes` (absent for other Agents). */
+  notes?: string;
 }
 
 /** Options for one exec inside a Container. */
@@ -85,10 +89,15 @@ export interface ContainerSpec {
   slot: string;
   /** The Environment image reference. */
   image: string;
-  /** The Sandbox: mounted at `/sandbox`, read-only for a reviewer. */
+  /**
+   * The Sandbox view: an Overlay view for a worker, a fresh Review view for a
+   * reviewer; mounted at `/sandbox`.
+   */
   sandbox: { host: string; readOnly: boolean };
   /** The Agent's own scratch space: mounted writable at `/scratch`. */
   scratch: { host: string };
+  /** The reviewer's persistent Notes: mounted writable at `/notes` (reviewers only). */
+  notes?: { host: string };
 }
 
 /** A built Environment image. */

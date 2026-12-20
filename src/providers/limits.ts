@@ -339,6 +339,8 @@ export class Semaphore {
   }
 
   #grantNext(): void {
+    // Grant as many waiting requests as the limit now allows: raising the
+    // limit from 1 to 3 must let every queued request through at once.
     while (this.#waiters.length > 0) {
       const waiter = this.#waiters[0];
       if (waiter === undefined) return;
@@ -350,7 +352,6 @@ export class Semaphore {
       this.#waiters.shift();
       this.#inFlight += 1;
       waiter.grant();
-      return;
     }
   }
 }

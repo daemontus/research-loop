@@ -5,8 +5,9 @@
  * Every tool call executes inside the Agent's Container, in one `podman exec`
  * (`bash` runs a fresh login shell in a remembered working directory; the
  * file tools run `cat`/`ls`/`mkdir` there). Paths are confined to the
- * Container view: `/sandbox` (read-only for a reviewer, enforced by the
- * Container's mount) and the Agent's own `/scratch`.
+ * Container view: `/sandbox` (the worker's Overlay view or a reviewer's fresh
+ * Review view) and the Agent's own `/scratch`; a reviewer's Container also
+ * exposes its persistent Notes at `/notes`.
  */
 import path from "node:path";
 import { Type } from "typebox";
@@ -23,7 +24,7 @@ import {
   type GrepRequest,
 } from "./grep.ts";
 import { DEFAULT_READ_LINES, MAX_TOOL_OUTPUT, formatLineRange, truncateMiddle } from "./output.ts";
-import { resolveAgentPath, type AgentPath } from "./paths.ts";
+import { agentRoots, resolveAgentPath, type AgentPath } from "./paths.ts";
 import { defineTool, textResult, type ToolResultBody } from "./tool.ts";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 
@@ -189,11 +190,16 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
   const { container } = options;
   const log = options.log ?? (() => {});
   const supportsImage = options.supportsImage ?? true;
-  const view = { sandbox: container.view.sandbox, scratch: container.view.scratch };
+  // The Container's view is read on every call: a reviewer gets a fresh view
+  // directory for each review round.
+  const rootsText = () => {
+    const roots = agentRoots(container.view);
+    return `${roots.slice(0, -1).join(", ")} or ${roots[roots.length - 1] as string}`;
+  };
   let cwd = "/sandbox";
   let ripgrep: boolean | null = null;
 
-  const resolve = (input: string | undefined): AgentPath => resolveAgentPath(view, input);
+  const resolve = (input: string | undefined): AgentPath => resolveAgentPath(container.view, input);
 
   /** Is ripgrep on the Container's PATH? Checked once per Container. */
   const hasRipgrep = async (signal?: AbortSignal): Promise<boolean> => {
@@ -216,12 +222,13 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
         "Run a shell command in the Container. It is a fresh login shell each time, in the working " +
         "directory remembered from the last call that set `cwd` (it starts at /sandbox and stays where " +
         "you last put it, so `cd` inside a command does not persist). Use it for installing tools, " +
-        "building, running tests, git, downloading files and inspecting output. Output is capped.",
+        "building, running tests, git, downloading files and inspecting output. Output is capped. " +
+        `The tools' view is ${rootsText()}.`,
       parameters: Type.Object({
         command: Type.String({ description: "The shell command to run." }),
         cwd: Type.Optional(
           Type.String({
-            description: "Working directory for this call, inside /sandbox or /scratch; also remembered for later bash calls.",
+            description: `Working directory for this call, inside ${rootsText()}; also remembered for later bash calls.`,
           }),
         ),
         timeoutMs: Type.Optional(
@@ -256,7 +263,7 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
       name: "list_dir",
       label: "List Directory",
       description:
-        "List files and directories in /sandbox or /scratch. Relative paths are relative to /sandbox. " +
+        `List files and directories in ${rootsText()}. Relative paths are relative to /sandbox. ` +
         "Trailing '/' marks directories.",
       parameters: Type.Object({
         path: Type.Optional(Type.String({ description: "Directory to list (default: /sandbox)." })),
@@ -286,7 +293,7 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
       name: "read_file",
       label: "Read File",
       description:
-        "Read a text file from /sandbox or /scratch, or a range of its lines. Lines are numbered " +
+        `Read a text file from ${rootsText()}, or a range of its lines. Lines are numbered ` +
         `(\`<line>\\t<text>\`). Reads up to ${DEFAULT_READ_LINES} lines from \`offset\` (default: line 1); when ` +
         "the output stops early it ends with a [lines A-B of N; continue with offset=...] note. Use grep " +
         "to find the lines you need, then read just that range.",
@@ -330,7 +337,7 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
       description:
         "Search file contents with a regular expression and list matches as `path:line:text`. " +
         "Searches a directory recursively (skipping .gitignored and hidden files) or a single file, " +
-        "under /sandbox or /scratch. Use it to locate code, then read_file with offset/limit around " +
+        `under ${rootsText()}. Use it to locate code, then read_file with offset/limit around ` +
         "the match.",
       parameters: Type.Object({
         pattern: Type.String({ description: "Regular expression to search for." }),
@@ -388,7 +395,7 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
       name: "write_file",
       label: "Write File",
       description:
-        "Write text content to a file in /sandbox or /scratch, creating parent directories as needed. " +
+        `Write text content to a file in ${rootsText()}, creating parent directories as needed. ` +
         "Use this for new files; prefer edit_file to change existing files.",
       parameters: Type.Object({
         path: Type.String({ description: "Path to write; relative paths are relative to /sandbox." }),
@@ -411,7 +418,7 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
       name: "edit_file",
       label: "Edit File",
       description:
-        "Replace an exact string in a file in /sandbox or /scratch. Use for surgical edits instead of " +
+        `Replace an exact string in a file in ${rootsText()}. Use for surgical edits instead of ` +
         "rewriting the whole file. `oldString` must match the file exactly (including indentation) and " +
         "be unique unless replaceAll is set; copy it from read_file output without the line-number " +
         "prefix. On failure the error says where the closest match is.",
@@ -461,7 +468,7 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
         name: "read_image",
         label: "Read Image",
         description:
-          "Load a PNG/JPEG/GIF/WebP image from /sandbox or /scratch so you can look at it " +
+          `Load a PNG/JPEG/GIF/WebP image from ${rootsText()} so you can look at it ` +
           "(diagrams, plots, screenshots). The image is returned as an image block to the model.",
         parameters: Type.Object({
           path: Type.String({ description: "Path of the image; relative paths are relative to /sandbox." }),

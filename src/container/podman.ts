@@ -18,6 +18,7 @@ import path from "node:path";
 import { environmentTag, writeEnvironmentDockerfile } from "../environments/default-environment.ts";
 import { runProcess, type ProcessResult } from "../util/process.ts";
 import {
+  NOTES_MOUNT,
   SANDBOX_MOUNT,
   SCRATCH_MOUNT,
   type Container,
@@ -58,7 +59,7 @@ function podmanCommand(env: NodeJS.ProcessEnv): string {
 class PodmanContainer implements Container {
   readonly name: string;
   readonly mounts: readonly Mount[];
-  readonly view: { sandbox: string; scratch: string };
+  readonly view: { sandbox: string; scratch: string; notes?: string };
   #spec: ContainerSpec;
   #binary: string;
   #starting: Promise<void> | null = null;
@@ -71,10 +72,17 @@ class PodmanContainer implements Container {
     this.#binary = binary;
     this.#log = log;
     this.name = containerName(spec.sessionId, spec.slot);
-    this.view = { sandbox: spec.sandbox.host, scratch: spec.scratch.host };
+    this.view = {
+      sandbox: spec.sandbox.host,
+      scratch: spec.scratch.host,
+      ...(spec.notes === undefined ? {} : { notes: spec.notes.host }),
+    };
     this.mounts = [
       { container: SANDBOX_MOUNT, host: spec.sandbox.host, readOnly: spec.sandbox.readOnly },
       { container: SCRATCH_MOUNT, host: spec.scratch.host, readOnly: false },
+      ...(spec.notes === undefined
+        ? []
+        : [{ container: NOTES_MOUNT, host: spec.notes.host, readOnly: false }]),
     ];
   }
 

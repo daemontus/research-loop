@@ -33,8 +33,9 @@ import path from "node:path";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, Message, ToolResultMessage } from "@earendil-works/pi-ai";
 
+import { ManagedContainer } from "../container/managed.ts";
 import { PodmanRuntime } from "../container/podman.ts";
-import type { Container, ContainerRuntime, EnvironmentImage } from "../container/types.ts";
+import type { ContainerRuntime, EnvironmentImage } from "../container/types.ts";
 import type { AgentRow, FactoryStore, SessionRow } from "../daemon/store.ts";
 import { conflict, errorMessage, notFound, FactoryError } from "../errors.ts";
 import { resolveModel } from "../models/model.ts";
@@ -43,6 +44,15 @@ import { ProviderService } from "../providers/service.ts";
 import { SecretFile } from "../secrets/secrets-file.ts";
 import { PiAgentRuntime } from "../runtime/pi-agent-runtime.ts";
 import type { AgentConversation, AgentRuntime } from "../runtime/types.ts";
+import { cleanupOrphanViews } from "../sandbox/orphans.ts";
+import {
+  createSandbox,
+  openSandbox,
+  sandboxStoreRoot,
+  storeFilePath,
+  type SandboxStore,
+} from "../sandbox/store.ts";
+import type { Checkpoint, Overlay, ReviewView } from "../sandbox/types.ts";
 import {
   TERMINAL_SESSION_STATUSES,
   type AgentRole,
@@ -104,7 +114,7 @@ interface AgentRun {
   slot: string;
   role: AgentRole;
   agentId: string;
-  container: Container;
+  container: ManagedContainer;
   transcript: TranscriptWriter;
   control: ControlState;
   conversation: AgentConversation;
@@ -126,6 +136,10 @@ interface RunningSession {
   /** The conversation whose turn is running, for an abort on shutdown. */
   active: AgentConversation | null;
   agents: AgentRun[];
+  /** The Session's Sandbox store, opened for the run. */
+  store: SandboxStore | null;
+  /** The worker's Overlay: the Agent works in it and Checkpoints freeze from it. */
+  workerOverlay: Overlay | null;
   done: Promise<void>;
 }
 
@@ -498,6 +512,26 @@ export class Factory {
    */
   async recover(): Promise<void> {
     const unfinished = this.#store.listSessions().filter((row) => !isTerminalStatus(row.status)).reverse();
+    // A crash left fuse-overlayfs views mounted and throw-away View
+    // directories behind: unmount them and reset every Sandbox store. Overlay
+    // upper directories of the Sessions about to resume are kept.
+    try {
+      const summary = cleanupOrphanViews(this.#home, new Set(unfinished.map((row) => row.id)), this.#log);
+      if (
+        summary.unmounted.length > 0 ||
+        summary.viewsRemoved > 0 ||
+        summary.layersRemoved > 0 ||
+        summary.overlaysRemoved > 0
+      ) {
+        this.#log(
+          `factory: cleaned up after a crash: ${summary.unmounted.length} orphan view mount(s) unmounted, ` +
+            `${summary.viewsRemoved} Review view(s), ${summary.overlaysRemoved} Overlay(s), ` +
+            `${summary.layersRemoved} unintegrated Checkpoint Layer(s) removed`,
+        );
+      }
+    } catch (error) {
+      this.#log(`factory: could not clean up orphaned Sandbox views: ${errorMessage(error)}`);
+    }
     if (unfinished.length === 0) return;
     let image: EnvironmentImage;
     try {
@@ -674,6 +708,8 @@ export class Factory {
       approve: null,
       active: null,
       agents: [],
+      store: null,
+      workerOverlay: null,
       done: Promise.resolve(),
     };
     this.#running.set(sessionId, running);
@@ -696,20 +732,48 @@ export class Factory {
     const sessionId = running.id;
     const row = this.#store.getSession(sessionId);
     if (row === null) throw new Error(`the Session ${sessionId} disappeared from the store`);
-    const sandboxDir = path.join(this.#home, "sessions", sessionId, "sandbox");
-    fs.mkdirSync(sandboxDir, { recursive: true, mode: 0o700 });
+    const root = sandboxStoreRoot(this.#home, sessionId);
+    const sandbox = fs.existsSync(storeFilePath(root))
+      ? openSandbox({ root }, { log: this.#log })
+      : createSandbox({ root, source: { kind: "empty" } }, { log: this.#log });
+    running.store = sandbox;
+    const notesName = "reviewer";
+    let completed = false;
 
     try {
       this.#checkStopped(running);
+      // The worker works in its Overlay over the Sandbox stack. A resumed
+      // Session re-attaches the same Overlay, upper directory included.
+      const workerOverlay = sandbox.openOverlay({ id: "worker", label: "worker" });
+      running.workerOverlay = workerOverlay;
+      sandbox.openNotes(notesName);
       const agents = new Map<string, AgentRun>();
       for (const { slot, role } of ONE_SHOT_SLOTS) {
         const agentRow = this.#store.getAgent(sessionId, slot);
         if (agentRow === null) throw new Error(`the Slot ${slot} has no Agent`);
-        agents.set(slot, this.#openAgent(running, agentRow, row.model, image, sandboxDir, role));
+        agents.set(
+          slot,
+          this.#openAgent(running, agentRow, row.model, image, role, {
+            // The reviewer's Container is pointed at each round's fresh Review
+            // view before its phase starts; this placeholder is never mounted.
+            sandboxHost: role === "worker" ? workerOverlay.view : path.join(root, "views", "pending"),
+            ...(role === "reviewer" ? { notesHost: sandbox.openNotes(notesName) } : {}),
+          }),
+        );
       }
       const worker = agents.get("worker");
       const reviewer = agents.get("reviewer");
       if (worker === undefined || reviewer === undefined) throw new Error("the one-shot Workflow needs both Slots");
+
+      // Freeze the worker's Overlay into a Checkpoint. The worker's Container
+      // goes first: the store unmounts and remounts the Overlay's view.
+      const freezeSubmission = async (roundNumber: number): Promise<Checkpoint> => {
+        await worker.container.remove();
+        return sandbox.checkpoint(workerOverlay, {
+          label: `worker round ${roundNumber}`,
+          key: `submit:${roundNumber}`,
+        });
+      };
 
       // The worker's first round.
       let round = 1;
@@ -721,7 +785,13 @@ export class Factory {
         round: 1,
         opening: () => workerTaskMessage(row.prompt),
       });
+      let checkpoint = await freezeSubmission(round);
       for (;;) {
+        this.#checkStopped(running);
+        // Every review round gets a fresh Review view on the Checkpoint and
+        // the same persistent Notes directory.
+        const view: ReviewView = sandbox.openReviewView(checkpoint, { notes: notesName });
+        reviewer.container.setSandboxHost(view.view);
         const verdict = await this.#phase(running, {
           agent: reviewer,
           status: "reviewer_reviewing",
@@ -730,6 +800,10 @@ export class Factory {
           round,
           opening: () => reviewerTaskMessage(row.prompt, submission, round),
         });
+        // The reviewer's Container holds the view mount: remove it, then
+        // discard the view (its writes vanish with the upper directory).
+        await reviewer.container.remove();
+        sandbox.discardView(view);
         if (verdict.tool === ACCEPT_RESULT) break;
         round += 1;
         if (round > MAX_REVIEW_ROUNDS) {
@@ -743,10 +817,24 @@ export class Factory {
           round,
           opening: () => changesRequestedMessage(verdict),
         });
+        checkpoint = await freezeSubmission(round);
       }
 
-      // The reviewer accepted. Final approval is either the launch flag's
-      // auto-approval or the Operator's, given through the API.
+      // The reviewer accepted: the Notes are deleted, and the worker's
+      // Checkpoints are integrated fast-forward, in order, into the stack.
+      sandbox.deleteNotes(notesName);
+      for (const checkpointId of workerOverlay.checkpoints) {
+        const result = sandbox.integrate(sandbox.checkpointInfo(checkpointId));
+        if (result.status === "conflict") {
+          throw new Error(
+            `Integration Conflict: the Checkpoint ${checkpointId} changes paths that moved in the Sandbox ` +
+              `since its base: ${result.paths.join(", ")}`,
+          );
+        }
+      }
+
+      // Final approval is either the launch flag's auto-approval or the
+      // Operator's, given through the API.
       if (!row.autoApproveFinal) {
         this.#setStatus(running, "awaiting_final_approval");
         this.#log(`session ${sessionId}: awaiting Final approval`);
@@ -760,9 +848,14 @@ export class Factory {
         running.approve = null;
       }
       this.#checkStopped(running);
-      // A completed Session has nothing left running: the Containers go first,
-      // then the status.
-      await this.#removeContainers(running);
+      // A completed Session has nothing left running: the Containers go
+      // first, then the worker's Overlay is discarded, the stack is flattened
+      // (a safe point: no view is mounted) and the status moves on.
+      await this.#disposeContainers(running);
+      sandbox.discardOverlay(workerOverlay);
+      sandbox.flatten();
+      sandbox.close();
+      completed = true;
       for (const agent of agents.values()) this.#store.setAgentStatus(sessionId, agent.slot, "done");
       this.#setStatus(running, "completed");
       this.#log(
@@ -778,7 +871,36 @@ export class Factory {
         this.#fail(running, errorMessage(error));
       }
     } finally {
-      await this.#removeContainers(running);
+      await this.#disposeContainers(running);
+      if (!completed) {
+        if (running.closed && !running.aborted) {
+          // Factory shutdown: keep the Overlay upper directories for the
+          // resumed Session; only unmount every view.
+          try {
+            sandbox.close();
+          } catch (error) {
+            this.#log(`session ${sessionId}: could not close its Sandbox store: ${errorMessage(error)}`);
+          }
+        } else {
+          // Failed or aborted: throw away the throw-away views and any
+          // Overlay work that was never integrated.
+          try {
+            for (const viewId of [...sandbox.openViews()]) sandbox.discardView(viewId);
+          } catch (error) {
+            this.#log(`session ${sessionId}: could not discard a Review view: ${errorMessage(error)}`);
+          }
+          try {
+            if (running.workerOverlay !== null) sandbox.discardOverlay(running.workerOverlay);
+          } catch (error) {
+            this.#log(`session ${sessionId}: could not discard the worker Overlay: ${errorMessage(error)}`);
+          }
+          try {
+            sandbox.close();
+          } catch (error) {
+            this.#log(`session ${sessionId}: could not close its Sandbox store: ${errorMessage(error)}`);
+          }
+        }
+      }
       for (const agent of running.agents) {
         const current = this.#store.getAgent(sessionId, agent.slot);
         if (current?.status === "working" || current?.status === "queued") {
@@ -795,11 +917,11 @@ export class Factory {
     if (running.closed) throw new SessionClosed();
   }
 
-  /** Remove every Container of a run. Safe to call twice. */
-  async #removeContainers(running: RunningSession): Promise<void> {
+  /** Dispose of every Container of a run for good. Safe to call twice. */
+  async #disposeContainers(running: RunningSession): Promise<void> {
     for (const agent of running.agents) {
       try {
-        await agent.container.remove();
+        await agent.container.dispose();
       } catch (error) {
         this.#log(`session ${running.id}: could not remove the Container of ${agent.slot}: ${errorMessage(error)}`);
       }
@@ -825,20 +947,25 @@ export class Factory {
     agentRow: AgentRow,
     modelSpec: string,
     image: EnvironmentImage,
-    sandboxDir: string,
     role: AgentRole,
+    views: { sandboxHost: string; notesHost?: string },
   ): AgentRun {
     const sessionId = running.id;
     const slot = agentRow.slot;
     const agentDir = path.join(this.#home, "sessions", sessionId, "agents", slot);
     fs.mkdirSync(agentDir, { recursive: true, mode: 0o700 });
-    const container = this.#containers.create({
-      sessionId,
-      slot,
-      image: image.tag,
-      // The reviewer inspects the Sandbox read-only, plus its own scratch space.
-      sandbox: { host: sandboxDir, readOnly: role === "reviewer" },
-      scratch: { host: path.join(agentDir, "scratch") },
+    const container = new ManagedContainer({
+      runtime: this.#containers,
+      spec: {
+        sessionId,
+        slot,
+        image: image.tag,
+        // The worker's /sandbox is its Overlay view; the reviewer's is a fresh
+        // Review view per round; the reviewer also gets its persistent Notes.
+        sandbox: { host: views.sandboxHost, readOnly: false },
+        scratch: { host: path.join(agentDir, "scratch") },
+        ...(views.notesHost === undefined ? {} : { notes: { host: views.notesHost } }),
+      },
     });
     const transcript = new TranscriptWriter(transcriptPath(this.#home, sessionId, slot), {
       sessionId,
