@@ -1069,9 +1069,9 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     arrives (one response per build, not an event stream — ticket 11's
     WebSocket does not change that; the recorded `buildLog` is capped at 512 KiB
     and a build may print at most 16 MiB); a failed build is **not** an HTTP
-    error:
-    the stream ends with `[pat-a-mat] the build of … FAILED: …`, `buildError`
-    and `buildLog` are recorded, and the last working `image`/`builtHash` stay.
+    error: the stream ends with `[pat-a-mat] the build of … FAILED: …`,
+    `buildError` and `buildLog` are recorded, and the last working
+    `image`/`builtHash` stay.
     `force: true` rebuilds an unchanged Dockerfile; without it the stream is one
     `[pat-a-mat] reused …` line and `builtAt` does not move.
   - **Launch:** `POST /api/sessions` takes `environment` (id; default `default`).
