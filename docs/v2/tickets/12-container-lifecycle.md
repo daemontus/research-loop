@@ -7,5 +7,5 @@
 - The Container is restarted with the same mounts when the Agent wakes. Files survive; processes do not.
 
 **Acceptance criteria**
-- [ ] End-to-end test with a short grace period: an idle Agent's Container is stopped, a human message wakes the Agent, its Container restarts, and files written earlier are still present.
+- [x] End-to-end test with a short grace period: an idle Agent's Container is stopped, a human message wakes the Agent, its Container restarts, and files written earlier are still present.
 

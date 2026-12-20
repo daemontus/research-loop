@@ -68,7 +68,7 @@ Responses also carry `Cache-Control: no-store`.
 | 404 | `not_found` | no such Session, Agent Slot, Secret, Skill or API route |
 | 426 | `upgrade_required` | a plain HTTP request to `/api/events`: the live stream is a WebSocket (ticket 11) |
 | 405 | `method_not_allowed` | the path exists but not for that method |
-| 409 | `invalid_state` | the request is fine but not allowed in the current state (Final approval of a Session that is not waiting for it; pausing, resuming or aborting a Session that is over; deleting the built-in faux Provider; deleting the built-in default Environment or one a running Session uses; exporting a Sandbox that was archived) |
+| 409 | `invalid_state` | the request is fine but not allowed in the current state (Final approval of a Session that is not waiting for it; pausing, resuming or aborting a Session that is over; a human message to a Session that is over; deleting the built-in faux Provider; deleting the built-in default Environment or one a running Session uses; exporting a Sandbox that was archived) |
 | 409 | `already_exists` | a Provider or an Environment with that id is already configured, or a Secret with that name is already stored |
 | 409 | `skill_pinned` | installing a skill whose name is pinned, without `repin: true` (ticket 10) |
 | 409 | `shutting_down` | the Factory is stopping and cannot launch a Session |
@@ -446,20 +446,42 @@ covers both, with real rootless Podman, offline.
 `GET` answers `200` `Settings`:
 
 ```json
-{ "importRoots": ["/home/me/projects", "/srv/imports"] }
+{ "importRoots": ["/home/me/projects", "/srv/imports"], "idleGraceSeconds": 600 }
 ```
 
-`PUT` replaces the list (body `UpdateSettingsRequest`: `{ "importRoots": [...] }`,
-at most 100 roots) and answers `200` with the stored `Settings`. Every root
-must be an absolute path to an existing directory and no directory may be
-listed twice; anything else is `400 invalid_import_root` and nothing is stored.
-Roots are stored as their **resolved real paths**, so the answer may differ
-from the spelling that was sent (a symlinked root comes back resolved). The
-list is read from SQLite on every launch: a change applies to the next launch
-without restarting the daemon. Settings are configuration records in the
-existing `settings` table (`sandbox.importRoots`), so no schema migration was
-needed. An **Import root** is the only place a `host-path` Sandbox source may
-copy from.
+| Field | Type | Default | Notes |
+| --- | --- | --- | --- |
+| `importRoots` | string[] | `[]` | the **Import roots**: host directories a `host-path` Sandbox source may copy from (ticket 07) |
+| `idleGraceSeconds` | number | `600` | how long an Agent must be idle before its Container is stopped (ticket 12): 0.1 to 86 400 seconds, fractions allowed |
+
+`PUT` changes the settings (body `UpdateSettingsRequest`) and answers `200`
+with the stored `Settings`. **Both fields are optional**: one that is absent
+keeps the value it has, and an empty body (`{}`) changes nothing — so a client
+can set one setting without re-sending the other.
+
+- `importRoots` replaces the list (at most 100 roots). Every root must be an
+  absolute path to an existing directory and no directory may be listed twice;
+  anything else is `400 invalid_import_root` and nothing is stored. Roots are
+  stored as their **resolved real paths**, so the answer may differ from the
+  spelling that was sent (a symlinked root comes back resolved). The list is
+  read from SQLite on every launch: a change applies to the next launch
+  without restarting the daemon.
+- `idleGraceSeconds` sets the **idle grace period** of a Container. It must be
+  a number of seconds from 0.1 (`MIN_IDLE_GRACE_SECONDS`) to 86 400
+  (`MAX_IDLE_GRACE_SECONDS`: a day); anything else — a value below the bound,
+  zero, a negative number, a string — is `400 invalid_request` and nothing is
+  stored. Fractions are allowed because tests need a fraction of a second; the
+  **default is 600 seconds (10 minutes)**. The value is read from SQLite
+  whenever it is needed and the Factory re-plans its one idle timer on a
+  change, so a new grace period applies **at once**, also to Agents that are
+  already idle (shortening it can stop their Containers within moments).
+
+Settings are configuration records in the existing `settings` table
+(`sandbox.importRoots`, `container.idleGraceSeconds`), so no schema migration
+was needed for either. An **Import root** is the only place a `host-path`
+Sandbox source may copy from. There is no environment override for the grace
+period: this API (and the Settings page of the Dashboard) is the one place it
+is configured.
 
 ### `GET /api/sessions`
 
@@ -525,6 +547,84 @@ moves the Session to `completed` before the response is sent. Any other state
 is `409 invalid_state`, for example approving a Session that is still working,
 already `completed`, `failed` or `aborted`. Final approval is not a model
 request, so it is allowed on a paused Session.
+
+### `POST /api/sessions/{id}/agents/{slot}/messages` — a human message to one Agent
+
+Body `HumanMessageRequest`:
+
+```json
+{ "text": "Please also check the tests." }
+```
+
+`text` is 1 to 100 000 characters; a message that is empty or only whitespace is
+`400 invalid_request`, as is an unknown field. `404 not_found` for an unknown
+Session or an unknown Agent Slot. A Session that is over (`completed`, `failed`
+or `aborted`) takes no message: `409 invalid_state`.
+
+`201` `HumanMessage`:
+
+```json
+{
+  "id": "hmsg_3f9a1c02b7d4",
+  "sessionId": "ses_ab12",
+  "slot": "worker",
+  "text": "Please also check the tests.",
+  "createdAt": "2026-12-20T10:41:02.113Z",
+  "deliveredAt": null
+}
+```
+
+**The message is stored first and delivered when the Agent can take it.**
+`deliveredAt` is `null` while the message is **pending**; it becomes the time
+the message reached the Agent's transcript. A pending message is durable: a
+daemon restart keeps it and delivers it afterwards — **exactly once**. Its
+transcript entry carries the human message's `id` (`humanMessageId`), so a
+crash between recording the entry and marking the row delivered can never
+produce a second entry or a second turn.
+
+When it is delivered:
+
+- An Agent parked at **`awaiting_final_approval`** wakes **at once**: it runs a
+  turn with the message, and the Session stays in `awaiting_final_approval`
+  before, during and after the turn (its Agent is `working` while the turn runs
+  and `idle` again afterwards). No **control tool** is legal during that turn —
+  the Session is not in a phase — so a control tool call returns a
+  `Correction:` tool result and changes nothing. A model error fails the
+  Session, like any other model error.
+- An Agent in a **phase** (`worker_working`, `reviewer_reviewing`,
+  `reviewer_skill_review`) gets the message at its **next turn boundary**:
+  after the turn in progress ends and after the phase's opening message has
+  been delivered, and **before** any nudge. A human turn is not a nudge and does
+  not count towards `MAX_NUDGES`; if the turn still ends without a legal
+  control tool, the Agent is nudged as usual. A message that arrives while the
+  Agent's phase ends with a control handoff stays pending for the Agent's next
+  turn (the next phase, or the wake at `awaiting_final_approval`).
+- A **paused** Session delivers nothing: the message stays pending until the
+  Session is resumed (`POST /api/sessions/{id}/resume`), and then follows the
+  rules above.
+- A message that arrives as the Session ends may stay pending forever: a
+  terminal Session delivers nothing more, and `deliveredAt` stays `null`.
+
+The message reaches the Agent as a Factory message with `source: operator`,
+`purpose: human` and the text
+
+```
+## Message from the Operator
+
+<text>
+
+The Operator sent you this message while the Session was waiting. Its arrival does not change the Session's state: …
+```
+
+so the Agent can tell it apart from the task, a review request or a correction.
+The message is recorded verbatim in the Agent's transcript (with Secret values
+redacted, like every other entry).
+
+### `GET /api/sessions/{id}/agents/{slot}/messages` — the messages sent to one Agent
+
+`200` `{ "messages": [HumanMessage, ...] }`, oldest first, pending and
+delivered alike (`deliveredAt` says which). `404 not_found` for an unknown
+Session or Slot.
 
 ### `GET /api/sessions/{id}/agents/{slot}/transcript` — one page of a transcript
 
@@ -611,14 +711,17 @@ that does not exist yet is an empty page; a torn last line is never an entry.
 | `at` | date-time | when the daemon appended the entry |
 | `sessionId`, `agentId`, `slot` | string | |
 | `role` | `system`, `user`, `assistant`, `toolResult` | the pi-ai message's own role |
-| `source` | `system-prompt`, `factory`, `agent`, `tool` | who produced the message |
-| `purpose` | `task`, `review`, `changes-requested`, `nudge`, `skill-review`, `skill-approved`, `skill-rejected` | present on messages the Factory sent |
+| `source` | `system-prompt`, `factory`, `operator`, `agent`, `tool` | who produced the message; `operator` is a human message the Operator sent (ticket 12) |
+| `purpose` | `task`, `review`, `changes-requested`, `nudge`, `skill-review`, `skill-approved`, `skill-rejected`, `human` | present on messages the Factory sent |
+| `humanMessageId` | string (optional) | on an `operator` message: the id of the human message it carries (ticket 12) |
 | `message` | object | the pi-ai message object, verbatim |
 
 Everything sent to or received from the `AgentRuntime` is recorded: the system
 prompt (`source: system-prompt`), the messages the Factory injected
-(`source: factory` with a `purpose`), the Agent's turns with their tool calls
-(`source: agent`) and every tool result (`source: tool`). Correction prompts
+(`source: factory` with a `purpose`), a human message the Operator sent
+(`source: operator`, `purpose: human`, `humanMessageId`), the Agent's turns
+with their tool calls (`source: agent`) and every tool result
+(`source: tool`). Correction prompts
 for an illegal control tool are the error tool result of that control tool
 (`isError: true`), so they appear as `toolResult` entries. A model request that
 is refused before it is made (a pause that is then aborted or closed) records
@@ -636,6 +739,81 @@ leave a half-written last line; it is ignored (never a 500, never a gap in
 
 `404 not_found` for an unknown Session or Slot; `400 invalid_request` for an
 `after`, `before` or `limit` that is not usable (or for `after` with `before`).
+
+## Container lifecycle (ticket 12)
+
+Each Agent has its own **Container** (`pat-a-mat-<sessionId>-<slot>`), started
+lazily on the Agent's first tool call and removed for good when the Session
+ends. **An idle Agent's Container is stopped after a grace period**, and
+**started again with the same mounts when the Agent wakes**.
+
+### What "idle" means
+
+An Agent is **idle** when it is doing nothing: no model request is in flight,
+no tool is executing, it is not waiting for a Provider slot (`queued` counts as
+busy) and it has no live background Jobs (ticket 24 will add those; nothing in
+this build has Jobs). In the one-shot Workflow that is:
+
+- both Agents while the Session waits at `awaiting_final_approval`;
+- an Agent parked at the **pause gate** of a paused Session (its next request
+  is waiting for the resume);
+- the Agent that is not working during the other's phase.
+
+The grace period starts when the Agent becomes idle and is cancelled the moment
+it becomes active again. One timer in the Factory serves every idle Agent; it
+is cleared with the last of them, so a Session that finishes before the grace
+leaves nothing pending.
+
+### The grace period
+
+`Settings.idleGraceSeconds` (`GET`/`PUT /api/settings`, the Settings page of
+the Dashboard): **600 seconds (10 minutes) by default**, at least 0.1 and at
+most 86 400, fractions allowed. A change applies at once, to Agents that are
+already idle too. There is no environment override.
+
+### What "stopped" means: the Container is removed
+
+Stopping is **removing** the Container (`podman stop` + `rm`): `podman ps -a`
+shows no Container for the Agent, its processes are killed and everything in
+its own root filesystem — including `/tmp` — is gone. What survives is what is
+**mounted**, because every mount is a host directory that outlives the
+Container:
+
+| Mount | What it is | After a stop |
+| --- | --- | --- |
+| `/sandbox` | the Agent's Sandbox view (the worker's Overlay; each review round's fresh Review view) | survives |
+| `/scratch` | the Agent's own scratch space | survives |
+| `/notes` | the reviewer's persistent Notes | survives |
+| `/skills` | the Session's skills, read-only | survives |
+| Cache path views | each Agent's fuse-overlayfs view over the Session's cache, and its upper directory | survives: a Cache path's content is kept for as long as the Agent runs, and is discarded only when the Agent finishes |
+| helpers, nested-Podman drop-in | read-only harness files | survive |
+
+The Container's own environment is rebuilt from the same clean spec (no host
+environment, no Secrets: Secrets go on the **exec**, ticket 09). **Files
+survive; processes do not.**
+
+### Restarting
+
+The Factory keeps the Agent's `ContainerSpec`. The next tool call starts a new
+Container from it — a **new Container id** (`podman inspect`) with the **same
+mounts** in the same places — so the Agent's files are there and anything it
+had running is not. A Session's `awaiting_final_approval`, a resume, a timer or
+a human message all take the same path: wake the Agent, and its Container
+starts lazily on the first tool call.
+
+### Observability
+
+`AgentSummary.container` is `running` while a Container for the Agent is there
+and `stopped` when there is none (never started, stopped after the grace, or
+removed with the Session). The `session` event of the WebSocket carries it, and
+the Dashboard shows it on the Session page (`agent-container-<slot>`) and next
+to the Agent's tab on the transcript page. Serving the Session record reads the
+live container state from the running Factory, so it is current on a plain
+`GET` as well.
+
+A paused Session's Agents are idle, so their Containers stop after the grace
+too; resuming the Session starts one again lazily with the same files. Aborting
+a Session removes its Containers whatever state they are in.
 
 ## Live events: one WebSocket per client (ticket 11)
 
@@ -710,7 +888,7 @@ The events (`FactoryEvent`):
 
 | `kind` | Shape | Delivered to |
 | --- | --- | --- |
-| `session` | `{ kind: "session", session: Session }` — the Session's whole record (status, `paused`, Agents, error, Secrets **names**, skills) | `overview` (every Session), the matching `session` view, and a `transcript` view of an Agent of that Session |
+| `session` | `{ kind: "session", session: Session }` — the Session's whole record (status, `paused`, Agents — each with its `status` and its `container` state (ticket 12) — error, Secrets **names**, skills) | `overview` (every Session), the matching `session` view, and a `transcript` view of an Agent of that Session |
 | `transcript.entry` | `{ kind: "transcript.entry", sessionId, slot, entry: TranscriptEntry }` — one **finalized** entry was appended | only the `transcript` view of that Session and Slot |
 | `transcript.delta` | `{ kind: "transcript.delta", sessionId, slot, phase, field?, text? }` — **partial tokens** of the assistant message streaming right now | only the `transcript` view of that Session and Slot |
 
@@ -782,6 +960,16 @@ the conversations.
 - **Pause is durable** (see above). Pausing does not disturb the conversation;
   the pause gate sits in front of every model request, so a resumed Agent picks
   up at exactly the request it was waiting to make.
+- **Human messages are durable** (ticket 12). A message the Operator sent that
+  was still pending when the daemon stopped is delivered after the restart — at
+  the next turn boundary, or on resume if the Session was paused — exactly
+  once: a message whose entry is already in the transcript is marked delivered
+  and never sent again.
+- **Idle Container stops start over.** A recovered Session's Agents are idle
+  from the moment the Session is reopened, so a Session recovered into
+  `awaiting_final_approval` (or recovered paused) gets a **fresh** grace period
+  for each Agent; Containers a crash left behind are removed before the Session
+  is picked up, so nothing is stopped twice or orphaned.
 
 ## Providers, model metadata and Provider limits
 

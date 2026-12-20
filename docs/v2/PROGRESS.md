@@ -15,7 +15,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
 - [x] 09: Secrets  (`09-secrets.md`)
 - [x] 10: Skill library  (`10-skill-library.md`)
 - [x] 11: Three-level lazy dashboard  (`11-three-level-lazy-dashboard.md`)
-- [ ] 12: Container lifecycle  (`12-container-lifecycle.md`)
+- [x] 12: Container lifecycle  (`12-container-lifecycle.md`)
 - [ ] 13: Usage and cost  (`13-usage-and-cost.md`)
 - [ ] 14: Disk and retention  (`14-disk-and-retention.md`)
 - [ ] 15: Notifications  (`15-notifications.md`)
@@ -1550,6 +1550,140 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     - `page.evaluate("(el) => …")` on a locator: a **string** argument is evaluated as an expression, so it is not called with the element (use `page.evaluate("document.querySelector(…).scrollTop = 0")` or a real function). This cost one timeout while writing the 20k test.
     - `window.waitForFunction` with DOM callbacks does not typecheck: the root `tsconfig.json` has no DOM lib, so browser tests must use `page.evaluate("…")` strings or `waitFor(...)` from Node.
 
+- **12 (read before 13, 14, 15, 16, 18, 20, 21, 24, 25, R1; the API is in
+  `docs/v2/api.md` → "Container lifecycle (ticket 12)" and the two human
+  message endpoints; the Setting in "`GET /api/settings` and `PUT /api/settings`"):**
+
+  - **Where the code is.** `src/sessions/idle.ts` (`IdleMonitor`: one timer for
+    the Factory; `watch`, `forget`, `reconfigure`, `close`, `size`, `armed`,
+    `graceMs`, `deadlineOf(sessionId, slot)`), `src/sessions/human.ts`
+    (`humanMessageText`, `toHumanMessage`), `Factory.idle` (the monitor, for
+    diagnostics/tests), `Factory.sendHumanMessage`/`humanMessages`,
+    `#setAgentIdle`/`#setAgentIdleSlot`/`#stopIdleContainer`/`#hasLiveJobs`,
+    `#pendingHumanMessage`, `#awaitFinalApproval`, `#runHumanTurn`,
+    `#humanTurnView` in `src/sessions/manager.ts`; `SettingsService`
+    (`container.idleGraceSeconds`, `idleGraceSeconds()`, `idleGraceMs()`,
+    `options.onChange`), `src/schema.ts` (`ContainerState`, `AgentSummary.
+    container`, `HumanMessage`, `HumanMessageRequest`,
+    `HumanMessageListResponse`, `DEFAULT_IDLE_GRACE_SECONDS = 600`,
+    `MIN_IDLE_GRACE_SECONDS = 0.1`, `MAX_IDLE_GRACE_SECONDS = 86400`,
+    `TranscriptSource` += `operator`, `TranscriptPurpose` += `human`,
+    `TranscriptEntry.humanMessageId?`), store migration 8 (`human_messages`
+    table, `SCHEMA_VERSION` 8: `createHumanMessage`, `getHumanMessage`,
+    `listHumanMessages`, `pendingHumanMessages`, `markHumanMessageDelivered`;
+    ids `hmsg_<12 hex>`, `delivered_at` NULL while pending),
+    `ManagedContainer` (`hasContainer`, `onChange`, `#removing` serialises a
+    removal against the next start), routes in `src/daemon/server.ts`
+    (`POST`/`GET /api/sessions/{id}/agents/{slot}/messages`), web: `api.ts`
+    (`sendHumanMessage`, `AgentSummary.container`, `Settings.idleGraceSeconds`),
+    `TaskTree.tsx`/`TranscriptView.tsx` (`agent-container-<slot>` badge with
+    `data-container`), the "Message this Agent" form in `TranscriptView.tsx`
+    (`human-message-text`, `send-human-message`), `SettingsView.tsx`
+    (`idle-grace-seconds`).
+  - **Idle definition.** An Agent is idle when no model request is in flight, no
+    tool is executing, it is not `queued` for a Provider slot and it has no live
+    Jobs. Implemented as: busy for the whole duration of a
+    `conversation.send`/`continue` (`#phase`'s run loop and `#runHumanTurn`),
+    except while parked at the pause gate (`beforeRequest` and
+    `waitWhilePaused` mark the Agent idle while `gate.pass` waits) —
+    `onWait`/`queued` stays busy. Between phases (e.g. `awaiting_final_approval`,
+    the worker while the reviewer reviews) the Agent is idle. `#openAgent`
+    watches a fresh Agent right away.
+  - **Stop = remove.** `#stopIdleContainer` calls `agent.container.remove()`
+    (`podman rm -f -t 0`) and keeps the `ContainerSpec`;
+    `ManagedContainer.remove` serialises a removal against the next `exec`
+    (`#removing`), so a wake that lands during a stop cannot get its new
+    Container killed by the old `rm`. Every mount survives (Sandbox view,
+    scratch, Notes, `/skills`, the Cache path views **and their upper
+    directories** — a cache is discarded only when the Agent finishes, not at a
+    stop); the Container's rootfs (incl. `/tmp`) and its processes do not.
+    `ManagedContainer` calls `onChange` on start and after removal, and the
+    Factory turns that into a `session` event — so `session` events now also
+    fire on Container start/stop (they used to be store writes only).
+  - **For 24 (Background Jobs):** hook in at `Factory.#hasLiveJobs(agent)`
+    (returns `false` today; it is asked both when the grace ends — `isIdle` on
+    the monitor entry — and in `#stopIdleContainer`). A Job outlives the turn
+    that started it, so that check is the one that keeps a Container with a
+    live Job alive.
+  - **For 25 (`wait` and the event bus):** the wake seam is
+    `RunningSession.wake` (a `() => void` that resolves the wait at
+    `awaiting_final_approval`, called by `sendHumanMessage`, `resume`,
+    `giveFinalApproval`, `abort` and `close`) plus the loop's
+    `#pendingHumanMessage` check; an Agent sleeping in `wait` should be marked
+    idle the way the pause gate does it (`#setAgentIdle` true while waiting,
+    false when woken). A timer or event wake calls the same `wake` and then
+    takes whatever fired from the durable store; the Container restarts lazily
+    on the next tool call.
+  - **For 16 (CLI):** `POST /api/sessions/{id}/agents/{slot}/messages` with
+    `{text}` → 201 `HumanMessage` (`deliveredAt: null`); `GET` the same path for
+    the messages and their `deliveredAt`. Codes to print: `404 not_found`,
+    `409 invalid_state` (a terminal Session), `400 invalid_request` (empty or
+    blank text, unknown field). `POST /api/sessions/{id}/resume` is what makes a
+    paused Session deliver a pending message.
+  - **For 11's Dashboard work / 13-15:** `AgentSummary.container` (`running` |
+    `stopped`) is part of the `Session` record and of every `session` event;
+    the Session page's task tree and the transcript page's agent tabs show
+    `agent-container-<slot>` (`data-container`). A cost/disk/notification event
+    can still be a new `FactoryEvent` kind, as ticket 11 noted.
+  - **For 14 (disk and retention):** a stopped Container frees memory and
+    processes, not files: the mounts (Overlay upper, scratch, Notes, `/skills`,
+    the Agent's Cache path uppers) stay until the Agent finishes / the Session
+    ends. `#humanTurnView` opens a throw-away Overlay (auto id `ov<N>`, label
+    `operator message`) for a reviewer's human turn and discards it in the same
+    turn's `finally` — nothing of it outlives the turn, and it is never in the
+    stack.
+  - **For 18/20/21 (Agent definitions, Subagents):** every Agent opened with
+    `#openAgent` gets the same lifecycle (watch on open, busy while its own
+    turn runs, stop after the grace). `activeSlot = null` and `legal = []` is
+    how a human turn refuses every control tool; a generic engine should keep
+    "no control tool is legal outside a phase". `#runHumanTurn` runs only at
+    `awaiting_final_approval` (between phases) and in `#phase`'s turn boundary;
+    if a generic workflow waits elsewhere (e.g. between Plan rounds) extend
+    `#awaitFinalApproval`'s loop or call `#runHumanTurn` from the new wait.
+  - **Tests:** `test/idle-monitor.test.ts` (unit: one timer, grace read fresh,
+    reconfigure, isIdle second look, failing stop, close; settings
+    default/validation over the service and the HTTP API; an in-process
+    `startDaemon`'s `factory.idle`), `test/container-lifecycle.test.ts` (e2e:
+    the acceptance path with a 2 s grace; paused Session → stop → resume →
+    files intact; abort while stopped; human message pending through a paused
+    Session and a crash, delivered once, control tool refused; the in-process
+    timer assertions; SIGTERM promptness via `DaemonHandle.exitInfo()`; a review
+    round's Container not stopped), `test/dashboard-lifecycle.test.ts`
+    (Playwright: container badge over the WS, the human message form, the
+    Settings grace field). New helpers: `containerId`, `containerMountsOf` in
+    `test/helpers/podman.ts`, `DaemonHandle.exitInfo()` in
+    `test/helpers/daemon.ts`.
+  - **Gotchas:**
+    - `AgentSummary.container` is **required** in the schema;
+      `test/events-hub.test.ts`'s synthetic `Session` fixtures gained
+      `container: "stopped"`, and the three `GET/PUT /api/settings` `deepEqual`s
+      in `test/sandbox-sources-api.test.ts` gained `idleGraceSeconds: 600` (the
+      Settings shape grew). Nothing was weakened.
+    - `UpdateSettingsRequest` fields are now **optional** (absent = keep);
+      `PUT {}` is valid and changes nothing. `SettingsService.update` calls
+      `onChange` only when something was stored.
+    - In an in-process daemon `daemon.token` is a `ResolvedToken`
+      (`daemon.token.token`); `startDaemonProcess` returns the string.
+    - `startDaemonProcess()` **owns** its temp home and `stop()` deletes it: to
+      restart a daemon on the same data directory pass an explicit `home` and
+      remove it yourself (as `daemonStarter` in the new e2e test does). The
+      restarted daemon listens on a **new port** — build URLs from
+      `daemon.url` each time, not once at the start (this cost one timeout).
+    - A Session recovered paused at `awaiting_final_approval` delivers its
+      pending human messages only after `resume` (the resume wakes the loop:
+      `running.wake?.()`).
+    - The faux script is read **at launch**: rewriting `PAT_A_MAT_FAUX_SCRIPT`
+      between two Sessions of one daemon gives the second Session its own turns
+      (the new e2e test uses this); `consumed` is per Agent transcript (per
+      Session), not per daemon.
+    - `#phase`'s nudge counter is unchanged: a human turn is not counted as a
+      nudge, and the transcript's `purpose: "human"` entries are ignored by
+      `inspectPhase` (which only matches `spec.purpose` and `nudge`), so
+      transcript-driven recovery still lands in the same phase.
+    - In an in-process daemon `daemon.close()` is idempotent (`if (closed)
+      return`), so a test may close it inside the test body and again in
+      `t.after`.
+
 ## Decisions for human review
 
 - **01:** Verdict **viable with changes** (see `docs/v2/prototypes/01-overlay.md`).
@@ -2981,5 +3115,132 @@ real-WebSocket, 2 streaming unit, 3 dashboard-lazy browser, 1 20k browser). `cd 
     the Session status (`reviewSummary`) and points at the reviewer's
     transcript; there is no stored review-round list yet (T20's extension
     point), and the page loads no transcript content.
+
+### 12 acceptance demo
+
+Run by `npm test` (and by hand against the sandbox). Everything below was
+observed on this host (`Pop!_OS 24.04`, Node 26.15.1, rootless Podman 4.9.3,
+faux Provider only):
+
+```
+$ node --test --test-global-setup=test/global-setup.ts test/idle-monitor.test.ts
+  8 tests pass (one timer for all idle Agents and none left after; a repeated
+  watch keeps the idle spell; forget cancels; isIdle second look; the grace is
+  read fresh and reconfigure applies a shorter one; close clears; a failing
+  stop is logged and does not stop the others; the Setting's default 600 s,
+  bounds 0.1–86400 s and absent-field semantics over the service and the HTTP
+  API; an in-process Factory has one idle timer, 600 s by default)
+
+$ node --test --test-global-setup=test/global-setup.ts test/container-lifecycle.test.ts
+  6 tests pass, ~54 s (acceptance path with a 2 s grace: worker writes
+  note.txt, submits; Session awaiting final approval with no Container up;
+  human message wakes the worker -> Container up, `container: running`, a
+  lingering `sleep 301` runs; after the grace `podman ps -a` shows no Container
+  and `container: stopped` while the Session is still awaiting final approval;
+  a second human message restarts a NEW Container (different `podman inspect`
+  id) with the SAME mounts; read_file returns "first line" and "second line",
+  `/scratch/pid` survived, `/tmp/only-in-the-container.txt` is gone; Final
+  approval completes and both messages have one transcript entry and
+  `deliveredAt`)
+
+$ node --test --test-global-setup=test/global-setup.ts test/dashboard-lifecycle.test.ts
+  1 Playwright test passes (~5 s): the worker's `agent-container-worker` badge
+  reads `container stopped` at awaiting final approval, the "Message this
+  Agent" form sends a human message, the badge flips to `container running`
+  from the `session` event over the WebSocket, the Operator message is labelled
+  `Operator` in the transcript, and the Settings page shows 600 s and saves 1.5
+  (the daemon's `GET /api/settings` then reports 1.5)
+```
+
+**What was checked by hand** (`bin/pat-a-mat.ts serve` on a temporary
+`PAT_A_MAT_HOME`, `PUT /api/settings {"idleGraceSeconds": 1}`):
+
+```
+POST /api/sessions {"prompt":"…","model":"faux/m1"}        -> 201, waits at awaiting_final_approval
+podman ps -a --filter label=pat-a-mat.session=<id>           -> (empty: the worker's Container went with its Checkpoint)
+POST …/agents/worker/messages {"text":"Append a line"}      -> 201 {"id":"hmsg_…","deliveredAt":null}
+GET  …/agents/worker/messages                               -> one message, deliveredAt set after the turn
+agent summary: {"slot":"worker","status":"idle","container":"running"} -> after the grace: "stopped"
+podman inspect --format '{{json .Mounts}}' pat-a-mat-<id>-worker -> same Destination/Source/RW pairs before and after the restart, a new .Id
+```
+
+- **12:** Container lifecycle and human messages. Decisions worth a human look:
+  - **Idle** = no model request in flight, no tool executing, not `queued` for
+    a Provider slot, no live Jobs. Concretely: an Agent is busy for the whole
+    `conversation.send`/`continue`, except while parked at the **pause gate**
+    (then it is idle and its Container stops after the grace), and idle
+    between phases (`awaiting_final_approval`, the Agent that is not working
+    during the other's phase). A paused Session's Agents therefore stop after
+    the grace, and resuming starts a new Container lazily. Recorded in `api.md`.
+  - **"Stopped" = removed** (`podman stop` + `rm`): `podman ps -a` shows no
+    Container for the Agent, its processes and its rootfs (incl. `/tmp`) are
+    gone; every **mount** survives (Sandbox view, scratch, Notes, `/skills`,
+    the Cache path views **and their uppers** — caches are discarded only when
+    the Agent finishes, unchanged from ticket 08). A restarted Container gets
+    a new id and the same mount set (asserted in the e2e test).
+  - **Grace setting:** `Settings.idleGraceSeconds`, stored under
+    `container.idleGraceSeconds`, default **600 s**, range **0.1–86400 s**,
+    fractions allowed (so tests use fractions of a second). **No env
+    override** (the brief suggested considering `PAT_A_MAT_IDLE_GRACE_MS`): the
+    Settings API/Dashboard is the one configured path, and a change applies at
+    once, also to Agents already idle (the Factory re-plans its one timer).
+    `UpdateSettingsRequest` fields became optional (absent = keep), so
+    `PUT {importRoots: [...]}` no longer clears the grace and `PUT {}` is valid.
+  - **One timer per Factory**, never one per Agent: the `IdleMonitor` keeps the
+    earliest deadline and clears its timer with the last watched Agent; it is
+    `unref`ed and `Factory.close()` closes it, so SIGTERM exits promptly and a
+    Session that ends before its grace leaves no pending stop (both asserted).
+  - **Human message endpoint:** `POST /api/sessions/{id}/agents/{slot}/messages`
+    `{text}` → `201 HumanMessage`; `GET` the same path lists them (pending and
+    delivered). Allowed for any **non-terminal** Session — including a paused
+    one (stored pending, delivered on resume) and `awaiting_final_approval`
+    (wakes the Agent at once); a `completed`/`failed`/`aborted` Session is
+    `409 invalid_state`; an unknown Session or Slot is `404`; empty/blank text
+    or an unknown field is `400 invalid_request`.
+  - **Human turn semantics:** in `awaiting_final_approval` the message wakes
+    the Agent immediately; it runs one turn (as many model requests as its tool
+    calls need) and the Session stays `awaiting_final_approval` before, during
+    and after (Agent `working` → `idle`). **No control tool is legal** in that
+    turn (`activeSlot = null`, `legal = []`), so a control call returns a
+    `Correction:` and changes nothing; a model error fails the Session as
+    usual. In a phase the message is delivered at the Agent's **next turn
+    boundary**, after that phase's opening message and before any nudge, and it
+    is not counted as a nudge; a message whose phase ends in a handoff stays
+    pending for the Agent's next turn (delayed, not lost). The message reaches
+    the Agent as a Factory message with `source: "operator"`, `purpose:
+    "human"` (both new enum values) and the text wrapped with a
+    `## Message from the Operator` heading (`src/sessions/human.ts`).
+  - **Durability / exactly once:** the message row is written first
+    (`human_messages`, migration 8, `delivered_at` NULL = pending) and is
+    marked delivered only after its transcript entry was appended; the entry
+    carries `humanMessageId`, and before delivering a pending message the
+    Factory checks the Agent's transcript for that id — a crash in the window
+    between the append and the mark delivers the message **once**, with no
+    duplicate entry. A pending message of a Session that ends stays pending
+    forever (`deliveredAt: null`): terminal Sessions take no more messages.
+  - **A human message to the reviewer** at `awaiting_final_approval` gets a
+    throw-away Overlay over the current Sandbox stack for the turn (its last
+    Review view was discarded with its review round), removed with the turn;
+    the worker's is its own Overlay, so everything it wrote is there. Work the
+    worker writes during a human turn at `awaiting_final_approval` is **not**
+    integrated (no Checkpoint is frozen): it is visible to the worker's
+    Container (and survives Container stops) but is discarded when the Session
+    completes — the same rule as unsubmitted Overlay work today.
+  - **Observability:** `AgentSummary.container` (`running` | `stopped`) is a
+    new required field of the Session's Agent summary; `ManagedContainer`
+    reports start/removal through `onChange` and the Factory publishes a
+    `session` event, so `session` events now also fire when a Container starts
+    or stops. The Dashboard shows `agent-container-<slot>` on the Session page
+    and next to the Agent tab on the transcript page, plus a "Message this
+    Agent" form on the transcript page (story 13 in the Dashboard) and the
+    `idle-grace-seconds` field on the Settings page.
+  - **Schema:** `SCHEMA_VERSION` 8 (the new `human_messages` table). Adapted
+    existing assertions: `test/events-hub.test.ts` (synthetic Agents gained
+    `container: "stopped"`) and three `deepEqual`s on `GET/PUT /api/settings`
+    in `test/sandbox-sources-api.test.ts` (they now carry
+    `idleGraceSeconds: 600`). Nothing was weakened.
+  - **No ADR changed:** the Container lifecycle is the SPEC's process model
+    ("Idle containers are stopped", stories 83–84); nothing in `docs/adr/` is
+    contradicted, so no ADR was added.
 
 ## Milestone summaries
