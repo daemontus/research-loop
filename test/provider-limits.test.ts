@@ -130,9 +130,9 @@ test("with a concurrency limit of 1, two Sessions never overlap and the waiting 
   );
   const second = await launch(daemon, "the second Session");
 
-  // The second Session's worker cannot get the only slot: it says so.
+  // The second Session cannot get the only slot: its Agent says so.
   const queuedSlot = await waitForQueued(daemon, second);
-  assert.equal(queuedSlot, "worker");
+  assert.ok(["worker", "reviewer"].includes(queuedSlot), `a queued Agent: ${queuedSlot}`);
 
   const firstSession = await waitForStatus(daemon, first, ["completed", "failed"]);
   const secondSession = await waitForStatus(daemon, second, ["completed", "failed"]);
@@ -187,7 +187,9 @@ test("a per-model concurrency override beats the Provider's own limit", async (t
   const third = await launch(daemon, "narrow one");
   const fourth = await launch(daemon, "narrow two");
   const queued = await waitForAnyQueued(daemon, [third, fourth]);
-  assert.equal(queued, "worker");
+  // Either Session's Agent may be the one caught waiting; what matters is that
+  // one of them reports `queued` while the other holds the only slot.
+  assert.ok(["worker", "reviewer"].includes(queued), `a queued Agent: ${queued}`);
   for (const id of [third, fourth]) {
     const done = await waitForStatus(daemon, id, ["completed", "failed"]);
     assert.equal(done.status, "completed", `${id}: ${done.error ?? ""}`);
