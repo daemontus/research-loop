@@ -58,11 +58,13 @@ Responses also carry `Cache-Control: no-store`.
 | 400 | `unsupported_entry` | a `host-path` or `archive` source holds an entry that is not a file, directory, symlink or hard link (a device, a fifo, a `.wh.` name) |
 | 400 | `unknown_environment` | a launch named an Environment id that is not there (ticket 08) |
 | 400 | `environment_not_built` | a launch named an Environment whose image does not match its Dockerfile yet, or whose image is no longer in Podman's store |
+| 400 | `unknown_secret` | a launch named a Secret that is not stored |
+| 400 | `invalid_secret` | a Secret name is reserved, or a value is shorter than 8 characters, longer than 8192, or holds control characters |
 | 401 | `unauthorized` | no valid bearer token |
-| 404 | `not_found` | no such Session, Agent Slot or API route |
+| 404 | `not_found` | no such Session, Agent Slot, Secret or API route |
 | 405 | `method_not_allowed` | the path exists but not for that method |
 | 409 | `invalid_state` | the request is fine but not allowed in the current state (Final approval of a Session that is not waiting for it; pausing, resuming or aborting a Session that is over; deleting the built-in faux Provider; deleting the built-in default Environment or one a running Session uses; exporting a Sandbox that was archived) |
-| 409 | `already_exists` | a Provider or an Environment with that id is already configured |
+| 409 | `already_exists` | a Provider or an Environment with that id is already configured, or a Secret with that name is already stored |
 | 409 | `shutting_down` | the Factory is stopping and cannot launch a Session |
 | 413 | `payload_too_large` | the body is over 1 MiB (or over 32 MiB on `POST /api/uploads`) |
 | 500 | `container_runtime_unavailable` | the default Environment image could not be prepared |
@@ -90,6 +92,7 @@ Body `LaunchSessionRequest`:
 | `autoApproveFinal` | boolean (optional, default `false`) | `true` skips waiting for Final approval |
 | `source` | `SandboxSourceSpec` (optional, default `{ "kind": "empty" }`) | where the new Sandbox's bottom Layer comes from (below) |
 | `environment` | string (optional, default `"default"`) | the id of the **Environment** the Session runs in (ticket 08, below) |
+| `secrets` | string[] (optional, default `[]`) | the **names** of the **Secrets** granted to the Session (ticket 09, below) |
 
 Unknown fields are rejected (`invalid_request`).
 
@@ -124,6 +127,24 @@ The Environment's **description** is injected into the system prompt of every
 Agent of the Session, together with its Cache paths and its nested-Podman flag
 (`## Environment` section, `src/sessions/environment-prompt.ts`), and its image
 is the image the Agents' Containers run in.
+
+#### Secrets granted to a Session (ticket 09)
+
+`secrets` names the **Secrets** this Session's Agents may use. They are granted
+by **name**; a value is never part of a request, a Session or a response.
+
+- A name that is not a stored Secret is `400 unknown_secret`, checked **before**
+  the Sandbox is created: a refused launch leaves no Session, no Sandbox
+  directory and no upload behind.
+- A malformed name (not usable as an environment variable name) is
+  `400 invalid_request` from the schema.
+- A name listed twice is granted once. The Session records the names in
+  `Session.secrets`, in the order asked for.
+- Deleting a Secret after a Session was granted it does not change the Session:
+  the name stays in `Session.secrets` and its Agents simply get no environment
+  variable for it from their next tool exec on.
+
+See [Secrets](#secrets-ticket-09) for what a grant does.
 
 #### Sandbox sources (ticket 07)
 
@@ -405,7 +426,9 @@ copy from.
 
 ### `GET /api/sessions`
 
-`200` `{ "sessions": [Session, ...] }`, newest first.
+`200` `{ "sessions": [Session, ...] }`, newest first. `Session.secrets` lists
+the names of the Secrets granted at launch (ticket 09) — names only, never a
+value.
 
 ### `GET /api/sessions/{id}`
 
@@ -733,7 +756,7 @@ Provider does not have yet is added with just the fields given.
 | 400 | `unknown_provider` | a `catalog` Provider id pi-ai's catalog does not have |
 | 400 | `discovery_failed` | the endpoint could not be asked for its model list, or listed no models |
 | 404 | `not_found` | no such Provider, model or catalog entry |
-| 409 | `already_exists` | a Provider or an Environment with that id is already configured |
+| 409 | `already_exists` | a Provider or an Environment with that id is already configured, or a Secret with that name is already stored |
 | 409 | `invalid_state` | `DELETE` of the built-in faux Provider |
 
 A launch (`POST /api/sessions`) on a model that cannot run is refused before
@@ -828,6 +851,127 @@ reader that only wants requests skips `kind: "end"`. It is a test seam, not a
 feature of the Factory; a trace path that cannot be written fails the request
 loudly.
 
+## Secrets (ticket 09)
+
+A **Secret** is a named credential the Operator stores once and grants to a
+Session at launch; its Agents can then read it. The **value** lives in the
+owner-only secrets file (`<data dir>/secrets.json`, mode `0600`) under
+`secret/<NAME>`, next to the Provider API keys (`provider/<id>`); its **name**
+is an environment variable name, and that is what a Session records.
+
+### What a Secret is
+
+- **The name is the environment variable.** A Secret named `OPENALEX_KEY` is
+  injected into a Session's tool execs as `OPENALEX_KEY`, so an Agent uses
+  `$OPENALEX_KEY` and needs no other metadata. Names match
+  `^[A-Za-z_][A-Za-z0-9_]{0,63}$`; the Factory's own (`PATH`, `HOME`, `TERM`,
+  `HOSTNAME`, `PWD`, `OLDPWD`, `USER`, `LOGNAME`, `SHELL`, `IFS`, `ENV`,
+  `BASH_ENV`, `LD_PRELOAD`, `LD_LIBRARY_PATH`, `container`), Podman's client
+  variables (`CONTAINER_HOST`, `CONTAINER_CONNECTION`, `CONTAINER_SSHKEY`,
+  `CONTAINERS_CONF`, `REGISTRY_AUTH_FILE`) and anything under `PAT_A_MAT_` are
+  reserved (`400 invalid_secret`).
+- **A value must be 8 to 8192 characters** and must not contain control
+  characters (newlines, tabs, NUL). The minimum is a decision: redaction
+  replaces the *literal* value in tool output, and a one-character Secret would
+  blank out every occurrence of that character in everything an Agent reads.
+  A shorter value is `400 invalid_secret` with a message that says why.
+- **No response of the API ever carries a value** — not even masked. `Secret`
+  is `{ name, envVar, createdAt, updatedAt }`; `envVar` is the name itself.
+  There is no `maskKey` for named Secrets: a masked tail would be a piece of
+  the value, and the value is redacted literally everywhere else.
+- **The value is never written anywhere else**: not SQLite (which holds only
+  each Secret's name and timestamps), not a Session record, not a launch
+  request, not a log line, not a transcript. The value is a `secret/<NAME>`
+  entry of the secrets file; the name and two timestamps are rows of the
+  `secret_meta` table, and a Session's grants are the JSON array in
+  `sessions.secrets` (store schema version 6).
+
+### Endpoints
+
+| Method and path | Body | Answer |
+| --- | --- | --- |
+| `GET /api/secrets` | | `200` `{ "secrets": [Secret, ...] }`, ordered by name |
+| `POST /api/secrets` | `CreateSecretRequest` `{ name, value }` | `201` `Secret`, `Location: /api/secrets/{name}` |
+| `GET /api/secrets/{name}` | | `200` `Secret` |
+| `PUT /api/secrets/{name}` | `SetSecretValueRequest` `{ value }` | `200` `Secret` — replaces the value atomically |
+| `DELETE /api/secrets/{name}` | | `204`, no body |
+
+Errors: `400 invalid_secret` (reserved name, short or long value, control
+characters), `400 invalid_request` (schema: a malformed name, a missing value,
+an unknown field), `409 already_exists` (a Secret with that name is stored —
+`PUT` replaces its value), `404 not_found` (no such Secret), `405
+method_not_allowed`.
+
+```json
+{ "name": "OPENALEX_KEY", "envVar": "OPENALEX_KEY", "createdAt": "2026-12-20T17:31:02.114Z", "updatedAt": "2026-12-20T17:31:02.114Z" }
+```
+
+### A grant, and where the value goes
+
+`POST /api/sessions` with `"secrets": ["OPENALEX_KEY"]` grants the Secret to
+that Session for its whole life. Grants are **Session-wide**: every Agent of
+the Session (the worker and the reviewer alike) gets them, on **every tool
+exec** of its Container, and nowhere else.
+
+- **Per exec, never in the Container.** The value is added to the environment
+  of the one `podman exec` a tool call runs — `Container.exec(argv,
+  { env })` — and to nothing else. `podman run`'s own `--env` is still just
+  `HOME=/scratch`, `TERM=dumb` and the helper `PATH`, so `podman inspect`
+  (`Config.Env`) and `/proc/1/environ` of the Container hold no Secret and no
+  grant; a later exec that is granted nothing inherits nothing.
+- **How it is passed.** `podman exec --env NAME` (without `=VALUE`): Podman
+  takes the value from its own client process's environment, which the daemon
+  sets for the length of that one exec. The value is therefore never on a
+  command line (a command line is world-readable through `ps` and
+  `/proc/<pid>/cmdline`); it is in `/proc/<pid>/environ` of that short-lived
+  `podman` child, readable only by its owner — the Operator who already owns
+  the secrets file. The alternative, `--env NAME=VALUE`, would put the value
+  in the host's process list, and an `--env-file` would mean a value-bearing
+  file on disk to clean up; neither is used.
+- **Values are looked up per exec** from the secrets file, by the Session's
+  granted names. A replaced value therefore applies to the next tool call, a
+  deleted Secret stops being injected (and stops being redacted, since there is
+  nothing left to redact), and a Session resumed after a daemon restart injects
+  exactly the Secrets its row names.
+- **Which tools.** Every generic tool's exec carries the grant: `bash`,
+  `read_file`, `list_dir`, `grep` (its ripgrep exec), `write_file`,
+  `edit_file` and `read_image`. `grep`'s daemon-side walker runs in the daemon
+  and has no environment of its own.
+
+### Redaction
+
+The literal value of every granted Secret is replaced with a marker —
+`[REDACTED:<NAME>]`, e.g. `[REDACTED:OPENALEX_KEY]` — in **all tool output**
+before it is stored in a transcript, sent to the LLM, returned by the API or
+shown in the Dashboard.
+
+- **Where.** In the tools, on the raw output and **before any cut**:
+  `truncateMiddle` for `bash`, `formatLineRange`'s line and budget caps for
+  `read_file`, `clip` for `grep` matches, and the runtime's own byte cap (the
+  last `maxLength - 1` characters of capped output are dropped as well, so a
+  value that a byte cap split in half cannot survive as a fragment). Output is
+  redacted whole, so a value cannot be truncated into an unmatched fragment and
+  several occurrences on several lines are all replaced. Longer values are
+  matched first, so a value that contains another Secret's value is replaced
+  whole; two Secrets with one value name the first by name.
+- **Then as a backstop** the `TranscriptWriter` applies the same redactor to
+  every message before the line is written: nothing stored in a transcript —
+  tool result, prompt, system prompt, or anything else — can hold a granted
+  value.
+- **And in the daemon itself**: every log line and every API error body passes
+  the redactor of all stored Secrets, and so does a Session's `error` field.
+- **What it cannot do.** The match is the exact literal value. A value the
+  Agent transforms (split over lines, base64, hashed, escaped) is not matched;
+  a value the Agent copies into a file inside the Sandbox **stays in the
+  Sandbox** (the Session's workspace, and its export), and a file *name* holding
+  the value is recorded in the Sandbox store's change list. A value the
+  **Operator** pastes into the prompt reaches the model as the task text — the
+  stored transcript is redacted, but the request carries what was typed. Inside
+  a granted exec, `env` shows `NAME=[REDACTED:NAME]`, so an Agent can see which
+  variables it was granted. A Secret value that is itself a substring of a
+  redaction marker would garble a marker when text is redacted twice; it never
+  leaks a value.
+
 ## Deliberately not here yet
 
 - **WebSocket** events and streaming: the Dashboard polls this API (ticket 11).
@@ -839,13 +983,11 @@ loudly.
   unchanged by ticket 07.
 - **Pruning uploads and exports** (ticket 14): an unused upload and every
   `exports/export-NNNN.tar` a download wrote stay until then.
-- **Named Secrets** and their grants (ticket 09): the owner-only secrets file
-  is here, the grants and the redaction are not.
 - **Usage and cost** (ticket 13): the transcript holds every request's usage
   and the Providers hold their prices; nothing sums them yet.
-- **Skills, Projects, GitHub** and the rest of the Dashboard (tickets 09–17,
-  30–34). Environments are here (ticket 08); the Dashboard's Environments page
-  is `#/environments`.
+- **Skills, Projects, GitHub** and the rest of the Dashboard (tickets 10–17,
+  30–34). Environments, Secrets (ticket 09) and Providers are here; their
+  Dashboard pages are `#/environments`, `#/secrets` and `#/providers`.
 - **Per-Slot Environments** (ticket 18): a launch names one Environment and
   every Agent of the Session runs in it.
 - **Pruning Environment images** (ticket 14): a deleted Environment's image
