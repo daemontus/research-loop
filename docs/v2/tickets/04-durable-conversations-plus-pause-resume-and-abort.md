@@ -9,7 +9,7 @@
 - All three are available through the API and as dashboard buttons.
 
 **Acceptance criteria**
-- [ ] End-to-end test: kill the daemon mid-Session, restart it, and the Session completes with the conversation intact; the transcript shows no repeated turns.
-- [ ] End-to-end test: a tool call interrupted by the kill is reported to the model as interrupted.
-- [ ] End-to-end test: pause, then confirm no new requests reach the faux provider; resume, then the Session continues; abort leaves the Session in its final aborted state.
+- [x] End-to-end test: kill the daemon mid-Session, restart it, and the Session completes with the conversation intact; the transcript shows no repeated turns.
+- [x] End-to-end test: a tool call interrupted by the kill is reported to the model as interrupted.
+- [x] End-to-end test: pause, then confirm no new requests reach the faux provider; resume, then the Session continues; abort leaves the Session in its final aborted state.
 
