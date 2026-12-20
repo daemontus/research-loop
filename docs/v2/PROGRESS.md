@@ -7,7 +7,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
 - [x] 01: Prototype overlay stacking and Checkpoints in rootless Podman  (`01-prototype-overlay-stacking-and-checkpoints-in.md`)
 - [x] 02: Freeze v1 and scaffold pat-a-mat  (`02-freeze-v1-and-scaffold-pat-a-mat.md`)
 - [x] 03: Tracer bullet: a one-shot Session end to end  (`03-tracer-bullet-a-one-shot-session-end-to-end.md`)
-- [ ] 04: Durable conversations, plus pause, resume and abort  (`04-durable-conversations-plus-pause-resume-and-abort.md`)
+- [x] 04: Durable conversations, plus pause, resume and abort  (`04-durable-conversations-plus-pause-resume-and-abort.md`)
 - [ ] 05: Providers and Provider limits  (`05-providers-and-provider-limits.md`)
 - [ ] 06: Layered Sandbox store  (`06-layered-sandbox-store.md`)
 - [ ] 07: Sandbox sources and export  (`07-sandbox-sources-and-export.md`)
@@ -483,6 +483,156 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     nudge/request loop an engine can generalise (it takes the legal control
     tools and the message + purpose). Agent definitions replace the two system
     prompt constants.
+- **04 (read before 05, 06, 11, 12, 16, 18, 20/21; the API is in
+  `docs/v2/api.md` → "Durable conversations and restarts"):**
+  Conversations are durable and a Session can be paused, resumed and aborted.
+  `npm test` = **71 tests in ~23 s** (four crash/restart tests in
+  `test/recovery.test.ts`, four pause/resume/abort tests in
+  `test/session-control.test.ts`, the Dashboard button test in
+  `test/dashboard-control.test.ts`, 9 pure recovery-rule tests in
+  `test/recovery-logic.test.ts`, 4 new runtime tests and 1 transcript test);
+  `cd v1 && npm test` still 229. No existing test was weakened or deleted.
+  - **What is new in the schema and the store.** `SessionStatus` gained
+    `aborted` (terminal, `error: null`); `Session` gained `paused: boolean`
+    (pausing is a flag, not a status — a paused Session still names its phase);
+    `TERMINAL_SESSION_STATUSES` = `completed | failed | aborted`;
+    `SessionControlRequest` is the (empty) body of the three new endpoints.
+    SQLite schema version is now **3** (`ALTER TABLE sessions ADD COLUMN paused
+    INTEGER NOT NULL DEFAULT 0`); `FactoryStore.setSessionPaused(id, paused)`
+    (`SessionRow.paused`).
+  - **New REST endpoints** (`docs/v2/api.md`): `POST
+    /api/sessions/{id}/pause|resume|abort`, each `200` with the `Session`.
+    Pause/resume are idempotent, allowed in any non-terminal state (including
+    `awaiting_final_approval`) and `409 invalid_state` once the Session is
+    over. Abort ends the Session in `aborted` after the run has settled (so its
+    Containers are already gone), is `200` (no-op) on an already aborted
+    Session and `409` on `completed`/`failed`. `final-approval` on `aborted` is
+    `409 invalid_state`. Wrong method → 405, unknown id → 404, a body with
+    fields → 400 `invalid_request`.
+  - **Pause gate** — `src/sessions/gate.ts`, `SessionGate` (`pause()`,
+    `resume()`, `abort()`, `close()`, `pass(signal)`). One gate per Session,
+    shared by every Agent: `#openAgent` passes it as the runtime's
+    `beforeRequest` (`await running.gate.pass(signal)`), which is awaited
+    before **every** model request and gets the request's abort signal. A
+    request already in flight finishes. **For 05:** the pause gate is *first*;
+    take the Provider slot *after* `gate.pass` returns and release it in a
+    `finally` around `options.model.streamSimple(...)` in `PiAgentRuntime`'s
+    `streamFn`, so a paused Agent holds no slot. `SessionGate.pass` also throws
+    when the Session was aborted or closed, and then no request is made and
+    **no response is consumed** — that is what keeps the faux script offset
+    right.
+  - **Durable pause**: `paused` is in SQLite; `recover()` starts a run with
+    `new SessionGate(row.paused)`, so a paused Session is recovered parked at
+    the gate and makes no request until `resume`. Pause is cleared when the
+    Session ends (`completed`/`failed`/`aborted`).
+  - **Recovery** — `Factory.recover()` is awaited in `startDaemon` *before*
+    `server.listen`, so no API request can race it. It skips terminal
+    Sessions, ensures the Environment image (if that fails it logs and leaves
+    the Sessions as they are — it does not fail them), calls
+    `containers.removeSessionContainers(sessionId)` (new
+    `ContainerRuntime` method, `podman ps -a --filter label=pat-a-mat.session=…`
+    then `rm -f -t 0`; a Container a crash left behind has the killed tool call
+    still running inside it) and starts a run. `#startRun` refuses a Session
+    that already has a live run in `#running` — that in-memory map plus
+    recovering once before the port opens is the double-resume guard (no
+    separate marker row in SQLite).
+  - **The runner is transcript-driven.** `inspectPhase(entries, {slot, legal,
+    purpose, round})` in `src/sessions/manager.ts` reads a phase out of the
+    Agent's transcript: the `round`-th non-error result of a legal control
+    tool is the phase's handoff (its params are recovered from the tool call
+    in the assistant message before it), otherwise "has the opening message
+    (by `purpose`) been delivered?" decides between `send`, `continue` (the
+    tail is a Factory message or a tool result) and `nudge` (the tail is a turn
+    with no control tool; how many nudges this phase already had is counted).
+    `#phase` calls it before every phase, so the same loop runs a fresh phase
+    and a recovered one and never repeats a handoff. **For 18:** the generic
+    engine can keep this shape, but `inspectPhase` assumes one Agent per Slot
+    and the one-shot purposes (`task` / `review` / `changes-requested`);
+    subagents (20/21) need a transcript per Agent (today:
+    `<home>/sessions/<sessionId>/agents/<slot>/transcript.jsonl`).
+  - **The transcript is the only conversation state.** SQLite holds the launch
+    parameters (Workflow, prompt, model, `autoApproveFinal`), `status` and
+    `paused`; the transcript holds the messages. The model string is resolved
+    per Slot inside `#run` (`launch` still resolves it up front to fail a bad
+    launch with a 400), because a resumed Agent must skip the faux turns its
+    transcript already holds: `resolveModel(spec, {slot, env, consumed})` and
+    `resolveFauxModel(..., {consumed})` slice that many turns off; `consumed` =
+    the number of `assistant` entries in the Agent's transcript. The script
+    file must therefore still be there when a daemon restarts.
+  - **Interrupted tool calls.** `openToolCalls(messages)` finds every
+    `toolCall` id with no matching `toolResult` (a crash mid-batch leaves a
+    turn with two calls and one result). `#openAgent` appends one
+    `interruptedToolResult(call)` per open call — `isError: true`, text
+    `INTERRUPTED_TOOL_RESULT` starting `Interrupted: the pat-a-mat Factory
+    stopped (a crash or a restart) while this tool call was in flight…` —
+    through the `TranscriptWriter`, and puts it into the `history` replayed
+    into the runtime, so the next request carries it. It is idempotent: a
+    second restart finds the call answered. A command that finished in its
+    Container after the daemon died is never trusted.
+  - **Runtime seam additions**: `AgentConversation.continue()` (pi's
+    `agent.continue()`; the last message must be a Factory message or a tool
+    result) and the `#refused` flag in `PiAgentRuntime`: when `beforeRequest`
+    throws, the request is not made and pi's synthetic failure assistant
+    message is **not** recorded (it is not a turn). Other failed requests
+    (faux exhaustion, an aborted stream) are still recorded, and
+    `inspectPhase`/`effectiveTail` skip trailing failed turns when reading a
+    phase. `PiAgentConversation.#outcome()` maps a run's end in one place.
+  - **Transcripts are torn-tolerant now**: `scanTranscript(file)` →
+    `{entries, validBytes, torn}`; `readTranscript` and `lastSeq` use it, so a
+    half-written last line never 500s and never counts; `TranscriptWriter`
+    exposes `.existing` (the entries already in the file) and
+    `.repairedTornTail`, truncates a torn tail before appending and continues
+    `seq` from the last complete entry.
+  - **The faux request trace (test-only)**: `PAT_A_MAT_FAUX_TRACE` names a
+    JSONL file the faux adapter appends one line per model request to, from
+    inside `streamSimple` — i.e. *after* the pause gate — with
+    `{at, slot, model, request, messages: [{role, text?, toolCalls?,
+    toolCallId?, toolName?, isError?, stopReason?}]}` (`text` cut to 200
+    chars). It is the evidence for "no request reached the Provider" in
+    `test/session-control.test.ts` and `test/recovery.test.ts`, and it is also
+    how the interrupted-tool test shows what the model was given. A trace that
+    cannot be written throws (a test must not pass on an empty file). Read it
+    with `readTrace(file)` from `test/helpers/session.ts`. **For 05:** the same
+    trick counts requests per Provider in the limits tests.
+  - **Test helpers**: `test/helpers/daemon.ts` gained `crash()` (SIGKILL, home
+    left as it was), `pid`, and `stop()` no longer deletes a `home` the test
+    passed in (pass a temp `home` to restart a daemon on the same data
+    directory); `test/helpers/session.ts` holds `writeScript`, `textOf`,
+    `sessionOf`, `waitForStatus`, `transcriptOf` (paged, schema-checked,
+    gapless), `toolResults`, `toolCallsOf`, `isErrorResult`, `readTrace`,
+    `settle`. Crash tests watch a marker file in the sandbox
+    (`<home>/sessions/<id>/sandbox/…`) or the trace file, and clean up in
+    `t.after` (the `DaemonHandle` is reassigned after each restart so the last
+    one is stopped). The suite passes on three consecutive runs.
+  - **For 06:** `#openAgent` still builds the Container with
+    `sandbox: {host: <home>/sessions/<id>/sandbox, readOnly: role ===
+    "reviewer"}` and `scratch: <home>/sessions/<id>/agents/<slot>/scratch`;
+    the recovery sweep removes **Containers** by label, not views — if the
+    Sandbox store mounts fuse-overlayfs VIEWs, it must clean its own views for
+    a Session it did not start, and a recovered Agent reopens its view the same
+    way a fresh one does. A checkpoint/handoff hook belongs where `#phase`
+    sees the handoff (`submit_result` / `accept_result`); `inspectPhase`
+    already recovers the handoff params from the transcript, which is where a
+    sandbox store can re-find them after a restart.
+  - **For 11:** the Dashboard has `pause-session`, `resume-session`,
+    `abort-session` buttons on the Session page (rendered by state:
+    Pause when running, Resume when paused, Abort while not terminal, none of
+    them once terminal), a `session-paused` badge, the `.status-aborted` and
+    `.status-paused` badge styles and `isTerminalStatus` in
+    `web/src/format.ts`. The pages still poll (2 s / 1.5 s); `web/src/api.ts`
+    has `pauseSession`, `resumeSession`, `abortSession`. Keep those test ids.
+  - **For 12:** `Container.remove()` still only calls podman for a Container its
+    own handle started; `ContainerRuntime.removeSessionContainers(sessionId)`
+    is the label-based sweep used by `recover()` and by an abort with no live
+    run. Idle stop/restart goes next to those: a stopped Container must not be
+    trusted after a restart (recovery sweeps every Container of a recovered
+    Session). `running.active` is still the conversation whose turn is
+    running; `SessionGate.abort()/close()` are the other two wake-up paths.
+  - **For 16:** the CLI verbs map straight onto the three new POSTs; `paused`
+    and `aborted` are in the `Session` body.
+  - **For 19/20/21:** a second Worker Agent in the same Slot needs its own
+    transcript path and its own `consumed` count; nothing in `FactoryStore`
+    carries per-Agent state today.
 
 ## Decisions for human review
 
@@ -705,5 +855,100 @@ worker's transcript. After a run, `podman images` and `podman ps -a` show only
 what was there before (`test/global-setup.ts` removes the Environment image and
 the pulled base image if the run created them, and fails the run if anything is
 left).
+
+- **04:** durable conversations, pause, resume and abort. Decisions worth a
+  human look:
+  - **Pausing is a flag, not a status.** `Session.paused` is stored next to
+    `status`, so a paused Session still says which phase it is paused in and
+    resuming needs no extra translation. `SessionStatus` gained one terminal
+    value, `aborted`. Pause and resume are allowed in any non-terminal state
+    (a paused Session waiting for Final approval is odd but harmless) and are
+    idempotent (`200` with the Session); abort is `200` on an already aborted
+    Session and `409` on `completed` or `failed`.
+  - **Pause is durable.** The flag lives in SQLite (schema version 3) and a
+    recovered Session starts with a closed gate, so pausing and then killing
+    the daemon makes no request before `resume` (`test/recovery.test.ts`
+    asserts exactly that, and that the same Session does make requests after
+    the resume).
+  - **An aborted Session has `error: null`** (it did not fail) and its Agents
+    are left `idle` or `done`; `AgentStatus` has no `aborted` value. Abort
+    waits for the run to settle (bounded at 15 s, after which it forces the
+    status), so a Session the API reports `aborted` has its Containers already
+    removed.
+  - **The daemon resumes automatically at startup**, before it listens on its
+    port; the Operator does not start anything. Recovery must be idempotent:
+    the double-resume guard is the in-memory `#running` map plus a single
+    `recover()` call before the port opens — no extra "resuming" marker row was
+    added to SQLite.
+  - **If the Environment image cannot be prepared at startup**, the unfinished
+    Sessions are left exactly as they were (logged) instead of being marked
+    failed; the next start tries again.
+  - **A failed or refused request is not a turn.** When the pause gate throws
+    (an abort or a shutdown while paused), no model request is made and the
+    empty assistant message pi appends in response is not written to the
+    transcript; the transcript is "the conversation the model saw". Other
+    failed requests (a faux script running out, an aborted stream) are still
+    recorded, and the phase reader ignores trailing failed turns when it decides
+    what to do next.
+  - **The interrupted tool result** is an error tool result
+    (`isError: true`) whose text is `Interrupted: the pat-a-mat Factory stopped
+    (a crash or a restart) while this tool call was in flight, so its result is
+    unknown. The call never reported back; check whatever state it may have
+    left behind before relying on it or running it again.` It is recorded once
+    per call, before the next request, and replayed like any other result.
+    Output of a command that finished in a Container after the daemon died is
+    never used.
+  - **The faux script offset on resume** is derived from the transcript (the
+    number of `assistant` entries), which is why `resolveModel` takes
+    `consumed`. A real Provider ignores it; a faux script file must still exist
+    when the daemon restarts, or the Session fails with
+    `faux_script_missing` (recorded in the Session's `error`).
+  - **`PAT_A_MAT_FAUX_TRACE`** is a new test-only environment variable: the faux
+    adapter appends one JSON line per request *after* the pause gate, so
+    "no request reached the Provider" is observable without a real Provider and
+    cannot pass on a trace that is never written (every pause assertion is
+    paired with the count growing after `resume`). It is documented in
+    `docs/v2/api.md` and in the notes above; it is not part of the CLI or the
+    Dashboard.
+  - **A torn transcript tail** (a crash mid-append) is ignored when reading and
+    cut off when the writer reopens the file, so `seq` continues without a gap
+    and the API never fails on a half-written line.
+  - **`TranscriptWriter` now reads the file it opens** (`existing`,
+    `repairedTornTail`) so `#openAgent` can replay the log and append to it
+    with the same object; the writer still only appends and never rewrites
+    complete lines.
+
+### 04 acceptance demo
+
+The ticket's three scenarios are covered by `npm test`:
+
+- `test/recovery.test.ts` — SIGKILL the daemon mid-Session and restart it on
+  the same data directory: the Session completes with the conversation intact
+  (every scripted turn once, `seq` gapless, the task message not re-sent); a
+  `bash` command that was sleeping when the daemon died is reported to the
+  model as `Interrupted:` (one error tool result, carried by the model's next
+  request in the trace); a Session waiting for Final approval survives two
+  restarts without a single model request; a hand-written half line at the end
+  of a stopped Session's transcript is dropped and the Session completes.
+- `test/session-control.test.ts` — pause: one request in flight, no new
+  request in the trace while paused, requests again after resume, Session
+  completes; abort: `aborted`, Containers and the sleeping command gone, no
+  further request, `resume`/`final-approval`/`pause` rejected with
+  `409 invalid_state`, a second abort a `200` no-op; abort while paused.
+- `test/dashboard-control.test.ts` — the Pause, Resume and Abort buttons in a
+  real Chromium against a real daemon: Pause shows the paused badge and
+  replaces itself with Resume; Resume brings Pause back; Abort (while paused)
+  leaves the Session `aborted` with no buttons left.
+- `test/recovery-logic.test.ts` pins the transcript-reading rules down on
+  hand-built transcripts (opening message, nudge counts, an illegal control
+  tool, a second round, a failed request, a batch of tool calls with one result
+  missing).
+
+By hand: `PAT_A_MAT_HOME=<tmp> PAT_A_MAT_FAUX_SCRIPT=<script> node
+bin/pat-a-mat.ts serve --port 8791`, `POST /api/sessions`, then
+`POST /api/sessions/{id}/pause` (the daemon log says `paused by the Operator`),
+`kill -9` the daemon and start it again: the log says `resuming (worker_working,
+paused) after the Factory restarted`; `POST /resume` continues,
+`POST /abort` ends it in `aborted`.
 
 ## Milestone summaries
