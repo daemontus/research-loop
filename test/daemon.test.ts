@@ -47,10 +47,12 @@ test("every API route needs the token, and an unknown route is a 404 with it", a
   const daemon = await startDaemonProcess();
   t.after(() => daemon.stop());
 
-  const anonymous = await getJson(`${daemon.url}/api/sessions`);
-  assert.equal(anonymous.status, 401);
+  for (const route of ["/api/sessions", "/api/health", "/api/unknown-route"]) {
+    const anonymous = await getJson(`${daemon.url}${route}`);
+    assert.equal(anonymous.status, 401, `${route} needs the token`);
+  }
 
-  const authorized = await getJson(`${daemon.url}/api/sessions`, daemon.token);
+  const authorized = await getJson(`${daemon.url}/api/unknown-route`, daemon.token);
   assert.equal(authorized.status, 404);
   assert.equal((authorized.body as ApiError).error.code, "not_found");
 });

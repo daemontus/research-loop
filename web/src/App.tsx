@@ -1,9 +1,48 @@
 import { useCallback, useEffect, useState, type FormEvent, type JSX } from "react";
+
 import { fetchHealth, forgetToken, storeToken, storedToken, type Health } from "./api.ts";
+import { SessionView } from "./views/SessionView.tsx";
+import { SessionsView } from "./views/SessionsView.tsx";
+import { TranscriptView } from "./views/TranscriptView.tsx";
 
 /**
- * The Dashboard shell. This ticket shows only the Factory title and the daemon
- * version; ticket 11 replaces the body with the three-level lazy Dashboard.
+ * The route the page shows, kept in the URL fragment:
+ *   #/                                the factory overview (launch + Session list)
+ *   #/sessions/<id>                   one Session
+ *   #/sessions/<id>/agents/<slot>     one Agent's transcript
+ *
+ * Ticket 11 replaces this minimal Dashboard with the three-level lazy one,
+ * with real routes and a WebSocket instead of polling.
+ */
+type Route =
+  | { view: "sessions" }
+  | { view: "session"; sessionId: string }
+  | { view: "transcript"; sessionId: string; slot: string };
+
+function parseHash(hash: string): Route {
+  const parts = hash.replace(/^#\/?/, "").split("/").filter((part) => part !== "");
+  if (parts[0] === "sessions" && parts[1] !== undefined && parts[1] !== "") {
+    const sessionId = decodeURIComponent(parts[1]);
+    if (parts[2] === "agents" && parts[3] !== undefined && parts[3] !== "") {
+      return { view: "transcript", sessionId, slot: decodeURIComponent(parts[3]) };
+    }
+    return { view: "session", sessionId };
+  }
+  return { view: "sessions" };
+}
+
+function routeHash(route: Route): string {
+  if (route.view === "session") return `#/sessions/${encodeURIComponent(route.sessionId)}`;
+  if (route.view === "transcript") {
+    return `#/sessions/${encodeURIComponent(route.sessionId)}/agents/${encodeURIComponent(route.slot)}`;
+  }
+  return "#/";
+}
+
+/**
+ * The Dashboard shell. The Operator unlocks it with the Factory's API token;
+ * the page then shows the Session list, a launch form, and each Session's
+ * Agents and transcripts.
  */
 export function App(): JSX.Element {
   const [token, setToken] = useState<string>(() => storedToken() ?? "");
@@ -11,6 +50,19 @@ export function App(): JSX.Element {
   const [health, setHealth] = useState<Health | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [route, setRoute] = useState<Route>(() => parseHash(window.location.hash));
+
+  useEffect(() => {
+    const onHashChange = (): void => setRoute(parseHash(window.location.hash));
+    window.addEventListener("hashchange", onHashChange);
+    return () => window.removeEventListener("hashchange", onHashChange);
+  }, []);
+
+  const navigate = useCallback((next: Route) => {
+    const hash = routeHash(next);
+    if (window.location.hash !== hash) window.location.hash = hash;
+    setRoute(next);
+  }, []);
 
   useEffect(() => {
     if (token === "") return;
@@ -49,13 +101,24 @@ export function App(): JSX.Element {
     setToken("");
     setHealth(null);
     setError(null);
-  }, []);
+    navigate({ view: "sessions" });
+  }, [navigate]);
 
   return (
     <div className="app">
       <header className="header">
         <h1>Factory</h1>
-        <p className="subtitle">pat-a-mat</p>
+        <p className="subtitle">
+          pat-a-mat
+          {health === null ? null : (
+            <>
+              {" · "}
+              <span data-testid="daemon-version">
+                {health.name} {health.version}
+              </span>
+            </>
+          )}
+        </p>
       </header>
 
       <main className="main">
@@ -88,28 +151,32 @@ export function App(): JSX.Element {
               </p>
             ) : null}
           </section>
+        ) : route.view === "sessions" ? (
+          <SessionsView token={token} onOpen={(sessionId) => navigate({ view: "session", sessionId })} />
+        ) : route.view === "session" ? (
+          <SessionView
+            token={token}
+            sessionId={route.sessionId}
+            onOpenTranscript={(sessionId, slot) => navigate({ view: "transcript", sessionId, slot })}
+            onBack={() => navigate({ view: "sessions" })}
+          />
         ) : (
-          <section className="panel">
-            <h2>Running</h2>
-            <dl className="facts">
-              <dt>Version</dt>
-              <dd data-testid="daemon-version">
-                {health.name} {health.version}
-              </dd>
-              <dt>Status</dt>
-              <dd>{health.status}</dd>
-              <dt>Started</dt>
-              <dd>{health.startedAt}</dd>
-            </dl>
-            <p className="status">
-              Sessions, Sandboxes and the rest of the Factory arrive with the next tickets.
-            </p>
-            <button type="button" onClick={lock}>
-              Lock
-            </button>
-          </section>
+          <TranscriptView
+            token={token}
+            sessionId={route.sessionId}
+            slot={route.slot}
+            onBack={() => navigate({ view: "session", sessionId: route.sessionId })}
+          />
         )}
       </main>
+
+      {health === null ? null : (
+        <footer className="footer">
+          <button type="button" className="link" onClick={lock}>
+            Lock
+          </button>
+        </footer>
+      )}
     </div>
   );
 }

@@ -3,8 +3,8 @@
  *
  * The API token is entered once in the page and kept in `localStorage`. It is
  * never put in a URL: every request carries it as an `Authorization: Bearer`
- * header. (Ticket 11 turns this into the real Dashboard; the token handling
- * stays the same.)
+ * header. (Ticket 11 turns this into the real Dashboard, with a WebSocket
+ * instead of polling; the token handling stays the same.)
  */
 
 const TOKEN_KEY = "pat-a-mat.token";
@@ -19,6 +19,58 @@ export interface Health {
 
 export interface ApiError {
   error: { code: string; message: string };
+}
+
+export type SessionStatus =
+  | "worker_working"
+  | "reviewer_reviewing"
+  | "awaiting_final_approval"
+  | "completed"
+  | "failed";
+
+export interface AgentSummary {
+  id: string;
+  sessionId: string;
+  slot: string;
+  role: "worker" | "reviewer";
+  model: string;
+  status: "idle" | "working" | "done" | "failed";
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface Session {
+  id: string;
+  workflow: string;
+  prompt: string;
+  model: string;
+  autoApproveFinal: boolean;
+  status: SessionStatus;
+  error: string | null;
+  createdAt: string;
+  updatedAt: string;
+  agents: AgentSummary[];
+}
+
+export interface TranscriptEntry {
+  seq: number;
+  id: string;
+  at: string;
+  sessionId: string;
+  agentId: string;
+  slot: string;
+  role: "system" | "user" | "assistant" | "toolResult";
+  source: "system-prompt" | "factory" | "agent" | "tool";
+  purpose?: "task" | "review" | "changes-requested" | "nudge";
+  message: unknown;
+}
+
+export interface TranscriptPage {
+  agentId: string;
+  slot: string;
+  entries: TranscriptEntry[];
+  nextCursor: string | null;
+  total: number;
 }
 
 /** The token the Operator entered, or null. */
@@ -46,12 +98,10 @@ export function forgetToken(): void {
   }
 }
 
-/** Call `GET /api/health` with the token. */
-export async function fetchHealth(token: string, signal?: AbortSignal): Promise<Health> {
-  const response = await fetch("/api/health", {
-    headers: { Authorization: `Bearer ${token}` },
-    signal,
-  });
+async function request<T>(token: string, path: string, init: RequestInit = {}): Promise<T> {
+  const headers: Record<string, string> = { Authorization: `Bearer ${token}` };
+  if (init.body !== undefined) headers["Content-Type"] = "application/json";
+  const response = await fetch(path, { ...init, headers: { ...headers, ...(init.headers ?? {}) } });
   const body: unknown = await response.json().catch(() => null);
   if (!response.ok) {
     const message =
@@ -60,5 +110,60 @@ export async function fetchHealth(token: string, signal?: AbortSignal): Promise<
         : `HTTP ${response.status}`;
     throw new Error(message);
   }
-  return body as Health;
+  return body as T;
+}
+
+/** Call `GET /api/health` with the token. */
+export async function fetchHealth(token: string, signal?: AbortSignal): Promise<Health> {
+  return await request<Health>(token, "/api/health", signal === undefined ? {} : { signal });
+}
+
+/** `GET /api/sessions`: every Session, newest first. */
+export async function fetchSessions(token: string, signal?: AbortSignal): Promise<Session[]> {
+  const body = await request<{ sessions: Session[] }>(token, "/api/sessions", signal === undefined ? {} : { signal });
+  return body.sessions;
+}
+
+/** `GET /api/sessions/{id}`. */
+export async function fetchSession(token: string, id: string, signal?: AbortSignal): Promise<Session> {
+  return await request<Session>(token, `/api/sessions/${encodeURIComponent(id)}`, signal === undefined ? {} : { signal });
+}
+
+/** `POST /api/sessions`: launch a Session with a prompt and a model. */
+export async function launchSession(
+  token: string,
+  request_: { prompt: string; model: string },
+  signal?: AbortSignal,
+): Promise<Session> {
+  return await request<Session>(token, "/api/sessions", {
+    method: "POST",
+    body: JSON.stringify(request_),
+    ...(signal === undefined ? {} : { signal }),
+  });
+}
+
+/** `POST /api/sessions/{id}/final-approval`: the Operator signs off. */
+export async function giveFinalApproval(token: string, id: string, signal?: AbortSignal): Promise<Session> {
+  return await request<Session>(token, `/api/sessions/${encodeURIComponent(id)}/final-approval`, {
+    method: "POST",
+    body: JSON.stringify({}),
+    ...(signal === undefined ? {} : { signal }),
+  });
+}
+
+/** `GET /api/sessions/{id}/agents/{slot}/transcript`: one page of an Agent's transcript. */
+export async function fetchTranscript(
+  token: string,
+  id: string,
+  slot: string,
+  after: number,
+  limit = 200,
+  signal?: AbortSignal,
+): Promise<TranscriptPage> {
+  const query = `after=${after}&limit=${limit}`;
+  return await request<TranscriptPage>(
+    token,
+    `/api/sessions/${encodeURIComponent(id)}/agents/${encodeURIComponent(slot)}/transcript?${query}`,
+    signal === undefined ? {} : { signal },
+  );
 }
