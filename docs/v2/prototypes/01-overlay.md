@@ -83,12 +83,18 @@ the kernel-in-Container fallback or another mechanism.
 ## Environment (verbatim)
 
 - Distro: `Pop!_OS 24.04 LTS`, `ID=pop`, `ID_LIKE="ubuntu debian"` (Debian
-  family, not Debian itself).
+  family, not Debian itself). Package manager: `apt`/`dpkg` (`/usr/bin/apt`,
+  `/usr/bin/dpkg` present); no packages were installed for this prototype
+  because the tools were already present. Installed package versions inspected:
+  `podman 4.9.3+ds1-1ubuntu0.2`, `fuse-overlayfs 1.13-1`,
+  `libfuse3-3 3.14.0-5build1`, `conmon 2.1.10+ds1-1build2`; `runc version
+  1.5.3` comes from the installed `containerd.io` package.
 - Kernel: `Linux salacia 7.1.5-76070105-generic #202607241434~1787955023~24.04~38a419f SMP PREEMPT_DYNAMIC Fri A x86_64 x86_64 x86_64 GNU/Linux`.
 - 24 CPUs, 123 GiB RAM; repository and `/tmp` are both ext4 on `/dev/sda3`
   (`df -T` says `ext4`; `stat -f -c %T` says `ext2/ext3`), about 49 GB free.
 - Podman `podman version 4.9.3`, API 4.9.3, Go 1.22.2; buildah 1.33.7;
-  conmon 2.1.10; runc 1.5.3; netavark 1.4.0; sqlite database backend.
+  conmon 2.1.10 (`conmon 2.1.10+ds1-1build2`); runc 1.5.3 (`containerd.io`);
+  netavark 1.4.0; sqlite database backend.
 - Rootless `podman info`: `rootless=true`, `cgroupManager=cgroupfs` (Podman
   warns that the cgroupv2 systemd manager was requested but no systemd user
   session exists, and falls back to cgroupfs), `graphDriver=overlay`,
@@ -463,14 +469,30 @@ respect:
 
 ## Cleanup verification
 
+Cleanup commands exercised by a run (and by the clean-clone validation I did
+before submitting):
+
+- unmount every FUSE view with `fusermount3 -u`, remove every Container with
+  label `pat-a-mat.prototype-01=1` using `podman rm -f -t 0`, then
+  `podman system reset --force` against the throwaway `XDG_DATA_HOME`
+  graphRoot;
+- `chmod -R u+rwX` the temporary root, `rm -rf` the repository temp root and
+  the short `/tmp/p01r.XXXXXX` runtime root (the clean-clone test also ran
+  `rm -rf /tmp/verify-proto01` afterwards);
+- `rm -rf` the throwaway default-storage directory I had created during early
+  manual tests once it contained no images or Containers (`podman images` /
+  `podman ps -a` empty).
+
 After the prototype run:
 
 - all Containers are removed (`podman ps -a` in the default storage shows no
-  rows), the pulled image and throwaway storage are deleted, and the default
-  `~/.local/share/containers` is not used by the script;
+  rows), the pulled image and throwaway storage are deleted, and the
+  prototype itself does not use `~/.local/share/containers`;
 - no `.prototype-01-tmp.*` directory remains in the repository and no
   `/tmp/p01r.*` runtime directory remains;
 - no `fuse-overlayfs` helper process remains;
 - the script's own run prints `cleanup complete: temporary root removed,
   Podman storage reset, no containers or images left` and
   `temporary root exists after cleanup: no`.
+- Running the script from a clean `git clone` of branch `v2` also passed
+  (`rc=0`, 15.7 s) and left the clone's `git status --short` empty.
