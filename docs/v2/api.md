@@ -51,13 +51,18 @@ Responses also carry `Cache-Control: no-store`.
 | 400 | `unknown_provider` | `POST /api/providers` asked for a `catalog` id pi-ai's catalog does not have |
 | 400 | `discovery_failed` | a custom endpoint could not be asked for its model list |
 | 400 | `faux_script_missing`, `faux_script_invalid` | a `faux/...` model needs `PAT_A_MAT_FAUX_SCRIPT`, and the script is missing or malformed |
+| 400 | `invalid_source` | the launch `source` cannot be used: a bad clone URL or branch, a clone that failed, a missing host path, an upload that is not there, a corrupt or unsafe archive |
+| 400 | `import_root_denied` | a `host-path` source is outside the Import roots, uses `..`, or resolves outside them through a symlink |
+| 400 | `invalid_import_root` | `PUT /api/settings` named an Import root that is not an absolute path to an existing directory, or listed one twice |
+| 400 | `archive_too_large` | an uploaded archive is over the documented caps (entries, declared content, decompressed size) |
+| 400 | `unsupported_entry` | a `host-path` or `archive` source holds an entry that is not a file, directory, symlink or hard link (a device, a fifo, a `.wh.` name) |
 | 401 | `unauthorized` | no valid bearer token |
 | 404 | `not_found` | no such Session, Agent Slot or API route |
 | 405 | `method_not_allowed` | the path exists but not for that method |
-| 409 | `invalid_state` | the request is fine but not allowed in the current state (Final approval of a Session that is not waiting for it; pausing, resuming or aborting a Session that is over; deleting the built-in faux Provider) |
+| 409 | `invalid_state` | the request is fine but not allowed in the current state (Final approval of a Session that is not waiting for it; pausing, resuming or aborting a Session that is over; deleting the built-in faux Provider; exporting a Sandbox that was archived) |
 | 409 | `already_exists` | a Provider with that id is already configured |
 | 409 | `shutting_down` | the Factory is stopping and cannot launch a Session |
-| 413 | `payload_too_large` | the body is over 1 MiB |
+| 413 | `payload_too_large` | the body is over 1 MiB (or over 32 MiB on `POST /api/uploads`) |
 | 500 | `container_runtime_unavailable` | the default Environment image could not be prepared |
 | 500 | `internal_error` | anything else; the message says what |
 
@@ -77,19 +82,121 @@ Body `LaunchSessionRequest`:
 
 | Field | Type | Notes |
 | --- | --- | --- |
-| `prompt` | string, min length 1 | the task to carry out |
+| `prompt` | string, min length 1 | the task to carry out (a prompt file is just text: the launch form reads it into this field) |
 | `model` | string, min length 1 | `<provider>/<model>`, e.g. `faux/m1` |
 | `workflow` | `"one-shot"` (optional) | the only Workflow this build runs |
 | `autoApproveFinal` | boolean (optional, default `false`) | `true` skips waiting for Final approval |
+| `source` | `SandboxSourceSpec` (optional, default `{ "kind": "empty" }`) | where the new Sandbox's bottom Layer comes from (below) |
 
 Unknown fields are rejected (`invalid_request`).
 
 `201` `Session`, with `Location: /api/sessions/{id}`. The Session is stored and
 returned at once; its Workflow then runs in the daemon and the `status` moves
 as it goes. Launch fails the request — rather than leaving a broken Session
-behind — when the model string cannot be resolved for every Slot or when the
+behind — when the model string cannot be resolved for every Slot, when the
 default Environment image cannot be prepared (the image is built on the first
-launch of a daemon's life and reused after that).
+launch of a daemon's life and reused after that), or when the **source** cannot
+be used: the Sandbox's bottom Layer is filled *before* the Session is recorded,
+so a refusal creates no Session and no Sandbox.
+
+#### Sandbox sources (ticket 07)
+
+```json
+{ "kind": "empty" }
+{ "kind": "clone", "url": "https://github.com/you/project.git", "branch": "main" }
+{ "kind": "host-path", "path": "/home/me/projects/thing" }
+{ "kind": "archive", "upload": "upl_3f9a1c02b7d4" }
+```
+
+- **`empty`** — an empty Sandbox.
+- **`clone`** — a `git clone` of `url` (a repository URL, a `file://` URL or a
+  local path), optionally of one `branch`. The clone keeps its `.git`, so the
+  Sandbox is a real repository. Credentials are ticket 30's; the clone never
+  prompts (`GIT_TERMINAL_PROMPT=0`, failing `GIT_ASKPASS`/`SSH_ASKPASS`), reads
+  no host git config (`GIT_CONFIG_GLOBAL=/dev/null`), runs no hook of the
+  cloned repository (`core.hooksPath=/dev/null`), copies objects instead of
+  hard-linking them (`--no-local`), skips git-lfs (`GIT_LFS_SKIP_SMUDGE=1`) and
+  is stopped after 60 s. A URL that starts with `-` or names a git remote
+  helper (`ext::…`) is refused: a helper runs a command. A bad URL, a missing
+  branch or a failed clone is `400 invalid_source`.
+- **`host-path`** — a copy of the host directory `path`, which must be inside
+  one of the **Import roots** from the settings (`GET /api/settings`). The
+  path must be absolute and hold no `..` component; it is compared with the
+  roots on path components (so `/roots/a` does not admit `/roots/ab`) and
+  checked again after `realpath`, so a symlink in the path that leads outside
+  is refused. Inside the copied tree, symlinks are copied as symlinks only when
+  their target stays inside the tree; a link that points outside is refused,
+  never followed. Files keep their permission bits, directories keep theirs
+  with the owner's read/write/exec bits added, and a fifo, socket, device or
+  `.wh.` name is `400 unsupported_entry`. Refusals are `400 import_root_denied`
+  or `400 invalid_source`, and leave no Session, no Sandbox and nothing on disk.
+  A host-path import is not size-capped: the Operator chose the directory (ticket
+  14's disk guard covers the Sandbox's disk use).
+- **`archive`** — the tar archive behind an `upload` id from
+  `POST /api/uploads` (below). The archive may be plain tar (ustar, PAX, GNU)
+  or gzip-compressed. Extraction is **safe**: an absolute entry path, a `..`
+  component, a `.wh.` name, an entry written through a symlink, a symlink or
+  hard link whose target leaves the Sandbox, a duplicate file entry, a
+  device/fifo/unknown type and a corrupt or truncated archive are refused with
+  `400 invalid_source` / `400 unsupported_entry`, and leave nothing behind.
+  The caps are **32 MiB** for the archive file, **20 000** entries, **256 MiB**
+  of declared content and a decompressed stream of at most content + 16 MiB;
+  going over any of them is `400 archive_too_large`. File modes are preserved
+  (`mode & 0o777`), directory modes get the owner's read/write/exec bits, and
+  hard links inside the archive stay hard links.
+
+The launch form in the Dashboard offers all four sources, and a **prompt file**
+(the browser reads the text file into the prompt field; nothing is uploaded
+for it).
+
+### `POST /api/uploads` — upload an archive for the `archive` source
+
+The request body is the archive's **raw bytes** (`Content-Type:
+application/octet-stream`), not JSON; `?name=<file name>` is an optional
+display name (it is never used as a path). Up to **32 MiB**; a larger body is
+`413 payload_too_large`, an empty one is `400 invalid_request`.
+
+`201` `UploadResponse`, with `Location: /api/uploads/{id}`:
+
+```json
+{ "id": "upl_3f9a1c02b7d4", "name": "project.tar.gz", "bytes": 20480,
+  "sha256": "9f2c…", "createdAt": "2026-12-20T15:02:11.204Z" }
+```
+
+The upload is stored under `<data dir>/uploads/<id>.tar` and is **consumed** by
+the launch that uses it: once the Session's Sandbox has been filled from the
+archive the file is deleted. A launch that fails keeps the upload, so the
+Operator can try again. An id that is not there is `400 invalid_source` on the
+launch. Ticket 14's retention work prunes uploads nobody used.
+
+### `GET /api/sessions/{id}/export` — download the Sandbox
+
+`200`, `Content-Type: application/x-tar`, `Cache-Control: no-store`,
+`Content-Length`, and
+
+```
+Content-Disposition: attachment; filename="pat-a-mat-<sessionId>.tar"
+X-Export-Sha256: <sha256 of the archive>
+```
+
+The body is a tar archive of the **content of the Session's current Layer
+stack**: paths, file modes, symlinks and hard links, in a deterministic order
+with fixed mtimes and ownership — so exporting the same Sandbox twice yields
+the same bytes and the same SHA-256. It holds the Sandbox and nothing else: no
+Agent transcript, no Notes, no Session metadata, no secrets, no store
+metadata. `HEAD` answers the same headers with no body.
+
+What is exported depends on the Session's state: a completed Session's
+flattened Sandbox; a running Session's stack so far (work that is still only in
+an Agent's Overlay — a submission that has not been frozen into a Checkpoint
+yet — is **not** in it); a Session whose Sandbox was archived has nothing to
+export and answers `409 invalid_state`. `404 not_found` for an unknown Session.
+Each download writes a new `exports/export-NNNN.tar` under the Session's
+Sandbox store (counted in `usage()`; ticket 14 prunes them).
+
+The archive is exactly what the `archive` source accepts, so exporting a
+Session and launching a new one from the download reproduces its Sandbox
+content byte for byte.
 
 `Session`:
 
@@ -121,6 +228,26 @@ the pause gate and reports the status it had (`working`).
 never runs again. Pausing is not a status but the `paused` flag, so a paused
 Session still says which phase it is paused in (`worker_working`,
 `reviewer_reviewing`, …).
+
+### `GET /api/settings` and `PUT /api/settings` — the Operator's settings
+
+`GET` answers `200` `Settings`:
+
+```json
+{ "importRoots": ["/home/me/projects", "/srv/imports"] }
+```
+
+`PUT` replaces the list (body `UpdateSettingsRequest`: `{ "importRoots": [...] }`,
+at most 100 roots) and answers `200` with the stored `Settings`. Every root
+must be an absolute path to an existing directory and no directory may be
+listed twice; anything else is `400 invalid_import_root` and nothing is stored.
+Roots are stored as their **resolved real paths**, so the answer may differ
+from the spelling that was sent (a symlinked root comes back resolved). The
+list is read from SQLite on every launch: a change applies to the next launch
+without restarting the daemon. Settings are configuration records in the
+existing `settings` table (`sandbox.importRoots`), so no schema migration was
+needed. An **Import root** is the only place a `host-path` Sandbox source may
+copy from.
 
 ### `GET /api/sessions`
 
@@ -550,6 +677,14 @@ loudly.
 ## Deliberately not here yet
 
 - **WebSocket** events and streaming: the Dashboard polls this API (ticket 11).
+- **Clone credentials** (ticket 30): a `clone` source names a URL and a branch;
+  the Git identity that makes a private clone work is ticket 30's, plugged into
+  `SourceOptions.credentials` in `src/sandbox/sources.ts`.
+- **A `source` on the Session record** and in `Session` responses: the Sandbox
+  store holds the Layers a Session was created from, and the Session shape is
+  unchanged by ticket 07.
+- **Pruning uploads and exports** (ticket 14): an unused upload and every
+  `exports/export-NNNN.tar` a download wrote stay until then.
 - **Named Secrets** and their grants (ticket 09): the owner-only secrets file
   is here, the grants and the redaction are not.
 - **Usage and cost** (ticket 13): the transcript holds every request's usage

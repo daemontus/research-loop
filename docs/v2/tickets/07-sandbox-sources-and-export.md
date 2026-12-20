@@ -13,7 +13,7 @@
 - Sessions can be exported as an archive download.
 
 **Acceptance criteria**
-- [ ] Tests for each source. A path outside the Import roots is rejected, including via `..` and symlinks.
-- [ ] Export round-trips: export, then import the archive, gives identical content.
-- [ ] A prompt can be uploaded as a file in the launch form.
+- [x] Tests for each source. A path outside the Import roots is rejected, including via `..` and symlinks.
+- [x] Export round-trips: export, then import the archive, gives identical content.
+- [x] A prompt can be uploaded as a file in the launch form.
 

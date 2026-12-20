@@ -62,6 +62,66 @@ lose them and a restarted Factory finds every mount by scanning
 a Container holds its bind mount, so the Factory removes the Container first;
 the store documents the same rule for callers.
 
+## Sources: how a Sandbox's bottom Layer is filled (ticket 07)
+
+`createSandbox({ root, source, importRoots })` fills Layer `L0001` from one of
+four sources (`src/sandbox/sources.ts`). The source only fills the bottom
+Layer's tree; from then on the Sandbox is an ordinary store and nothing else
+differs. A source that cannot be used throws and **leaves no store behind**
+(the Layer directory, and the root when `create` made it, are removed).
+
+| Source | What it does | Refusals |
+| --- | --- | --- |
+| `empty` | an empty base Layer | — |
+| `clone { url, branch? }` | `git clone` into the Layer; keeps `.git` | `invalid_source` for a bad URL/branch, a remote-helper URL, a failed clone, a clone over `CLONE_TIMEOUT_MS` (60 s) |
+| `host-path { path }` | copies a host directory | `import_root_denied`, `invalid_source`, `unsupported_entry` |
+| `archive { file }` | extracts a tar (or tar.gz) | `invalid_source`, `unsupported_entry`, `archive_too_large` |
+
+**Clone.** The clone runs with a clean, non-interactive environment:
+`GIT_TERMINAL_PROMPT=0`, `GIT_ASKPASS=false`, `SSH_ASKPASS=false`,
+`GIT_SSH_COMMAND="ssh -oBatchMode=yes"`, `GIT_CONFIG_NOSYSTEM=1`,
+`GIT_CONFIG_GLOBAL=/dev/null` (so a credential helper or url rewrite in the
+Operator's git config takes no part), `GIT_LFS_SKIP_SMUDGE=1`, `LC_ALL=C`, and
+`-c core.hooksPath=/dev/null` (a cloned repository's `post-checkout` hook is
+never run). `--no-local` copies objects into the clone's own packfile, so the
+Layer shares no inode with the repository it came from. The URL must not start
+with `-` and must not be a git remote helper (`<helper>::<address>`, e.g.
+`ext::`), which would run a command. **Ticket 30's seam** is
+`SourceOptions.credentials` (`{ config?: string[]; env?: Record<string,
+string> }`): extra `-c key=value` arguments and environment variables for the
+clone process only, added in `cloneInto` in `src/sandbox/sources.ts` — a
+credential helper, an `GIT_ASKPASS` script or an SSH command plugs in there
+without touching anything else.
+
+**Host path.** The rules, in order:
+
+1. the path must be absolute and must contain no `..` component (a
+   parent-relative path is refused even when it would resolve inside a root);
+2. it must be inside a configured Import root, compared on **path components**
+   (`/roots/a` does not admit `/roots/ab`);
+3. it must exist and be a directory, and after `realpath` — so every symlink in
+   it is followed — it must still be inside a root's `realpath`. A symlink
+   inside a root that points outside is therefore refused;
+4. inside the copied tree a symlink is copied **as a symlink** only when its
+   target resolves inside the copied tree; an absolute target, or a relative
+   one that leaves the tree, is refused (never followed);
+5. files keep their permission bits (`mode & 0o777`); directories keep theirs
+   with the owner's read/write/exec bits added (`| 0o700`) so the Layer stays
+   usable; anything that is not a file, a directory or a symlink (a fifo, a
+   socket, a device) is `unsupported_entry`, and so is a `.wh.` name (overlayfs
+   would read it as a whiteout).
+
+**Archive.** `extractTarFile(file, dest, { limits })` in `src/sandbox/tar.ts`
+reads what `writeTarFile` writes (ustar with PAX extended headers) plus GNU
+long names, hard links and gzip (`tar czf`). It refuses, with a clear
+`SandboxError`, an absolute entry path, a `..` component, a `.wh.` name, an
+entry that would be written through a symlink, a symlink or hard link whose
+target leaves the destination, a duplicate file entry, a device/fifo/unknown
+type, and a corrupt or truncated archive. Caps (`ARCHIVE_LIMITS`): archive file
+≤ 32 MiB, ≤ 20 000 entries, declared content ≤ 256 MiB, and a decompressed
+stream over content + 16 MiB (a gzip bomb). Directory modes are applied after
+all entries, deepest first.
+
 ## Overlays
 
 `openOverlay({ id?, label?, base? }) -> Overlay` mounts a private view over the
@@ -322,14 +382,14 @@ deliberate baselines:
 
 | Method | Now | Later ticket |
 | --- | --- | --- |
-| `create(source)` | `{ kind: "empty" }` only; the clone, host-path and archive kinds exist in the type and throw `unsupported_source` naming ticket 07 | 07 adds sources, Import roots, upload; 30 adds credentials |
+| `create(source)` | all four sources (empty, clone, host-path inside Import roots, uploaded archive) | 30 plugs credentials into `SourceOptions.credentials`; 20/21 children share the parent's Sandbox (they do not re-create it) |
 | `openOverlay(base?)` | full; ids make Overlays resumable | 20/21 open one Overlay per Subagent, with `orchestratorWrites` |
 | `checkpoint(overlay)` | full, delta-only, idempotent keys, canonical format | 19/20/21 use keys per submission |
 | `openReviewView(checkpoint)` | full, fresh view + persistent Notes | 20/21 use one Notes name per subagent reviewer |
 | `integrate(checkpoint)` | fast-forward + Conflicts (same/ancestor path), `exclude` hook, idempotent, stale base refused | 08 passes Cache paths; 21 passes `.gitignore` matching and drops gitignored files |
 | `flatten()` | full, safe point enforced, replaced Layers dropped | 12/14 flatten at other safe points |
 | `usage()` | per-Layer/stack/checkpoint/Overlay/view/Notes/exports, apparent and allocated bytes | 14 shows free disk, per Session/Layer in the Dashboard, disk guard |
-| `export()` | deterministic tar under `exports/`; same content → same SHA-256; PAX for long names | 07 adds the REST download and importing the archive as a source |
+| `export()` | deterministic tar under `exports/`; same content → same SHA-256; PAX for long names; the REST download is `GET /api/sessions/{id}/export` and the archive is a Sandbox source | 14 prunes `exports/` (each download writes a new file) |
 | `scanGitHazards()` | every repo: porcelain status, unpushed commits (`--branches --tags --not --remotes`, so stash internals are not reported as commits), local-only branches, stashes | 14 shows the warning before archive/delete |
 | `archive()` | removes Layers, Overlays, views, Notes and temp files; keeps a record; leaves transcripts outside the store | 14 adds delete/purge/tombstones, caches, scratch and usage history |
 

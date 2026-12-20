@@ -84,10 +84,11 @@ $ curl -s -H "Authorization: Bearer $(cat ~/.local/share/pat-a-mat/token)" \
 
 The **Dashboard** at `http://127.0.0.1:8787/` asks for the token once and keeps it in the
 page's `localStorage`; it is sent as an `Authorization: Bearer` header and never appears
-in a URL. It lists the **Sessions**, launches one with a prompt and a model, takes the
-**Final approval** of a Session that is waiting for it, shows each **Agent**'s
-transcript, and has a **Providers** page for Providers, their API keys, their
-**Provider limits** and their models' metadata.
+in a URL. It lists the **Sessions**, launches one with a prompt (typed, or loaded from a
+prompt file) and a model, takes the **Final approval** of a Session that is waiting for
+it, shows each **Agent**'s transcript and exports the **Sandbox** as a tar download, and
+has a **Providers** page for Providers, their API keys, their **Provider limits** and
+their models' metadata, plus a **Settings** page for the **Import roots**.
 
 The REST API and its schemas are described in [`docs/v2/api.md`](docs/v2/api.md).
 
@@ -107,6 +108,13 @@ curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/
   -d '{"prompt":"Write notes.txt","model":"faux/m1","autoApproveFinal":true}' \
   http://127.0.0.1:8787/api/sessions
 ```
+
+A new **Sandbox** can start from one of four **sources** (`source` in the launch body):
+`empty`, a `clone` (URL plus an optional branch), a `host-path` inside the **Import
+roots** configured in the Dashboard's Settings page, or an uploaded `archive`
+(`POST /api/uploads` first). `GET /api/sessions/{id}/export` downloads a Session's
+**Sandbox** as a tar archive — the same archive an `archive` source accepts. See
+[`docs/v2/api.md`](docs/v2/api.md).
 
 The daemon builds its default **Environment** image (a small Debian image with bash and
 coreutils) in `<data dir>/environments/default` on the first launch and reuses it.
@@ -154,6 +162,9 @@ src/runtime/             the AgentRuntime seam and its pi-agent-core implementat
 src/models/              model strings, the faux Provider and its scripted turns
 src/providers/           Provider catalog, records, model discovery and Provider limits
 src/secrets/             the owner-only secrets file (mode 0600)
+src/sandbox/             the layered Sandbox store, its sources and the deterministic tar
+src/settings.ts          the Operator's settings (the Import roots)
+src/uploads.ts           uploaded archives waiting for the launch that consumes them
 src/container/           the ContainerRuntime seam and its rootless Podman implementation
 src/environments/        the default Environment image definition
 src/tools/               the generic tools (bash, read_file, list_dir, grep, write_file, edit_file, read_image)

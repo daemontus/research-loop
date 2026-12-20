@@ -10,7 +10,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
 - [x] 04: Durable conversations, plus pause, resume and abort  (`04-durable-conversations-plus-pause-resume-and-abort.md`)
 - [x] 05: Providers and Provider limits  (`05-providers-and-provider-limits.md`)
 - [x] 06: Layered Sandbox store  (`06-layered-sandbox-store.md`)
-- [ ] 07: Sandbox sources and export  (`07-sandbox-sources-and-export.md`)
+- [x] 07: Sandbox sources and export  (`07-sandbox-sources-and-export.md`)
 - [ ] 08: Environments  (`08-environments.md`)
 - [ ] 09: Secrets  (`09-secrets.md`)
 - [ ] 10: Skill library  (`10-skill-library.md`)
@@ -938,6 +938,97 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     `sandbox/notes.txt` paths became the Overlay view (while running) and the
     flattened Layer (after completion).
 
+- **07 (read before 08, 14, 16, 20/21, 30, 31, R1; the API is in
+  `docs/v2/api.md` → "Sandbox sources", "POST /api/uploads",
+  "GET /api/sessions/{id}/export", "GET/PUT /api/settings"; the store side is
+  in `docs/v2/sandbox-store.md` → "Sources"):**
+  The four Sandbox sources, the Import roots setting, the upload endpoint and
+  the export download are implemented. `npm test` = **153 tests in ~50–55 s**
+  (11 new store-level tests in `test/sandbox-sources.test.ts` — no Podman,
+  ~0.5 s; 4 API tests in `test/sandbox-sources-api.test.ts` with real rootless
+  Podman, ~16 s; 1 Playwright test in `test/dashboard-sources.test.ts`, ~4 s);
+  `cd v1 && npm test` = 229.
+  - **Where the code is:** `src/sandbox/sources.ts`
+    (`applySandboxSource(source, tree, { importRoots, log, credentials })`,
+    `validateImportRoots`, `validateCloneUrl`, `validateCloneBranch`);
+    `src/sandbox/tar.ts` (`extractTarFile`, `ARCHIVE_LIMITS`); `src/settings.ts`
+    (`SettingsService`, setting key `sandbox.importRoots`); `src/uploads.ts`
+    (`UploadStore`, `<home>/uploads/<id>.tar` + `<id>.json`); `Factory.settings`,
+    `Factory.uploads`, `Factory.exportSession(id)` in
+    `src/sessions/manager.ts`; routes in `src/daemon/server.ts`.
+  - **The source fills Layer `L0001` in `Factory.launch`, before the Session row
+    is created**, so a source that cannot be used is a `400` on
+    `POST /api/sessions` and leaves no Session, no Sandbox directory and no
+    consumed upload behind. `SandboxStore.create` removes the Layer dir (and the
+    store root when it created it) when the source throws. `#run` still falls
+    back to `createSandbox({ source: { kind: "empty" } })` for a Session with no
+    store. `Session` gained **no** `source` field (recorded as a gap).
+  - **For 30 (Git identity):** the seam is `SourceOptions.credentials =
+    { config?: string[]; env?: Record<string, string> }` in
+    `src/sandbox/sources.ts` (`cloneInto`): each `config` entry becomes a
+    `-c <entry>` before `clone`, and `env` is merged into the clone's
+    environment. The clone today: args `-c core.hooksPath=/dev/null -c
+    advice.detachedHead=false clone --quiet --no-local [--branch <b>] -- <url>
+    <tree>`; env `GIT_TERMINAL_PROMPT=0`, `GIT_ASKPASS=false`,
+    `SSH_ASKPASS=false`, `GIT_SSH_COMMAND="ssh -oBatchMode=yes"`,
+    `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`,
+    `GIT_LFS_SKIP_SMUDGE=1`, `LC_ALL=C`; timeout 60 s. URL rules: no leading
+    `-`, no git remote helper (`<helper>::<address>`, e.g. `ext::`). To plug in
+    an identity, pass e.g. `config: ["credential.helper=!<script>"]` or
+    `env: { GIT_ASKPASS: … }` — but **`CreateSandboxOptions` does not carry
+    `credentials` yet** (nothing uses it): 30 must add it to
+    `CreateSandboxOptions`/`SandboxStoreOptions` and pass the Session's
+    identity from `Factory.launch`. The clone source stores neither the URL nor
+    the branch anywhere; 30/31 that need the Session's repository should add a
+    `source` record to `Session` or read `git remote get-url origin` from the
+    clone's `.git/config`.
+  - **For 08 (Environments):** Layer 0 now holds real content (an imported
+    tree, a clone including `.git`, an extracted archive); the Container mount
+    set is unchanged (`sandbox`, `scratch`, `notes`), so Cache paths and helper
+    binds are still 08's. A cloned repo's `.git` lives in the Layer (and in
+    every Checkpoint that touches it). Host-path imports refuse fifos, sockets,
+    devices and `.wh.` names; archives are capped (32 MiB file, 20 000 entries,
+    256 MiB declared content, decompressed ≤ content + 16 MiB).
+  - **For 14 (disk & retention):** imports can be large (a clone or an archive
+    fills Layer 0). `<home>/uploads/<id>.tar` (+ `.json`) is consumed by a
+    successful launch, kept when the launch fails and never pruned — 14 should
+    prune unused uploads (`archive()` leaves `uploads/` alone). Every export
+    download writes a new `exports/export-NNNN.tar` with identical bytes; 14
+    should prune them (`usage().exportsBytes` counts them).
+  - **For 16 (CLI):** `POST /api/sessions` takes `source`; a prompt file is just
+    text in `prompt` (read it client-side); `POST /api/uploads?name=<name>`
+    takes raw bytes (`Content-Type: application/octet-stream`) and returns
+    `{ id, name, bytes, sha256, createdAt }` for `source.upload`;
+    `GET /api/sessions/{id}/export` streams the tar with
+    `Content-Disposition: attachment; filename="pat-a-mat-<id>.tar"` and
+    `X-Export-Sha256`; `GET`/`PUT /api/settings` hold the Import roots. Codes to
+    print: `invalid_source`, `import_root_denied`, `invalid_import_root`,
+    `unsupported_entry`, `archive_too_large`, `payload_too_large` (413).
+  - **For 20/21:** a Subagent runs in its parent's Sandbox — do **not** call
+    `createSandbox` again (`already_exists` once `store.json` is there);
+    `openSandbox` + `openOverlay` per Subagent is the path. Imported content
+    and `.git` behave like any other Layer content in Integration.
+  - **For 11/15/R1 (Dashboard):** new `#/settings` route (`SettingsView`, nav
+    `nav-settings`, test ids `import-roots`, `save-settings`, `settings-saved`,
+    `settings-error`, `import-roots-count`); the launch form gained
+    `launch-source` (`empty` | `clone` | `host-path` | `archive`) with
+    `launch-clone-url`, `launch-clone-branch`, `launch-host-path`,
+    `launch-archive`, plus `launch-prompt-file` and `launch-prompt-file-name`;
+    the Session page gained `export-session` (fetches the tar with the bearer
+    token and saves a blob URL — the token is never in a URL). `launch-prompt`,
+    `launch-provider`, `launch-model` and `launch-model-options` are unchanged,
+    so the existing browser tests pass untouched.
+  - **Test helpers added:** `test/helpers/daemon.ts` `putJson`, `postBytes`,
+    `getBytes`.
+  - **Gotchas:** a settings GET that lands after the Operator typed used to
+    wipe the field — `SettingsView` keeps a `useRef` "edited" flag; keep that
+    pattern in later settings pages. `git clone --no-local` for a local path
+    gives a packfile and shares no inode with the source (asserted). GNU `tar`
+    archives (plain, `-z`, `--format=posix`) extract to the same manifest as
+    `writeTarFile` output (asserted). Playwright's `download.path()` works for
+    the blob export download. Running a single test file without the global
+    setup leaves the Environment image behind (`podman rmi` it).
+
 ## Decisions for human review
 
 - **01:** Verdict **viable with changes** (see `docs/v2/prototypes/01-overlay.md`).
@@ -1164,6 +1255,74 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     request a raised limit allows (unit test added); the PROGRESS 05 demo
     numbers are corrected (300 → 600 → 1200 ms); `api.md` now says the faux
     Provider is a seeded record.
+
+- **07:** Sandbox sources, Import roots, uploads and export. Decisions worth a
+  human look:
+  - **No new ADR.** ADR-0003's interface already names `create(source)` and the
+    four sources, and the SPEC's "Sources" line is implemented as written;
+    details are in `docs/v2/sandbox-store.md` → "Sources" and
+    `docs/v2/api.md`.
+  - **Import roots are settings records, not a new table** (`settings` key
+    `sandbox.importRoots`, a JSON array), so `SCHEMA_VERSION` stays 4 — no
+    migration was needed. A root must be an absolute path to an existing
+    directory, no directory may be listed twice, and roots are stored as their
+    resolved real paths (a symlinked root comes back resolved); anything else is
+    `400 invalid_import_root` and nothing is stored. Containment is checked
+    twice: lexically (so an outside path that does not exist is still
+    `import_root_denied`, not "missing") and after `realpath` (so a symlink in
+    the path that leads outside is refused). Roots are read from SQLite at
+    every launch, so a change applies to the next launch without a restart.
+  - **A `..` component in a host path is refused outright**, even when the
+    normalized path would land inside a root (`/roots/a/../a` is denied).
+    Containment is component-wise: `/roots/a` does not admit `/roots/ab`.
+  - **Symlink policy for `host-path`:** a symlink inside the copied tree is
+    copied as a symlink when its target stays inside the copied tree; an
+    absolute target, or a relative one that leaves the tree, refuses the whole
+    import (`import_root_denied`) — never followed, never silently dropped.
+    Files keep `mode & 0o777`; directories keep theirs with `| 0o700` so the
+    Layer stays usable; fifos, sockets, devices and `.wh.` names are
+    `unsupported_entry`.
+  - **Archive transport:** `POST /api/uploads` takes the **raw bytes**
+    (`application/octet-stream`, `?name=` for display only, ≤ 32 MiB → `413`)
+    and returns `{ id, name, bytes, sha256, createdAt }`; the launch request
+    then names the id (`{ kind: "archive", upload }`). The upload is stored at
+    `<home>/uploads/<id>.tar`, consumed (deleted) by the launch that uses it and
+    kept when the launch fails. Extraction is pure TypeScript in
+    `src/sandbox/tar.ts` (`extractTarFile`, no `tar` binary): ustar + PAX + GNU
+    long names + gzip; caps **32 MiB** archive, **20 000** entries, **256 MiB**
+    declared content, decompressed stream ≤ content + 16 MiB; absolute paths,
+    `..`, `.wh.` names, writing through a symlink, escaping symlinks/hard
+    links, duplicate file entries, devices/fifos/unknown types and corrupt or
+    truncated archives are refused. Hard links inside an archive stay hard links
+    when their target was extracted before them.
+  - **Clone:** `git clone --quiet --no-local [--branch <b>] -- <url> <tree>` in
+    a clean environment (see the notes above), 60 s timeout, no hook of the
+    cloned repository, no host git config, a URL that starts with `-` or a
+    remote-helper URL (`ext::…`) refused, `.git` kept. Credentials are ticket
+    30's: the `SourceOptions.credentials` seam is documented and unused. Tests
+    use local paths and `file://` only — no network.
+  - **The source fills Layer 0 before the Session is recorded**, so a bad
+    source is a `400` on the launch and leaves no Session, Sandbox or upload
+    behind; `Session` gained no `source` field (a gap for 30/31, noted above).
+  - **Export:** `GET /api/sessions/{id}/export` →
+    `application/x-tar`, `Content-Disposition: attachment;
+    filename="pat-a-mat-<id>.tar"`, `X-Export-Sha256`; the content is the
+    current Layer stack (a completed Session's flattened Sandbox; a running
+    Session's stack so far — an Agent's uncommitted Overlay work is **not** in
+    it); an archived Sandbox is `409 invalid_state`, an unknown Session `404`.
+    Every download writes a new `exports/export-NNNN.tar` with identical bytes
+    (deterministic), which ticket 14 prunes. The export holds only Sandbox
+    content: the round-trip test asserts the prompt canary, transcripts, Notes
+    and `store.json` are not in it.
+  - **Dashboard:** a new `#/settings` page with the Import roots editor; the
+    launch form gained a source selector (all four) with per-source fields and
+    a prompt-file input (browser-side read into the prompt field — nothing is
+    uploaded for a prompt); the Session page gained `export-session`.
+    `launch-prompt`/`launch-provider`/`launch-model` are unchanged, so the
+    existing browser tests pass unmodified.
+  - **A real UI bug fixed on the way:** `SettingsView` ignores a settings GET
+    that lands after the Operator started typing (a `useRef` flag) — the first
+    browser run lost the typed root to the initial load.
 
 ### 02 acceptance demo
 
@@ -1568,5 +1727,121 @@ acceptance point; the numbers it asserts:
   bash as interrupted, completes, integrates and flattens; final `mount` shows
   nothing under the data dir, no FUSE mount remains, the flattened Layer holds
   the worker's file, not the reviewer's discarded write, and the Notes are gone.
+
+### 07 acceptance demo
+
+Measured on this host with `npm test` (node --test, concurrency 2, real
+rootless Podman, the faux Provider only, local git repositories and `file://`
+URLs — no network, no GitHub):
+
+```
+ℹ tests 153
+ℹ pass 153
+ℹ fail 0
+
+real  0m54.5s, 1m2.8s, 57.2s   (three full runs incl. the vite build)
+```
+
+(`cd v1 && npm test`: 229 pass. After every run: `podman ps -a` and
+`podman images` empty, no `fuse-overlayfs` process or mount, no
+`/tmp/pat-a-mat-*` directory left.)
+
+The acceptance criteria and where they are proven:
+
+- **Tests for each source** — `test/sandbox-sources.test.ts` (store level, 11
+  tests, ~0.5 s):
+  - `empty` → one empty base Layer;
+  - `clone` → a local repository (default branch) and `feature` via a
+    `file://` URL: `README.md`, `feature.txt`, the exec bit of `bin/tool.sh`,
+    `.git/HEAD` present, `git branch --show-current` = `feature`, `git status`
+    clean, the cloned repo's `post-checkout` hook did **not** run, and the
+    clone shares **no inode** with the source repository (`--no-local`); bad
+    URL, missing repo, unknown branch, `--upload-pack=…`, `a..b`, an empty URL
+    and an `ext::sh -c …` remote helper are all `invalid_source` and leave
+    nothing on disk (and the helper never ran);
+  - `host-path` → inside an Import root: content, nested directories, exec bit
+    and mode `0600` preserved, inside symlinks copied as symlinks, the copy is
+    independent of the host directory, a symlinked root accepted by its
+    configured spelling;
+  - `archive` → a tar written by `writeTarFile` (nested dirs, exec bit, symlink,
+    long PAX name, empty dir) and the same tar gzipped extract to a Layer whose
+    manifest equals the source tree's; real GNU `tar` archives (plain, `-z`,
+    `--format=posix`) too; `./`-prefixed names and an in-archive hard link kept
+    as a hard link;
+  - **path rejection** (each asserted to leave no store behind): outside every
+    root, a parent directory of the roots, no roots configured at all, a
+    sibling whose name starts with the root's name (`/roots/a` vs `/roots/ab`),
+    `..` in the requested path (`/roots/a/../outside`, `/roots/a/../a`,
+    `/roots/a/../../outside/out.txt`), a symlink in the requested path that
+    resolves outside (`escape`, `escape/sub`), a symlink inside the copied tree
+    that points outside (absolute and relative), a relative path, a missing
+    path, a file, an empty path; a fifo in the tree is `unsupported_entry`;
+  - **unsafe archive entries** (each `invalid_source`/`unsupported_entry` and
+    nothing on disk): absolute path, `..` (leading, middle, `a/../b.txt`),
+    escaping symlink (relative, absolute, `../../../…`, gzip), escaping hard
+    link (relative, absolute, to a missing file), writing through a symlink,
+    char device, fifo, contiguous entry, `.wh.` and `.wh..wh..opq` names,
+    duplicate file entry, file-vs-directory collision, corrupt checksum,
+    truncated, not-a-tar, missing file, a directory, an empty name;
+  - **caps**: 20 001 entries → `archive_too_large`; one entry declaring
+    256 MiB + 1 → `archive_too_large`; a sparse 32 MiB + 1 archive file →
+    `archive_too_large`; a gzip bomb (17 MiB of zeros in < 64 KiB) →
+    `archive_too_large` (decompression cap, limit overridden in the test).
+- **Import roots as settings, end to end** — `test/sandbox-sources-api.test.ts`:
+  `GET /api/settings` starts `{ "importRoots": [] }`; a host-path launch is
+  `400 import_root_denied` before any root is configured; `PUT` refuses a
+  relative root, a missing root, a file, a duplicate and an empty root with
+  `400 invalid_import_root` and stores nothing; after a valid `PUT` (the stored
+  value is the resolved real path) the same launch succeeds **without a daemon
+  restart**; the imported `seed.txt` is in Layer `L0001` and the worker read it
+  inside its Container (the transcript holds `hello from the host`); the
+  Session completes. Outside paths (`outside`, `../outside`, the escaping
+  symlink, a sibling) are `400 import_root_denied` with no Session created.
+- **Clone through the API**: `{ kind: "clone", url, branch: "feature" }` → the
+  Sandbox holds `.git` on branch `feature`, clean, and the Session completes;
+  a bad branch or a missing repo is `400 invalid_source` with no Session
+  behind.
+- **Upload + archive source**: `POST /api/uploads?name=content.tar` returns
+  `{ id: upl_…, name, bytes, sha256 }`; an empty upload is `400
+  invalid_request`; `GET` is `405`; a missing upload id is `400 invalid_source`
+  on the launch; a corrupt upload is `400 invalid_source` and the upload is
+  kept for a retry; a 32 MiB + 1 upload is `413 payload_too_large` and stores
+  nothing. A successful launch consumes the upload (`uploads/<id>.tar` and
+  `.json` gone).
+- **Export round trip** (`test/sandbox-sources-api.test.ts`): Session A starts
+  from an uploaded archive (nested dirs, exec bit, symlink, binary blob, long
+  name, mode 0600, empty dir), the worker adds `out/result.txt`, the reviewer
+  accepts, the Session completes. `GET /api/sessions/A/export` → `200`,
+  `Content-Type: application/x-tar`, `Content-Disposition: attachment;
+  filename="pat-a-mat-<A>.tar"`, `Cache-Control: no-store`, `Content-Length`,
+  `X-Export-Sha256` = SHA-256 of the body; a second download has the **same**
+  bytes; `HEAD` gives the same headers. Extracting the download yields a
+  manifest **identical** to A's flattened Layer tree (paths, kinds, modes,
+  content hashes, symlink targets); the exec bit, mode `0600` and the
+  `../notes.txt` symlink target all round-trip. The export holds no
+  `store.json`, `transcript.jsonl`, `secrets.json`, `notes/` or `exports/`,
+  and does not contain the prompt canary — while A's worker transcript does.
+  Uploading the download and launching Session B with it gives a base Layer
+  whose manifest is identical to A's flattened tree. `404 not_found` for an
+  unknown Session; after `archive()` of A's store, `409 invalid_state`.
+- **Prompt file and the four sources in a browser** —
+  `test/dashboard-sources.test.ts` (Playwright): the launch form's
+  `launch-source` select offers exactly `empty`, `clone`, `host-path`,
+  `archive`, each with its own fields (`launch-clone-url`,
+  `launch-clone-branch`, `launch-archive`, `launch-host-path`); the Settings
+  page saves an Import root (`settings-saved`, "1 Import root configured"),
+  refuses a missing one (`settings-error`, "does not exist"); picking
+  `task.md` in `launch-prompt-file` fills the prompt textarea with the file's
+  text (`launch-prompt-file-name` shows the file); launching with the host path
+  and the prompt from the file reaches a transcript whose task message is the
+  file's text and whose worker read `seed.txt` from the imported host path;
+  Final approval completes the Session and `export-session` downloads
+  `pat-a-mat-<id>.tar` whose content is the Session's flattened Sandbox.
+- **Existing behaviour kept:** all 137 tests of tickets 01–06 pass unmodified
+  except one assertion in `test/sandbox-store.test.ts` that asserted the
+  clone/host-path/archive sources were unimplemented (`unsupported_source`);
+  it now asserts each of those sources is refused for the documented reason
+  and still leaves no store behind. `test/dashboard-session.test.ts` (prompt +
+  model only) passes untouched.
 
 ## Milestone summaries
