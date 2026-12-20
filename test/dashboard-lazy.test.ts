@@ -89,9 +89,12 @@ test("a one-shot Session skips the Session page; the overview shows progress, ac
   assert.match((await row.getByTestId("session-status").textContent()) ?? "", /awaiting final approval/);
   assert.match((await row.getByTestId("session-progress").textContent()) ?? "", /waiting for your Final approval/);
   assert.equal((await row.getByTestId("session-active-agents").textContent())?.trim(), "none");
+  // faux/m1 has no price (ticket 13): the cost cell says so instead of
+  // inventing a number, and the token count the requests did use is shown.
   assert.equal((await row.getByTestId("session-cost").textContent())?.trim(), "—");
+  assert.equal((await row.getByTestId("session-cost-note").textContent())?.trim(), "unpriced");
+  assert.match((await row.getByTestId("session-tokens").textContent()) ?? "", /^[\d,]+ tokens$/);
   assert.equal((await row.getByTestId("session-disk").textContent())?.trim(), "—");
-  assert.match((await row.textContent()) ?? "", /not tracked yet/);
 
   // Opening the one-shot Session from the overview goes straight to its
   // Agent's transcript — no Session page in between.
