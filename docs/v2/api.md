@@ -465,9 +465,10 @@ malformed.
 
 A model string is `<provider>/<model>`, naming a **Provider** record and one of
 its models — `faux/m1`, `anthropic/claude-fable-5`, `local-llama/llama-3.2-3b`.
-The **faux** Provider (`faux/m1`, `faux/anything`) is built in: it needs no key
-and no record of its own, its turns are scripted, and no test ever calls a
-real LLM or reads an API key from the environment.
+The **faux** Provider (`faux/m1`, `faux/anything`) is built in: it is seeded as
+a Provider record of its own (`kind: "faux"`, `builtIn: true`, no key), its
+turns are scripted, and no test ever calls a real LLM or reads an API key from
+the environment.
 
 The script is a JSON file named by the environment variable
 `PAT_A_MAT_FAUX_SCRIPT`; it maps a Slot name to its turns, consumed in order,

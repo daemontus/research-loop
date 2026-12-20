@@ -1,0 +1,330 @@
+# The Sandbox store
+
+`src/sandbox/` implements the layered Sandbox of ADR-0003, adjusted by the
+ticket 01 findings in `docs/v2/prototypes/01-overlay.md`. This page describes
+the on-disk layout, the mechanism, Layer and Overlay formats, the Conflict
+rules, limits, crash cleanup, what is a baseline for later tickets, and how
+the seam-2 tests relate to the macOS check script.
+
+ADR-0003's decisions stand (immutable Layers, copy-on-write Overlays,
+fast-forward-only Integration, no automatic content combining) and ticket 01
+did not need a new ADR; neither did this ticket. The mechanism constraints
+that ticket 01 recorded are binding and are implemented here.
+
+## Where it lives
+
+One store per Session at `<data dir>/sessions/<sessionId>/sandbox/`
+(`sandboxStoreRoot(home, sessionId)`):
+
+```
+store.json                  metadata: stack, Layers, Overlays, Notes, archive record
+layers/<Layer>/tree/        one immutable Layer's tree (base, checkpoint, flattened)
+overlays/<Overlay>/upper/   an Overlay's persistent upper directory
+overlays/<Overlay>/work/    its fuse-overlayfs work directory
+overlays/<Overlay>/view/    its fuse-overlayfs mount point (Container's /sandbox)
+views/<View>/upper|work|view  a Review view and its throw-away upper directory
+notes/<name>/               a reviewer's persistent Notes (Container's /notes)
+exports/export-NNNN.tar     deterministic tar archives from `export`
+tmp/                        freeze, flatten and export scratch (never survives a crash clean-up)
+```
+
+`store.json` is written atomically (temp file, fsync, rename). It holds
+everything: the stack (bottom → top), each Layer's changes, opaque
+directories, manifest hash and sizes, each Overlay's stack/checkpoint keys and
+whether an Overlay reset is pending, and the Notes list. Review views are not
+recorded: they are created per round and thrown away.
+
+## The mechanism: host `fuse-overlayfs` views
+
+Ticket 01 tested every way of stacking Layers under rootless Podman and found
+only one that can stack Layers and that the daemon can also read as the host
+user: a host-side `fuse-overlayfs -o lowerdir=Ltop:…:Lbottom,upperdir=U,workdir=W VIEW`
+mount, with `VIEW` bind-mounted into the Agent's Container at `/sandbox`.
+
+- Podman's `:O` overlay volume has a single `lowerdir` and an ephemeral upper;
+  it cannot stack Layers and cannot hold a worker's persistent Overlay.
+- A kernel overlayfs mounted inside the Container (with `--cap-add SYS_ADMIN`
+  and a root entrypoint) works on this Linux host and is the tested fallback
+  for a macOS Podman VM, but the mount lives in the Container's namespace: the
+  host daemon cannot read the view. The daemon's `grep` fallback reads the
+  host directory behind `/sandbox` (ticket 03's constraint), which is why the
+  FUSE view is the primary mechanism.
+- Containers must run as Container uid 0 with FUSE mounts (`/etc/fuse.conf`
+  has no `user_allow_other`); ticket 08/12 own the Container user policy.
+- `fuse-overlayfs` daemonises: the command returns when the view is mounted
+  and the process exits when it is unmounted.
+
+`src/sandbox/fuse.ts` wraps mounting, unmounting (`fusermount3 -u`, then `-uz`),
+`/proc/self/mounts` inspection and stray `fuse-overlayfs` cleanup. Mount points
+and run directories are deterministic under the store root, so a crash does not
+lose them and a restarted Factory finds every mount by scanning
+`/proc/self/mounts` under its data directory. A view cannot be unmounted while
+a Container holds its bind mount, so the Factory removes the Container first;
+the store documents the same rule for callers.
+
+## Overlays
+
+`openOverlay({ id?, label?, base? }) -> Overlay` mounts a private view over the
+current stack (or `base`). With an `id` (the one-shot Session uses `worker`) an
+existing Overlay record is **resumed**: its persistent upper directory and
+recorded stack come back, which is how a restarted Factory continues a worker
+where it stopped. `overlay.view` is the host directory bound at `/sandbox`;
+`overlay.upper` is its upper directory.
+
+`checkpoint(overlay, { label?, key? }) -> Checkpoint` freezes the Overlay's
+delta into a Checkpoint Layer and **resets the Overlay over that Checkpoint**:
+it unmounts the view, clears the upper/work directories, and remounts with the
+Checkpoint as the new top Layer. So:
+
+- a Checkpoint holds only what changed in that Overlay since its base;
+- the worker keeps seeing its own work after a submission (through the
+  Checkpoint Layer);
+- the next Checkpoint holds only what changed after the previous one;
+- no step repeats the base content. `usage()` proves it (the acceptance demo
+  in `PROGRESS.md` has the measured numbers: a 200 000-byte Sandbox grows by
+  exactly the 32-byte delta of a Checkpoint).
+
+`key` makes freezing idempotent: `checkpoint(overlay, { key: "submit:2" })`
+returns the already-recorded Checkpoint without touching the Overlay, so a
+recovered Session that replays a submission never freezes twice. A crash between
+recording the Checkpoint and resetting the Overlay leaves `resetPending: true`
+in `store.json`; the next `openOverlay` finishes the reset (the upper's content
+is safe in the Checkpoint).
+
+Checkpoints are independent of their Overlay: `discardOverlay` removes the
+Overlay's view and upper directory but keeps every Checkpoint Layer it froze
+(in the stack or waiting to be integrated). `flatten` and `archive` drop
+unintegrated Checkpoints with the rest.
+
+Two Overlays — two Agents — never see each other's upper directories: writes,
+whiteouts and opaque markers are private to the Overlay whose view is mounted,
+and a Checkpoint carries only that Overlay's delta.
+
+## Checkpoints: canonical kernel-format delta Layers
+
+A Checkpoint Layer tree holds the changed files, symlinks, whiteout nodes and
+kernel-format opaque markers, and nothing else:
+
+- **Whiteouts** are character devices with major/minor 0/0 at the deleted path
+  (both kernel overlayfs and `fuse-overlayfs` use this). A deletion of a path
+  that exists only in an upper Layer of the stack is still a whiteout.
+- **Opaque directories**: a `fuse-overlayfs` upper marks every directory it
+  creates with `user.fuseoverlayfs.opaque=y` plus two hidden entries
+  (`.wh..opq`, a char 0/0 node, and `.wh..wh..opq`, a regular file). On freeze
+  the helper entries are dropped and the directory gets `user.overlay.opaque=y`
+  **only when the lower stack has that path** — a directory that is new in the
+  delta hides nothing, so it needs no marker (matching kernel overlayfs, which
+  does not mark new directories opaque). Kernel-format Checkpoints are read
+  correctly by both `fuse-overlayfs` and kernel overlayfs; the reverse (kernel
+  overlayfs reading a fuse-format opaque directory) leaks lower files, which is
+  why Checkpoints are canonicalised.
+- **Changed-path detection** walks the delta only (`detectChanges`), never two
+  whole trees: whiteouts are `D`, opaque directories over existing lower
+  content are `O`, added paths `A`, changed or retyped paths `M`. A synthetic
+  copy-up parent directory (same mode, uid and gid as the lower one) is not a
+  change; `fuse-overlayfs`'s helper entries are ignored; a path added and
+  deleted inside the same Overlay leaves nothing. Lower-stack lookups honour
+  whiteouts and opaque directories in the lower Layers themselves.
+- **Immutable by discipline, not by file modes.** Layer files keep normal modes
+  (0644/0755). Each Layer records a manifest hash (paths, types, modes and
+  file content hashes); `verifyLayer(id)` recomputes it and
+  `verifyLayers()` checks every Layer. Nothing in the store writes to a Layer
+  after it is recorded: `integrate` only appends a Layer id to the stack, a
+  Review view writes to its own upper, and `flatten` creates a new Layer.
+- **No xattr helper?** Node has no xattr API, so canonical opaque markers are
+  written through `setfattr` (the `attr` package) when present, else `python3`
+  (`os.setxattr`). Reading a Checkpoint needs no helper: the store's metadata
+  lists opaque directories, and fuse-format Overlays are recognised by their
+  helper entries. A host with neither helper still freezes Checkpoints that
+  add new directories; a Checkpoint with an opaque directory over existing
+  lower content fails with `SandboxError` code `xattr_unavailable` naming the
+  directories, never silently. `PAT_A_MAT_XATTR_HELPER=none|setfattr|python3`
+  forces the choice (used by the tests). Other extended attributes are not
+  carried into a Checkpoint.
+
+## Integration and Conflicts
+
+`integrate(checkpoint, { exclude? }) -> { status: "applied", layer } | { status: "conflict", checkpointId, paths }`.
+
+A Checkpoint is appended to the stack as the new top Layer **only** when its
+base is a prefix of the current stack and none of its changed paths overlaps a
+path changed by a Layer added above its base. There is no content combining,
+ever: a Conflict applies nothing and returns the conflicting paths.
+
+The Conflict rule: two changed paths conflict when they are the same path or
+one is a path-ancestor of the other (`a === b`, `a + "/"` prefix of `b`, or
+`b + "/"` prefix of `a`). That covers, with one rule:
+
+- the same file edited in both (modified vs modified, modified vs deleted);
+- a deleted file or an opaque directory vs anything under it;
+- a deleted or opaque **directory** vs a file added under it;
+- a file replaced by a directory (a type change) vs anything under it;
+- two branches that both add the same directory path.
+
+Paths that sort apart (`src/a.txt` vs `src/b.txt`, two branches writing in the
+same existing directory) do not conflict. The rule is deliberately
+conservative: a directory's metadata change conflicts with a change under it
+because the top Layer's directory entry would shadow the other's mode.
+
+`paths` lists the conflicting paths from both sides, sorted. A Checkpoint whose
+base is not a prefix of the stack (for example after `flatten` or `archive`)
+cannot be fast-forwarded and comes back as a Conflict naming its changed
+paths. Integrating a Checkpoint that is already in the stack is `applied` and
+changes nothing.
+
+**Cache paths and `.gitignore`** (ADR-0003: they never take part in
+Integration): ticket 08 owns Cache paths and ticket 21 owns `.gitignore`
+handling. The store provides the hook — `exclude: (path) => boolean` keeps
+paths out of the Conflict check — and ticket 06 uses none. Dropping gitignored
+files at integration, and reading Cache paths from the Environment, are ticket
+08/21 work; `integrate` does not yet do either.
+
+## Review views, Notes and containment
+
+`openReviewView(checkpoint, { notes? }) -> ReviewView` mounts a **fresh** view
+over `[...checkpoint.base, checkpoint]` with a new upper directory and returns
+`{ view, notes, ... }`. Writes inside the view succeed and are visible there
+for the round; `discardView(view)` unmounts it and deletes its upper, work and
+view directories, so a fresh view over the same Checkpoint never sees them and
+the Checkpoint is untouched.
+
+`notes` names the persistent Notes directory (`<root>/notes/<name>/`): created
+by `openNotes(name)`, returned on every round's Review view, and deleted by
+`deleteNotes(name)` when the reviewed subagent is accepted. Notes live outside
+every Layer and outside the views, so the worker's Overlay (and Container)
+never contains them, and after acceptance they are gone from disk.
+
+Containment (`src/tools/paths.ts`, `resolveAgentPath`): an Agent's tools reach
+`/sandbox` and `/scratch`; a reviewer's Container also mounts its Notes at
+`/notes` and `resolveAgentPath` admits `/notes/...` only when the Container's
+view has a Notes mount. A worker Container gets no Notes mount, so `/notes`
+is refused with "path escapes the Container view" (asserted end to end).
+`ManagedContainer` (`src/container/managed.ts`) is the Factory's handle on an
+Agent's Container: it can point `/sandbox` at a new host view between rounds,
+`remove()` kills the running Container but allows a later `exec` to start a
+new one with the current mounts, and `dispose()` ends it for good.
+
+`fuse-overlayfs` views are readable by the host user, so `grep`'s daemon-side
+walker (used when the image has no `rg`) reads the same content a Container
+sees, for both an Overlay view and a Review view.
+
+## Flattening
+
+`flatten()` is for a safe point: it throws `SandboxError` code
+`views_mounted` while an Overlay or Review view is open (in the handle or, via
+`/proc/self/mounts`, in the host at all). It mounts a temporary view over the
+stack, copies the combined content into a new clean Layer (no whiteout nodes,
+no `.wh.` names, no overlay xattrs — a combined view has none and finding one is
+an error), records it, replaces the stack with it, and drops the Layers it
+replaced. Its cost is proportional to the final tree. Total usage falls when
+Layers overwrote content (the measured demo: 150 000 bytes across replaced
+Layers flattened to 50 032 bytes).
+
+The one-shot Session flattens when it completes, after its Containers are gone
+and its worker Overlay is discarded; `docs/v2/PROGRESS.md` records when ticket
+12/14 must flatten again.
+
+## Recovery and crash cleanup
+
+`cleanupOrphanViews(home, keepSessions)` (`src/sandbox/orphans.ts`) runs in
+`Factory.recover()` before the daemon listens:
+
+- unmount every mount under the data directory (deepest first) and stop any
+  `fuse-overlayfs` process still serving one;
+- remove every store's throw-away `views/` directories and `tmp/` scratch;
+- for a Session the Factory is **not** resuming, also remove Overlay
+  directories, clear Overlay records and drop Checkpoints that were never
+  integrated;
+- for a Session it **is** resuming, keep Overlay upper directories and their
+  records (plus Checkpoints), so `openOverlay` brings the worker's work back.
+
+`openSandbox` also repairs a store after a crash: Layer directories that
+`store.json` does not record (a crash between writing a frozen Layer and
+recording it) are removed, and a Checkpoint key already recorded is returned
+instead of freezing again. `openOverlay` re-mounts from the recorded stack over
+the existing upper directory and finishes a pending Overlay reset.
+
+## Limits and operational notes (from ticket 01)
+
+- Kernel overlayfs supports 500 lower Layers (`OVL_MAX_STACK`); the store
+  refuses to mount a view whose stack exceeds `MAX_STACK_LAYERS = 500`, telling
+  the caller to flatten. `fuse-overlayfs` itself handled 1 100–2 000 Layers.
+- Kernel legacy `mount(2)` option strings are one 4 KiB page (absolute paths
+  hit it around 150–200 Layers). The FUSE primary path has no such limit; the
+  kernel-in-Container fallback should mount from a working directory with short
+  relative Layer names (what `check-macos-overlay.sh` does).
+- Keep Podman's run root (`XDG_RUNTIME_DIR`) short: a long path pushes conmon's
+  socket over the `sun_path` limit and makes every `podman run` take ~20 s.
+- Remove running Containers with `podman rm -f -t 0` (a plain `stop`/`rm -f` on
+  `sleep infinity` took ~10 s here).
+- Kernel overlayfs leaves `work/work` with mode 000; `removeTree`/`emptyDir`
+  chmod before deleting.
+- `fuse-overlayfs` denies non-root Container users unless `user_allow_other` is
+  in `/etc/fuse.conf`; Containers run as uid 0 (ticket 08/12 own the policy).
+
+## The macOS check script and the seam-2 suite
+
+`scripts/v2/check-macos-overlay.sh` is the human's check to run inside a macOS
+`podman machine` (`podman machine ssh`). Its assumptions:
+
+- Sandbox data must live on the Podman VM's disk, not on a host directory
+  shared into the VM through `virtiofs`/`9p` (ADR-0003). The script prints the
+  filesystem type of its temporary root and fails on those filesystems.
+- A macOS Podman VM may have neither `/dev/fuse` nor `fuse-overlayfs`. The
+  script therefore exercises the **kernel-overlayfs-inside-the-Container**
+  fallback (`--cap-add SYS_ADMIN`, a root entrypoint running
+  `mount -t overlay -o userxattr,…` with upper and work under one bind mount)
+  for the same core checks the Linux prototype ran: stack mount, persistent
+  upper and re-attachment, Checkpoint freeze (including `cp -a` of whiteout
+  nodes — the script fails if unprivileged mknod 0/0 is refused), a discarded
+  Review view, opaque/whiteout behaviour and flatten. It prints `/dev/fuse` and
+  the storage filesystem so the first run tells us which mechanism the VM
+  needs.
+- It was **not run on macOS** in this session; macOS viability stays unproven
+  until the human runs it.
+
+How the seam-2 suite (`test/sandbox-store.test.ts`) relates:
+
+- It tests the store's own interface and runs on Linux here against the
+  primary mechanism (`fuse-overlayfs`). It is written without Linux-only
+  assumptions beyond what the check script covers, so it can run inside the
+  macOS Podman VM too: every mount goes through the store, not through raw
+  shell commands; the one host query it uses is `/proc/self/mounts` (inside the
+  Linux VM).
+- When a host has no `fuse-overlayfs`/`fusermount3` (a VM like the check script
+  anticipates), the mechanism-dependent tests skip with the store's own clear
+  reason instead of failing silently; `fuseMechanism()` reports
+  `overlay_mechanism_unavailable`. The kernel-in-Container fallback is what the
+  macOS script proves; wiring it into the store as a second mechanism is
+  future work once the human's run shows which VMs need it.
+- Container tests need rootless Podman (the VM has it) and skip when it is
+  absent. The canonical-format test needs `python3` or `setfattr` to write
+  `user.overlay.opaque=y` (see above) and skips with that reason when neither
+  exists; the following test covers a host without a helper (new directories
+  freeze, an opaque override fails with `xattr_unavailable`).
+- The suite covers the same checks the script prints: stack, persistent Overlay
+  and re-attachment, Checkpoint freeze with whiteout nodes and opaque markers,
+  discarded Review view, flatten, plus Integration/Conflicts, usage, export,
+  the git hazard scan and archive.
+
+## What is complete, and what later tickets extend
+
+The nine interface methods are implemented and tested; these parts are
+deliberate baselines:
+
+| Method | Now | Later ticket |
+| --- | --- | --- |
+| `create(source)` | `{ kind: "empty" }` only; the clone, host-path and archive kinds exist in the type and throw `unsupported_source` naming ticket 07 | 07 adds sources, Import roots, upload; 30 adds credentials |
+| `openOverlay(base?)` | full; ids make Overlays resumable | 20/21 open one Overlay per Subagent, with `orchestratorWrites` |
+| `checkpoint(overlay)` | full, delta-only, idempotent keys, canonical format | 19/20/21 use keys per submission |
+| `openReviewView(checkpoint)` | full, fresh view + persistent Notes | 20/21 use one Notes name per subagent reviewer |
+| `integrate(checkpoint)` | fast-forward + Conflicts (same/ancestor path), `exclude` hook, idempotent, stale base refused | 08 passes Cache paths; 21 passes `.gitignore` matching and drops gitignored files |
+| `flatten()` | full, safe point enforced, replaced Layers dropped | 12/14 flatten at other safe points |
+| `usage()` | per-Layer/stack/checkpoint/Overlay/view/Notes/exports, apparent and allocated bytes | 14 shows free disk, per Session/Layer in the Dashboard, disk guard |
+| `export()` | deterministic tar under `exports/`; same content → same SHA-256; PAX for long names | 07 adds the REST download and importing the archive as a source |
+| `scanGitHazards()` | every repo: porcelain status, unpushed commits (`--branches --tags --not --remotes`, so stash internals are not reported as commits), local-only branches, stashes | 14 shows the warning before archive/delete |
+| `archive()` | removes Layers, Overlays, views, Notes and temp files; keeps a record; leaves transcripts outside the store | 14 adds delete/purge/tombstones, caches, scratch and usage history |
+
+Extra store methods the Factory uses: `openNotes`/`deleteNotes`, `discardView`,
+`discardOverlay`, `close` (unmount views, keep Overlay uppers), `verifyLayer(s)`,
+`stack`, `getLayer`, `checkpointInfo`.
