@@ -60,6 +60,121 @@ export const FactoryConfig = Type.Object(
 export type FactoryConfig = Static<typeof FactoryConfig>;
 
 // ---------------------------------------------------------------------------
+// Usage and cost (ticket 13)
+// ---------------------------------------------------------------------------
+
+/**
+ * The token counts of one model request — or, in a rollup, the sum of many.
+ * `total` is `input + output + cacheRead + cacheWrite`.
+ */
+export const UsageTokens = Type.Object(
+  {
+    input: Type.Integer({ minimum: 0, description: "tokens sent to the model and billed as input" }),
+    output: Type.Integer({ minimum: 0, description: "tokens the model produced" }),
+    cacheRead: Type.Integer({ minimum: 0, description: "input tokens served from the Provider's prompt cache" }),
+    cacheWrite: Type.Integer({ minimum: 0, description: "input tokens written into the Provider's prompt cache" }),
+    total: Type.Integer({ minimum: 0, description: "input + output + cacheRead + cacheWrite" }),
+  },
+  { $id: "UsageTokens", additionalProperties: false },
+);
+export type UsageTokens = Static<typeof UsageTokens>;
+
+/** The fields every usage rollup has, whatever it is grouped by. */
+const USAGE_TOTAL_FIELDS = {
+  requests: Type.Integer({ minimum: 0, description: "how many model requests the group holds" }),
+  unpricedRequests: Type.Integer({
+    minimum: 0,
+    description: "how many of them were made on a model with no price, so they add no cost",
+  }),
+  tokens: UsageTokens,
+  costMicros: Type.Integer({
+    minimum: 0,
+    description:
+      "the estimated cost in micro-USD (one millionth of a US dollar): the sum of the costs stored with the " +
+      "requests of the group; when `unpricedRequests` is not 0 this covers the priced requests only",
+  }),
+} as const;
+
+/**
+ * What a group of model requests used and what it is estimated to have cost
+ * (ticket 13).
+ *
+ * The cost of one request is estimated **when the request is recorded**, from
+ * the model's price at that moment (the catalog's or the Operator's), and
+ * stored with the request; a rollup is the sum of those stored costs, so a
+ * later price change never rewrites it. `costMicros` is in micro-USD, an exact
+ * integer: the requests' costs are rounded to the nearest micro-USD when they
+ * are recorded and never drift afterwards.
+ *
+ * `unpricedRequests` counts the requests whose model had no price when they
+ * were made: they add requests and tokens but no cost, so `costMicros` then
+ * covers `requests - unpricedRequests` requests. A group with no requests is
+ * all zeros.
+ */
+export const UsageTotals = Type.Object(USAGE_TOTAL_FIELDS, {
+  $id: "UsageTotals",
+  additionalProperties: false,
+});
+export type UsageTotals = Static<typeof UsageTotals>;
+
+/** `GET /api/usage`: what one UTC day used. Days run 00:00:00Z to 24:00:00Z. */
+export const UsageDayTotal = Type.Object(
+  {
+    day: Type.String({
+      pattern: "^\\d{4}-\\d{2}-\\d{2}$",
+      description: "the UTC day (00:00:00Z to 24:00:00Z) the requests were recorded in",
+    }),
+    ...USAGE_TOTAL_FIELDS,
+  },
+  { $id: "UsageDayTotal", additionalProperties: false },
+);
+export type UsageDayTotal = Static<typeof UsageDayTotal>;
+
+/** `GET /api/usage`: what one Provider's models used. */
+export const UsageProviderTotal = Type.Object(
+  { providerId: Type.String({ description: "the Provider the requests went to" }), ...USAGE_TOTAL_FIELDS },
+  { $id: "UsageProviderTotal", additionalProperties: false },
+);
+export type UsageProviderTotal = Static<typeof UsageProviderTotal>;
+
+/** `GET /api/usage`: what one Session used, whether or not its record still exists (ticket 14). */
+export const UsageSessionTotal = Type.Object(
+  { sessionId: Type.String(), ...USAGE_TOTAL_FIELDS },
+  { $id: "UsageSessionTotal", additionalProperties: false },
+);
+export type UsageSessionTotal = Static<typeof UsageSessionTotal>;
+
+/** `GET /api/usage`: what one Agent used. Its Slot places it in its Session's Workflow. */
+export const UsageAgentTotal = Type.Object(
+  {
+    sessionId: Type.String(),
+    agentId: Type.String(),
+    slot: Type.String({ description: "the Slot the Agent fills, e.g. `worker`" }),
+    ...USAGE_TOTAL_FIELDS,
+  },
+  { $id: "UsageAgentTotal", additionalProperties: false },
+);
+export type UsageAgentTotal = Static<typeof UsageAgentTotal>;
+
+/**
+ * `GET /api/usage`: the usage report (ticket 13) — every model request the
+ * Factory recorded, rolled up overall and per UTC day, Provider, Session and
+ * Agent. It is built from the usage records alone, so it stays complete after
+ * a Session's record is deleted (ticket 14).
+ */
+export const UsageReport = Type.Object(
+  {
+    totals: UsageTotals,
+    byDay: Type.Array(UsageDayTotal, { description: "one entry per UTC day, newest first" }),
+    byProvider: Type.Array(UsageProviderTotal, { description: "one entry per Provider id, by id" }),
+    bySession: Type.Array(UsageSessionTotal, { description: "one entry per Session id, by id" }),
+    byAgent: Type.Array(UsageAgentTotal, { description: "one entry per Agent, by Session id and Slot" }),
+  },
+  { $id: "UsageReport", additionalProperties: false },
+);
+export type UsageReport = Static<typeof UsageReport>;
+
+// ---------------------------------------------------------------------------
 // Sessions and Agents
 // ---------------------------------------------------------------------------
 
@@ -173,6 +288,8 @@ export const AgentSummary = Type.Object(
     model: Type.String({ description: "the model string the Agent runs on, e.g. `faux/m1`" }),
     status: AgentStatus,
     container: ContainerState,
+    /** What this Agent's model requests used and are estimated to have cost (ticket 13). */
+    usage: UsageTotals,
     createdAt: Type.String({ format: "date-time" }),
     updatedAt: Type.String({ format: "date-time" }),
   },
@@ -207,6 +324,7 @@ export const Session = Type.Object(
         "and any the reviewer approved installing at runtime, with the content hash of the copy the Session got",
     }),
     error: Type.Union([Type.String(), Type.Null()], { description: "why the Session failed, when it did" }),
+    usage: UsageTotals,
     createdAt: Type.String({ format: "date-time" }),
     updatedAt: Type.String({ format: "date-time" }),
     agents: Type.Array(AgentSummary, { description: "every Agent of the Session, in Slot order" }),

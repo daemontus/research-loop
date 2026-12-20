@@ -478,6 +478,20 @@ async function handleApi(
   }
 
   // /api/settings: the Operator's settings (the Import roots, ticket 07).
+  // /api/usage: what every recorded model request used and is estimated to
+  // have cost (ticket 13), rolled up overall and per UTC day, Provider,
+  // Session and Agent. It is built from the usage records alone, so it stays
+  // complete after a Session's record is deleted (ticket 14).
+  if (parts[1] === "usage") {
+    if (parts.length !== 2) {
+      sendApiError(res, 404, "not_found", `no API route ${method} ${pathname}`);
+      return;
+    }
+    if (!READ_METHODS.has(method)) return methodNotAllowed(res, req, pathname);
+    sendJson(res, 200, factory.usageReport());
+    return;
+  }
+
   if (parts[1] === "settings") {
     if (parts.length !== 2) {
       sendApiError(res, 404, "not_found", `no API route ${method} ${pathname}`);

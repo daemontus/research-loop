@@ -655,6 +655,18 @@ export class ProviderService {
     };
   }
 
+  /**
+   * The price of one model as it stands now — the Operator's pin when they
+   * pinned one, otherwise the price discovery recorded (the catalog's) — or
+   * null when the model has no price. Ticket 13 reads it when a request is
+   * recorded, so the row keeps the price that applied then.
+   */
+  modelPrice(providerId: string, modelId: string): ModelPricing | null {
+    const stored = this.#store.getProviderModel(providerId, modelId);
+    if (stored === null) return null;
+    return metadataOf(stored).cost;
+  }
+
   /** The limiter of one Provider, or null when there is no such record. */
   limiterFor(providerId: string): ReturnType<ProviderLimiters["for"]> | null {
     const row = this.#store.getProvider(providerId);

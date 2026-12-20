@@ -3,8 +3,10 @@
  *
  * It lives in the data directory (`factory.db`) and holds the Factory's
  * records: configuration records, Sessions and Agents (tickets 03 and 04),
- * Providers with their limits and model metadata (ticket 05); later tickets
- * add usage and tombstones.
+ * Providers with their limits and model metadata (ticket 05), Environments
+ * (ticket 08), Secrets metadata (ticket 09), the Skill library (ticket 10),
+ * human messages (ticket 12) and usage records (ticket 13); later tickets add
+ * tombstones.
  *
  * Node's built-in `node:sqlite` is used, so the daemon has no native module to
  * build and no dependency to install for its store.
@@ -15,10 +17,21 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Value } from "typebox/value";
 
-import { ConfigRecord } from "../schema.ts";
+import {
+  ConfigRecord,
+  UsageReport as UsageReportSchema,
+  type ModelPricing,
+  type UsageAgentTotal,
+  type UsageDayTotal,
+  type UsageProviderTotal,
+  type UsageReport,
+  type UsageSessionTotal,
+  type UsageTotals,
+} from "../schema.ts";
+import { utcDayOf } from "../usage/cost.ts";
 
 /** Schema version written by this build. */
-export const SCHEMA_VERSION = 8;
+export const SCHEMA_VERSION = 9;
 
 const MIGRATIONS: string[] = [
   // 1: the configuration records and the Factory's own metadata.
@@ -161,6 +174,36 @@ const MIGRATIONS: string[] = [
     delivered_at TEXT
   );
   CREATE INDEX human_messages_session ON human_messages(session_id);
+  `,
+  // 9: usage records (ticket 13). One row per finalized model request whose
+  // response reported tokens: the token counts, the unit prices applied at
+  // that moment and the estimated cost in micro-USD. `request_key` is the row's
+  // idempotence key — for a request whose assistant message is in a transcript,
+  // `transcript:<entry id>` — so replaying a transcript after a crash can never
+  // count the same request twice. The rows carry no foreign key to `sessions`:
+  // usage history outlives the Session record (ticket 14's tombstones and
+  // deletion keep it), and a Session id here may name a Session that is gone.
+  `
+  CREATE TABLE usage_records (
+    request_key TEXT PRIMARY KEY,
+    at TEXT NOT NULL,
+    day TEXT NOT NULL,
+    session_id TEXT,
+    agent_id TEXT,
+    slot TEXT,
+    provider_id TEXT NOT NULL,
+    model_id TEXT NOT NULL,
+    tokens_input INTEGER NOT NULL,
+    tokens_output INTEGER NOT NULL,
+    tokens_cache_read INTEGER NOT NULL,
+    tokens_cache_write INTEGER NOT NULL,
+    price TEXT,
+    cost_micros INTEGER
+  );
+  CREATE INDEX usage_records_session ON usage_records(session_id);
+  CREATE INDEX usage_records_agent ON usage_records(agent_id);
+  CREATE INDEX usage_records_provider ON usage_records(provider_id);
+  CREATE INDEX usage_records_day ON usage_records(day);
   `,
 ];
 
@@ -447,6 +490,164 @@ interface RawHumanMessage {
   text: string;
   created_at: string;
   delivered_at: string | null;
+}
+
+/**
+ * One usage record (ticket 13) as stored: one finalized model request's token
+ * counts, the unit prices applied at that moment and the estimated cost in
+ * micro-USD. `price` and `costMicros` are null when the model had no price.
+ */
+export interface UsageRow {
+  /** The record's idempotence key: `transcript:<entry id>` for a transcript-ed request. */
+  requestKey: string;
+  at: string;
+  /** The UTC day of `at`, `YYYY-MM-DD`. */
+  day: string;
+  sessionId: string | null;
+  agentId: string | null;
+  slot: string | null;
+  providerId: string;
+  modelId: string;
+  tokensInput: number;
+  tokensOutput: number;
+  tokensCacheRead: number;
+  tokensCacheWrite: number;
+  /** The rates applied (USD per million tokens), or null when the model was unpriced. */
+  price: ModelPricing | null;
+  /** The estimated cost in micro-USD, or null when the model was unpriced. */
+  costMicros: number | null;
+}
+
+/** What is needed to record one model request's usage. */
+export interface NewUsageRecord {
+  requestKey: string;
+  /** When the response was finalized (ISO timestamp); now by default. */
+  at?: string;
+  sessionId?: string | null;
+  agentId?: string | null;
+  slot?: string | null;
+  providerId: string;
+  modelId: string;
+  tokensInput: number;
+  tokensOutput: number;
+  tokensCacheRead: number;
+  tokensCacheWrite: number;
+  /** The rates applied, or null when the model was unpriced. */
+  price?: ModelPricing | null;
+  costMicros?: number | null;
+}
+
+interface RawUsageRecord {
+  request_key: string;
+  at: string;
+  day: string;
+  session_id: string | null;
+  agent_id: string | null;
+  slot: string | null;
+  provider_id: string;
+  model_id: string;
+  tokens_input: number;
+  tokens_output: number;
+  tokens_cache_read: number;
+  tokens_cache_write: number;
+  price: string | null;
+  cost_micros: number | null;
+}
+
+interface RawUsageGroup {
+  requests: number;
+  unpriced: number;
+  tokens_input: number;
+  tokens_output: number;
+  tokens_cache_read: number;
+  tokens_cache_write: number;
+  cost_micros: number;
+}
+
+interface RawUsageDayGroup extends RawUsageGroup {
+  day: string;
+}
+
+interface RawUsageProviderGroup extends RawUsageGroup {
+  provider_id: string;
+}
+
+interface RawUsageSessionGroup extends RawUsageGroup {
+  session_id: string | null;
+}
+
+interface RawUsageAgentGroup extends RawUsageGroup {
+  session_id: string | null;
+  agent_id: string | null;
+  slot: string | null;
+}
+
+/** The SELECT list every usage rollup shares. */
+const USAGE_GROUP_SELECT = `COUNT(*) AS requests,
+  COALESCE(SUM(CASE WHEN cost_micros IS NULL THEN 1 ELSE 0 END), 0) AS unpriced,
+  COALESCE(SUM(tokens_input), 0) AS tokens_input,
+  COALESCE(SUM(tokens_output), 0) AS tokens_output,
+  COALESCE(SUM(tokens_cache_read), 0) AS tokens_cache_read,
+  COALESCE(SUM(tokens_cache_write), 0) AS tokens_cache_write,
+  COALESCE(SUM(cost_micros), 0) AS cost_micros`;
+
+function toUsageTotals(row: RawUsageGroup): UsageTotals {
+  return {
+    requests: row.requests,
+    unpricedRequests: row.unpriced,
+    tokens: {
+      input: row.tokens_input,
+      output: row.tokens_output,
+      cacheRead: row.tokens_cache_read,
+      cacheWrite: row.tokens_cache_write,
+      total: row.tokens_input + row.tokens_output + row.tokens_cache_read + row.tokens_cache_write,
+    },
+    costMicros: row.cost_micros,
+  };
+}
+
+function parsePrice(raw: string | null): ModelPricing | null {
+  if (raw === null || raw === undefined || raw.trim() === "") return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null) return null;
+    const record = parsed as { input?: unknown; output?: unknown; cacheRead?: unknown; cacheWrite?: unknown };
+    if (
+      typeof record.input !== "number" ||
+      typeof record.output !== "number" ||
+      typeof record.cacheRead !== "number" ||
+      typeof record.cacheWrite !== "number"
+    ) {
+      return null;
+    }
+    return {
+      input: record.input,
+      output: record.output,
+      cacheRead: record.cacheRead,
+      cacheWrite: record.cacheWrite,
+    };
+  } catch {
+    return null;
+  }
+}
+
+function toUsageRow(row: RawUsageRecord): UsageRow {
+  return {
+    requestKey: row.request_key,
+    at: row.at,
+    day: row.day,
+    sessionId: row.session_id,
+    agentId: row.agent_id,
+    slot: row.slot,
+    providerId: row.provider_id,
+    modelId: row.model_id,
+    tokensInput: row.tokens_input,
+    tokensOutput: row.tokens_output,
+    tokensCacheRead: row.tokens_cache_read,
+    tokensCacheWrite: row.tokens_cache_write,
+    price: parsePrice(row.price),
+    costMicros: row.cost_micros,
+  };
 }
 
 interface RawProvider {
@@ -1232,6 +1433,149 @@ export class FactoryStore {
   deleteEnvironment(id: string): boolean {
     const result = this.#db.prepare("DELETE FROM environments WHERE id = ?").run(id);
     return Number(result.changes) > 0;
+  }
+
+  // -- usage records (ticket 13) ------------------------------------------
+
+  /**
+   * Record one finalized model request's usage. The record is keyed by
+   * `requestKey`, so recording the same request again — a transcript replayed
+   * after a restart — changes nothing and reports `recorded: false`.
+   */
+  recordUsage(record: NewUsageRecord): { recorded: boolean; row: UsageRow } {
+    const at = record.at ?? new Date().toISOString();
+    const price = record.price ?? null;
+    const costMicros = price === null ? null : (record.costMicros ?? null);
+    const result = this.#db
+      .prepare(
+        `INSERT INTO usage_records (
+           request_key, at, day, session_id, agent_id, slot, provider_id, model_id,
+           tokens_input, tokens_output, tokens_cache_read, tokens_cache_write, price, cost_micros
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(request_key) DO NOTHING`,
+      )
+      .run(
+        record.requestKey,
+        at,
+        utcDayOf(at),
+        record.sessionId ?? null,
+        record.agentId ?? null,
+        record.slot ?? null,
+        record.providerId,
+        record.modelId,
+        record.tokensInput,
+        record.tokensOutput,
+        record.tokensCacheRead,
+        record.tokensCacheWrite,
+        price === null ? null : JSON.stringify(price),
+        costMicros,
+      );
+    const recorded = Number(result.changes) > 0;
+    const row = this.getUsageRecord(record.requestKey);
+    if (row === null) throw new Error(`the usage record ${record.requestKey} was not stored`);
+    return { recorded, row };
+  }
+
+  /** One usage record by its idempotence key, or null. */
+  getUsageRecord(requestKey: string): UsageRow | null {
+    const row = this.#db.prepare("SELECT * FROM usage_records WHERE request_key = ?").get(requestKey) as unknown as
+      | RawUsageRecord
+      | undefined;
+    return row === undefined ? null : toUsageRow(row);
+  }
+
+  /** Every usage record, oldest first (tests and the CLI read them). */
+  listUsageRecords(): UsageRow[] {
+    const rows = this.#db
+      .prepare("SELECT * FROM usage_records ORDER BY at, request_key")
+      .all() as unknown as RawUsageRecord[];
+    return rows.map(toUsageRow);
+  }
+
+  /** What every recorded request used, overall. */
+  usageTotals(): UsageTotals {
+    const row = this.#db.prepare(`SELECT ${USAGE_GROUP_SELECT} FROM usage_records`).get() as unknown as RawUsageGroup;
+    return toUsageTotals(row);
+  }
+
+  /** What one Session's requests used; all zeros when it never made one. */
+  usageTotalsForSession(sessionId: string): UsageTotals {
+    const row = this.#db
+      .prepare(`SELECT ${USAGE_GROUP_SELECT} FROM usage_records WHERE session_id = ?`)
+      .get(sessionId) as unknown as RawUsageGroup;
+    return toUsageTotals(row);
+  }
+
+  /** What each Agent of one Session used, keyed by Agent id. */
+  usageTotalsByAgentInSession(sessionId: string): Map<string, UsageTotals> {
+    const rows = this.#db
+      .prepare(
+        `SELECT agent_id, ${USAGE_GROUP_SELECT} FROM usage_records
+          WHERE session_id = ? GROUP BY agent_id ORDER BY agent_id`,
+      )
+      .all(sessionId) as unknown as Array<RawUsageGroup & { agent_id: string | null }>;
+    const out = new Map<string, UsageTotals>();
+    for (const row of rows) {
+      if (row.agent_id === null) continue;
+      out.set(row.agent_id, toUsageTotals(row));
+    }
+    return out;
+  }
+
+  /** Usage per UTC day, newest day first. */
+  usageTotalsByDay(): UsageDayTotal[] {
+    const rows = this.#db
+      .prepare(`SELECT day, ${USAGE_GROUP_SELECT} FROM usage_records GROUP BY day ORDER BY day DESC`)
+      .all() as unknown as RawUsageDayGroup[];
+    return rows.map((row) => ({ day: row.day, ...toUsageTotals(row) }));
+  }
+
+  /** Usage per Provider id, by id. */
+  usageTotalsByProvider(): UsageProviderTotal[] {
+    const rows = this.#db
+      .prepare(`SELECT provider_id, ${USAGE_GROUP_SELECT} FROM usage_records GROUP BY provider_id ORDER BY provider_id`)
+      .all() as unknown as RawUsageProviderGroup[];
+    return rows.map((row) => ({ providerId: row.provider_id, ...toUsageTotals(row) }));
+  }
+
+  /** Usage per Session id, by id. Includes Sessions whose record is gone (ticket 14). */
+  usageTotalsBySession(): UsageSessionTotal[] {
+    const rows = this.#db
+      .prepare(
+        `SELECT session_id, ${USAGE_GROUP_SELECT} FROM usage_records
+          WHERE session_id IS NOT NULL GROUP BY session_id ORDER BY session_id`,
+      )
+      .all() as unknown as RawUsageSessionGroup[];
+    return rows.map((row) => ({ sessionId: row.session_id ?? "", ...toUsageTotals(row) }));
+  }
+
+  /** Usage per Agent, by Session id and Slot. */
+  usageTotalsByAgent(): UsageAgentTotal[] {
+    const rows = this.#db
+      .prepare(
+        `SELECT session_id, agent_id, slot, ${USAGE_GROUP_SELECT} FROM usage_records
+          WHERE agent_id IS NOT NULL GROUP BY session_id, agent_id, slot ORDER BY session_id, slot, agent_id`,
+      )
+      .all() as unknown as RawUsageAgentGroup[];
+    return rows.map((row) => ({
+      sessionId: row.session_id ?? "",
+      agentId: row.agent_id ?? "",
+      slot: row.slot ?? "",
+      ...toUsageTotals(row),
+    }));
+  }
+
+  /** The whole usage report `GET /api/usage` serves. */
+  usageReport(): UsageReport {
+    const report: UsageReport = {
+      totals: this.usageTotals(),
+      byDay: this.usageTotalsByDay(),
+      byProvider: this.usageTotalsByProvider(),
+      bySession: this.usageTotalsBySession(),
+      byAgent: this.usageTotalsByAgent(),
+    };
+    if (!Value.Check(UsageReportSchema, report)) throw new Error("the usage report does not match its schema");
+    return report;
   }
 
   /** Close the database. Safe to call twice. */

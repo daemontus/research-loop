@@ -54,6 +54,21 @@
  * already answered, so a Session that survives a Factory restart continues the
  * script and never repeats a turn.
  *
+ * Ticket 13 added `usage`, so a test can script the token counts a turn
+ * reports — that is what the usage records and the cost estimates are checked
+ * against:
+ *
+ * ```json
+ * { "text": "Done.", "usage": { "input": 1200, "output": 300, "cacheRead": 800, "cacheWrite": 100 } }
+ * ```
+ *
+ * Without it the faux Provider reports the usage pi-ai estimates from the
+ * prompt and the answer (non-zero, but a test that checks totals must not
+ * depend on how text is chunked, so it scripts the counts it wants). A turn
+ * that ends as an error or aborted and reports no `usage` reports no tokens at
+ * all — like a Provider that failed before serving anything — so a failed
+ * attempt adds no usage record; the retry that answers does.
+ *
  * For tests that need to know which requests reached the model, the optional
  * `PAT_A_MAT_FAUX_TRACE` names a file the adapter appends one JSON line to per
  * model request, after the pause gate of the `AgentRuntime`: a request that is
@@ -92,6 +107,14 @@ export interface FauxToolCall {
   id?: string;
 }
 
+/** The token counts a scripted turn reports as the usage of its response (ticket 13). */
+export interface FauxUsage {
+  input: number;
+  output: number;
+  cacheRead?: number;
+  cacheWrite?: number;
+}
+
 /** One scripted turn: what the faux model answers one request with. */
 export interface FauxTurn {
   text?: string;
@@ -101,6 +124,8 @@ export interface FauxTurn {
   errorMessage?: string;
   /** Hold the answer back for this many milliseconds (a slow turn). */
   delayMs?: number;
+  /** The token counts the response reports (ticket 13); absent: pi-ai's estimate. */
+  usage?: FauxUsage;
 }
 
 /** A script of turns, one list per Slot name. */
@@ -136,6 +161,32 @@ function parseTurn(raw: unknown, where: string): FauxTurn {
       throw invalid(`${where}.delayMs must be a non-negative number`);
     }
     turn.delayMs = record.delayMs;
+  }
+  if (record.usage !== undefined) {
+    if (typeof record.usage !== "object" || record.usage === null || Array.isArray(record.usage)) {
+      throw invalid(`${where}.usage must be an object like { "input": 1200, "output": 300 }`);
+    }
+    const raw = record.usage as Record<string, unknown>;
+    const usage: FauxUsage = { input: 0, output: 0 };
+    let named = 0;
+    for (const key of ["input", "output", "cacheRead", "cacheWrite"] as const) {
+      const value = raw[key];
+      if (value === undefined) continue;
+      if (typeof value !== "number" || !Number.isInteger(value) || value < 0) {
+        throw invalid(`${where}.usage.${key} must be a whole, non-negative number of tokens`);
+      }
+      usage[key] = value;
+      named += 1;
+    }
+    for (const key of Object.keys(raw)) {
+      if (key !== "input" && key !== "output" && key !== "cacheRead" && key !== "cacheWrite") {
+        throw invalid(`${where}.usage.${key} is not a token count: use input, output, cacheRead and cacheWrite`);
+      }
+    }
+    if (named === 0) {
+      throw invalid(`${where}.usage must name at least one of input, output, cacheRead and cacheWrite`);
+    }
+    turn.usage = usage;
   }
   if (record.toolCalls !== undefined) {
     if (!Array.isArray(record.toolCalls)) throw invalid(`${where}.toolCalls must be an array`);
@@ -354,6 +405,45 @@ function appendTrace(file: string, record: FauxTraceRecord | FauxTraceEndRecord)
   }
 }
 
+const ZERO_USAGE_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 };
+
+/**
+ * Put a turn's scripted usage on the response it produced (ticket 13).
+ *
+ * Without a scripted `usage`, a response that ended as `error` or `aborted`
+ * reports **no** tokens: a Provider that failed before serving anything bills
+ * nothing, and the failed attempt of a retried request must add no usage
+ * record. (pi-ai's faux provider would otherwise report the prompt it
+ * estimated for the failed request.) A successful response keeps pi-ai's
+ * estimate.
+ */
+function applyScriptedUsage(message: AssistantMessage, scripted: FauxUsage | undefined): void {
+  if (scripted === undefined) {
+    if (message.stopReason !== "error" && message.stopReason !== "aborted") return;
+    message.usage = {
+      input: 0,
+      output: 0,
+      cacheRead: 0,
+      cacheWrite: 0,
+      totalTokens: 0,
+      cost: { ...ZERO_USAGE_COST },
+    };
+    return;
+  }
+  const input = scripted.input;
+  const output = scripted.output;
+  const cacheRead = scripted.cacheRead ?? 0;
+  const cacheWrite = scripted.cacheWrite ?? 0;
+  message.usage = {
+    input,
+    output,
+    cacheRead,
+    cacheWrite,
+    totalTokens: input + output + cacheRead + cacheWrite,
+    cost: { ...ZERO_USAGE_COST },
+  };
+}
+
 /**
  * Resolve a `faux/<id>` model string for one Slot: its own faux provider, its
  * own list of scripted turns, consumed in order by that Agent's requests.
@@ -421,11 +511,17 @@ export function resolveFauxModel(
       }
       const startedAt = Date.now();
       const inner = faux.provider.streamSimple(requested, context, streamOptions);
-      if (!tracing) return inner;
-      // The trace's end line is written before the consumer sees the terminal
-      // event, so a test never has to wait for it.
+      // The turn this request consumes: the faux provider answers with the
+      // turns in order, one per request, and `request` counts from the turns
+      // this Agent's transcript had already answered (`consumed`), so the turn
+      // is the one at `request - 1` of the Slot's list.
+      const scripted = turns[request - 1]?.usage;
+      // The response passes through one stream of our own: the scripted usage
+      // goes on the terminal message before the consumer sees it (and the
+      // trace's end line is written first, so a test never waits for it).
       const out = createAssistantMessageEventStream();
       const end = (stopReason: string): void => {
+        if (!tracing) return;
         appendTrace(trace, {
           kind: "end",
           id,
@@ -443,6 +539,7 @@ export function resolveFauxModel(
           for await (const event of inner) {
             if (event.type === "done" || event.type === "error") {
               const terminal = event.type === "done" ? event.message : event.error;
+              applyScriptedUsage(terminal, scripted);
               end(terminal.stopReason);
               out.push(event);
               out.end(terminal);

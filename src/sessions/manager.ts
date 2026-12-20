@@ -64,7 +64,7 @@ import { Redactor, type SecretValue } from "../secrets/redact.ts";
 import { SecretFile } from "../secrets/secrets-file.ts";
 import { SecretsService } from "../secrets/service.ts";
 import { PiAgentRuntime } from "../runtime/pi-agent-runtime.ts";
-import type { AgentConversation, AgentRuntime } from "../runtime/types.ts";
+import type { AgentConversation, AgentRuntime, ResolvedModel } from "../runtime/types.ts";
 import { removeTree } from "../sandbox/fuse.ts";
 import { cleanupOrphanViews } from "../sandbox/orphans.ts";
 import {
@@ -95,8 +95,19 @@ import {
   type TranscriptEntry,
   type TranscriptPage,
   type TranscriptPurpose,
+  type UsageReport,
+  type UsageTotals,
   type WorkflowName,
 } from "../schema.ts";
+import {
+  effectiveRates,
+  emptyUsageTotals,
+  estimateCostMicros,
+  tokenCountsOf,
+  tokenTotal,
+  type TokenCounts,
+} from "../usage/cost.ts";
+import type { UsageRow } from "../daemon/store.ts";
 import {
   DEFAULT_TRANSCRIPT_PAGE,
   MAX_TRANSCRIPT_PAGE,
@@ -336,7 +347,7 @@ function exportSandbox(store: SandboxStore): ExportResult {
   }
 }
 
-function toAgentSummary(row: AgentRow, container: ContainerState): AgentSummary {
+function toAgentSummary(row: AgentRow, container: ContainerState, usage: UsageTotals): AgentSummary {
   return {
     id: row.id,
     sessionId: row.sessionId,
@@ -345,12 +356,13 @@ function toAgentSummary(row: AgentRow, container: ContainerState): AgentSummary 
     model: row.model,
     status: row.status as AgentStatus,
     container,
+    usage,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
 }
 
-function toSession(row: SessionRow, agents: AgentSummary[]): Session {
+function toSession(row: SessionRow, agents: AgentSummary[], usage: UsageTotals): Session {
   return {
     id: row.id,
     workflow: row.workflow as WorkflowName,
@@ -364,6 +376,7 @@ function toSession(row: SessionRow, agents: AgentSummary[]): Session {
     secrets: row.secrets,
     skills: row.skills.map((entry) => ({ name: entry.name, contentHash: entry.contentHash })),
     error: row.error,
+    usage,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
     agents,
@@ -667,20 +680,34 @@ export class Factory {
 
   /** Every Session, newest first. */
   listSessions(): Session[] {
-    return this.#store.listSessions().map((row) => toSession(row, this.#agentsOf(row.id)));
+    return this.#store.listSessions().map((row) => this.#sessionOf(row));
   }
 
   /** One Session. Throws a 404 `FactoryError` when there is no such Session. */
   getSession(id: string): Session {
     const row = this.#requireSession(id);
-    return toSession(row, this.#agentsOf(id));
+    return this.#sessionOf(row);
+  }
+
+  /** One stored Session as the API reports it, with its Agents and its usage (ticket 13). */
+  #sessionOf(row: SessionRow): Session {
+    return toSession(
+      row,
+      this.#agentsOf(row.id),
+      this.#store.usageTotalsForSession(row.id),
+    );
   }
 
   /** A Session's Agents as the API reports them, with whether a Container is up right now. */
   #agentsOf(sessionId: string): AgentSummary[] {
+    const usage = this.#store.usageTotalsByAgentInSession(sessionId);
     return this.#store.listAgents(sessionId).map((row) => {
       const live = this.#running.get(sessionId)?.agents.find((agent) => agent.slot === row.slot);
-      return toAgentSummary(row, live?.container.hasContainer === true ? "running" : "stopped");
+      return toAgentSummary(
+        row,
+        live?.container.hasContainer === true ? "running" : "stopped",
+        usage.get(row.id) ?? emptyUsageTotals(),
+      );
     });
   }
 
@@ -688,6 +715,67 @@ export class Factory {
     const row = this.#store.getSession(id);
     if (row === null) throw notFound(`no Session ${id}`);
     return row;
+  }
+
+  // -- usage and cost (ticket 13) -----------------------------------------
+
+  /**
+   * Record one model request's usage: its token counts, the price that applies
+   * to its model **now** and the cost estimate that follows from it. The row
+   * keeps that price and cost for good, so editing a price later changes the
+   * estimates of later requests only.
+   *
+   * `requestKey` is the record's idempotence key. For a request whose
+   * assistant message is a transcript entry the Factory passes
+   * `transcript:<entry id>` (see `#recordAssistantUsage`), so replaying a
+   * transcript after a restart can never count the same request twice. A model
+   * call the Factory makes outside an Agent's transcript — compaction
+   * (tickets 26–29) — passes a key of its own, e.g. `aux:<id>`.
+   *
+   * Returns null when the request reported no tokens at all (there is nothing
+   * to record), and `recorded: false` when the key had been recorded before.
+   */
+  recordUsage(input: {
+    requestKey: string;
+    sessionId?: string | null;
+    agentId?: string | null;
+    slot?: string | null;
+    providerId: string;
+    modelId: string;
+    tokens: TokenCounts;
+    /** When the response was finalized; now by default. */
+    at?: string;
+  }): { recorded: boolean; row: UsageRow } | null {
+    if (tokenTotal(input.tokens) === 0) return null;
+    const declared = this.#providers.modelPrice(input.providerId, input.modelId);
+    const price = declared === null ? null : effectiveRates(declared);
+    const costMicros = price === null ? null : estimateCostMicros(input.tokens, price);
+    const result = this.#store.recordUsage({
+      requestKey: input.requestKey,
+      ...(input.at === undefined ? {} : { at: input.at }),
+      sessionId: input.sessionId ?? null,
+      agentId: input.agentId ?? null,
+      slot: input.slot ?? null,
+      providerId: input.providerId,
+      modelId: input.modelId,
+      tokensInput: input.tokens.input,
+      tokensOutput: input.tokens.output,
+      tokensCacheRead: input.tokens.cacheRead,
+      tokensCacheWrite: input.tokens.cacheWrite,
+      price,
+      costMicros,
+    });
+    // A new usage record changes the Session's usage totals: publish the
+    // Session so the Dashboard's cost updates live (ticket 11's session event).
+    if (result.recorded && input.sessionId !== undefined && input.sessionId !== null) {
+      this.#sessionChanged(input.sessionId);
+    }
+    return result;
+  }
+
+  /** The usage report `GET /api/usage` serves: totals overall and per day, Provider, Session and Agent. */
+  usageReport(): UsageReport {
+    return this.#store.usageReport();
   }
 
   /**
@@ -775,7 +863,7 @@ export class Factory {
     try {
       const row = this.#store.getSession(sessionId);
       if (row === null) return;
-      this.#events.sessionChanged(toSession(row, this.#agentsOf(sessionId)));
+      this.#events.sessionChanged(this.#sessionOf(row));
     } catch (error) {
       this.#log(`session ${sessionId}: the change event could not be published: ${errorMessage(error)}`);
     }
@@ -1691,6 +1779,46 @@ export class Factory {
     return { ok: true, name: skill.name, description: skill.description };
   }
 
+  /**
+   * Record the usage of one finalized model response (ticket 13).
+   *
+   * The hook is the Agent's `onMessage`: every assistant message the
+   * conversation records — including a failed attempt a Provider reported
+   * usage for, and the retry that answered — is one model request, and its
+   * pi-ai `usage` carries the token counts. A refused request (the pause gate
+   * said no) records no message and so contributes nothing; a failed attempt
+   * that reported no usage contributes nothing either (its counts are all 0).
+   *
+   * The row is keyed by the transcript entry's id, so the same request can
+   * never be counted twice: a recovered Agent replays its transcript from
+   * `history` and does not record those messages again, and an insert that
+   * somehow repeated a key would change nothing.
+   */
+  #recordAssistantUsage(running: RunningSession, agentRow: AgentRow, model: ResolvedModel, entry: TranscriptEntry): void {
+    const message = entry.message as { usage?: unknown } | null;
+    const tokens = tokenCountsOf(message?.usage);
+    if (tokens === null || tokenTotal(tokens) === 0) return;
+    const result = this.recordUsage({
+      requestKey: `transcript:${entry.id}`,
+      sessionId: running.id,
+      agentId: agentRow.id,
+      slot: agentRow.slot,
+      providerId: model.provider,
+      modelId: model.modelId,
+      tokens,
+      at: entry.at,
+    });
+    if (result?.recorded !== true) return;
+    this.#log(
+      `session ${running.id}: ${agentRow.slot} used ${tokenTotal(tokens)} tokens ` +
+        `(${tokens.input} input, ${tokens.output} output, ${tokens.cacheRead} cache read, ` +
+        `${tokens.cacheWrite} cache write) ` +
+        (result.row.costMicros === null
+          ? "on an unpriced model"
+          : `for an estimated ${result.row.costMicros} micro-USD`),
+    );
+  }
+
   #openAgent(
     running: RunningSession,
     agentRow: AgentRow,
@@ -1810,6 +1938,9 @@ export class Factory {
       onMessage: (record) => {
         const entry = transcript.append(record);
         entries.push(entry);
+        // One usage record per finalized model response (ticket 13), keyed by
+        // the entry's id so a replayed transcript can never double-count it.
+        if (entry.role === "assistant") this.#recordAssistantUsage(running, agentRow, model, entry);
         // A human message's entry is in the transcript now: mark the durable
         // message delivered (ticket 12). A crash before this line leaves it
         // pending, and `#pendingHumanMessage` finds the entry in the transcript

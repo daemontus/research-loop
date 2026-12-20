@@ -57,6 +57,14 @@ class FakeSink implements ConnectionSink {
   }
 }
 
+/** No usage: the events hub does not care about it, but a Session always carries it (ticket 13). */
+const NO_USAGE: Session["usage"] = {
+  requests: 0,
+  unpricedRequests: 0,
+  tokens: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+  costMicros: 0,
+};
+
 function sessionOf(id: string, status = "worker_working"): Session {
   return {
     id,
@@ -71,6 +79,7 @@ function sessionOf(id: string, status = "worker_working"): Session {
     secrets: [],
     skills: [],
     error: null,
+    usage: NO_USAGE,
     createdAt: "2026-01-01T00:00:00.000Z",
     updatedAt: "2026-01-01T00:00:00.000Z",
     agents: [
@@ -82,6 +91,7 @@ function sessionOf(id: string, status = "worker_working"): Session {
         model: "faux/m1",
         status: "idle",
         container: "stopped",
+        usage: NO_USAGE,
         createdAt: "2026-01-01T00:00:00.000Z",
         updatedAt: "2026-01-01T00:00:00.000Z",
       },
@@ -93,6 +103,7 @@ function sessionOf(id: string, status = "worker_working"): Session {
         model: "faux/m1",
         status: "idle",
         container: "stopped",
+        usage: NO_USAGE,
         createdAt: "2026-01-01T00:00:00.000Z",
         updatedAt: "2026-01-01T00:00:00.000Z",
       },
