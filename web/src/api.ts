@@ -50,6 +50,10 @@ export interface Session {
   status: SessionStatus;
   /** True while the Session is paused: no new model requests until it is resumed. */
   paused: boolean;
+  /** The Environment the Session runs in. */
+  environment: string;
+  /** The image reference the Session runs in. */
+  image: string | null;
   error: string | null;
   createdAt: string;
   updatedAt: string;
@@ -162,6 +166,39 @@ export type SandboxSourceSpec =
   | { kind: "clone"; url: string; branch?: string }
   | { kind: "host-path"; path: string }
   | { kind: "archive"; upload: string };
+
+/**
+ * An Environment: a Dockerfile the Factory builds, an agent-facing description
+ * that is injected into system prompts, its Cache paths and the nested-Podman
+ * flag. Images are tagged by the Dockerfile's content hash.
+ */
+export interface Environment {
+  id: string;
+  name: string;
+  description: string;
+  dockerfile: string;
+  cachePaths: string[];
+  nestedPodman: boolean;
+  builtIn: boolean;
+  image: string | null;
+  imageId: string | null;
+  dockerfileHash: string;
+  builtHash: string | null;
+  built: boolean;
+  builtAt: string | null;
+  buildLog: string;
+  buildError: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface EnvironmentChange {
+  name?: string;
+  dockerfile?: string;
+  description?: string;
+  cachePaths?: string[];
+  nestedPodman?: boolean;
+}
 
 /** The Operator's settings: the Import roots a host-path source may copy from. */
 export interface Settings {
@@ -344,10 +381,86 @@ export async function fetchSession(token: string, id: string, signal?: AbortSign
   return await request<Session>(token, `/api/sessions/${encodeURIComponent(id)}`, signal === undefined ? {} : { signal });
 }
 
+/** `GET /api/environments`: every Environment. */
+export async function fetchEnvironments(token: string, signal?: AbortSignal): Promise<Environment[]> {
+  const body = await request<{ environments: Environment[] }>(
+    token,
+    "/api/environments",
+    signal === undefined ? {} : { signal },
+  );
+  return body.environments;
+}
+
+/** `POST /api/environments`: create an Environment. */
+export async function createEnvironment(
+  token: string,
+  body: EnvironmentChange & { id?: string },
+): Promise<Environment> {
+  return await request<Environment>(token, "/api/environments", { method: "POST", body: JSON.stringify(body) });
+}
+
+/** `PUT /api/environments/{id}`: edit an Environment. */
+export async function updateEnvironment(token: string, id: string, body: EnvironmentChange): Promise<Environment> {
+  return await request<Environment>(token, `/api/environments/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    body: JSON.stringify(body),
+  });
+}
+
+/** `DELETE /api/environments/{id}`: delete an Environment. */
+export async function deleteEnvironment(token: string, id: string): Promise<void> {
+  await request<null>(token, `/api/environments/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+/**
+ * `POST /api/environments/{id}/build`: build the Environment's image and stream
+ * its build log. `onLog` is called with every chunk as it arrives; the log has
+ * ended when the promise settles, and the Environment record holds the result.
+ */
+export async function buildEnvironment(
+  token: string,
+  id: string,
+  options: { force?: boolean; onLog?: (chunk: string) => void; signal?: AbortSignal } = {},
+): Promise<void> {
+  const response = await fetch(`/api/environments/${encodeURIComponent(id)}/build`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/json" },
+    body: JSON.stringify(options.force === true ? { force: true } : {}),
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  });
+  if (!response.ok) {
+    const body: unknown = await response.json().catch(() => null);
+    const message =
+      body !== null && typeof body === "object" && "error" in body
+        ? (body as ApiError).error.message
+        : `HTTP ${response.status}`;
+    throw new Error(message);
+  }
+  const reader = response.body?.getReader();
+  if (reader === undefined) {
+    options.onLog?.(await response.text());
+    return;
+  }
+  const decoder = new TextDecoder();
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    if (value !== undefined && value.length > 0) options.onLog?.(decoder.decode(value, { stream: true }));
+  }
+  const rest = decoder.decode();
+  if (rest !== "") options.onLog?.(rest);
+}
+
 /** `POST /api/sessions`: launch a Session with a prompt, a model and a Sandbox source. */
 export async function launchSession(
   token: string,
-  request_: { prompt: string; model: string; autoApproveFinal?: boolean; source?: SandboxSourceSpec },
+  request_: {
+    prompt: string;
+    model: string;
+    autoApproveFinal?: boolean;
+    source?: SandboxSourceSpec;
+    environment?: string;
+  },
   signal?: AbortSignal,
 ): Promise<Session> {
   return await request<Session>(token, "/api/sessions", {

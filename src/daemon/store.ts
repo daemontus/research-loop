@@ -17,7 +17,7 @@ import { Value } from "typebox/value";
 import { ConfigRecord } from "../schema.ts";
 
 /** Schema version written by this build. */
-export const SCHEMA_VERSION = 4;
+export const SCHEMA_VERSION = 5;
 
 const MIGRATIONS: string[] = [
   // 1: the configuration records and the Factory's own metadata.
@@ -89,6 +89,30 @@ const MIGRATIONS: string[] = [
   );
   CREATE INDEX provider_models_provider ON provider_models(provider_id);
   `,
+  // 5: Environments (ticket 08) and the Environment each Session runs in. An
+  // Environment's Dockerfile is a plain file under the data directory; the
+  // record holds the rest: the agent-facing description, the Cache paths, the
+  // nested-Podman flag and the build state.
+  `
+  CREATE TABLE environments (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    description TEXT NOT NULL,
+    cache_paths TEXT NOT NULL,
+    nested_podman INTEGER NOT NULL DEFAULT 0,
+    built_in INTEGER NOT NULL DEFAULT 0,
+    image TEXT,
+    image_id TEXT,
+    built_hash TEXT,
+    built_at TEXT,
+    build_log TEXT NOT NULL DEFAULT '',
+    build_error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  ALTER TABLE sessions ADD COLUMN environment TEXT NOT NULL DEFAULT 'default';
+  ALTER TABLE sessions ADD COLUMN image TEXT;
+  `,
 ];
 
 /** A Session as stored. */
@@ -100,9 +124,52 @@ export interface SessionRow {
   autoApproveFinal: boolean;
   status: string;
   paused: boolean;
+  /** The Environment the Session was launched in (its id). */
+  environment: string;
+  /** The Environment image reference the Session ran in, when it has one. */
+  image: string | null;
   error: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+/** An Environment as stored. Its Dockerfile is a plain file under the data directory. */
+export interface EnvironmentRow {
+  id: string;
+  name: string;
+  description: string;
+  /** JSON array of the Environment's Cache paths. */
+  cachePaths: string;
+  nestedPodman: boolean;
+  builtIn: boolean;
+  /** The image reference of the last successful build. */
+  image: string | null;
+  imageId: string | null;
+  /** The Dockerfile content hash the image was built from. */
+  builtHash: string | null;
+  builtAt: string | null;
+  buildLog: string;
+  buildError: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** What is needed to record a new Environment. */
+export interface NewEnvironment {
+  id: string;
+  name: string;
+  description: string;
+  cachePaths: string;
+  nestedPodman: boolean;
+  builtIn?: boolean;
+}
+
+/** What may change about an Environment. Absent fields keep their value. */
+export interface EnvironmentPatch {
+  name?: string;
+  description?: string;
+  cachePaths?: string;
+  nestedPodman?: boolean;
 }
 
 /** An Agent as stored. */
@@ -174,6 +241,10 @@ export interface NewSession {
   status: string;
   /** A Session starts unpaused unless it says otherwise. */
   paused?: boolean;
+  /** The Environment the Session runs in (its id); the built-in default when absent. */
+  environment?: string;
+  /** The Environment image reference the Session runs in. */
+  image?: string | null;
 }
 
 /** What is needed to record a new Agent. */
@@ -201,7 +272,26 @@ interface RawSession {
   auto_approve_final: number;
   status: string;
   paused: number;
+  environment: string;
+  image: string | null;
   error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface RawEnvironment {
+  id: string;
+  name: string;
+  description: string;
+  cache_paths: string;
+  nested_podman: number;
+  built_in: number;
+  image: string | null;
+  image_id: string | null;
+  built_hash: string | null;
+  built_at: string | null;
+  build_log: string;
+  build_error: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -264,7 +354,9 @@ function toProviderModelRow(row: RawProviderModel): ProviderModelRow {
 }
 
 const SESSION_COLUMNS =
-  "SELECT id, workflow, prompt, model, auto_approve_final, status, paused, error, created_at, updated_at";
+  "SELECT id, workflow, prompt, model, auto_approve_final, status, paused, environment, image, error, created_at, updated_at";
+const ENVIRONMENT_COLUMNS =
+  "SELECT id, name, description, cache_paths, nested_podman, built_in, image, image_id, built_hash, built_at, build_log, build_error, created_at, updated_at";
 const AGENT_COLUMNS = "SELECT id, session_id, slot, role, model, status, created_at, updated_at";
 
 function toSessionRow(row: RawSession): SessionRow {
@@ -276,7 +368,28 @@ function toSessionRow(row: RawSession): SessionRow {
     autoApproveFinal: row.auto_approve_final === 1,
     status: row.status,
     paused: row.paused === 1,
+    environment: row.environment ?? "default",
+    image: row.image ?? null,
     error: row.error,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function toEnvironmentRow(row: RawEnvironment): EnvironmentRow {
+  return {
+    id: row.id,
+    name: row.name,
+    description: row.description,
+    cachePaths: row.cache_paths,
+    nestedPodman: row.nested_podman === 1,
+    builtIn: row.built_in === 1,
+    image: row.image,
+    imageId: row.image_id,
+    builtHash: row.built_hash,
+    builtAt: row.built_at,
+    buildLog: row.build_log,
+    buildError: row.build_error,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -395,8 +508,9 @@ export class FactoryStore {
     this.#db
       .prepare(
         `INSERT INTO sessions
-           (id, workflow, prompt, model, auto_approve_final, status, paused, error, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+           (id, workflow, prompt, model, auto_approve_final, status, paused, environment, image, error,
+            created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
       )
       .run(
         session.id,
@@ -406,6 +520,8 @@ export class FactoryStore {
         session.autoApproveFinal ? 1 : 0,
         session.status,
         session.paused === true ? 1 : 0,
+        session.environment ?? "default",
+        session.image ?? null,
         now,
         now,
       );
@@ -595,6 +711,111 @@ export class FactoryStore {
     const result = this.#db
       .prepare("DELETE FROM provider_models WHERE provider_id = ? AND model_id = ?")
       .run(providerId, modelId);
+    return Number(result.changes) > 0;
+  }
+
+  // -- Environments -------------------------------------------------------
+
+  /** Record a new Environment. */
+  createEnvironment(environment: NewEnvironment): EnvironmentRow {
+    const now = new Date().toISOString();
+    this.#db
+      .prepare(
+        `INSERT INTO environments
+           (id, name, description, cache_paths, nested_podman, built_in, image, image_id, built_hash,
+            built_at, build_log, build_error, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, '', NULL, ?, ?)`,
+      )
+      .run(
+        environment.id,
+        environment.name,
+        environment.description,
+        environment.cachePaths,
+        environment.nestedPodman ? 1 : 0,
+        environment.builtIn === true ? 1 : 0,
+        now,
+        now,
+      );
+    const row = this.getEnvironment(environment.id);
+    if (row === null) throw new Error(`the Environment ${environment.id} was not stored`);
+    return row;
+  }
+
+  /** One Environment, or null when there is none with that id. */
+  getEnvironment(id: string): EnvironmentRow | null {
+    const row = this.#db.prepare(`${ENVIRONMENT_COLUMNS} FROM environments WHERE id = ?`).get(id) as unknown as
+      | RawEnvironment
+      | undefined;
+    return row === undefined ? null : toEnvironmentRow(row);
+  }
+
+  /** Every Environment, ordered by id. */
+  listEnvironments(): EnvironmentRow[] {
+    const rows = this.#db.prepare(`${ENVIRONMENT_COLUMNS} FROM environments ORDER BY id`).all() as unknown as RawEnvironment[];
+    return rows.map(toEnvironmentRow);
+  }
+
+  /** Change an Environment's description, Cache paths or nested-Podman flag. */
+  updateEnvironment(id: string, patch: EnvironmentPatch): EnvironmentRow | null {
+    const current = this.getEnvironment(id);
+    if (current === null) return null;
+    this.#db
+      .prepare(
+        `UPDATE environments
+            SET name = ?, description = ?, cache_paths = ?, nested_podman = ?, updated_at = ?
+          WHERE id = ?`,
+      )
+      .run(
+        patch.name ?? current.name,
+        patch.description ?? current.description,
+        patch.cachePaths ?? current.cachePaths,
+        (patch.nestedPodman ?? current.nestedPodman) ? 1 : 0,
+        new Date().toISOString(),
+        id,
+      );
+    return this.getEnvironment(id);
+  }
+
+  /**
+   * Record the outcome of a build: the image reference and id, the Dockerfile
+   * hash it was built from, when it finished, its log and its error (null when
+   * it worked).
+   */
+  setEnvironmentBuild(
+    id: string,
+    build: {
+      image: string | null;
+      imageId: string | null;
+      builtHash: string | null;
+      builtAt: string | null;
+      buildLog: string;
+      buildError: string | null;
+    },
+  ): EnvironmentRow | null {
+    if (this.getEnvironment(id) === null) return null;
+    this.#db
+      .prepare(
+        `UPDATE environments
+            SET image = ?, image_id = ?, built_hash = ?, built_at = ?, build_log = ?, build_error = ?,
+                updated_at = ?
+          WHERE id = ?`,
+      )
+      .run(
+        build.image,
+        build.imageId,
+        build.builtHash,
+        build.builtAt,
+        build.buildLog,
+        build.buildError,
+        new Date().toISOString(),
+        id,
+      );
+    return this.getEnvironment(id);
+  }
+
+  /** Delete an Environment record. */
+  deleteEnvironment(id: string): boolean {
+    const result = this.#db.prepare("DELETE FROM environments WHERE id = ?").run(id);
     return Number(result.changes) > 0;
   }
 

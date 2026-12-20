@@ -148,6 +148,10 @@ export const Session = Type.Object(
     paused: Type.Boolean({
       description: "true while the Session is paused: no Agent of it makes a new model request until it is resumed",
     }),
+    environment: Type.String({ description: "the id of the Environment the Session runs in" }),
+    image: Type.Union([Type.String(), Type.Null()], {
+      description: "the Environment image reference the Session runs in (null only for a Session recorded before ticket 08)",
+    }),
     error: Type.Union([Type.String(), Type.Null()], { description: "why the Session failed, when it did" }),
     createdAt: Type.String({ format: "date-time" }),
     updatedAt: Type.String({ format: "date-time" }),
@@ -219,10 +223,131 @@ export const LaunchSessionRequest = Type.Object(
       Type.Boolean({ description: "skip waiting for Final approval (default false)" }),
     ),
     source: Type.Optional(SandboxSourceSpec),
+    environment: Type.Optional(
+      Type.String({
+        minLength: 1,
+        maxLength: 100,
+        description: "the id of the Environment the Session runs in; the built-in `default` Environment when absent",
+      }),
+    ),
   },
   { $id: "LaunchSessionRequest", additionalProperties: false },
 );
 export type LaunchSessionRequest = Static<typeof LaunchSessionRequest>;
+
+// ---------------------------------------------------------------------------
+// Environments (ticket 08)
+// ---------------------------------------------------------------------------
+
+/** An Environment id: a slug, the same shape as a Provider id. */
+export const EnvironmentId = Type.String({
+  pattern: "^[a-z0-9][a-z0-9-]{0,63}$",
+  description: "the Environment's id, e.g. `default` or `rust`",
+  $id: "EnvironmentId",
+});
+
+/** One Cache path: a path inside the Sandbox view, e.g. `/sandbox/target`. */
+export const CachePath = Type.String({
+  minLength: 1,
+  maxLength: 400,
+  description: "a path inside /sandbox (absolute, or relative to it) whose writes never enter the Sandbox",
+  $id: "CachePath",
+});
+
+/**
+ * An **Environment**: a Dockerfile the Factory builds, plus an agent-facing
+ * description that is injected into system prompts, its **Cache paths** and
+ * the nested-Podman flag.
+ *
+ * The Dockerfile's content hash is the image tag
+ * (`localhost/pat-a-mat/env:<hash12>`), so an edit makes a new image and an
+ * unchanged Dockerfile reuses the image it already has. `built` says whether
+ * the image exists for the Dockerfile as it is now; `buildLog` is the log of
+ * the last build that ran.
+ */
+export const Environment = Type.Object(
+  {
+    id: EnvironmentId,
+    name: Type.String({ description: "display name" }),
+    description: Type.String({ description: "the agent-facing description injected into system prompts" }),
+    dockerfile: Type.String({ description: "the Dockerfile's text (the file under the data directory is the source)" }),
+    cachePaths: Type.Array(CachePath, {
+      description: "paths inside /sandbox whose writes go to a per-Agent cache Overlay and never enter the Sandbox",
+    }),
+    nestedPodman: Type.Boolean({
+      description: "true when Containers get the non-privileged setup that makes nested rootless Podman work",
+    }),
+    builtIn: Type.Boolean({ description: "true for the built-in default Environment, which cannot be deleted" }),
+    image: Type.Union([Type.String(), Type.Null()], {
+      description: "the image reference of the last successful build, tagged by the Dockerfile's content hash",
+    }),
+    imageId: Type.Union([Type.String(), Type.Null()], { description: "the Podman image id the last build produced" }),
+    dockerfileHash: Type.String({ description: "content hash of the Dockerfile as it is now" }),
+    builtHash: Type.Union([Type.String(), Type.Null()], {
+      description: "content hash of the Dockerfile the image was built from",
+    }),
+    built: Type.Boolean({ description: "true when the image exists for the Dockerfile as it is now" }),
+    builtAt: Type.Union([Type.String(), Type.Null()], { description: "when the last build finished" }),
+    buildLog: Type.String({ description: "the log of the last build that ran" }),
+    buildError: Type.Union([Type.String(), Type.Null()], {
+      description: "why the last build failed, or null when it worked",
+    }),
+    createdAt: Type.String({ format: "date-time" }),
+    updatedAt: Type.String({ format: "date-time" }),
+  },
+  { $id: "Environment", additionalProperties: false },
+);
+export type Environment = Static<typeof Environment>;
+
+/** `GET /api/environments`. */
+export const EnvironmentListResponse = Type.Object(
+  { environments: Type.Array(Environment) },
+  { $id: "EnvironmentListResponse", additionalProperties: false },
+);
+export type EnvironmentListResponse = Static<typeof EnvironmentListResponse>;
+
+/** `POST /api/environments`: create an Environment. */
+export const CreateEnvironmentRequest = Type.Object(
+  {
+    id: Type.Optional(EnvironmentId),
+    name: Type.String({ minLength: 1, maxLength: 100 }),
+    dockerfile: Type.Optional(Type.String({ minLength: 1, maxLength: 100000 })),
+    description: Type.Optional(Type.String({ maxLength: 20000 })),
+    cachePaths: Type.Optional(Type.Array(CachePath, { maxItems: 20 })),
+    nestedPodman: Type.Optional(Type.Boolean()),
+  },
+  { $id: "CreateEnvironmentRequest", additionalProperties: false },
+);
+export type CreateEnvironmentRequest = Static<typeof CreateEnvironmentRequest>;
+
+/** `PUT /api/environments/{id}`: edit an Environment. Absent fields keep their value. */
+export const UpdateEnvironmentRequest = Type.Object(
+  {
+    name: Type.Optional(Type.String({ minLength: 1, maxLength: 100 })),
+    dockerfile: Type.Optional(Type.String({ minLength: 1, maxLength: 100000 })),
+    description: Type.Optional(Type.String({ maxLength: 20000 })),
+    cachePaths: Type.Optional(Type.Array(CachePath, { maxItems: 20 })),
+    nestedPodman: Type.Optional(Type.Boolean()),
+  },
+  { $id: "UpdateEnvironmentRequest", additionalProperties: false },
+);
+export type UpdateEnvironmentRequest = Static<typeof UpdateEnvironmentRequest>;
+
+/**
+ * `POST /api/environments/{id}/build`: build the Environment's image. The
+ * response's body is the build log, streamed as `text/plain` while `podman
+ * build` produces it; an unchanged Dockerfile reuses the image (`reused: true`
+ * on the Environment) unless `force` is true.
+ */
+export const EnvironmentBuildRequest = Type.Object(
+  {
+    force: Type.Optional(
+      Type.Boolean({ description: "build even when the image for this Dockerfile already exists" }),
+    ),
+  },
+  { $id: "EnvironmentBuildRequest", additionalProperties: false },
+);
+export type EnvironmentBuildRequest = Static<typeof EnvironmentBuildRequest>;
 
 /** `POST /api/uploads`: one uploaded archive, as the daemon recorded it. */
 export const UploadResponse = Type.Object(

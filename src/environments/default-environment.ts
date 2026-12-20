@@ -1,23 +1,32 @@
 /**
- * The default Environment.
+ * The built-in default Environment, and the conventions every Environment
+ * shares: where its Dockerfile lives under the data directory, how the image
+ * reference is derived from the Dockerfile's content, and the id rule.
  *
- * An Environment is a container image definition plus an agent-facing
- * description and its Cache paths (ticket 08 adds the rest). The Factory
- * builds one default Environment for every Session of this ticket: a small
- * Debian image with bash and coreutils, which is all an Environment must
- * provide.
+ * An Environment is a Dockerfile plus an agent-facing description and its Cache
+ * paths (`src/environments/service.ts`, ticket 08). The **default** Environment
+ * is seeded when the Factory starts: a small Debian image with bash and
+ * coreutils, which is all an Environment has to provide. It is the Environment
+ * a launch that names none runs in.
  *
  * The Dockerfile is a plain file in the data directory
- * (`<data dir>/environments/default/Dockerfile`) so the Operator can read or
- * diff it, and the image is tagged by the hash of its content, so changing the
- * Dockerfile makes a new image instead of overwriting the old one.
+ * (`<data dir>/environments/<id>/Dockerfile`) so the Operator can read or diff
+ * it; the Environment record in SQLite holds the rest. The image is tagged by
+ * the hash of the Dockerfile's content, so changing the Dockerfile makes a new
+ * image instead of overwriting the old one.
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 
-/** The name of the bundled default Environment. */
-export const DEFAULT_ENVIRONMENT_NAME = "default";
+/** The id of the built-in default Environment. */
+export const DEFAULT_ENVIRONMENT_ID = "default";
+
+/** The name of the bundled default Environment (its id as well). */
+export const DEFAULT_ENVIRONMENT_NAME = DEFAULT_ENVIRONMENT_ID;
+
+/** An Environment id: a slug, like a Provider id. */
+export const ENVIRONMENT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
 /** The default Environment's Dockerfile. */
 export const DEFAULT_ENVIRONMENT_DOCKERFILE = `# pat-a-mat default Environment.
@@ -27,13 +36,18 @@ LABEL pat-a-mat.environment="default"
 RUN echo "pat-a-mat default Environment" > /etc/pat-a-mat-environment
 `;
 
-/** The description an Agent sees; ticket 08 puts it in the system prompt. */
+/** The description an Agent sees: it is injected into the system prompt. */
 export const DEFAULT_ENVIRONMENT_DESCRIPTION =
   "Debian slim with bash and coreutils. /sandbox is the Sandbox and /scratch is this Agent's own scratch space.";
 
-/** Where the default Environment's Dockerfile lives under the data directory. */
-export function environmentDir(home: string): string {
-  return path.join(home, "environments", DEFAULT_ENVIRONMENT_NAME);
+/** Where an Environment's directory lives under the data directory. */
+export function environmentDir(home: string, id: string = DEFAULT_ENVIRONMENT_ID): string {
+  return path.join(home, "environments", id);
+}
+
+/** Where an Environment's Dockerfile lives: the file is the Dockerfile's source of truth. */
+export function environmentDockerfilePath(home: string, id: string = DEFAULT_ENVIRONMENT_ID): string {
+  return path.join(environmentDir(home, id), "Dockerfile");
 }
 
 /** The content hash of a Dockerfile: the image tag is derived from it. */
@@ -41,19 +55,19 @@ export function environmentHash(dockerfile: string): string {
   return crypto.createHash("sha256").update(dockerfile, "utf8").digest("hex").slice(0, 12);
 }
 
-/** The image reference for an Environment with this Dockerfile hash. */
+/** The image reference for a Dockerfile with this content hash. */
 export function environmentTag(hash: string): string {
-  return `localhost/pat-a-mat/env-${DEFAULT_ENVIRONMENT_NAME}:${hash}`;
+  return `localhost/pat-a-mat/env:${hash}`;
 }
 
 /**
  * Write the default Environment's Dockerfile into the data directory when it
- * is not there yet (or when the bundled one changed), and return its path and
- * the hash of the content on disk.
+ * is not there yet (an existing file is the Operator's and is left alone), and
+ * return its path and the hash of the content on disk.
  */
 export function writeEnvironmentDockerfile(home: string): { dir: string; dockerfile: string; hash: string } {
   const dir = environmentDir(home);
-  const dockerfile = path.join(dir, "Dockerfile");
+  const dockerfile = environmentDockerfilePath(home);
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
   let existing: string | null = null;
   try {

@@ -17,6 +17,23 @@ export const SANDBOX_MOUNT = "/sandbox";
 export const SCRATCH_MOUNT = "/scratch";
 /** Where a reviewer's persistent Notes directory is mounted, when it has one. */
 export const NOTES_MOUNT = "/notes";
+/**
+ * Where the harness helpers (the static ripgrep) are mounted, read-only, in
+ * every Container. It is first on the Container's `PATH`, so it can never
+ * shadow an image binary that lives anywhere else.
+ */
+export const HELPERS_MOUNT = "/usr/local/lib/pat-a-mat/bin";
+/**
+ * Where the harness's login-shell drop-in is mounted, read-only: a login shell
+ * (`bash -l`, which is what the `bash` tool runs) rebuilds its `PATH` from
+ * `/etc/profile`, so without this the helper directory would not be on it.
+ */
+export const HELPERS_PROFILE_MOUNT = "/etc/profile.d/zz-pat-a-mat-helpers.sh";
+/**
+ * Where the nested-Podman `containers.conf` drop-in is mounted, read-only, in a
+ * Container whose Environment has the nested-Podman flag on.
+ */
+export const NESTED_PODMAN_CONFIG_MOUNT = "/etc/containers/containers.conf.d/99-pat-a-mat-nested.conf";
 
 /** A path inside the Container and the host directory mounted there. */
 export interface Mount {
@@ -26,6 +43,16 @@ export interface Mount {
   host: string;
   /** Read-only mounts reject writes from inside the Container. */
   readOnly: boolean;
+}
+
+/** One Cache path of an Agent's Container: a view over the shared cache mounted inside the Sandbox. */
+export interface CacheMount {
+  /** Where inside the Container, e.g. `/sandbox/target`. */
+  container: string;
+  /** Host path of this Agent's fuse-overlayfs cache view. */
+  host: string;
+  /** The Cache path it belongs to, relative to the Sandbox root (e.g. `target`). */
+  path: string;
 }
 
 /** What an Agent's Container mounts. */
@@ -98,6 +125,56 @@ export interface ContainerSpec {
   scratch: { host: string };
   /** The reviewer's persistent Notes: mounted writable at `/notes` (reviewers only). */
   notes?: { host: string };
+  /**
+   * The harness helper directory (ticket 08): mounted read-only at
+   * `/usr/local/lib/pat-a-mat/bin`, first on the Container's `PATH`, with its
+   * login-shell drop-in at `/etc/profile.d/zz-pat-a-mat-helpers.sh`.
+   */
+  helpers?: { host: string };
+  /**
+   * Cache paths (ticket 08): each is a fuse-overlayfs view over the Session's
+   * shared cache for that path, mounted writable inside the Sandbox view. The
+   * mount point must exist in the Sandbox view: the mount itself is what the
+   * Agent writes into, and nothing it writes there is ever part of the Sandbox.
+   */
+  caches?: readonly CacheMount[];
+  /**
+   * Nested rootless Podman (ticket 08): the documented non-privileged
+   * configuration and the `containers.conf` drop-in that makes `podman run`
+   * work inside the Container. Absent when the Environment has the flag off.
+   */
+  nestedPodman?: { config: string };
+}
+
+/**
+ * Every mount a Container of this spec gets, in the order Podman applies them.
+ * The Sandbox comes first, then the Cache path views that mount inside it, then
+ * the Agent's scratch space, the reviewer's Notes, the harness helpers and —
+ * when the Environment asked for it — the nested-Podman configuration.
+ */
+export function containerMounts(spec: ContainerSpec): Mount[] {
+  const mounts: Mount[] = [
+    { container: SANDBOX_MOUNT, host: spec.sandbox.host, readOnly: spec.sandbox.readOnly },
+  ];
+  for (const cache of spec.caches ?? []) {
+    mounts.push({ container: cache.container, host: cache.host, readOnly: false });
+  }
+  mounts.push({ container: SCRATCH_MOUNT, host: spec.scratch.host, readOnly: false });
+  if (spec.notes !== undefined) {
+    mounts.push({ container: NOTES_MOUNT, host: spec.notes.host, readOnly: false });
+  }
+  if (spec.helpers !== undefined) {
+    mounts.push({ container: HELPERS_MOUNT, host: spec.helpers.host, readOnly: true });
+    mounts.push({
+      container: HELPERS_PROFILE_MOUNT,
+      host: `${spec.helpers.host}/profile.sh`,
+      readOnly: true,
+    });
+  }
+  if (spec.nestedPodman !== undefined) {
+    mounts.push({ container: NESTED_PODMAN_CONFIG_MOUNT, host: spec.nestedPodman.config, readOnly: true });
+  }
+  return mounts;
 }
 
 /** A built Environment image. */
@@ -110,12 +187,46 @@ export interface EnvironmentImage {
   built: boolean;
 }
 
+/** One image to build: an Environment's Dockerfile and the directory it lives in. */
+export interface ImageBuildRequest {
+  /** The image reference to build, e.g. `localhost/pat-a-mat/env:<hash12>`. */
+  tag: string;
+  /** Content hash of the Dockerfile the tag was derived from. */
+  hash: string;
+  /** The build context: the directory holding the Dockerfile. */
+  context: string;
+  /** Dockerfile name inside the context (default `Dockerfile`). */
+  dockerfile?: string;
+  /** Build even when the image already exists. */
+  force?: boolean;
+  /** Every chunk of build output, as the runtime produces it. */
+  onLog?: (chunk: string) => void;
+  /** Kill the build after this many milliseconds. */
+  timeoutMs?: number;
+}
+
+/** What a build did. */
+export interface ImageBuildResult {
+  tag: string;
+  hash: string;
+  /** True when a build ran; false when the image was already there and was reused. */
+  built: boolean;
+  /** The Podman image id (digest), or null when it could not be read. */
+  imageId: string | null;
+  /** Everything the build printed. */
+  log: string;
+}
+
 /** The Container runtime seam. */
 export interface ContainerRuntime {
   /** Name of the implementation, for logs. */
   readonly name: string;
   /** Make sure the default Environment image exists; returns its reference. */
   ensureEnvironment(home: string): Promise<EnvironmentImage>;
+  /** Build one Environment image, or reuse the one that is already there. */
+  buildImage(request: ImageBuildRequest): Promise<ImageBuildResult>;
+  /** Whether an image reference exists in the runtime's store. */
+  imageExists(tag: string): Promise<boolean>;
   /** Create the handle for one Agent's Container. Nothing runs until `ensureStarted`. */
   create(spec: ContainerSpec): Container;
   /**

@@ -34,8 +34,16 @@ import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, Message, ToolResultMessage } from "@earendil-works/pi-ai";
 
 import { ManagedContainer } from "../container/managed.ts";
-import { PodmanRuntime } from "../container/podman.ts";
-import type { ContainerRuntime, EnvironmentImage } from "../container/types.ts";
+import { NESTED_PODMAN_CONFIG, PodmanRuntime } from "../container/podman.ts";
+import type { CacheMount, ContainerRuntime, EnvironmentImage } from "../container/types.ts";
+import { prepareHarnessHelpers, nestedPodmanConfigFile, type HarnessHelpers } from "../environments/harness-helpers.ts";
+import {
+  EnvironmentService,
+  sandboxRelativeCachePath,
+} from "../environments/service.ts";
+import { isDerivedPath } from "../sandbox/format.ts";
+import { SessionCaches, derivedPathsOf, ensureCacheMountPoints } from "./caches.ts";
+import { systemPromptFor } from "./environment-prompt.ts";
 import type { AgentRow, FactoryStore, SessionRow } from "../daemon/store.ts";
 import { conflict, errorMessage, notFound, FactoryError } from "../errors.ts";
 import { resolveModel } from "../models/model.ts";
@@ -62,6 +70,7 @@ import {
   type AgentRole,
   type AgentStatus,
   type AgentSummary,
+  type Environment,
   type LaunchSessionRequest,
   type SandboxSourceSpec,
   type Session,
@@ -125,6 +134,8 @@ interface AgentRun {
   conversation: AgentConversation;
   /** Every entry of this Agent's transcript, in order: the conversation's source of truth. */
   entries: TranscriptEntry[];
+  /** The Cache path views mounted into this Agent's Container. */
+  cacheMounts: readonly CacheMount[];
 }
 
 /** A Session the daemon is running now. */
@@ -145,6 +156,8 @@ interface RunningSession {
   store: SandboxStore | null;
   /** The worker's Overlay: the Agent works in it and Checkpoints freeze from it. */
   workerOverlay: Overlay | null;
+  /** The Session's Cache path overlays (ticket 08). */
+  caches: SessionCaches | null;
   done: Promise<void>;
 }
 
@@ -187,6 +200,8 @@ export interface FactoryOptions {
   containers?: ContainerRuntime;
   /** The Provider records; defaults to the ones in the store, with `<home>/secrets.json`. */
   providers?: ProviderService;
+  /** The Environments; defaults to the ones in the store, built by the ContainerRuntime. */
+  environments?: EnvironmentService;
   log?: (line: string) => void;
 }
 
@@ -264,6 +279,8 @@ function toSession(row: SessionRow, agents: AgentSummary[]): Session {
     autoApproveFinal: row.autoApproveFinal,
     status: row.status as SessionStatus,
     paused: row.paused,
+    environment: row.environment,
+    image: row.image,
     error: row.error,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -442,10 +459,12 @@ export class Factory {
   #providers: ProviderService;
   #log: (line: string) => void;
   #running = new Map<string, RunningSession>();
-  #environment: EnvironmentImage | null = null;
   #closed = false;
   #settings: SettingsService;
   #uploads: UploadStore;
+  #environments: EnvironmentService;
+  #helpers: HarnessHelpers | null | undefined;
+  #nestedConfig: string | null = null;
 
   constructor(options: FactoryOptions) {
     this.#home = path.resolve(options.home);
@@ -463,6 +482,20 @@ export class Factory {
       });
     this.#settings = new SettingsService(this.#store);
     this.#uploads = new UploadStore(this.#home);
+    this.#environments =
+      options.environments ??
+      new EnvironmentService({
+        home: this.#home,
+        store: this.#store,
+        containers: this.#containers,
+        log: this.#log,
+      });
+    this.#environments.ensureBuiltin();
+  }
+
+  /** The Environments: their Dockerfiles, descriptions, Cache paths and build state. */
+  get environments(): EnvironmentService {
+    return this.#environments;
   }
 
   /** The Provider records: keys, model metadata and Provider limits. */
@@ -538,7 +571,15 @@ export class Factory {
     for (const { slot } of ONE_SHOT_SLOTS) {
       resolveModel(request.model, { slot, env: this.#env, providers: this.#providers });
     }
-    const image = await this.#ensureEnvironment();
+    // The Environment is chosen at launch; an Environment that is not there, or
+    // has no image for its Dockerfile, is a 400 before anything is created.
+    const resolved = await this.#environments.resolveForLaunch(request.environment);
+    const environment = resolved.environment;
+    const image: EnvironmentImage = {
+      tag: resolved.image.tag,
+      hash: resolved.image.hash,
+      built: resolved.image.built,
+    };
 
     const sessionId = newSessionId();
     const autoApproveFinal = request.autoApproveFinal === true;
@@ -552,7 +593,7 @@ export class Factory {
           source: this.#sandboxSourceOf(request.source),
           importRoots: this.#settings.importRoots(),
         },
-        { log: this.#log },
+        { log: this.#log, derivedPaths: derivedPathsOf(environment) },
       );
     } catch (error) {
       removeTree(sessionDir);
@@ -569,6 +610,8 @@ export class Factory {
         model: request.model,
         autoApproveFinal,
         status,
+        environment: environment.id,
+        image: image.tag,
       });
       for (const { slot, role } of ONE_SHOT_SLOTS) {
         this.#store.createAgent({ id: newAgentId(), sessionId, slot, role, model: request.model, status: "idle" });
@@ -579,9 +622,10 @@ export class Factory {
     }
     this.#log(
       `session ${sessionId}: launched (${workflow}, model ${request.model}, ` +
+        `environment ${environment.id} [${image.tag}], ` +
         `source ${request.source?.kind ?? "empty"}${autoApproveFinal ? ", final approval auto-approved" : ""})`,
     );
-    this.#startRun(sessionId, new SessionGate(false), image);
+    this.#startRun(sessionId, new SessionGate(false), image, environment);
     return this.getSession(sessionId);
   }
 
@@ -683,19 +727,27 @@ export class Factory {
       this.#log(`factory: could not clean up orphaned Sandbox views: ${errorMessage(error)}`);
     }
     if (unfinished.length === 0) return;
-    let image: EnvironmentImage;
-    try {
-      image = await this.#ensureEnvironment();
-    } catch (error) {
-      // Nothing to run in without the Environment image; the Sessions keep
-      // their state for the next start rather than failing here.
-      this.#log(`factory: ${unfinished.length} Session(s) could not be resumed: ${errorMessage(error)}`);
-      return;
-    }
     for (const row of unfinished) {
       if (this.#running.has(row.id)) continue;
+      // The Session runs in the Environment it was launched in, with the image
+      // it ran in — an edit of that Environment since then does not move it.
+      let environment: Environment;
+      let image: EnvironmentImage;
+      try {
+        const resumed = await this.#resumeEnvironment(row);
+        environment = resumed.environment;
+        image = resumed.image;
+      } catch (error) {
+        // Nothing to run in: the Session cannot be resumed, and saying so is
+        // better than picking another Environment behind the Operator's back.
+        const message = errorMessage(error);
+        this.#log(`session ${row.id}: cannot be resumed: ${message}`);
+        this.#store.setSessionStatus(row.id, "failed", `the Session could not be resumed: ${message}`);
+        continue;
+      }
       this.#log(
-        `session ${row.id}: resuming (${row.status}${row.paused ? ", paused" : ""}) after the Factory restarted`,
+        `session ${row.id}: resuming (${row.status}${row.paused ? ", paused" : ""}) after the Factory restarted, ` +
+          `in environment ${environment.id} [${image.tag}]`,
       );
       try {
         // A Container from before the crash may still be running, with the
@@ -706,8 +758,42 @@ export class Factory {
       } catch (error) {
         this.#log(`session ${row.id}: could not clean up its Containers: ${errorMessage(error)}`);
       }
-      this.#startRun(row.id, new SessionGate(row.paused), image);
+      this.#startRun(row.id, new SessionGate(row.paused), image, environment);
     }
+  }
+
+  /**
+   * What a Session that is being resumed runs in: its Environment and the
+   * image it ran in. The image has to be there (or, for the built-in default
+   * Environment, be buildable as it always was); anything else fails the
+   * Session's resume with a message that says why.
+   */
+  async #resumeEnvironment(row: SessionRow): Promise<{ environment: Environment; image: EnvironmentImage }> {
+    const stored = this.#store.getEnvironment(row.environment);
+    if (stored === null) {
+      throw new Error(`the Environment ${row.environment} of this Session no longer exists`);
+    }
+    let environment = this.#environments.get(row.environment);
+    const tag = row.image ?? environment.image;
+    if (tag !== null && (await this.#containers.imageExists(tag))) {
+      return {
+        environment,
+        image: { tag, hash: environment.dockerfileHash, built: environment.built },
+      };
+    }
+    if (!environment.builtIn) {
+      throw new Error(`the image ${tag ?? "(none)"} of the Environment ${row.environment} is not in Podman's store`);
+    }
+    // The built-in default Environment has always been built when it is needed.
+    const outcome = await this.#environments.build(environment.id);
+    if (outcome.error !== null || outcome.environment.image === null) {
+      throw new Error(`the default Environment image could not be built: ${outcome.error ?? "no image"}`);
+    }
+    environment = outcome.environment;
+    return {
+      environment,
+      image: { tag: outcome.environment.image, hash: environment.dockerfileHash, built: outcome.environment.built },
+    };
   }
 
   /**
@@ -833,22 +919,8 @@ export class Factory {
     await waitAtMost(Promise.all(running.map((session) => session.done)).then(() => undefined), 15_000);
   }
 
-  async #ensureEnvironment(): Promise<EnvironmentImage> {
-    if (this.#environment !== null) return this.#environment;
-    try {
-      this.#environment = await this.#containers.ensureEnvironment(this.#home);
-    } catch (error) {
-      throw new FactoryError(
-        500,
-        "container_runtime_unavailable",
-        `the default Environment image could not be prepared: ${errorMessage(error)}`,
-      );
-    }
-    return this.#environment;
-  }
-
   /** Start the run of one Session. Never two runs for one Session. */
-  #startRun(sessionId: string, gate: SessionGate, image: EnvironmentImage): void {
+  #startRun(sessionId: string, gate: SessionGate, image: EnvironmentImage, environment: Environment): void {
     if (this.#running.has(sessionId)) return;
     const running: RunningSession = {
       id: sessionId,
@@ -860,10 +932,11 @@ export class Factory {
       agents: [],
       store: null,
       workerOverlay: null,
+      caches: null,
       done: Promise.resolve(),
     };
     this.#running.set(sessionId, running);
-    running.done = this.#run(running, image)
+    running.done = this.#run(running, image, environment)
       .catch((error: unknown) => {
         // `#run` reports its own failures; this is the last line of defence.
         if (error instanceof SessionAborted || running.aborted) {
@@ -878,20 +951,32 @@ export class Factory {
       });
   }
 
-  async #run(running: RunningSession, image: EnvironmentImage): Promise<void> {
+  async #run(running: RunningSession, image: EnvironmentImage, environment: Environment): Promise<void> {
     const sessionId = running.id;
     const row = this.#store.getSession(sessionId);
     if (row === null) throw new Error(`the Session ${sessionId} disappeared from the store`);
     const root = sandboxStoreRoot(this.#home, sessionId);
+    const derivedPaths = derivedPathsOf(environment);
     const sandbox = fs.existsSync(storeFilePath(root))
-      ? openSandbox({ root }, { log: this.#log })
-      : createSandbox({ root, source: { kind: "empty" } }, { log: this.#log });
+      ? openSandbox({ root }, { log: this.#log, derivedPaths })
+      : createSandbox({ root, source: { kind: "empty" } }, { log: this.#log, derivedPaths });
     running.store = sandbox;
     const notesName = "reviewer";
+    // The Session's Cache path overlays: every Agent gets its own view over
+    // the shared caches, and none of them survives this run.
+    const caches = new SessionCaches({
+      home: this.#home,
+      sessionId,
+      cachePaths: environment.cachePaths,
+      log: this.#log,
+    });
+    running.caches = caches;
     let completed = false;
 
     try {
       this.#checkStopped(running);
+      // Nothing of a previous run's per-Agent caches may survive into this one.
+      caches.discardAgents();
       // The worker works in its Overlay over the Sandbox stack. A resumed
       // Session re-attaches the same Overlay, upper directory included.
       const workerOverlay = sandbox.openOverlay({ id: "worker", label: "worker" });
@@ -903,7 +988,7 @@ export class Factory {
         if (agentRow === null) throw new Error(`the Slot ${slot} has no Agent`);
         agents.set(
           slot,
-          this.#openAgent(running, agentRow, row.model, image, role, {
+          this.#openAgent(running, agentRow, row.model, image, role, environment, caches, {
             // The reviewer's Container is pointed at each round's fresh Review
             // view before its phase starts; this placeholder is never mounted.
             sandboxHost: role === "worker" ? workerOverlay.view : path.join(root, "views", "pending"),
@@ -941,7 +1026,7 @@ export class Factory {
         // Every review round gets a fresh Review view on the Checkpoint and
         // the same persistent Notes directory.
         const view: ReviewView = sandbox.openReviewView(checkpoint, { notes: notesName });
-        reviewer.container.setSandboxHost(view.view);
+        this.#pointSandboxAt(reviewer, view.view, environment);
         const verdict = await this.#phase(running, {
           agent: reviewer,
           status: "reviewer_reviewing",
@@ -974,7 +1059,9 @@ export class Factory {
       // Checkpoints are integrated fast-forward, in order, into the stack.
       sandbox.deleteNotes(notesName);
       for (const checkpointId of workerOverlay.checkpoints) {
-        const result = sandbox.integrate(sandbox.checkpointInfo(checkpointId));
+        const result = sandbox.integrate(sandbox.checkpointInfo(checkpointId), {
+          exclude: (path) => isDerivedPath(path, derivedPaths),
+        });
         if (result.status === "conflict") {
           throw new Error(
             `Integration Conflict: the Checkpoint ${checkpointId} changes paths that moved in the Sandbox ` +
@@ -1058,6 +1145,18 @@ export class Factory {
           }
         }
       }
+      // A Cache path overlay belongs to the Agent that wrote it: the views go
+      // when the Agent finishes, and the Session's caches go when it ends. A
+      // Factory shutdown keeps the shared cache for the resumed Session.
+      try {
+        const caches = running.caches;
+        if (caches !== null) {
+          if (completed || running.aborted || !running.closed) caches.removeAll();
+          else caches.discardAgents();
+        }
+      } catch (error) {
+        this.#log(`session ${sessionId}: could not clean up its Cache path overlays: ${errorMessage(error)}`);
+      }
       for (const agent of running.agents) {
         const current = this.#store.getAgent(sessionId, agent.slot);
         if (current?.status === "working" || current?.status === "queued") {
@@ -1105,12 +1204,21 @@ export class Factory {
     modelSpec: string,
     image: EnvironmentImage,
     role: AgentRole,
+    environment: Environment,
+    caches: SessionCaches,
     views: { sandboxHost: string; notesHost?: string },
   ): AgentRun {
     const sessionId = running.id;
     const slot = agentRow.slot;
     const agentDir = path.join(this.#home, "sessions", sessionId, "agents", slot);
     fs.mkdirSync(agentDir, { recursive: true, mode: 0o700 });
+    // This Agent's own Cache path views, over the Session's shared caches.
+    const agentCaches = caches.openAgent(slot);
+    // The mount point of each cache view has to exist in the Sandbox view: the
+    // mount itself is what the Agent writes into, and the store leaves a Cache
+    // path out of its changes, Checkpoints and flatten.
+    ensureCacheMountPoints(views.sandboxHost, environment.cachePaths);
+    const helpers = this.#harnessHelpers();
     const container = new ManagedContainer({
       runtime: this.#containers,
       spec: {
@@ -1122,6 +1230,9 @@ export class Factory {
         sandbox: { host: views.sandboxHost, readOnly: false },
         scratch: { host: path.join(agentDir, "scratch") },
         ...(views.notesHost === undefined ? {} : { notes: { host: views.notesHost } }),
+        ...(agentCaches.mounts.length === 0 ? {} : { caches: agentCaches.mounts }),
+        ...(helpers === null ? {} : { helpers: { host: helpers.dir } }),
+        ...(environment.nestedPodman ? { nestedPodman: { config: this.#nestedPodmanConfig() } } : {}),
       },
     });
     const transcript = new TranscriptWriter(transcriptPath(this.#home, sessionId, slot), {
@@ -1166,7 +1277,9 @@ export class Factory {
     ];
     const conversation = this.#runtime.open({
       slot,
-      systemPrompt: role === "worker" ? WORKER_SYSTEM_PROMPT : REVIEWER_SYSTEM_PROMPT,
+      // The Environment's agent-facing description (ticket 08) is part of every
+      // Agent's system prompt, with its Cache paths and nested-Podman flag.
+      systemPrompt: systemPromptFor(role === "worker" ? WORKER_SYSTEM_PROMPT : REVIEWER_SYSTEM_PROMPT, environment),
       model,
       tools,
       ...(history.length === 0 ? {} : { history }),
@@ -1181,9 +1294,43 @@ export class Factory {
       },
     });
     conversationRef.current = conversation;
-    const agent: AgentRun = { slot, role, agentId: agentRow.id, container, transcript, control, conversation, entries };
+    const agent: AgentRun = {
+      slot,
+      role,
+      agentId: agentRow.id,
+      container,
+      transcript,
+      control,
+      conversation,
+      entries,
+      cacheMounts: agentCaches.mounts,
+    };
     running.agents.push(agent);
     return agent;
+  }
+
+  /**
+   * Point an Agent's `/sandbox` at another host view (the reviewer gets a fresh
+   * Review view every round) and make sure the Cache paths' mount points exist
+   * in it: the Container is removed first, so a running mount never moves.
+   */
+  #pointSandboxAt(agent: AgentRun, host: string, environment: Environment): void {
+    agent.container.setSandboxHost(host);
+    ensureCacheMountPoints(host, environment.cachePaths);
+  }
+
+  /** The harness helper directory, prepared once per data directory (null when there is none). */
+  #harnessHelpers(): HarnessHelpers | null {
+    if (this.#helpers === undefined) this.#helpers = prepareHarnessHelpers(this.#home, this.#env);
+    return this.#helpers;
+  }
+
+  /** The nested-Podman `containers.conf` drop-in, written once per data directory. */
+  #nestedPodmanConfig(): string {
+    if (this.#nestedConfig === null) {
+      this.#nestedConfig = nestedPodmanConfigFile(this.#home, NESTED_PODMAN_CONFIG);
+    }
+    return this.#nestedConfig;
   }
 
   /**

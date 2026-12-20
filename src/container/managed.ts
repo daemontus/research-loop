@@ -13,9 +13,7 @@
  */
 import { containerName } from "./podman.ts";
 import {
-  NOTES_MOUNT,
-  SANDBOX_MOUNT,
-  SCRATCH_MOUNT,
+  containerMounts,
   type Container,
   type ContainerRuntime,
   type ContainerSpec,
@@ -59,14 +57,12 @@ export class ManagedContainer implements Container {
   }
 
   get mounts(): readonly Mount[] {
-    const mounts: Mount[] = [
-      { container: SANDBOX_MOUNT, host: this.#spec.sandbox.host, readOnly: this.#spec.sandbox.readOnly },
-      { container: SCRATCH_MOUNT, host: this.#spec.scratch.host, readOnly: false },
-    ];
-    if (this.#spec.notes !== undefined) {
-      mounts.push({ container: NOTES_MOUNT, host: this.#spec.notes.host, readOnly: false });
-    }
-    return mounts;
+    return containerMounts(this.#spec);
+  }
+
+  /** The Container's spec, as the Factory last set it. */
+  get spec(): ContainerSpec {
+    return this.#spec;
   }
 
   /** Prevent a further `ensureStarted`/`exec` from starting a Container (a disposed handle is dead). */

@@ -65,6 +65,22 @@ export function flattenedHas(home: string, sessionId: string, relative: string):
   return fs.existsSync(path.join(flattenedTree(home, sessionId), ...relative.split("/")));
 }
 
+/** Every path inside a completed Session's flattened Sandbox Layer, relative to its root. */
+export function flattenedEntries(home: string, sessionId: string): string[] {
+  const root = flattenedTree(home, sessionId);
+  const out: string[] = [];
+  const visit = (dir: string, prefix: string): void => {
+    for (const name of fs.readdirSync(dir).sort()) {
+      const relative = prefix === "" ? name : `${prefix}/${name}`;
+      out.push(relative);
+      const abs = path.join(dir, name);
+      if (fs.lstatSync(abs).isDirectory()) visit(abs, relative);
+    }
+  };
+  visit(root, "");
+  return out;
+}
+
 /** Fuse-overlayfs mounts currently at or under a directory. */
 export function fuseMountsUnder(dir: string): string[] {
   const resolved = path.resolve(dir);

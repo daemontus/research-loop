@@ -36,6 +36,8 @@ export interface ProcessOptions {
   signal?: AbortSignal;
   cwd?: string;
   env?: NodeJS.ProcessEnv;
+  /** Called with every chunk of output (standard output and standard error) as it arrives. */
+  onOutput?: (chunk: string) => void;
 }
 
 const DEFAULT_TIMEOUT_MS = 120_000;
@@ -122,7 +124,12 @@ export function runProcess(command: string, args: string[], options: ProcessOpti
       options.signal?.addEventListener("abort", onAbort, { once: true });
     }
 
+    const stream = (chunk: Buffer): void => {
+      if (options.onOutput !== undefined && chunk.length > 0) options.onOutput(chunk.toString("utf8"));
+    };
+
     child.stdout?.on("data", (chunk: Buffer) => {
+      stream(chunk);
       if (stdoutBytes >= maxOutputBytes) return;
       const room = maxOutputBytes - stdoutBytes;
       if (chunk.length > room) {
@@ -137,6 +144,7 @@ export function runProcess(command: string, args: string[], options: ProcessOpti
     });
 
     child.stderr?.on("data", (chunk: Buffer) => {
+      stream(chunk);
       if (stderrBytes >= maxOutputBytes) return;
       const room = maxOutputBytes - stderrBytes;
       const piece = chunk.length > room ? chunk.subarray(0, room) : chunk;

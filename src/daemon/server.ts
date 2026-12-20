@@ -19,7 +19,9 @@ import { ARCHIVE_LIMITS } from "../sandbox/tar.ts";
 import type { Factory } from "../sessions/manager.ts";
 import { Factory as SessionFactory } from "../sessions/manager.ts";
 import {
+  CreateEnvironmentRequest,
   CreateProviderRequest,
+  EnvironmentBuildRequest,
   FinalApprovalRequest,
   HealthResponse,
   LaunchSessionRequest,
@@ -28,6 +30,7 @@ import {
   SetProviderKeyRequest,
   UpdateProviderRequest,
   ModelMetadataPatch,
+  UpdateEnvironmentRequest,
   UpdateSettingsRequest,
 } from "../schema.ts";
 import { PACKAGE_NAME, VERSION } from "../version.ts";
@@ -204,6 +207,93 @@ async function handleProviders(
   sendApiError(res, 404, "not_found", `no API route ${method} ${pathname}`);
 }
 
+/**
+ * The Environment routes (ticket 08): the Operator's Environments, their
+ * Dockerfiles, their images and their build logs.
+ *
+ * `POST /api/environments/{id}/build` answers `text/plain` and **streams the
+ * build log as `podman build` produces it**; the response ends when the build
+ * does. Whether it worked is on the Environment record (`built`, `image`,
+ * `buildError`), which the client reads back. Ticket 11's WebSocket does not
+ * change that: a build log is one response, not an event stream.
+ */
+async function handleEnvironments(
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  parts: string[],
+  factory: Factory,
+): Promise<void> {
+  const method = req.method ?? "GET";
+  const pathname = url.pathname;
+  const environments = factory.environments;
+
+  // /api/environments
+  if (parts.length === 2) {
+    if (READ_METHODS.has(method)) {
+      sendJson(res, 200, { environments: environments.list() });
+      return;
+    }
+    if (method === "POST") {
+      const request = validateBody(CreateEnvironmentRequest, await readJsonBody(req));
+      const environment = environments.create(request);
+      sendJson(res, 201, environment, { Location: `/api/environments/${environment.id}` });
+      return;
+    }
+    return methodNotAllowed(res, req, pathname);
+  }
+
+  const environmentId = decodeSegment(parts[2] ?? "");
+
+  // /api/environments/{id}
+  if (parts.length === 3) {
+    if (READ_METHODS.has(method)) {
+      sendJson(res, 200, environments.get(environmentId));
+      return;
+    }
+    if (method === "PUT" || method === "PATCH") {
+      const request = validateBody(UpdateEnvironmentRequest, await readJsonBody(req));
+      sendJson(res, 200, environments.update(environmentId, request));
+      return;
+    }
+    if (method === "DELETE") {
+      environments.delete(environmentId);
+      res.writeHead(204, { "Cache-Control": "no-store" });
+      res.end();
+      return;
+    }
+    return methodNotAllowed(res, req, pathname);
+  }
+
+  // /api/environments/{id}/build: build the image and stream the build log.
+  if (parts.length === 4 && parts[3] === "build") {
+    if (method !== "POST") return methodNotAllowed(res, req, pathname);
+    const request = validateBody(EnvironmentBuildRequest, await readJsonBody(req));
+    // A missing Environment is a 404 before the log starts, not inside it.
+    environments.get(environmentId);
+    res.writeHead(200, {
+      "Content-Type": "text/plain; charset=utf-8",
+      "Cache-Control": "no-store",
+      "X-Environment-Id": environmentId,
+    });
+    const write = (chunk: string): void => {
+      if (!res.writableEnded) res.write(chunk);
+    };
+    try {
+      await environments.build(environmentId, {
+        ...(request.force === undefined ? {} : { force: request.force }),
+        onLog: write,
+      });
+    } catch (error) {
+      write(`\n[pat-a-mat] the build could not run: ${errorMessage(error)}\n`);
+    }
+    res.end();
+    return;
+  }
+
+  sendApiError(res, 404, "not_found", `no API route ${method} ${pathname}`);
+}
+
 /** Route one `/api/*` request. Every route here has already passed token auth. */
 async function handleApi(
   req: IncomingMessage,
@@ -262,6 +352,10 @@ async function handleApi(
     const record = factory.uploads.save(body, url.searchParams.get("name"));
     sendJson(res, 201, record, { Location: `/api/uploads/${record.id}` });
     return;
+  }
+
+  if (parts[1] === "environments") {
+    return await handleEnvironments(req, res, url, parts, factory);
   }
 
   if (parts[1] === "providers") {

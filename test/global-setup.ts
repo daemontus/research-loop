@@ -2,8 +2,10 @@
  * The test run's global setup and teardown (`node --test --test-global-setup`).
  *
  * Before any test file starts, it records what Podman already has and makes
- * sure the default Environment image exists, so the parallel test files share
- * one image instead of racing to build it.
+ * sure the two images a test run needs exist — the default Environment image
+ * and the nested-Podman base image (Debian with Podman in it, plus the saved
+ * `hello-world` image the nested test loads offline) — so the parallel test
+ * files share them instead of racing to build them.
  *
  * After the last test file, it removes what the run created — containers
  * carrying the Factory's label, and images that were not there before — and
@@ -23,6 +25,7 @@ import {
   writeBaseline,
 } from "./helpers/podman.ts";
 import { containersWithLabel } from "./helpers/podman.ts";
+import { ensureHelloWorldTar, ensureNestedBaseImage } from "./helpers/nested.ts";
 
 let setupHome: string | null = null;
 
@@ -88,6 +91,11 @@ export async function globalSetup(): Promise<void> {
   // own (without this setup) lets the daemon build it instead.
   setupHome = fs.mkdtempSync(path.join(os.tmpdir(), "pat-a-mat-env-setup-"));
   await new PodmanRuntime({}).ensureEnvironment(setupHome);
+  // The nested-Podman test's base image: Podman and fuse-overlayfs in a Debian
+  // image, with the `hello-world` image saved inside it so the test itself
+  // never touches the network.
+  await ensureHelloWorldTar();
+  await ensureNestedBaseImage();
 }
 
 /** Run once after the last test file. */

@@ -41,6 +41,7 @@ import {
   manifestOf,
   measureDir,
   pathsOverlap,
+  type DerivedPaths,
   type LayerInfo,
   type LowerLayer,
 } from "./format.ts";
@@ -239,6 +240,15 @@ export interface SandboxStoreOptions {
   log?: (line: string) => void;
   /** The Operator's Import roots, for the `host-path` source (ticket 07). */
   importRoots?: readonly string[];
+  /**
+   * The Environment's **Cache paths** (ticket 08), relative to the Sandbox
+   * root, e.g. `target`. Nothing at or below one ever enters a Layer:
+   * Factory mounts a cache view over each one inside the Agent's Container, so
+   * the mount point's own directory is an artefact of the mount and not a
+   * change of the Sandbox. `detectChanges`, `checkpoint`, `flatten` and `export`
+   * all leave them out.
+   */
+  derivedPaths?: DerivedPaths;
 }
 
 /** Open the store at an existing Sandbox root. */
@@ -265,6 +275,7 @@ export class SandboxStore {
   readonly root: string;
   #state: State;
   #log: (line: string) => void;
+  #derived: DerivedPaths;
   #openOverlays = new Map<string, OverlayHandle>();
   #views = new Map<string, ReviewView>();
   #closed = false;
@@ -273,6 +284,7 @@ export class SandboxStore {
     this.root = root;
     this.#state = state;
     this.#log = options.log ?? (() => {});
+    this.#derived = [...(options.derivedPaths ?? [])];
   }
 
   /**
@@ -572,14 +584,14 @@ export class SandboxStore {
 
     const upper = overlayUpperPath(this.root, overlayId);
     const lowers = this.#lowersOf(record.stack);
-    const changes = detectChanges(upper, lowers);
+    const changes = detectChanges(upper, lowers, this.#derived);
 
     const layerId = `L${String(this.#state.nextLayer).padStart(4, "0")}`;
     const tmpDir = path.join(this.root, "tmp", `freeze-${layerId}-${crypto.randomBytes(4).toString("hex")}`);
     const tmpTree = path.join(tmpDir, "tree");
     let copied: { entries: number; opaqueDirs: string[] };
     try {
-      copied = copyDeltaTree(upper, tmpTree, lowers, layerId);
+      copied = copyDeltaTree(upper, tmpTree, lowers, layerId, this.#derived);
       const manifest = manifestOf(tmpTree);
       const layerDir = path.join(this.root, "layers", layerId);
       if (fs.existsSync(layerDir)) removeTree(layerDir);
@@ -805,7 +817,7 @@ export class SandboxStore {
     try {
       mountView(trees, path.join(tmpDir, "upper"), path.join(tmpDir, "work"), view);
       try {
-        copied = copyMergedView(view, tmpTree);
+        copied = copyMergedView(view, tmpTree, this.#derived);
       } finally {
         unmountView(view);
       }
@@ -817,7 +829,7 @@ export class SandboxStore {
     const newId = `L${String(this.#state.nextLayer).padStart(4, "0")}`;
     try {
       const manifest = manifestOf(tmpTree);
-      const changes = detectChanges(tmpTree, []);
+      const changes = detectChanges(tmpTree, [], this.#derived);
       const layerDir = path.join(this.root, "layers", newId);
       if (fs.existsSync(layerDir)) removeTree(layerDir);
       fs.mkdirSync(layerDir, { recursive: true, mode: 0o700 });

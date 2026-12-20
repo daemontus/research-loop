@@ -56,11 +56,13 @@ Responses also carry `Cache-Control: no-store`.
 | 400 | `invalid_import_root` | `PUT /api/settings` named an Import root that is not an absolute path to an existing directory, or listed one twice |
 | 400 | `archive_too_large` | an uploaded archive is over the documented caps (entries, declared content, decompressed size) |
 | 400 | `unsupported_entry` | a `host-path` or `archive` source holds an entry that is not a file, directory, symlink or hard link (a device, a fifo, a `.wh.` name) |
+| 400 | `unknown_environment` | a launch named an Environment id that is not there (ticket 08) |
+| 400 | `environment_not_built` | a launch named an Environment whose image does not match its Dockerfile yet, or whose image is no longer in Podman's store |
 | 401 | `unauthorized` | no valid bearer token |
 | 404 | `not_found` | no such Session, Agent Slot or API route |
 | 405 | `method_not_allowed` | the path exists but not for that method |
-| 409 | `invalid_state` | the request is fine but not allowed in the current state (Final approval of a Session that is not waiting for it; pausing, resuming or aborting a Session that is over; deleting the built-in faux Provider; exporting a Sandbox that was archived) |
-| 409 | `already_exists` | a Provider with that id is already configured |
+| 409 | `invalid_state` | the request is fine but not allowed in the current state (Final approval of a Session that is not waiting for it; pausing, resuming or aborting a Session that is over; deleting the built-in faux Provider; deleting the built-in default Environment or one a running Session uses; exporting a Sandbox that was archived) |
+| 409 | `already_exists` | a Provider or an Environment with that id is already configured |
 | 409 | `shutting_down` | the Factory is stopping and cannot launch a Session |
 | 413 | `payload_too_large` | the body is over 1 MiB (or over 32 MiB on `POST /api/uploads`) |
 | 500 | `container_runtime_unavailable` | the default Environment image could not be prepared |
@@ -87,6 +89,7 @@ Body `LaunchSessionRequest`:
 | `workflow` | `"one-shot"` (optional) | the only Workflow this build runs |
 | `autoApproveFinal` | boolean (optional, default `false`) | `true` skips waiting for Final approval |
 | `source` | `SandboxSourceSpec` (optional, default `{ "kind": "empty" }`) | where the new Sandbox's bottom Layer comes from (below) |
+| `environment` | string (optional, default `"default"`) | the id of the **Environment** the Session runs in (ticket 08, below) |
 
 Unknown fields are rejected (`invalid_request`).
 
@@ -94,10 +97,33 @@ Unknown fields are rejected (`invalid_request`).
 returned at once; its Workflow then runs in the daemon and the `status` moves
 as it goes. Launch fails the request — rather than leaving a broken Session
 behind — when the model string cannot be resolved for every Slot, when the
-default Environment image cannot be prepared (the image is built on the first
-launch of a daemon's life and reused after that), or when the **source** cannot
-be used: the Sandbox's bottom Layer is filled *before* the Session is recorded,
-so a refusal creates no Session and no Sandbox.
+**Environment** cannot be used (`400 unknown_environment`,
+`400 environment_not_built`), when the default Environment image cannot be
+built (`500 container_runtime_unavailable`), or when the **source** cannot be
+used: the Sandbox's bottom Layer is filled *before* the Session is recorded, so
+a refusal creates no Session and no Sandbox.
+
+#### The Environment a launch runs in (ticket 08)
+
+`environment` is the **id** of an **Environment** from `GET /api/environments`;
+the built-in `default` Environment when the field is absent. The Environment is
+chosen at launch and recorded on the Session (`environment`, and the image
+reference in `image`), so a Session always says which image it ran in. Per-Slot
+Environments (ticket 18) will default from the Agent definition; until then the
+launch choice wins for every Slot of the Session.
+
+- An Environment that is not there is `400 unknown_environment`.
+- An Environment whose image does not match its Dockerfile (it was edited, or
+  never built) is `400 environment_not_built`: build it first with
+  `POST /api/environments/{id}/build`. The **built-in default** Environment is
+  the exception: it is built on demand, as it always was.
+- An Environment whose recorded image is no longer in Podman's store is
+  `400 environment_not_built` too.
+
+The Environment's **description** is injected into the system prompt of every
+Agent of the Session, together with its Cache paths and its nested-Podman flag
+(`## Environment` section, `src/sessions/environment-prompt.ts`), and its image
+is the image the Agents' Containers run in.
 
 #### Sandbox sources (ticket 07)
 
@@ -209,6 +235,8 @@ content byte for byte.
 | `autoApproveFinal` | boolean | |
 | `status` | `SessionStatus` | `worker_working`, `reviewer_reviewing`, `awaiting_final_approval`, `completed`, `failed`, `aborted` |
 | `paused` | boolean | `true` while the Session is paused: no Agent of it starts a new model request |
+| `environment` | string | the id of the Environment the Session runs in (ticket 08) |
+| `image` | string or null | the Environment image reference the Session ran in (`null` only for a Session recorded before ticket 08) |
 | `error` | string or null | why the Session failed |
 | `createdAt`, `updatedAt` | date-time | |
 | `agents` | `AgentSummary[]` | in Slot order |
@@ -228,6 +256,129 @@ the pause gate and reports the status it had (`working`).
 never runs again. Pausing is not a status but the `paused` flag, so a paused
 Session still says which phase it is paused in (`worker_working`,
 `reviewer_reviewing`, …).
+
+### Environments (ticket 08)
+
+An **Environment** is a Dockerfile the Factory builds, plus what Agents need to
+know about it. The shapes below are the typebox schemas in `src/schema.ts`.
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `id` | string | a slug (lower-case letters, digits, dashes); `default` is the built-in one |
+| `name` | string | display name |
+| `description` | string | the **agent-facing description**, injected into every Agent's system prompt |
+| `dockerfile` | string | the Dockerfile's text; the file under the data directory is the source of truth |
+| `cachePaths` | string[] | **Cache paths**: paths inside `/sandbox` whose writes go to a per-Agent cache Overlay and never enter the Sandbox |
+| `nestedPodman` | boolean | `true` gives Containers the non-privileged setup that makes nested rootless Podman work (off by default) |
+| `builtIn` | boolean | `true` for the built-in `default` Environment, which cannot be deleted |
+| `image` | string or null | the image reference of the last successful build |
+| `imageId` | string or null | the Podman image id (digest) that build produced |
+| `dockerfileHash` | string | content hash (SHA-256, first 12 hex) of the Dockerfile as it is now |
+| `builtHash` | string or null | content hash of the Dockerfile the image was built from |
+| `built` | boolean | `true` when the image exists for the Dockerfile as it is now |
+| `builtAt` | date-time or null | when the last build finished |
+| `buildLog` | string | the log of the last build that ran |
+| `buildError` | string or null | why the last build failed, or null when it worked |
+| `createdAt`, `updatedAt` | date-time | |
+
+**Images are tagged by content.** The reference is
+`localhost/pat-a-mat/env:<hash12>`, where `hash12` is the first 12 hex of the
+SHA-256 of the Dockerfile's text, so two Environments with the same Dockerfile
+share one image and an edit always makes a new tag. A build of an unchanged
+Dockerfile **reuses** the image that is already there (`[pat-a-mat] reused …`
+in the log, no `podman build`) unless `force` is set; an edit makes `built`
+false and needs a build before the Environment can be launched in.
+
+**Where things live.** The Dockerfile is a plain file,
+`<data dir>/environments/<id>/Dockerfile` (its directory is also the build
+context, and the Dockerfile is read on every request — a change on disk is seen
+at once). The record — name, description, Cache paths, nested-Podman flag and
+build state — is a row of the `environments` table (store schema version 5).
+
+**Cache path syntax.** A Cache path is a path inside the Sandbox view:
+`/sandbox/target`, or the same path relative to it (`target`). Either spelling
+is stored as `/sandbox/<path>`. A path may not be `/sandbox` itself, may not
+contain `..` or leave `/sandbox`, may not be listed twice, and may not contain
+another Cache path (`/sandbox/a` and `/sandbox/a/b` together are refused). At
+most 20 per Environment. Anything else is `400 invalid_request`.
+
+**Deleting.** The built-in `default` Environment cannot be deleted, and neither
+can one that a Session which is not over is running in (`409 invalid_state`);
+the Session's Environment is what it resumes in. Deleting an Environment
+removes its record and its Dockerfile directory and **keeps the image** in
+Podman's store (ticket 14 prunes images nothing uses), so a Session that
+already ran keeps the image it ran in — and a Session that is over is not
+affected by the deletion at all.
+
+| Method and path | Body | Answer |
+| --- | --- | --- |
+| `GET /api/environments` | | `200` `{ "environments": [Environment, ...] }`, ordered by id |
+| `POST /api/environments` | `CreateEnvironmentRequest` | `201` `Environment`, `Location: /api/environments/{id}` |
+| `GET /api/environments/{id}` | | `200` `Environment` |
+| `PUT /api/environments/{id}` (or `PATCH`) | `UpdateEnvironmentRequest` | `200` `Environment`; absent fields keep their value |
+| `DELETE /api/environments/{id}` | | `204`, no body |
+| `POST /api/environments/{id}/build` | `EnvironmentBuildRequest` (optional) | `200`, `text/plain`: the build log, streamed |
+
+`POST /api/environments` (`CreateEnvironmentRequest`):
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `id` | string, optional | a slug; derived from `name` when absent; `409 already_exists` when taken |
+| `name` | string | required |
+| `dockerfile` | string, optional | defaults to the built-in default Environment's Dockerfile |
+| `description` | string, optional | defaults to `""` |
+| `cachePaths` | string[], optional | defaults to `[]` |
+| `nestedPodman` | boolean, optional | defaults to `false` |
+
+`PUT /api/environments/{id}` (`UpdateEnvironmentRequest`) takes any subset of
+`name`, `dockerfile`, `description`, `cachePaths`, `nestedPodman`. Changing the
+Dockerfile changes `dockerfileHash` (and with it the tag a build will produce);
+changing the description, the Cache paths or the flag does not need a rebuild —
+they take effect at the next launch (and, for Cache paths and the description,
+on the next Session start), because an image is only built from a Dockerfile.
+
+**`POST /api/environments/{id}/build`** answers `200` with
+`Content-Type: text/plain; charset=utf-8` and streams the build log **as
+`podman build` produces it** (`--progress=plain`); the response ends when the
+build does, and an unchanged Dockerfile's response is one `[pat-a-mat] reused …`
+line. A build that fails is **not** an HTTP error: the stream ends with
+`[pat-a-mat] the build of … FAILED: …` and the record carries `buildError`, the
+build's log in `buildLog` and the last image that worked. So the client reads
+the outcome from `GET /api/environments/{id}`, not from headers; an unknown
+Environment is a `404 not_found` before any log starts. Ticket 11's WebSocket
+does not change this: one build log is one response, not an event stream.
+
+`POST /api/environments/{id}/build` body (`EnvironmentBuildRequest`):
+`{ "force": true }` builds even when the Dockerfile did not change. Concurrent
+builds of the same tag are serialised by a lock file in the system temp folder
+(so two daemons, or two test files, never build the same tag twice).
+
+#### Nested rootless Podman
+
+With `nestedPodman: true` the Factory starts the Environment's Containers with
+`NESTED_PODMAN_ARGS` (`src/container/podman.ts`) and mounts a `containers.conf`
+drop-in read-only at
+`/etc/containers/containers.conf.d/99-pat-a-mat-nested.conf`:
+
+```
+--device /dev/fuse --security-opt unmask=ALL --cap-add SYS_ADMIN --cap-add NET_ADMIN
+[containers]
+cgroups = "disabled"
+```
+
+`HostConfig.Privileged` stays **false**: no `--privileged`, no host socket, and
+the two capabilities exist only inside the Container's own user namespace. Each
+part is there for a measured reason (in the Container's own kernel errors):
+`/dev/fuse` for the nested `fuse-overlayfs` ("fuse-overlayfs: cannot mount"),
+`unmask=ALL` because a masked `/proc` makes the nested runtime's own
+`mount -t proc` fail ("VFS: Mount too revealing"), `SYS_ADMIN` +
+`NET_ADMIN` for the nested sandbox cgroup and its bridge network ("netavark:
+Netlink error"), and `cgroups = "disabled"` because a Container's cgroup
+subtree is not delegated to it ("mkdir /sys/fs/cgroup/libpod_parent:
+permission denied"). The Environment image needs Podman in it (and
+`fuse-overlayfs`, `nftables`); with the flag off **none** of this is added, so
+an image that has Podman cannot run a Container. `test/nested-podman.test.ts`
+covers both, with real rootless Podman, offline.
 
 ### `GET /api/settings` and `PUT /api/settings` — the Operator's settings
 
@@ -579,7 +730,7 @@ Provider does not have yet is added with just the fields given.
 | 400 | `unknown_provider` | a `catalog` Provider id pi-ai's catalog does not have |
 | 400 | `discovery_failed` | the endpoint could not be asked for its model list, or listed no models |
 | 404 | `not_found` | no such Provider, model or catalog entry |
-| 409 | `already_exists` | a Provider with that id is already configured |
+| 409 | `already_exists` | a Provider or an Environment with that id is already configured |
 | 409 | `invalid_state` | `DELETE` of the built-in faux Provider |
 
 A launch (`POST /api/sessions`) on a model that cannot run is refused before
@@ -689,7 +840,12 @@ loudly.
   is here, the grants and the redaction are not.
 - **Usage and cost** (ticket 13): the transcript holds every request's usage
   and the Providers hold their prices; nothing sums them yet.
-- **Environments, Skills, Projects, GitHub** and the rest of the Dashboard
-  (tickets 06–17, 30–34).
+- **Skills, Projects, GitHub** and the rest of the Dashboard (tickets 09–17,
+  30–34). Environments are here (ticket 08); the Dashboard's Environments page
+  is `#/environments`.
+- **Per-Slot Environments** (ticket 18): a launch names one Environment and
+  every Agent of the Session runs in it.
+- **Pruning Environment images** (ticket 14): a deleted Environment's image
+  stays in Podman's store.
 - **Subscription and OAuth Provider logins** are out of scope: a Provider is
   configured with an API key.

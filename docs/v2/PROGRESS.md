@@ -11,7 +11,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
 - [x] 05: Providers and Provider limits  (`05-providers-and-provider-limits.md`)
 - [x] 06: Layered Sandbox store  (`06-layered-sandbox-store.md`)
 - [x] 07: Sandbox sources and export  (`07-sandbox-sources-and-export.md`)
-- [ ] 08: Environments  (`08-environments.md`)
+- [x] 08: Environments  (`08-environments.md`)
 - [ ] 09: Secrets  (`09-secrets.md`)
 - [ ] 10: Skill library  (`10-skill-library.md`)
 - [ ] 11: Three-level lazy dashboard  (`11-three-level-lazy-dashboard.md`)
@@ -1030,6 +1030,190 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     the blob export download. Running a single test file without the global
     setup leaves the Environment image behind (`podman rmi` it).
 
+- **08 (read before 09, 10, 11, 12, 13, 14, 15, 16, 18, 20/21, 26, R1; the API is
+  in `docs/v2/api.md` → "Environments (ticket 08)", the mount set and the
+  derived paths in `docs/v2/sandbox-store.md`):**
+  Environments are implemented: records (a Dockerfile file, an agent-facing
+  description, Cache paths, a nested-Podman flag and the build state), images
+  tagged by the Dockerfile's content hash with a streamed build log, harness
+  helpers (`rg`) mounted read-only, per-Agent Cache path Overlays over a
+  Session-shared cache, nested rootless Podman without privileged mode, the
+  Environment choice at launch and a Dashboard page.
+  - **Where the code is:** `src/environments/default-environment.ts` (ids,
+    Dockerfile paths, `environmentHash`, `environmentTag`),
+    `src/environments/service.ts` (`EnvironmentService`: records, validation,
+    `build`, `resolveForLaunch`), `src/environments/harness-helpers.ts`
+    (`prepareHarnessHelpers`, `nestedPodmanConfigFile`),
+    `src/sessions/caches.ts` (`SessionCaches`, `derivedPathsOf`,
+    `ensureCacheMountPoints`), `src/sessions/environment-prompt.ts`
+    (`environmentSection`, `systemPromptFor`), `src/container/podman.ts`
+    (`buildImage`, `imageExists`, `NESTED_PODMAN_ARGS`, `NESTED_PODMAN_CONFIG`,
+    `CONTAINER_PATH`), `src/container/types.ts` (`containerMounts`, `CacheMount`,
+    `ImageBuildRequest`/`ImageBuildResult`), `src/sandbox/format.ts`
+    (`DerivedPaths`, `isDerivedPath`, `isDerivedAncestor`),
+    `src/sandbox/orphans.ts` (`cleanupSessionCaches`), the routes in
+    `src/daemon/server.ts` (`handleEnvironments`), the store migration 5
+    (`SCHEMA_VERSION` **5**: an `environments` table, and `sessions.environment`
+    + `sessions.image`), `web/src/views/EnvironmentsView.tsx`.
+  - **An Environment's Dockerfile is a plain file** at
+    `<data dir>/environments/<id>/Dockerfile` (its directory is the build
+    context); the SQLite row holds name, description, Cache paths, nested flag
+    and build state. The Dockerfile is read on every request, so an edit by
+    hand is seen at once; `dockerfileHash` is recomputed every time and `built`
+    is `builtHash === dockerfileHash && image === tag`.
+  - **Image tag = content hash**, `localhost/pat-a-mat/env:<sha256[0:12]>` of the
+    Dockerfile text, **not** per Environment id: two Environments with the same
+    Dockerfile share one image, and editing a Dockerfile back to an earlier one
+    reuses the older image. `POST /api/environments/{id}/build` answers
+    `200 text/plain` and streams `podman build --progress=plain` output as it
+    arrives (one response per build, not an event stream — ticket 11's
+    WebSocket does not change that); a failed build is **not** an HTTP error:
+    the stream ends with `[pat-a-mat] the build of … FAILED: …`, `buildError`
+    and `buildLog` are recorded, and the last working `image`/`builtHash` stay.
+    `force: true` rebuilds an unchanged Dockerfile; without it the stream is one
+    `[pat-a-mat] reused …` line and `builtAt` does not move.
+  - **Launch:** `POST /api/sessions` takes `environment` (id; default `default`).
+    `400 unknown_environment` for an id that is not there, `400
+    environment_not_built` for an Environment whose image does not match its
+    Dockerfile or is gone from Podman's store — **checked before any Session or
+    Sandbox is created**. The **built-in default** Environment is the one
+    exception: it is built on demand at launch (ticket 03's behaviour, and what
+    the test global setup relies on). `Session` gained `environment` and `image`.
+  - **Delete policy:** the built-in `default` cannot be deleted; an Environment a
+    Session that is **not over** is running in cannot be deleted (`409
+    invalid_state` — that Session resumes in it). Otherwise the record and the
+    Dockerfile directory go and the **image stays** in Podman's store (ticket 14
+    prunes unused images), so a Session that already ran keeps its image and is
+    unaffected. Recovery reads the Session's `environment` and `image` (not the
+    Environment's current image), so editing an Environment never moves a
+    running Session; a missing Environment/ image on recovery fails the Session
+    with a message (`#resumeEnvironment`).
+  - **Cache paths:** syntax is a path inside the Sandbox view — `/sandbox/target`
+    or the same relative to it; stored as `/sandbox/<path>`. Refused: `/sandbox`
+    itself, `..`, anything outside `/sandbox`, duplicates, nesting (one cache
+    path inside another), more than 20. Directories:
+    `<home>/sessions/<id>/caches/shared/c<i>` (the Session's shared cache, the
+    Overlay's **lower** layer) and `<home>/sessions/<id>/caches/agents/<slot>/c<i>/{upper,work,view}`
+    (that Agent's own upper, mounted at the Cache path inside its Container).
+    The shared cache is never written through a view (writes copy up), so it is
+    a per-Session base every Agent sees; each Agent's writes are its own and are
+    discarded when it finishes. `SessionCaches.discardAgents()` runs at the
+    start of every run, `removeAll()` when the Session ends (completed, failed,
+    aborted); a graceful daemon shutdown discards the Agent caches and keeps the
+    shared one.
+  - **The mount point problem (important for anyone touching mounts):** Podman
+    creates a missing bind-mount **destination** itself, inside the Sandbox
+    view — i.e. in the Overlay's upper directory, where it would show up as a
+    change. So the Factory creates the mount points before the Container starts
+    (`ensureCacheMountPoints`) and tells the store they are **derived paths**
+    (`SandboxStoreOptions.derivedPaths`, relative to the Sandbox root):
+    `detectChanges`, `copyDeltaTree`, `copyMergedView` and the `exclude`
+    predicate the Factory now passes to `integrate` leave a Cache path, anything
+    below it and an *empty* directory that exists only to hold one out. A
+    directory that also holds real files (`.cargo` next to the Cache path
+    `.cargo/registry`) is a normal change. Verified at four levels in
+    `test/environments-cache.test.ts`: the cache views (seam 2), the store
+    (seam 2), a live Session (changed paths, Checkpoint, flatten, export) and a
+    crash with a cache view mounted.
+  - **Harness helpers:** `@vscode/ripgrep@1.18.0` (a new npm dependency) ships a
+    **statically linked** ripgrep 15 in its platform packages
+    (`@vscode/ripgrep-linux-x64/bin/rg`, 5.7 MB), with no postinstall and no
+    download — so the spec's "static ripgrep" is met with **no deviation**.
+    `prepareHarnessHelpers(home)` hard-links (or copies) it to
+    `<home>/helpers/rg` and writes `<home>/helpers/profile.sh`; the directory is
+    bind-mounted **read-only** at `/usr/local/lib/pat-a-mat/bin` (first on the
+    Container's `PATH`, `CONTAINER_PATH`) and `profile.sh` at
+    `/etc/profile.d/zz-pat-a-mat-helpers.sh` (a login shell rebuilds `PATH` from
+    `/etc/profile`, and the `bash` tool runs `bash -l`). `PAT_A_MAT_HELPERS=none`
+    (documented seam) turns them off. The `grep` tool now probes by **running**
+    `rg --version` (not `command -v`), so an `rg` that cannot start falls back to
+    the daemon-side walker; both paths are asserted (a hidden file: ripgrep
+    skips it, the walker finds it).
+  - **Nested rootless Podman works on this host**, without `--privileged`:
+    `NESTED_PODMAN_ARGS` = `--device /dev/fuse --security-opt unmask=ALL
+    --cap-add SYS_ADMIN --cap-add NET_ADMIN` plus a read-only `containers.conf`
+    drop-in at `/etc/containers/containers.conf.d/99-pat-a-mat-nested.conf`
+    holding `[containers] cgroups = "disabled"`. Each flag answers a measured
+    kernel/runtime failure (see `docs/v2/api.md` → "Nested rootless Podman").
+    `HostConfig.Privileged` is false and asserted. With the flag off **nothing**
+    is added, so the same image cannot run a Container. The Environment image
+    needs Podman + `fuse-overlayfs` + `nftables` in it.
+  - **For 09 (Secrets):** per-exec environment variables go in
+    `Container.exec(argv, {env})` → `podman exec --env KEY=VALUE`; the Container's
+    own `--env` set is `CONTAINER_ENV` (`HOME=/scratch`, `TERM=dumb`) plus
+    `PATH=${CONTAINER_PATH}` when the helpers are mounted — merge Secrets into the
+    **exec** env, never into `CONTAINER_ENV`, and never into a Container that
+    outlives the grant. `ContainerSpec` now carries `helpers`, `caches` and
+    `nestedPodman`; `containerMounts(spec)` is the single mount list.
+  - **For 10 (skills):** the same helper-directory mechanism (a read-only bind
+    into every Container, or into the Agent's own view) is the cheapest place to
+    put installed skills; `prepareHarnessHelpers` is where a second helper goes.
+    Note that a *write* by an Agent into a read-only helper mount fails (tested).
+  - **For 11:** new `#/environments` page (`EnvironmentsView`), nav
+    `nav-environments`, test ids `environment` (+`data-environment-id`),
+    `environment-built`, `new-environment`, `environment-id`, `environment-name`,
+    `environment-description`, `environment-dockerfile`,
+    `environment-cache-paths`, `environment-nested-podman`, `save-environment`,
+    `delete-environment`, `build-environment`, `environment-build-force`,
+    `environment-build-log` (`<pre>`), `environment-status`,
+    `environment-image`, `environment-notice`, `environment-error`; the launch
+    form gained `launch-environment` (`launch-prompt`/`launch-provider`/
+    `launch-model` unchanged, so the existing browser tests pass untouched). The
+    build log is read with `fetch` + `ReadableStream` (`buildEnvironment` in
+    `web/src/api.ts`), which is the piece ticket 11 may replace with a WebSocket
+    event; the Environment page does **not** poll.
+  - **For 12 (container lifecycle):** a stopped Container must be restarted with
+    the **same** spec: `ContainerSpec.caches` points at cache views that live
+    until the Agent finishes, `helpers` at `<home>/helpers`, `nestedPodman` at
+    `<home>/environments/nested-podman.conf` — all stable paths. `setSandboxHost`
+    must be followed by `ensureCacheMountPoints(host, cachePaths)` (the Factory
+    does it in `#pointSandboxAt`), because the new view has no mount points yet.
+    Do not stop a Container while a cache view is being unmounted.
+  - **For 13/14 (usage, disk, retention):** Cache dirs (`sessions/<id>/caches`)
+    and helper copies (`helpers/`, 5.7 MB per data dir) are **not** counted by
+    `SandboxStore.usage()`; the Environment images
+    (`localhost/pat-a-mat/env:<hash>`) are never pruned (deleting an Environment
+    keeps its image, and two Environments with the same Dockerfile share one) —
+    ticket 14 should prune env images no Environment record and no Session
+    refers to (`sessions.image` holds the tag a Session ran in). `archive()`
+    leaves `environments/` and `helpers/` alone. `flatten` still peaks at ~2×
+    the final tree.
+  - **For 15/16 (CLI):** `POST /api/sessions` takes `environment`; the CLI wants
+    `--environment <id>`. Error codes to print: `unknown_environment`,
+    `environment_not_built` (both 400). Environments: `GET/POST
+    /api/environments`, `GET/PUT|PATCH/DELETE /api/environments/{id}`, `POST
+    /api/environments/{id}/build` (body `{force?}`, answer `text/plain`
+    streamed): the CLI can print that body to stdout verbatim.
+  - **For 18 (Agent definitions, Slots):** the Environment is per **Session**
+    today; per-Slot Environments need `ContainerSpec`/`#openAgent` to take one
+    Environment per Slot (`#openAgent` already receives `environment` as a
+    parameter, and the cache overlays are opened per Agent), plus a
+    `session.environments` map instead of the single `sessions.environment`
+    column. `systemPromptFor(rolePrompt, environment)` is the seam for the Agent
+    definition's own prompt.
+  - **For 20/21:** a Subagent's Container can reuse the parent Session's
+    `SessionCaches` with a per-Agent slot name (`caches.openAgent(<agentId>)`);
+    Cache paths are already excluded from Integration Conflicts through the
+    `exclude` predicate (`isDerivedPath`), which is where 21's `.gitignore`
+    predicate joins in.
+  - **For 26 (context window):** the Environment description is part of the
+    system prompt, so compaction must keep the leading system message (it
+    already does).
+  - **Test helpers added:** `test/helpers/nested.ts`
+    (`ensureNestedBaseImage`, `ensureHelloWorldTar`, `NESTED_BASE_IMAGE`,
+    `INNER_HELLO_WORLD_TAR`), `flattenedEntries` in `test/helpers/sandbox.ts`.
+  - **Test-cost note:** the global setup now also builds the nested-Podman base
+    image (`localhost/pat-a-mat/nested-base:1`: `debian:stable-slim` +
+    `apt-get install podman fuse-overlayfs nftables` + the saved
+    `hello-world` tar) once per run, serially, and the test itself never touches
+    the network. That costs ~15 s on the first run of a clone (the image is
+    removed by the teardown, so every run pays it). The two nested tests take
+    ~10–17 s each because a Container of that ~270 MB image is slow to start.
+  - **Fixed on the way:** `test/dashboard-providers.test.ts` waited for "the
+    Provider choice to be filled" with `count(options) >= 1`, which the
+    always-present "(no Provider configured)" placeholder satisfies; it now
+    waits for `option[value="faux"]`.
+
 ## Decisions for human review
 
 - **01:** Verdict **viable with changes** (see `docs/v2/prototypes/01-overlay.md`).
@@ -1324,6 +1508,84 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
   - **A real UI bug fixed on the way:** `SettingsView` ignores a settings GET
     that lands after the Operator started typing (a `useRef` flag) — the first
     browser run lost the typed root to the initial load.
+
+- **08:** Environments, Cache paths, harness helpers and nested Podman. Decisions
+  worth a human look:
+  - **No new ADR.** ADR-0003's decisions stand (immutable Layers, copy-on-write
+    Overlays, fast-forward-only Integration); the two things this ticket adds
+    to the architecture are recorded in `docs/v2/sandbox-store.md` and
+    `docs/v2/api.md`: the **mount set** of a Container (`containerMounts`) and
+    the **derived paths** of a Sandbox (`SandboxStoreOptions.derivedPaths`). If
+    the human wants the nested-Podman capability set binding as an ADR (it is
+    security-relevant), promote `docs/v2/api.md` → "Nested rootless Podman".
+  - **Nested Podman works on this host, without `--privileged`.** The flag adds
+    `--device /dev/fuse --security-opt unmask=ALL --cap-add SYS_ADMIN --cap-add
+    NET_ADMIN` and a read-only `containers.conf` drop-in with `cgroups =
+    "disabled"`. `HostConfig.Privileged` is false and asserted; the two
+    capabilities exist only inside the Container's user namespace (no host
+    socket, no extra device beyond `/dev/fuse`). This is more than the SPEC's
+    sentence ("needs user namespaces and `/dev/fuse`") — the extra flags are
+    what the kernel and netavark demanded on this host, each recorded with its
+    error message. **`SYS_ADMIN` + `NET_ADMIN` inside a userns is a real
+    widening of what an Environment with the flag on can do**; it is off by
+    default and the flag is per Environment.
+  - **A nested-Podman Environment image must contain `podman`, `fuse-overlayfs`
+    and `nftables`.** The Factory cannot add them to an image; the test's
+    Environment is `FROM localhost/pat-a-mat/nested-base:1`, a Debian image the
+    run's global setup builds once (no network in the test itself; the inner
+    `hello-world` image is saved into that base image and loaded with `podman
+    load`, so `npm test` never pulls during the nested test).
+  - **Cache path syntax:** a path inside the Sandbox view, `/sandbox/target` or
+    the same relative to it, stored as `/sandbox/<path>`; no `/sandbox` itself,
+    no `..`, nothing outside `/sandbox`, no duplicates, no nesting, at most 20.
+    Cache directories live at `<home>/sessions/<id>/caches/shared/c<i>` (the
+    Session's shared cache = the Overlay's lower layer) and
+    `.../caches/agents/<slot>/c<i>/{upper,work,view}` — outside the Sandbox
+    store, so `usage()`, Checkpoints, flatten and export never see them.
+  - **The mount point is the tricky part.** Podman creates a missing bind-mount
+    destination inside the Sandbox view (the Overlay upper), so the Factory
+    creates the mount points itself before the Container starts and the store
+    treats Cache paths as **derived paths**: skipped by `detectChanges`,
+    `copyDeltaTree`, `copyMergedView` and the `integrate` `exclude` predicate.
+    A directory that also holds real files is still a change (only empty
+    ancestors of a Cache path are skipped).
+  - **Harness helpers meet the spec's "static ripgrep" with no deviation:**
+    `@vscode/ripgrep@1.18.0` ships a statically linked ripgrep 15 inside its
+    npm platform packages (no postinstall, no GitHub download). The helper
+    directory is read-only, first on `PATH` (`CONTAINER_PATH` replaces the
+    image's own `PATH`, which is why it lists the standard directories), with a
+    `/etc/profile.d` drop-in because `bash -l` rebuilds `PATH`. The `grep` tool
+    probes by running `rg --version`, so an `rg` that cannot start falls back to
+    the daemon-side walker (both paths tested; `PAT_A_MAT_HELPERS=none` is the
+    seam the fallback test uses).
+  - **Image naming and tagging:** `localhost/pat-a-mat/env:<sha256(dockerfile)[0:12]>`
+    — the content hash alone, not per Environment id, so two Environments with
+    the same Dockerfile share one image (and editing back to an old Dockerfile
+    reuses that image). The brief's example `pat-a-mat-env-<id>:<hash12>` would
+    have duplicated identical images; the hash-only tag is the smaller choice
+    and matches "tagged by the hash of their content".
+  - **Build transport:** `POST /api/environments/{id}/build` streams
+    `text/plain` (chunked) while `podman build --progress=plain` runs; the
+    outcome is read from the record (`built`, `image`, `buildError`), not from
+    status codes — a failed build is a `200` whose log ends with the failure.
+    `POST /api/environments` keeps the Dockerfile in a plain file
+    (`<home>/environments/<id>/Dockerfile`, following the SPEC's storage
+    decision) and the rest in SQLite.
+  - **Default Environment policy:** seeded on start, `builtIn: true`, editable
+    but not deletable, and the only Environment **built on demand at launch**
+    (ticket 03's behaviour, which the test global setup and several existing
+    tests depend on). Every other Environment must be built first
+    (`400 environment_not_built`).
+  - **Delete policy:** refuse while a Session that is not over runs in it
+    (`409 invalid_state`), otherwise delete the record and the Dockerfile and
+    **keep the image** (ticket 14 prunes unused images). A finished Session is
+    unaffected; its `image` field still names the image it ran in.
+  - **The Database schema version is 5** (an `environments` table, plus
+    `sessions.environment` and `sessions.image`); `Session` grew two fields,
+    documented in `api.md`.
+  - **Not built (out of scope / later):** per-Slot Environments (18), pruning
+    Environment images and cache directories (14), restricting network per
+    Environment (Out of Scope).
 
 ### 02 acceptance demo
 
@@ -1847,5 +2109,111 @@ The acceptance criteria and where they are proven:
   it now asserts each of those sources is refused for the documented reason
   and still leaves no store behind. `test/dashboard-session.test.ts` (prompt +
   model only) passes untouched.
+
+### 08 acceptance demo
+
+Measured on this host with `npm test` (node --test, concurrency 2, real
+rootless Podman, the faux Provider only, no network during a test — the nested
+base image and the inner `hello-world` image are prepared by the run's global
+setup):
+
+```
+ℹ tests 166
+ℹ pass 166
+ℹ fail 0
+
+real  1m58.5s   (one full run incl. the vite build, the default Environment
+                 image and the nested-Podman base image the global setup
+                 builds, and the global teardown that removes them)
+```
+
+(`cd v1 && npm test`: 229 pass. After a run: `podman ps -a` and `podman images`
+empty, no `fuse-overlayfs` process or mount, no `/tmp/pat-a-mat-*` directory
+left.)
+
+The acceptance criteria and where they are proven:
+
+- **End-to-end: create an Environment from a minimal Dockerfile, build it, run
+  a Session in it, and the agent-facing description appears in the system
+  prompt** — `test/environments-session.test.ts`: `POST /api/environments`
+  (`FROM debian:stable-slim` + one `RUN`), `POST …/build` streams
+  `[pat-a-mat] building …`, `Successfully tagged …`, `[pat-a-mat] built …` and
+  the record ends `built: true` with `image = localhost/pat-a-mat/env:<hash12>`;
+  `POST /api/sessions` with `environment: "mini"` returns a Session whose
+  `environment` and `image` say so; the run completes; **entry 1 of both
+  Agents' transcripts** (`source: system-prompt`) contains the Environment's
+  description verbatim, a `## Environment` section and the Cache path list.
+  The same Session's tools ran inside that image (`bash`, `grep`,
+  `write_file`), and the Sandbox holds what the worker wrote.
+- **Writes to a Cache path do not appear in the Sandbox or its Checkpoints** —
+  `test/environments-cache.test.ts`:
+  - seam 2, the cache overlays: the Session's shared cache is the Overlay's
+    **lower** layer (a file put there is visible to an Agent), an Agent's write
+    lands in its own `upper` and in the shared cache nothing, a second Agent
+    sees the shared file and none of the first Agent's writes, and discarding an
+    Agent unmounts its views and removes its directories while the shared cache
+    stays;
+  - seam 2, the store: with `derivedPaths`, a Cache path's mount point and a
+    nested Cache path are **not** in `checkpoint().changes`, not in the
+    Checkpoint's tree, not in `flatten()`'s Layer and not in the export's tar
+    entries — while a real file next to a Cache path (`.cargo/config.toml`) and
+    the directory that holds it are;
+  - seam 1, a live Session: the worker writes into `/sandbox/target` and
+    `/sandbox/.cargo/registry`, sees both on a **later** call, the reviewer's
+    `ls` of both is `[] []`, every Layer's `changes` in `store.json` is free of
+    `target`/`.cargo`, the flattened Sandbox holds only the worker's real file,
+    the export tar holds no Cache path, and `sessions/<id>/caches` is gone after
+    the Session completes;
+  - seam 1, abort and crash: an aborted Session leaves no `caches` directory
+    and no cache mount; a SIGKILL with a cache view mounted leaves the mount up,
+    and the restart unmounts it, kills its `fuse-overlayfs`, removes the
+    Agent's upper/work/view and the shared caches, and the Session completes.
+- **Nested Podman works when enabled and is absent when disabled** —
+  `test/nested-podman.test.ts`: in a Container of an Environment with the flag
+  on, `podman load -i /opt/pat-a-mat/hello-world.tar && podman run --rm
+  hello-world` prints "Hello from Docker!" (offline); `podman inspect` shows
+  `HostConfig.Privileged` **false**, no `--privileged` in the create command,
+  `CapAdd` exactly `CAP_SYS_ADMIN` + `CAP_NET_ADMIN`, `SecurityOpt`
+  `unmask=all`, and `/dev/fuse` present inside the Container. With the flag off
+  (the same image, in a Session): no extra capability or security option, no
+  `/dev/fuse`, and `podman run` fails with an error instead of running. The
+  Agent's system prompt says "Nested Podman: available" only when it is on.
+- **Editing a Dockerfile changes the image tag, and an unchanged Dockerfile
+  reuses the image** — `test/environments-api.test.ts`: the tag is
+  `localhost/pat-a-mat/env:<sha256[0:12]>` of the Dockerfile text; a second
+  build of the same Dockerfile answers one `[pat-a-mat] reused …` line, no
+  `Successfully tagged`, the same `imageId` and an unchanged `builtAt`; `force:
+  true` runs `podman build` again; editing the Dockerfile changes
+  `dockerfileHash` and `built` becomes false, a launch is `400
+  environment_not_built`, and the next build produces the new tag; a Dockerfile
+  that fails (`RUN exit 7`) is recorded with `buildError`, its log and the last
+  working image, and `built` stays false.
+- **Harness helper (`rg`) read-only and used by the `grep` tool** —
+  `test/environments-session.test.ts`: `rg --version` inside the Container
+  prints `ripgrep 15.x`; writing to `/usr/local/lib/pat-a-mat/bin/…` fails with
+  "Read-only file system"; `grep` for a word that is only in a **hidden** file
+  answers `no matches` (ripgrep ran inside the Container and skipped it) while a
+  normal match is found, and the daemon log says
+  `grep: ripgrep is available in pat-a-mat-…`. With `PAT_A_MAT_HELPERS=none`
+  the fallback runs: no `rg` in the Container, the walker finds the hidden
+  file, and the log says ripgrep is not available.
+- **Launch errors and the delete policy** — `test/environments-api.test.ts`
+  (`400 unknown_environment`, `400 environment_not_built`, nothing created) and
+  `test/environments-session.test.ts` (`409 invalid_state` while a Session is
+  waiting for Final approval, `204` afterwards, the image still in
+  `podman images`, the completed Session untouched).
+- **Dashboard** — `test/dashboard-environments.test.ts` (Playwright): the
+  launch form's `launch-environment` starts on `default`; the Environments page
+  creates `browser` (id, name, Dockerfile, description, Cache paths), presses
+  Build and the log streams into `environment-build-log` (`Successfully tagged`,
+  then "Built from the current Dockerfile"); the description is edited and
+  saved; the launch form offers the new Environment; a Session launched in it
+  records `environment: "browser"` and its worker's system prompt carries the
+  edited description; the Environment is deleted from the page once the Session
+  is completed.
+- **Existing behaviour kept:** all 153 tests of tickets 01–07 pass; the only
+  adaptations were shapes that legitimately grew (`Session.environment`,
+  `Session.image`, `SCHEMA_VERSION` 5) plus the `dashboard-providers` race fix
+  noted above.
 
 ## Milestone summaries

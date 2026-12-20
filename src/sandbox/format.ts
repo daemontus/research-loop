@@ -60,6 +60,26 @@ function hasFuseOpaqueMarker(names: readonly string[]): boolean {
 /** The names `fuse-overlayfs` uses inside an opaque upper directory. */
 const FUSE_HELPERS: ReadonlySet<string> = new Set([".wh..wh..opq", ".wh..opq"]);
 
+/**
+ * Cache paths: relative paths inside the Sandbox that never belong to a Layer.
+ * The Environment declares them and the Factory mounts a cache view over each
+ * one, so the mount point's directory (Podman creates it inside the Sandbox
+ * view) is an artefact of the mount, not a change of the Sandbox: a Cache path
+ * and every path below it is skipped, and so is a directory that exists only to
+ * hold one (an ancestor with nothing else in it).
+ */
+export type DerivedPaths = readonly string[];
+
+/** Is `rel` a Cache path, or below one? */
+export function isDerivedPath(rel: string, derived: DerivedPaths): boolean {
+  return derived.some((path) => rel === path || rel.startsWith(`${path}/`));
+}
+
+/** Is `rel` a directory that exists only to hold a Cache path below it? */
+export function isDerivedAncestor(rel: string, derived: DerivedPaths): boolean {
+  return derived.some((path) => path.startsWith(`${rel}/`));
+}
+
 interface LowerLookup {
   isDir: boolean;
   mode: number;
@@ -130,7 +150,7 @@ function looksSyntheticDir(st: fs.Stats, lower: LowerLookup | null): boolean {
  * the lower stack hides nothing: it is an ordinary added directory (`A`),
  * which is also how kernel overlayfs represents it.
  */
-export function detectChanges(tree: string, lowers: readonly LowerLayer[]): Change[] {
+export function detectChanges(tree: string, lowers: readonly LowerLayer[], derived: DerivedPaths = []): Change[] {
   const changes: Change[] = [];
 
   const walk = (dirPath: string, prefix: string, underOpaque: boolean): void => {
@@ -139,6 +159,7 @@ export function detectChanges(tree: string, lowers: readonly LowerLayer[]): Chan
       if (FUSE_HELPERS.has(name)) continue;
       const abs = path.join(dirPath, name);
       const rel = prefix === "" ? name : `${prefix}/${name}`;
+      if (derived.length > 0 && isDerivedPath(rel, derived)) continue;
       const st = fs.lstatSync(abs);
       if (isWhiteout(st)) {
         changes.push({ path: rel, kind: "D" });
@@ -147,6 +168,12 @@ export function detectChanges(tree: string, lowers: readonly LowerLayer[]): Chan
       if (st.isDirectory()) {
         const childNames = fs.readdirSync(abs);
         const fuseOpaque = hasFuseOpaqueMarker(childNames);
+        const before = changes.length;
+        walk(abs, rel, underOpaque || fuseOpaque);
+        if (derived.length > 0 && isDerivedAncestor(rel, derived) && changes.length === before) {
+          // A directory that exists only to hold a Cache path is not a change.
+          continue;
+        }
         const lower = underOpaque ? null : lookupLower(lowers, rel);
         if (fuseOpaque) {
           changes.push({ path: rel, kind: lower === null ? "A" : "O" });
@@ -155,7 +182,6 @@ export function detectChanges(tree: string, lowers: readonly LowerLayer[]): Chan
         } else if (!looksSyntheticDir(st, lower)) {
           changes.push({ path: rel, kind: "M" });
         }
-        walk(abs, rel, underOpaque || fuseOpaque);
         continue;
       }
       const lower = underOpaque ? null : lookupLower(lowers, rel);
@@ -236,6 +262,7 @@ export function copyDeltaTree(
   dst: string,
   lowers: readonly LowerLayer[],
   layerId: string,
+  derived: DerivedPaths = [],
 ): CopiedDelta {
   fs.mkdirSync(dst, { recursive: true, mode: 0o700 });
   const xattrOps: XattrOp[] = [];
@@ -256,16 +283,25 @@ export function copyDeltaTree(
       const sabs = path.join(sdir, name);
       const dabs = path.join(ddir, name);
       const rel = prefix === "" ? name : `${prefix}/${name}`;
+      if (derived.length > 0 && isDerivedPath(rel, derived)) continue;
       const st = fs.lstatSync(sabs);
+      if (st.isDirectory()) {
+        const before = entries;
+        entries += 1;
+        fs.mkdirSync(dabs, { mode: 0o700 });
+        copyDir(sabs, dabs, rel, underOpaque || fuseOpaque);
+        if (derived.length > 0 && isDerivedAncestor(rel, derived) && entries === before + 1) {
+          // A Cache path's empty parent directory is not part of any Layer.
+          fs.rmdirSync(dabs);
+          entries = before;
+          continue;
+        }
+        fs.chmodSync(dabs, st.mode & 0o7777);
+        continue;
+      }
       entries += 1;
       if (isWhiteout(st)) {
         createWhiteout(dabs, st.mode, sabs);
-        continue;
-      }
-      if (st.isDirectory()) {
-        fs.mkdirSync(dabs, { mode: 0o700 });
-        copyDir(sabs, dabs, rel, underOpaque || fuseOpaque);
-        fs.chmodSync(dabs, st.mode & 0o7777);
         continue;
       }
       if (st.isFile()) {
@@ -316,7 +352,7 @@ function existsInLowers(lowers: readonly LowerLayer[], rel: string): boolean {
  * overlay metadata. A combined view has none of those; finding one is an error
  * rather than silently flattening it away.
  */
-export function copyMergedView(viewDir: string, dst: string): { entries: number } {
+export function copyMergedView(viewDir: string, dst: string, derived: DerivedPaths = []): { entries: number } {
   fs.mkdirSync(dst, { recursive: true, mode: 0o700 });
   let entries = 0;
 
@@ -327,17 +363,25 @@ export function copyMergedView(viewDir: string, dst: string): { entries: number 
       const sabs = path.join(sdir, name);
       const dabs = path.join(ddir, name);
       const rel = prefix === "" ? name : `${prefix}/${name}`;
+      if (derived.length > 0 && isDerivedPath(rel, derived)) continue;
       const st = fs.lstatSync(sabs);
-      entries += 1;
       if (isWhiteout(st)) {
         throw new SandboxError("io_error", `a combined view exposed a whiteout node at ${rel}; refusing to flatten it`);
       }
       if (st.isDirectory()) {
+        const before = entries;
+        entries += 1;
         fs.mkdirSync(dabs, { mode: 0o700 });
         walk(sabs, dabs, rel);
+        if (derived.length > 0 && isDerivedAncestor(rel, derived) && entries === before + 1) {
+          fs.rmdirSync(dabs);
+          entries = before;
+          continue;
+        }
         fs.chmodSync(dabs, st.mode & 0o7777);
         continue;
       }
+      entries += 1;
       if (st.isFile()) {
         fs.copyFileSync(sabs, dabs);
         fs.chmodSync(dabs, st.mode & 0o7777);

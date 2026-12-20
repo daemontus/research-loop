@@ -14,12 +14,16 @@
  *   aborted Session, or an unknown directory), Overlay upper directories are
  *   removed too and Checkpoints that were never integrated are dropped;
  * - for a Session the Factory IS resuming, Overlay upper directories and
- *   their records are kept, so `openOverlay` brings the worker's work back.
+ *   their records are kept, so `openOverlay` brings the worker's work back;
+ * - a Session's **Cache path** overlays (ticket 08) are throw-away: every
+ *   Agent's cache upper, work and view directories go, whether the Session is
+ *   resumed or not, and a Session that is not resumed loses its shared caches
+ *   too.
  */
 import fs from "node:fs";
 import path from "node:path";
 
-import { removeTree, unmountViewsUnder } from "./fuse.ts";
+import { removeTree, unmountView, unmountViewsUnder } from "./fuse.ts";
 import { sandboxStoreRoot, storeFilePath } from "./store.ts";
 
 /** What one cleanup did. */
@@ -30,6 +34,8 @@ export interface OrphanCleanupSummary {
   viewsRemoved: number;
   overlaysRemoved: number;
   layersRemoved: number;
+  /** Cache path overlay directories removed (per-Agent and shared). */
+  cachesRemoved: number;
 }
 
 interface RawState {
@@ -62,6 +68,7 @@ export function cleanupSandboxStore(
     viewsRemoved: 0,
     overlaysRemoved: 0,
     layersRemoved: 0,
+    cachesRemoved: 0,
   };
   const viewsDir = path.join(root, "views");
   if (fs.existsSync(viewsDir)) {
@@ -102,6 +109,45 @@ export function cleanupSandboxStore(
   return summary;
 }
 
+/**
+ * Remove what a dead Factory left of one Session's Cache path overlays: every
+ * Agent's cache directory always (a cache belongs to the Agent that wrote it,
+ * never to a later run), and the Session's shared caches unless the Session is
+ * about to be resumed.
+ */
+export function cleanupSessionCaches(
+  home: string,
+  sessionId: string,
+  options: { keepShared: boolean; log?: (line: string) => void },
+): number {
+  const root = path.join(path.resolve(home), "sessions", sessionId, "caches");
+  if (!fs.existsSync(root)) return 0;
+  const agents = path.join(root, "agents");
+  let removed = 0;
+  if (fs.existsSync(agents)) {
+    for (const slot of fs.readdirSync(agents)) {
+      for (const name of fs.readdirSync(path.join(agents, slot))) {
+        try {
+          unmountView(path.join(agents, slot, name, "view"));
+        } catch (error) {
+          options.log?.(`could not unmount a Cache path view: ${String(error)}`);
+        }
+        removed += 1;
+      }
+    }
+    removeTree(agents);
+  }
+  if (!options.keepShared) {
+    try {
+      removed += fs.readdirSync(path.join(root, "shared")).length;
+    } catch {
+      // no shared cache directory
+    }
+    removeTree(root);
+  }
+  return removed;
+}
+
 function safeCount(dir: string): number {
   try {
     return fs.readdirSync(dir).length;
@@ -127,6 +173,7 @@ export function cleanupOrphanViews(
     viewsRemoved: 0,
     overlaysRemoved: 0,
     layersRemoved: 0,
+    cachesRemoved: 0,
   };
   const sessionsDir = path.join(resolved, "sessions");
   let sessions: string[] = [];
@@ -136,6 +183,7 @@ export function cleanupOrphanViews(
     return total;
   }
   for (const sessionId of sessions.sort()) {
+    total.cachesRemoved += cleanupSessionCaches(resolved, sessionId, { keepShared: keep.has(sessionId) });
     const root = sandboxStoreRoot(resolved, sessionId);
     if (!fs.existsSync(root)) continue;
     const summary = cleanupSandboxStore(root, { keepOverlays: keep.has(sessionId), ...(log === undefined ? {} : { log }) });

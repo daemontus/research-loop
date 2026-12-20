@@ -36,10 +36,11 @@ test("the Dashboard adds a Provider, masks its key and offers it in the launch f
   await page.getByTestId("launch-prompt").waitFor({ timeout: 10_000 });
 
   // The launch form offers the Providers the API reports, starting with the
-  // built-in faux Provider.
+  // built-in faux Provider. The select holds a "(no Provider configured)"
+  // placeholder until the list lands, so wait for a real Provider option.
   const providerSelect = page.getByTestId("launch-provider");
   await waitFor("the Provider choice to be filled", async () =>
-    (await providerSelect.locator("option").count()) >= 1 ? true : null,
+    (await providerSelect.locator('option[value="faux"]').count()) === 1 ? true : null,
   );
   assert.match((await providerSelect.locator("option").first().textContent()) ?? "", /faux/);
 

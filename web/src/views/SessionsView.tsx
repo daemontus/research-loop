@@ -1,10 +1,12 @@
 import { useCallback, useEffect, useState, type ChangeEvent, type FormEvent, type JSX } from "react";
 
 import {
+  fetchEnvironments,
   fetchProviders,
   fetchSessions,
   launchSession,
   uploadArchive,
+  type Environment,
   type Provider,
   type SandboxSourceSpec,
   type Session,
@@ -39,6 +41,8 @@ export function SessionsView({ token, onOpen }: Props): JSX.Element {
   const [model, setModel] = useState("");
   const [providers, setProviders] = useState<Provider[]>([]);
   const [providerId, setProviderId] = useState("");
+  const [environments, setEnvironments] = useState<Environment[]>([]);
+  const [environmentId, setEnvironmentId] = useState("default");
   const [sourceKind, setSourceKind] = useState<SourceKind>("empty");
   const [cloneUrl, setCloneUrl] = useState("");
   const [cloneBranch, setCloneBranch] = useState("");
@@ -85,6 +89,22 @@ export function SessionsView({ token, onOpen }: Props): JSX.Element {
       })
       .catch(() => {
         // A Session can still be launched by typing a model string.
+      });
+    return () => controller.abort();
+  }, [token]);
+
+  // The Environments the Operator may launch in; the built-in `default` is the
+  // choice until they pick another.
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchEnvironments(token, controller.signal)
+      .then((list) => {
+        if (controller.signal.aborted) return;
+        setEnvironments(list);
+        setEnvironmentId((current) => (list.some((entry) => entry.id === current) ? current : (list[0]?.id ?? "default")));
+      })
+      .catch(() => {
+        // Without the list the launch still names the built-in default.
       });
     return () => controller.abort();
   }, [token]);
@@ -165,7 +185,12 @@ export function SessionsView({ token, onOpen }: Props): JSX.Element {
         } else {
           source = { kind: "empty" };
         }
-        return await launchSession(token, { prompt: trimmedPrompt, model: trimmedModel, source });
+        return await launchSession(token, {
+          prompt: trimmedPrompt,
+          model: trimmedModel,
+          source,
+          environment: environmentId,
+        });
       })()
         .then((session) => {
           setPrompt("");
@@ -178,7 +203,7 @@ export function SessionsView({ token, onOpen }: Props): JSX.Element {
         })
         .finally(() => setBusy(false));
     },
-    [archiveFile, cloneBranch, cloneUrl, hostPath, model, onOpen, prompt, sourceKind, sourceReady, token],
+    [archiveFile, cloneBranch, cloneUrl, environmentId, hostPath, model, onOpen, prompt, sourceKind, sourceReady, token],
   );
 
   return (
@@ -281,6 +306,22 @@ export function SessionsView({ token, onOpen }: Props): JSX.Element {
               />
             </>
           ) : null}
+          <label htmlFor="launch-environment">Environment</label>
+          <select
+            id="launch-environment"
+            data-testid="launch-environment"
+            name="environment"
+            value={environmentId}
+            onChange={(event) => setEnvironmentId(event.target.value)}
+          >
+            {environments.length === 0 ? <option value="default">default</option> : null}
+            {environments.map((environment) => (
+              <option key={environment.id} value={environment.id}>
+                {environment.name} ({environment.id})
+                {environment.built ? "" : " — needs build"}
+              </option>
+            ))}
+          </select>
           <label htmlFor="launch-provider">Provider</label>
           <select
             id="launch-provider"

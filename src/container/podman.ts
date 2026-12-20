@@ -18,15 +18,18 @@ import path from "node:path";
 import { environmentTag, writeEnvironmentDockerfile } from "../environments/default-environment.ts";
 import { runProcess, type ProcessResult } from "../util/process.ts";
 import {
-  NOTES_MOUNT,
+  HELPERS_MOUNT,
   SANDBOX_MOUNT,
   SCRATCH_MOUNT,
+  containerMounts,
   type Container,
   type ContainerRuntime,
   type ContainerSpec,
   type EnvironmentImage,
   type ExecOptions,
   type ExecResult,
+  type ImageBuildRequest,
+  type ImageBuildResult,
   type Mount,
 } from "./types.ts";
 
@@ -36,12 +39,69 @@ export const CONTAINER_LABEL = "pat-a-mat=1";
 /** The `--env` values a Container gets. Nothing else from the host is passed. */
 export const CONTAINER_ENV: readonly string[] = [`HOME=${SCRATCH_MOUNT}`, "TERM=dumb"];
 
+/**
+ * The `PATH` a Container gets when the harness helpers are mounted: the helper
+ * directory first, then the usual image directories. It replaces the image's
+ * own `PATH` (Podman would otherwise keep that one), which is why it lists the
+ * standard ones; the login-shell drop-in re-prepends the helper directory for
+ * `bash -l`, whose `/etc/profile` rebuilds `PATH`.
+ */
+export const CONTAINER_PATH = `${HELPERS_MOUNT}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`;
+
+/**
+ * The non-privileged configuration that makes a **nested rootless Podman** work
+ * inside a Container (ticket 08, measured on this host):
+ *
+ * - `/dev/fuse`: the nested Podman's `fuse-overlayfs` mounts the images it runs;
+ *   without it `podman run` fails with "fuse-overlayfs: cannot mount";
+ * - `--security-opt unmask=ALL`: Podman masks paths in `/proc` by default, and
+ *   a masked `/proc` makes the nested runtime's own `mount -t proc` fail with
+ *   "VFS: Mount too revealing";
+ * - `--cap-add SYS_ADMIN` and `--cap-add NET_ADMIN`: capabilities *inside the
+ *   Container's user namespace only* (the Container stays unprivileged:
+ *   `HostConfig.Privileged` is false and no host socket is mounted). Without
+ *   them the nested runtime cannot create its sandbox cgroup or its bridge
+ *   network;
+ * - plus the `containers.conf` drop-in (NESTED_PODMAN_CONFIG) that tells the
+ *   nested Podman to run its containers without cgroups: a Container's cgroup
+ *   subtree is not delegated to it.
+ */
+export const NESTED_PODMAN_ARGS: readonly string[] = [
+  "--device",
+  "/dev/fuse",
+  "--security-opt",
+  "unmask=ALL",
+  "--cap-add",
+  "SYS_ADMIN",
+  "--cap-add",
+  "NET_ADMIN",
+];
+
+/** What a nested-Podman `containers.conf` drop-in holds. */
+export const NESTED_PODMAN_CONFIG = `# pat-a-mat: nested rootless Podman inside an Environment's Container.
+# A Container's cgroup subtree is not delegated to it, so the nested runtime
+# runs its own containers without cgroups.
+[containers]
+cgroups = "disabled"
+`;
+
 const PODMAN_GLOBAL_ARGS = ["--log-level=error"];
 const BUILD_LOCK_TIMEOUT_MS = 120_000;
 
 /** The name of the Container for one Agent of one Session. */
 export function containerName(sessionId: string, slot: string): string {
   return `pat-a-mat-${sessionId}-${slot}`;
+}
+
+/** A build that failed: carries the build log, so the caller can show it. */
+export class BuildError extends Error {
+  readonly log: string;
+
+  constructor(detail: string, log: string, message: string) {
+    super(detail === "" ? message : `${message}\n${detail}`);
+    this.name = "BuildError";
+    this.log = log;
+  }
 }
 
 function sleep(ms: number): Promise<void> {
@@ -77,13 +137,7 @@ class PodmanContainer implements Container {
       scratch: spec.scratch.host,
       ...(spec.notes === undefined ? {} : { notes: spec.notes.host }),
     };
-    this.mounts = [
-      { container: SANDBOX_MOUNT, host: spec.sandbox.host, readOnly: spec.sandbox.readOnly },
-      { container: SCRATCH_MOUNT, host: spec.scratch.host, readOnly: false },
-      ...(spec.notes === undefined
-        ? []
-        : [{ container: NOTES_MOUNT, host: spec.notes.host, readOnly: false }]),
-    ];
+    this.mounts = containerMounts(spec);
   }
 
   async #podman(args: string[], options: { stdin?: string; timeoutMs?: number; signal?: AbortSignal } = {}): Promise<ProcessResult> {
@@ -128,10 +182,16 @@ class PodmanContainer implements Container {
       "--workdir",
       SANDBOX_MOUNT,
     ];
+    if (this.#spec.helpers !== undefined) {
+      for (const entry of CONTAINER_ENV) args.push("--env", entry);
+      args.push("--env", `PATH=${CONTAINER_PATH}`);
+    } else {
+      for (const entry of CONTAINER_ENV) args.push("--env", entry);
+    }
     for (const mount of this.mounts) {
       args.push("--volume", `${mount.host}:${mount.container}:${mount.readOnly ? "ro" : "rw"}`);
     }
-    for (const entry of CONTAINER_ENV) args.push("--env", entry);
+    if (this.#spec.nestedPodman !== undefined) args.push(...NESTED_PODMAN_ARGS);
     args.push(this.#spec.image, "sleep", "infinity");
 
     const result = await this.#podman(args, { timeoutMs: 120_000 });
@@ -198,7 +258,10 @@ export class PodmanRuntime implements ContainerRuntime {
     this.#log = options.log ?? (() => {});
   }
 
-  async #podman(args: string[], options: { stdin?: string; timeoutMs?: number } = {}): Promise<ProcessResult> {
+  async #podman(
+    args: string[],
+    options: { stdin?: string; timeoutMs?: number; onOutput?: (chunk: string) => void } = {},
+  ): Promise<ProcessResult> {
     return runProcess(this.#binary, [...PODMAN_GLOBAL_ARGS, ...args], {
       env: this.#env,
       ...options,
@@ -213,34 +276,81 @@ export class PodmanRuntime implements ContainerRuntime {
    */
   async ensureEnvironment(home: string): Promise<EnvironmentImage> {
     if (this.#built !== null) return this.#built;
-    const { dir, dockerfile: _dockerfile, hash } = writeEnvironmentDockerfile(home);
-    const tag = environmentTag(hash);
-    if (await this.#imageExists(tag)) {
-      this.#built = { tag, hash, built: false };
-      return this.#built;
+    const { dir, hash } = writeEnvironmentDockerfile(home);
+    const result = await this.buildImage({ tag: environmentTag(hash), hash, context: dir });
+    this.#built = { tag: result.tag, hash, built: result.built };
+    return this.#built;
+  }
+
+  /**
+   * Build one Environment image from a Dockerfile in its build context, or
+   * reuse the image that is already there. `onLog` gets every chunk of the
+   * build's output as it arrives, which is what the build endpoint streams.
+   */
+  async buildImage(request: ImageBuildRequest): Promise<ImageBuildResult> {
+    const dockerfile = request.dockerfile ?? "Dockerfile";
+    if (!request.force && (await this.imageExists(request.tag))) {
+      return { tag: request.tag, hash: request.hash, built: false, imageId: await this.#imageId(request.tag), log: "" };
     }
-    await this.#withBuildLock(hash, async () => {
-      if (await this.#imageExists(tag)) return;
+    const chunks: string[] = [];
+    let built = true;
+    let failure: string | null = null;
+    await this.#withBuildLock(request.hash, async () => {
+      if (!request.force && (await this.imageExists(request.tag))) {
+        built = false;
+        return;
+      }
       const result = await this.#podman(
         // chroot isolation: a rootless build without runc, which cannot start a
         // build Container on hosts with no systemd user session (see PROGRESS).
-        ["build", "--isolation=chroot", "-q", "-t", tag, dir],
-        { timeoutMs: 600_000 },
+        // --progress=plain: one line per step, so the log reads well streamed.
+        ["build", "--isolation=chroot", "--progress=plain", "-f", path.join(request.context, dockerfile), "-t", request.tag, request.context],
+        {
+          timeoutMs: request.timeoutMs ?? 900_000,
+          onOutput: (chunk) => {
+            chunks.push(chunk);
+            request.onLog?.(chunk);
+          },
+        },
       );
       if (result.code !== 0) {
-        throw new Error(
-          `could not build the default Environment image ${tag}: ${describeFailure(result)}`,
-        );
+        failure = describeFailure(result);
       }
-      this.#log(`built the default Environment image ${tag}`);
     });
-    this.#built = { tag, hash, built: true };
-    return this.#built;
+    const log = chunks.join("");
+    if (failure !== null) {
+      throw new BuildError(
+        `${failure}
+${log}`.trim(),
+        log,
+        `could not build the Environment image ${request.tag}: ${failure}`,
+      );
+    }
+    if (built) this.#log(`built the Environment image ${request.tag}`);
+    return {
+      tag: request.tag,
+      hash: request.hash,
+      built,
+      imageId: await this.#imageId(request.tag),
+      log,
+    };
+  }
+
+  async imageExists(tag: string): Promise<boolean> {
+    return await this.#imageExists(tag);
   }
 
   async #imageExists(tag: string): Promise<boolean> {
     const result = await this.#podman(["image", "exists", tag]);
     return result.code === 0;
+  }
+
+  /** The image id (digest) of a reference, or null when it is not there. */
+  async #imageId(tag: string): Promise<string | null> {
+    const result = await this.#podman(["image", "inspect", "--format", "{{.Id}}", tag]);
+    if (result.code !== 0) return null;
+    const id = result.stdout.toString("utf8").trim();
+    return id === "" ? null : id;
   }
 
   async #withBuildLock(hash: string, body: () => Promise<void>): Promise<void> {

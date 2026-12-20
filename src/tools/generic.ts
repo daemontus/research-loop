@@ -201,14 +201,19 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
 
   const resolve = (input: string | undefined): AgentPath => resolveAgentPath(container.view, input);
 
-  /** Is ripgrep on the Container's PATH? Checked once per Container. */
+  /**
+   * Does ripgrep run inside this Container? Checked once per Container by
+   * running it: an `rg` that is on the PATH but cannot start (a missing
+   * library, an image the binary does not fit) must fall back to the walker
+   * rather than fail every grep.
+   */
   const hasRipgrep = async (signal?: AbortSignal): Promise<boolean> => {
     if (ripgrep !== null) return ripgrep;
-    const result = await container.exec(["bash", "-c", "command -v rg >/dev/null 2>&1"], {
+    const result = await container.exec(["bash", "-c", "rg --version >/dev/null 2>&1"], {
       ...(signal === undefined ? {} : { signal }),
     });
     ripgrep = result.exitCode === 0;
-    if (ripgrep) log(`grep: ripgrep is available in ${container.name}`);
+    log(`grep: ripgrep ${ripgrep ? "is available" : "cannot run"} in ${container.name}; using ${ripgrep ? "it" : "the daemon-side walker"}`);
     return ripgrep;
   };
 

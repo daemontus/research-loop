@@ -15,8 +15,8 @@
 - The Environment is chosen at launch.
 
 **Acceptance criteria**
-- [ ] End-to-end test: create an Environment from a minimal Dockerfile, build it, run a Session in it, and the agent-facing description appears in the system prompt.
-- [ ] Test: writes to a Cache path do not appear in the Sandbox or its Checkpoints.
-- [ ] Test: nested Podman works when enabled and is absent when disabled.
-- [ ] Editing a Dockerfile changes the image tag, and an unchanged Dockerfile reuses the image.
+- [x] End-to-end test: create an Environment from a minimal Dockerfile, build it, run a Session in it, and the agent-facing description appears in the system prompt.
+- [x] Test: writes to a Cache path do not appear in the Sandbox or its Checkpoints.
+- [x] Test: nested Podman works when enabled and is absent when disabled.
+- [x] Editing a Dockerfile changes the image tag, and an unchanged Dockerfile reuses the image.
 

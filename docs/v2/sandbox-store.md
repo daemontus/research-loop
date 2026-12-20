@@ -242,6 +242,43 @@ paths out of the Conflict check — and ticket 06 uses none. Dropping gitignored
 files at integration, and reading Cache paths from the Environment, are ticket
 08/21 work; `integrate` does not yet do either.
 
+## Cache paths: derived paths that are never in a Layer (ticket 08)
+
+An **Environment** declares **Cache paths** (ticket 08): paths inside the
+Sandbox (e.g. `/sandbox/target`) where build output belongs. They live outside
+the Layers, and the store is told about them so that nothing that happens there
+can reach a Layer:
+
+- The Factory mounts a per-Agent `fuse-overlayfs` **cache view** at each Cache
+  path inside the Agent's Container (see
+  `src/sessions/caches.ts`): lower = the Session's shared cache directory,
+  upper = that Agent's own cache upper. The cache directories are under
+  `<data dir>/sessions/<sessionId>/caches/` — **outside** the Sandbox store, so
+  `usage()` never counts them and no copy, Checkpoint or export ever sees them.
+- A bind mount needs a mount point, so the Factory creates the mount point
+  directory inside the Sandbox view before the Container starts (Podman would
+  create it there itself). That empty directory lands in the Overlay's upper
+  directory, exactly like a file the Agent wrote would.
+- `SandboxStoreOptions.derivedPaths` names those paths (relative to the Sandbox
+  root). `detectChanges`, `copyDeltaTree`, `copyMergedView` (flatten) and the
+  `exclude` predicate the Factory passes to `integrate` all leave them out:
+  a Cache path, everything below it, and a directory that exists only to hold
+  one is not a change of the Sandbox. A directory that also holds real files
+  (`/sandbox/.cargo` next to a Cache path `.cargo/registry`) is a normal change
+  and is reported as one.
+
+So after an Agent writes into a Cache path, `checkpoint()` reports no change
+for it, the Checkpoint's tree has nothing of it, `flatten()` and `export()`
+contain nothing of it, and `integrate` never conflicts over it. The measured
+behaviour is asserted in `test/environments-cache.test.ts` (four levels: the
+cache views, the store, a live Session, and a crash with a cache view mounted).
+
+The crash sweep also owns the cache directories: every Agent's cache view,
+upper and work directory is removed at recovery whether the Session is resumed
+or not (a cache belongs to the Agent that wrote it, never to a later run), and
+a Session that is not resumed loses its shared caches too
+(`cleanupSessionCaches` in `src/sandbox/orphans.ts`).
+
 ## Review views, Notes and containment
 
 `openReviewView(checkpoint, { notes? }) -> ReviewView` mounts a **fresh** view
@@ -268,6 +305,37 @@ is refused with "path escapes the Container view" (asserted end to end).
 Agent's Container: it can point `/sandbox` at a new host view between rounds,
 `remove()` kills the running Container but allows a later `exec` to start a
 new one with the current mounts, and `dispose()` ends it for good.
+
+## What an Agent's Container mounts (ticket 08)
+
+`containerMounts(spec)` in `src/container/types.ts` is the one list Podman and
+`ManagedContainer` both use, in the order Podman applies them:
+
+| Container path | Host | Mode | When |
+| --- | --- | --- | --- |
+| `/sandbox` | the Agent's Overlay view, or a reviewer's fresh Review view | rw | always |
+| a Cache path (`/sandbox/target`) | that Agent's cache view for it | rw | the Environment declares Cache paths |
+| `/scratch` | the Agent's scratch directory | rw | always |
+| `/notes` | the reviewer's Notes | rw | reviewers |
+| `/usr/local/lib/pat-a-mat/bin` | the harness helper directory (`rg`) | **ro** | always (unless `PAT_A_MAT_HELPERS=none`) |
+| `/etc/profile.d/zz-pat-a-mat-helpers.sh` | `<helpers>/profile.sh` | **ro** | with the helpers |
+| `/etc/containers/containers.conf.d/99-pat-a-mat-nested.conf` | `<data dir>/environments/nested-podman.conf` | **ro** | the Environment's nested-Podman flag is on |
+
+The helper directory is **first** on the Container's `PATH`
+(`CONTAINER_PATH` in `src/container/podman.ts`), so it can never shadow an image
+binary that lives anywhere else; the `/etc/profile.d` drop-in re-prepends it in
+a login shell, which `bash -l` (the `bash` tool) rebuilds its `PATH` from
+`/etc/profile`. The helpers come from `@vscode/ripgrep`, whose platform
+packages ship a **statically linked** ripgrep in the npm tarball — no download,
+no postinstall step (`src/environments/harness-helpers.ts`).
+
+Nested rootless Podman adds `NESTED_PODMAN_ARGS` — `--device /dev/fuse`,
+`--security-opt unmask=ALL`, `--cap-add SYS_ADMIN`, `--cap-add NET_ADMIN` — and
+the `containers.conf` drop-in (`[containers] cgroups = "disabled"`). The
+Container is never started with `--privileged` (`HostConfig.Privileged` is
+false, asserted by `test/nested-podman.test.ts`), and those capabilities only
+exist inside the Container's own user namespace: no host socket, no extra
+device beyond `/dev/fuse`.
 
 `fuse-overlayfs` views are readable by the host user, so `grep`'s daemon-side
 walker (used when the image has no `rg`) reads the same content a Container
