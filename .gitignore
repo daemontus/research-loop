@@ -6,3 +6,15 @@ snapshots/
 *.log
 .DS_Store
 .env
+
+# Build output: the Dashboard is built by `npm run build` (vite), never committed.
+dist/
+*.tsbuildinfo
+
+# Ticket 01 prototype scratch directories.
+.prototype-01-tmp.*
+
+# Playwright scratch, when a local browser cache is kept inside the checkout.
+test-results/
+playwright-report/
+.playwright-browsers/

@@ -1,0 +1,44 @@
+/**
+ * Where the daemon keeps its state.
+ *
+ * The data directory defaults to `$XDG_DATA_HOME/pat-a-mat` (i.e.
+ * `~/.local/share/pat-a-mat`) and can be moved with `PAT_A_MAT_HOME` or the
+ * `--home` flag.
+ */
+import os from "node:os";
+import path from "node:path";
+
+/** Everything the daemon needs on disk, derived from the data directory. */
+export interface DaemonPaths {
+  /** The data directory itself. */
+  home: string;
+  /** The SQLite database file. */
+  database: string;
+  /** The owner-only file holding the API token. */
+  token: string;
+}
+
+/** The data directory used when neither the flag nor the environment says otherwise. */
+export function defaultHome(env: NodeJS.ProcessEnv = process.env): string {
+  const xdg = env.XDG_DATA_HOME;
+  const base = xdg && xdg.trim() !== "" ? xdg : path.join(os.homedir(), ".local", "share");
+  return path.join(base, "pat-a-mat");
+}
+
+/** Resolve the data directory: flag, then `PAT_A_MAT_HOME`, then the default. */
+export function resolveHome(flag?: string, env: NodeJS.ProcessEnv = process.env): string {
+  const fromEnv = env.PAT_A_MAT_HOME;
+  const raw = flag ?? (fromEnv && fromEnv.trim() !== "" ? fromEnv : undefined);
+  const chosen = raw ?? defaultHome(env);
+  return path.resolve(chosen);
+}
+
+/** Derive every path the daemon uses from one data directory. */
+export function resolvePaths(home: string): DaemonPaths {
+  const absolute = path.resolve(home);
+  return {
+    home: absolute,
+    database: path.join(absolute, "factory.db"),
+    token: path.join(absolute, "token"),
+  };
+}

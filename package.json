@@ -1,0 +1,41 @@
+{
+  "name": "pat-a-mat",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "pat-a-mat: a software factory. One long-running Factory daemon per machine runs autonomous Agent Sessions in layered Sandboxes and serves one Dashboard.",
+  "engines": {
+    "node": ">=22.18.0"
+  },
+  "bin": {
+    "pat-a-mat": "bin/pat-a-mat.ts"
+  },
+  "scripts": {
+    "start": "node bin/pat-a-mat.ts serve",
+    "build": "npm run build:web",
+    "build:web": "vite build --config web/vite.config.ts",
+    "dev:web": "vite --config web/vite.config.ts",
+    "pretest": "npm run build:web",
+    "test": "node --test test/*.test.ts",
+    "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p web/tsconfig.json --noEmit"
+  },
+  "dependencies": {
+    "@earendil-works/pi-agent-core": "^1.10.0",
+    "@earendil-works/pi-ai": "^1.10.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "typebox": "^1.4.10"
+  },
+  "devDependencies": {
+    "@types/node": "^26.6.12",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@vitejs/plugin-react": "^6.3.1",
+    "playwright": "^1.66.1",
+    "typescript": "^7.1.2",
+    "vite": "^8.4.4"
+  },
+  "allowScripts": {
+    "protobufjs@7.6.6": true
+  }
+}

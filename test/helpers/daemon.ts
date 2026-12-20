@@ -1,0 +1,137 @@
+/**
+ * Test helper: start a real `pat-a-mat serve` process on a free port, with its
+ * own temporary data directory, and stop it again.
+ *
+ * The temporary data directory lives under the system temp folder (override
+ * with `PAT_A_MAT_TEST_HOME_ROOT`) and is removed by `stop()`. Nothing here
+ * ever touches the default data directory in the Operator's home.
+ */
+import { spawn, type ChildProcess } from "node:child_process";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+
+/** Repository root: `test/helpers/daemon.ts` is two levels down. */
+export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
+
+/** The `pat-a-mat` command, run through the current Node. */
+export const CLI = path.join(REPO_ROOT, "bin", "pat-a-mat.ts");
+
+/** A running daemon, started by a test. */
+export interface DaemonHandle {
+  url: string;
+  port: number;
+  home: string;
+  /** The token a client must send. */
+  token: string;
+  output(): string;
+  /** Stop the daemon and delete its data directory. */
+  stop(): Promise<void>;
+}
+
+function testHome(): string {
+  const root = process.env.PAT_A_MAT_TEST_HOME_ROOT;
+  const parent = root !== undefined && root.trim() !== "" ? root : os.tmpdir();
+  fs.mkdirSync(parent, { recursive: true });
+  return fs.mkdtempSync(path.join(parent, "pat-a-mat-test-"));
+}
+
+function baseEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  // The test decides the data directory, port, bind address and token.
+  delete env.PAT_A_MAT_HOME;
+  delete env.PAT_A_MAT_PORT;
+  delete env.PAT_A_MAT_BIND;
+  delete env.PAT_A_MAT_TOKEN;
+  return env;
+}
+
+function waitForExit(child: ChildProcess, timeoutMs: number): Promise<void> {
+  return new Promise((resolve) => {
+    if (child.exitCode !== null || child.signalCode !== null) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+    }, timeoutMs);
+    child.once("exit", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+  });
+}
+
+/**
+ * Start `pat-a-mat serve --port 0` in a fresh data directory. Resolves once the
+ * daemon reports the address it is listening on.
+ */
+export async function startDaemonProcess(
+  options: { args?: string[]; env?: Record<string, string>; home?: string } = {},
+): Promise<DaemonHandle> {
+  const home = options.home ?? testHome();
+  const env: NodeJS.ProcessEnv = { ...baseEnv(), PAT_A_MAT_HOME: home, ...options.env };
+  const child = spawn(process.execPath, [CLI, "serve", "--port", "0", "--home", home, ...(options.args ?? [])], {
+    cwd: REPO_ROOT,
+    env,
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+
+  let output = "";
+  const url = await new Promise<string>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      child.kill("SIGKILL");
+      reject(new Error(`the daemon did not start in 20 s. Output:\n${output}`));
+    }, 20_000);
+    const onData = (chunk: Buffer): void => {
+      output += chunk.toString("utf8");
+      const match = /^listening on (http:\/\/\S+)$/m.exec(output);
+      if (match?.[1] !== undefined) {
+        clearTimeout(timer);
+        resolve(match[1]);
+      }
+    };
+    child.stdout?.on("data", onData);
+    child.stderr?.on("data", onData);
+    child.once("exit", (code, signal) => {
+      clearTimeout(timer);
+      reject(new Error(`the daemon exited early (code ${String(code)}, signal ${String(signal)}). Output:\n${output}`));
+    });
+  });
+
+  const tokenFile = path.join(home, "token");
+  const token = env.PAT_A_MAT_TOKEN ?? fs.readFileSync(tokenFile, "utf8").trim();
+  const port = Number.parseInt(new URL(url).port, 10);
+
+  return {
+    url,
+    port,
+    home,
+    token,
+    output: () => output,
+    stop: async () => {
+      child.kill("SIGTERM");
+      await waitForExit(child, 5_000);
+      fs.rmSync(home, { recursive: true, force: true });
+    },
+  };
+}
+
+/** `GET` a URL with an optional bearer token, returning status and parsed JSON. */
+export async function getJson(
+  url: string,
+  token?: string,
+): Promise<{ status: number; body: unknown; headers: Headers }> {
+  const response = await fetch(url, {
+    headers: token === undefined ? {} : { Authorization: `Bearer ${token}` },
+  });
+  const text = await response.text();
+  let body: unknown = null;
+  try {
+    body = JSON.parse(text);
+  } catch {
+    body = text;
+  }
+  return { status: response.status, body, headers: response.headers };
+}
