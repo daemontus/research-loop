@@ -118,14 +118,14 @@ export async function startDaemonProcess(
   };
 }
 
-/** `GET` a URL with an optional bearer token, returning status and parsed JSON. */
-export async function getJson(
-  url: string,
-  token?: string,
-): Promise<{ status: number; body: unknown; headers: Headers }> {
-  const response = await fetch(url, {
-    headers: token === undefined ? {} : { Authorization: `Bearer ${token}` },
-  });
+/** What one API call returned. */
+export interface ApiResponse {
+  status: number;
+  body: unknown;
+  headers: Headers;
+}
+
+async function parse(response: Response): Promise<ApiResponse> {
   const text = await response.text();
   let body: unknown = null;
   try {
@@ -134,4 +134,65 @@ export async function getJson(
     body = text;
   }
   return { status: response.status, body, headers: response.headers };
+}
+
+/** `GET` a URL with an optional bearer token, returning status and parsed JSON. */
+export async function getJson(url: string, token?: string): Promise<ApiResponse> {
+  const response = await fetch(url, {
+    headers: token === undefined ? {} : { Authorization: `Bearer ${token}` },
+  });
+  return await parse(response);
+}
+
+/** `POST` JSON (or a raw string body) to a URL with an optional bearer token. */
+export async function postJson(url: string, token: string | undefined, body: unknown): Promise<ApiResponse> {
+  const payload = typeof body === "string" ? body : JSON.stringify(body);
+  const response = await fetch(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      ...(token === undefined ? {} : { Authorization: `Bearer ${token}` }),
+    },
+    body: payload,
+  });
+  return await parse(response);
+}
+
+/** `DELETE` or another method: anything but GET and POST, for method-not-allowed checks. */
+export async function sendMethod(url: string, token: string | undefined, method: string): Promise<ApiResponse> {
+  const response = await fetch(url, {
+    method,
+    headers: token === undefined ? {} : { Authorization: `Bearer ${token}` },
+  });
+  return await parse(response);
+}
+
+/** Poll `probe` until it returns something other than null; fail loudly on timeout. */
+export async function waitFor<T>(
+  what: string,
+  probe: () => Promise<T | null>,
+  options: { timeoutMs?: number; intervalMs?: number } = {},
+): Promise<T> {
+  const timeoutMs = options.timeoutMs ?? 60_000;
+  const intervalMs = options.intervalMs ?? 200;
+  const deadline = Date.now() + timeoutMs;
+  let lastError: unknown = null;
+  for (;;) {
+    try {
+      const value = await probe();
+      if (value !== null) return value;
+      lastError = null;
+    } catch (error) {
+      lastError = error;
+    }
+    if (Date.now() > deadline) {
+      throw new Error(
+        `timed out after ${timeoutMs} ms waiting for ${what}` +
+          (lastError === null ? "" : ` (last error: ${lastError instanceof Error ? lastError.message : String(lastError)})`),
+      );
+    }
+    await new Promise((resolve) => {
+      setTimeout(resolve, intervalMs);
+    });
+  }
 }

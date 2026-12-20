@@ -146,6 +146,13 @@ function invalid(message: string): FactoryError {
   return new FactoryError(400, "invalid_request", message);
 }
 
+/** A promise that settles after `ms`, for bounding waits. */
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
 /** A cursor or limit query parameter: a non-negative integer, or a 400. */
 function integerParam(name: string, raw: string | undefined, fallback: number, min: number, max: number): number {
   if (raw === undefined || raw.trim() === "") return fallback;
@@ -253,8 +260,12 @@ export class Factory {
   /**
    * Give Final approval to a Session that is waiting for it. A Session that is
    * not waiting for approval cannot be approved: that is a 409.
+   *
+   * The run finishes first — it removes the Containers and marks the Session
+   * completed — and only then does the response report the final state, so a
+   * Session the API calls `completed` has nothing left running.
    */
-  giveFinalApproval(sessionId: string, note?: string): Session {
+  async giveFinalApproval(sessionId: string, note?: string): Promise<Session> {
     const row = this.#store.getSession(sessionId);
     if (row === null) throw notFound(`no Session ${sessionId}`);
     if (row.status !== "awaiting_final_approval") {
@@ -263,16 +274,21 @@ export class Factory {
         `the Session ${sessionId} is ${row.status}, not awaiting Final approval, so Final approval cannot be given`,
       );
     }
-    this.#store.setSessionStatus(sessionId, "completed", null);
-    for (const agent of this.#store.listAgents(sessionId)) {
-      this.#store.setAgentStatus(sessionId, agent.slot, "done");
-    }
-    const running = this.#running.get(sessionId);
-    if (running?.approve !== null && running?.approve !== undefined) running.approve();
     const trimmed = note?.trim();
     this.#log(
       `session ${sessionId}: Final approval given${trimmed === undefined || trimmed === "" ? "" : ` (${trimmed})`}`,
     );
+    const running = this.#running.get(sessionId);
+    if (running === undefined) {
+      // No live run to wake (ticket 04 resumes Sessions after a restart).
+      this.#store.setSessionStatus(sessionId, "completed", null);
+      for (const agent of this.#store.listAgents(sessionId)) {
+        this.#store.setAgentStatus(sessionId, agent.slot, "done");
+      }
+      return this.getSession(sessionId);
+    }
+    running.approve?.();
+    await Promise.race([running.done, delay(15_000)]);
     return this.getSession(sessionId);
   }
 
@@ -338,7 +354,6 @@ export class Factory {
     if (row === null) throw new Error(`the Session ${sessionId} disappeared from the store`);
     const sandboxDir = path.join(this.#home, "sessions", sessionId, "sandbox");
     fs.mkdirSync(sandboxDir, { recursive: true, mode: 0o700 });
-    let completed = false;
 
     try {
       const agents = new Map<string, AgentRun>();
@@ -386,13 +401,9 @@ export class Factory {
         );
       }
 
-      // The reviewer accepted: wait for Final approval, unless the launch
-      // flag auto-approves it.
-      if (row.autoApproveFinal) {
-        this.#setStatus(running, "completed");
-        completed = true;
-        this.#log(`session ${sessionId}: completed (Final approval auto-approved by the launch flag)`);
-      } else {
+      // The reviewer accepted. Final approval is either the launch flag's
+      // auto-approval or the Operator's, given through the API.
+      if (!row.autoApproveFinal) {
         this.#setStatus(running, "awaiting_final_approval");
         this.#log(`session ${sessionId}: awaiting Final approval`);
         await new Promise<void>((resolve) => {
@@ -402,14 +413,16 @@ export class Factory {
           };
           if (running.closed) running.approve();
         });
-        if (!running.closed && this.#store.getSession(sessionId)?.status === "awaiting_final_approval") {
-          this.#setStatus(running, "completed");
-        }
-        completed = !running.closed && this.#store.getSession(sessionId)?.status === "completed";
+        if (running.closed) throw new SessionClosed();
       }
-      if (completed) {
-        for (const agent of agents.values()) this.#store.setAgentStatus(sessionId, agent.slot, "done");
-      }
+      // A completed Session has nothing left running: the Containers go first,
+      // then the status.
+      await this.#removeContainers(running);
+      for (const agent of agents.values()) this.#store.setAgentStatus(sessionId, agent.slot, "done");
+      this.#setStatus(running, "completed");
+      this.#log(
+        `session ${sessionId}: completed${row.autoApproveFinal ? " (Final approval auto-approved by the launch flag)" : ""}`,
+      );
     } catch (error) {
       if (error instanceof SessionClosed || running.closed) {
         this.#log(`session ${sessionId}: stopped because the Factory is shutting down`);
@@ -417,15 +430,22 @@ export class Factory {
         this.#fail(running, errorMessage(error));
       }
     } finally {
+      await this.#removeContainers(running);
       for (const agent of running.agents) {
         const current = this.#store.getAgent(sessionId, agent.slot);
         if (current?.status === "working") this.#store.setAgentStatus(sessionId, agent.slot, "idle");
         agent.transcript.close();
-        try {
-          await agent.container.remove();
-        } catch (error) {
-          this.#log(`session ${sessionId}: could not remove the Container of ${agent.slot}: ${errorMessage(error)}`);
-        }
+      }
+    }
+  }
+
+  /** Remove every Container of a run. Safe to call twice. */
+  async #removeContainers(running: RunningSession): Promise<void> {
+    for (const agent of running.agents) {
+      try {
+        await agent.container.remove();
+      } catch (error) {
+        this.#log(`session ${running.id}: could not remove the Container of ${agent.slot}: ${errorMessage(error)}`);
       }
     }
   }

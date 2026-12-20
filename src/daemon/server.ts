@@ -126,7 +126,7 @@ async function handleApi(
     if (parts.length === 4 && parts[3] === "final-approval") {
       if (method !== "POST") return methodNotAllowed(res, req, pathname);
       const request = validateBody(FinalApprovalRequest, await readJsonBody(req));
-      sendJson(res, 200, factory.giveFinalApproval(sessionId, request.note));
+      sendJson(res, 200, await factory.giveFinalApproval(sessionId, request.note));
       return;
     }
 
