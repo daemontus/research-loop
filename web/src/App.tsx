@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent, type JSX } from "react";
 
 import { fetchHealth, forgetToken, storeToken, storedToken, type Health } from "./api.ts";
+import { ProvidersView } from "./views/ProvidersView.tsx";
 import { SessionView } from "./views/SessionView.tsx";
 import { SessionsView } from "./views/SessionsView.tsx";
 import { TranscriptView } from "./views/TranscriptView.tsx";
@@ -10,17 +11,20 @@ import { TranscriptView } from "./views/TranscriptView.tsx";
  *   #/                                the factory overview (launch + Session list)
  *   #/sessions/<id>                   one Session
  *   #/sessions/<id>/agents/<slot>     one Agent's transcript
+ *   #/providers                       Providers, their keys, limits and models
  *
  * Ticket 11 replaces this minimal Dashboard with the three-level lazy one,
  * with real routes and a WebSocket instead of polling.
  */
 type Route =
   | { view: "sessions" }
+  | { view: "providers" }
   | { view: "session"; sessionId: string }
   | { view: "transcript"; sessionId: string; slot: string };
 
 function parseHash(hash: string): Route {
   const parts = hash.replace(/^#\/?/, "").split("/").filter((part) => part !== "");
+  if (parts[0] === "providers") return { view: "providers" };
   if (parts[0] === "sessions" && parts[1] !== undefined && parts[1] !== "") {
     const sessionId = decodeURIComponent(parts[1]);
     if (parts[2] === "agents" && parts[3] !== undefined && parts[3] !== "") {
@@ -32,6 +36,7 @@ function parseHash(hash: string): Route {
 }
 
 function routeHash(route: Route): string {
+  if (route.view === "providers") return "#/providers";
   if (route.view === "session") return `#/sessions/${encodeURIComponent(route.sessionId)}`;
   if (route.view === "transcript") {
     return `#/sessions/${encodeURIComponent(route.sessionId)}/agents/${encodeURIComponent(route.slot)}`;
@@ -153,6 +158,8 @@ export function App(): JSX.Element {
           </section>
         ) : route.view === "sessions" ? (
           <SessionsView token={token} onOpen={(sessionId) => navigate({ view: "session", sessionId })} />
+        ) : route.view === "providers" ? (
+          <ProvidersView token={token} />
         ) : route.view === "session" ? (
           <SessionView
             token={token}
@@ -170,8 +177,28 @@ export function App(): JSX.Element {
         )}
       </main>
 
-      {health === null ? null : (
+      {health === null ? (
+        <footer className="footer" />
+      ) : (
         <footer className="footer">
+          <nav className="nav">
+            <button
+              type="button"
+              className="link"
+              data-testid="nav-sessions"
+              onClick={() => navigate({ view: "sessions" })}
+            >
+              Sessions
+            </button>
+            <button
+              type="button"
+              className="link"
+              data-testid="nav-providers"
+              onClick={() => navigate({ view: "providers" })}
+            >
+              Providers
+            </button>
+          </nav>
           <button type="button" className="link" onClick={lock}>
             Lock
           </button>

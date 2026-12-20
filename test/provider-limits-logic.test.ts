@@ -447,6 +447,22 @@ test("a request paused while it queued gives its slot back before it parks", asy
   lease.release();
 });
 
+test("a request aborted while it queued never acquires the slot", async () => {
+  const limiter = limiterWith({ concurrency: 1 });
+  const signal = new AbortController().signal;
+  const held = await limiter.enter("m1", signal);
+  const controller = new AbortController();
+  const queued = limiter.enter("m1", controller.signal);
+  await sleep(10);
+  controller.abort();
+  await assert.rejects(queued, (error: unknown) => error instanceof WaitAbortedError);
+  // The aborted wait did not take a slot: a fresh request gets the freed one
+  // the moment the holder gives it back, with nothing in between.
+  held.release();
+  const next = await limiter.enter("m1", signal);
+  next.release();
+});
+
 test("the request window rolls over and reports what is left", () => {
   const window = new RequestWindow({ requests: 2, windowMs: 50 });
   const now = 1_000;

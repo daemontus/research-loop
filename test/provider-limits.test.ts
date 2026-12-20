@@ -479,6 +479,43 @@ test("a slot is released after a success, after a failed request and after an ab
   assert.equal(maxInFlight(traceSpans(trace)), 1, "and nothing ever overlapped");
 });
 
+test("a Session aborted while it queues for a slot ends at once and holds nothing", async (t) => {
+  const dir = tempDir(t, "pat-a-mat-limits-");
+  const trace = path.join(dir, "trace.jsonl");
+  const scriptFile = writeScript(dir, "faux-script.json", {
+    agents: { worker: [slowSubmit(1200), slowSubmit(200)], reviewer: [ACCEPT, ACCEPT] },
+  });
+  const daemon = await startDaemonProcess({
+    env: { PAT_A_MAT_FAUX_SCRIPT: scriptFile, PAT_A_MAT_FAUX_TRACE: trace },
+  });
+  t.after(() => daemon.stop());
+
+  await setLimits(daemon, { concurrency: 1 });
+  const holder = await launch(daemon, "holds the only slot");
+  await waitFor("the holder's worker request to be in flight", async () =>
+    readTraceEvents(trace).some((line) => line.kind === "request") ? true : null,
+  );
+  const queued = await launch(daemon, "queues, then is aborted");
+  assert.equal(await waitForQueued(daemon, queued), "worker");
+
+  const startedAt = Date.now();
+  const aborted = await postJson(`${daemon.url}/api/sessions/${queued}/abort`, daemon.token, {});
+  assert.equal(aborted.status, 200, JSON.stringify(aborted.body));
+  assert.equal(sessionOf(aborted.body).status, "aborted");
+  assert.ok(Date.now() - startedAt < 5_000, "the abort did not wait for the slot");
+
+  // The holder finishes, and the aborted Session never made a request.
+  const holderDone = await waitForStatus(daemon, holder, ["completed", "failed"], 30_000);
+  assert.equal(holderDone.status, "completed", holderDone.error ?? "");
+  assert.equal(readTrace(trace).filter((line) => line.slot === "worker").length, 1);
+
+  // And the slot it never took is free for the next Session.
+  const later = await launch(daemon, "the next Session");
+  const laterDone = await waitForStatus(daemon, later, ["completed", "failed"], 20_000);
+  assert.equal(laterDone.status, "completed", `the slot was not free: ${laterDone.error ?? ""}`);
+  assert.equal(maxInFlight(traceSpans(trace)), 1);
+});
+
 test("aborting during a backoff ends the Session at once, and the daemon stops cleanly", async (t) => {
   const dir = tempDir(t, "pat-a-mat-limits-");
   const trace = path.join(dir, "trace.jsonl");

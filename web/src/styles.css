@@ -317,3 +317,117 @@ pre.thinking {
   margin-top: 1.5rem;
   text-align: right;
 }
+
+/* Providers and Provider limits (ticket 05). */
+
+.nav {
+  display: inline-flex;
+  gap: 0.75rem;
+  margin-right: 1rem;
+}
+
+.footer {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 1rem;
+}
+
+.launch-form select,
+.inline-form input,
+.limits-form input,
+.add-provider-form input,
+.add-provider-form select,
+.model-edit input {
+  padding: 0.5rem 0.6rem;
+  border-radius: 0.4rem;
+  border: 1px solid color-mix(in srgb, var(--fg) 25%, transparent);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  width: 100%;
+}
+
+.inline-form {
+  display: flex;
+  gap: 0.5rem;
+  align-items: center;
+}
+
+.provider-list,
+.model-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.6rem;
+}
+
+.provider-list li {
+  padding-bottom: 0.6rem;
+  border-bottom: 1px solid color-mix(in srgb, var(--fg) 8%, transparent);
+}
+
+.provider-head,
+.model-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.provider-name {
+  font-weight: 600;
+}
+
+.row-actions {
+  display: flex;
+  gap: 0.75rem;
+  align-items: center;
+  margin-top: 0.35rem;
+}
+
+button.danger {
+  background: none;
+  border-color: var(--error);
+  color: var(--error);
+}
+
+.add-provider-form,
+.limits-form,
+.model-edit {
+  display: grid;
+  gap: 0.4rem;
+  margin-top: 0.75rem;
+}
+
+.add-provider-form button,
+.limits-form button {
+  justify-self: start;
+  margin-top: 0.5rem;
+}
+
+label.check {
+  display: flex;
+  gap: 0.4rem;
+  align-items: center;
+  font-size: 0.9rem;
+}
+
+label.check input {
+  width: auto;
+}
+
+.badge.status-queued {
+  background: color-mix(in srgb, #b58900 22%, transparent);
+}
+
+.badge.status-working {
+  background: color-mix(in srgb, var(--accent) 15%, transparent);
+}
+
+.provider-editor h4 {
+  margin: 1.1rem 0 0.3rem;
+  font-size: 0.95rem;
+}

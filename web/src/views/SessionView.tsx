@@ -169,7 +169,11 @@ export function SessionView({ token, sessionId, onOpenTranscript, onBack }: Prop
                     {agent.slot}
                   </button>
                   <span className="muted">
-                    {agent.role} · {agent.status} · updated {timeLabel(agent.updatedAt)}
+                    {agent.role} ·{" "}
+                    <span className={`badge status-${agent.status}`} data-testid={`agent-status-${agent.slot}`}>
+                      {agent.status}
+                    </span>{" "}
+                    · updated {timeLabel(agent.updatedAt)}
                   </span>
                 </li>
               ))}

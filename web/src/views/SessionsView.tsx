@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent, type JSX } from "react";
 
-import { fetchSessions, launchSession, type Session } from "../api.ts";
+import { fetchProviders, fetchSessions, launchSession, type Provider, type Session } from "../api.ts";
 import { statusLabel, timeLabel } from "../format.ts";
 
 /** How often the page asks the daemon for the Session list (ticket 11 replaces this with a WebSocket). */
@@ -18,6 +18,8 @@ export function SessionsView({ token, onOpen }: Props): JSX.Element {
   const [error, setError] = useState<string | null>(null);
   const [prompt, setPrompt] = useState("");
   const [model, setModel] = useState("");
+  const [providers, setProviders] = useState<Provider[]>([]);
+  const [providerId, setProviderId] = useState("");
   const [busy, setBusy] = useState(false);
   const [launchError, setLaunchError] = useState<string | null>(null);
 
@@ -47,6 +49,47 @@ export function SessionsView({ token, onOpen }: Props): JSX.Element {
       window.clearInterval(timer);
     };
   }, [refresh]);
+
+  // The Provider choice and the model suggestions come from the API, once.
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchProviders(token, controller.signal)
+      .then((list) => {
+        if (controller.signal.aborted) return;
+        setProviders(list);
+        setProviderId((current) => current || (list[0]?.id ?? ""));
+      })
+      .catch(() => {
+        // A Session can still be launched by typing a model string.
+      });
+    return () => controller.abort();
+  }, [token]);
+
+  const selectedProvider = providers.find((provider) => provider.id === providerId) ?? null;
+
+  /** Choosing a Provider offers its first model, so the form stays one click. */
+  const chooseProvider = useCallback(
+    (id: string) => {
+      setProviderId(id);
+      const provider = providers.find((entry) => entry.id === id);
+      const first = provider?.models[0]?.id;
+      if (first !== undefined) setModel(`${id}/${first}`);
+    },
+    [providers],
+  );
+
+  /** A model string typed in full also moves the Provider choice along. */
+  const chooseModel = useCallback(
+    (value: string) => {
+      setModel(value);
+      const slash = value.indexOf("/");
+      if (slash > 0) {
+        const prefix = value.slice(0, slash);
+        if (providers.some((provider) => provider.id === prefix)) setProviderId(prefix);
+      }
+    },
+    [providers],
+  );
 
   const launch = useCallback(
     (event: FormEvent<HTMLFormElement>) => {
@@ -85,6 +128,22 @@ export function SessionsView({ token, onOpen }: Props): JSX.Element {
             value={prompt}
             onChange={(event) => setPrompt(event.target.value)}
           />
+          <label htmlFor="launch-provider">Provider</label>
+          <select
+            id="launch-provider"
+            data-testid="launch-provider"
+            name="provider"
+            value={providerId}
+            onChange={(event) => chooseProvider(event.target.value)}
+          >
+            {providers.length === 0 ? <option value="">(no Provider configured)</option> : null}
+            {providers.map((provider) => (
+              <option key={provider.id} value={provider.id}>
+                {provider.name} ({provider.id})
+                {provider.hasKey ? "" : " — no key"}
+              </option>
+            ))}
+          </select>
           <label htmlFor="launch-model">Model</label>
           <input
             id="launch-model"
@@ -92,10 +151,16 @@ export function SessionsView({ token, onOpen }: Props): JSX.Element {
             name="model"
             autoComplete="off"
             spellCheck={false}
+            list="launch-model-options"
             placeholder="faux/m1"
             value={model}
-            onChange={(event) => setModel(event.target.value)}
+            onChange={(event) => chooseModel(event.target.value)}
           />
+          <datalist id="launch-model-options" data-testid="launch-model-options">
+            {(selectedProvider?.models ?? []).map((entry) => (
+              <option key={entry.id} value={`${selectedProvider?.id ?? ""}/${entry.id}`} />
+            ))}
+          </datalist>
           <button type="submit" disabled={busy || prompt.trim() === "" || model.trim() === ""}>
             {busy ? "Launching…" : "Launch"}
           </button>

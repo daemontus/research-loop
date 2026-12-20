@@ -35,7 +35,8 @@ export interface AgentSummary {
   slot: string;
   role: "worker" | "reviewer";
   model: string;
-  status: "idle" | "working" | "done" | "failed";
+  /** `queued`: the Agent wants to make a model request and a Provider limit holds it back. */
+  status: "idle" | "queued" | "working" | "done" | "failed";
   createdAt: string;
   updatedAt: string;
 }
@@ -76,6 +77,93 @@ export interface TranscriptPage {
   total: number;
 }
 
+export type ProviderKind = "catalog" | "custom" | "faux";
+
+export interface ModelPricing {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+}
+
+/** One model of a Provider: its context window, output cap, reasoning levels and price. */
+export interface ModelMetadata {
+  id: string;
+  name: string | null;
+  contextWindow: number | null;
+  maxTokens: number | null;
+  reasoningLevels: string[];
+  cost: ModelPricing | null;
+  /** The fields the Operator pinned; the rest come from discovery. */
+  overrides: string[];
+}
+
+export interface RequestBudget {
+  requests: number;
+  windowMs: number;
+}
+
+export interface ThrottlePolicy {
+  baseMs: number;
+  maxMs: number;
+  maxRetries: number;
+  jitter: number;
+}
+
+export interface OutageRetryPolicy {
+  baseMs: number;
+  maxMs: number;
+  budgetMs: number;
+  jitter: number;
+}
+
+export interface LimitOverrides {
+  concurrency?: number | null;
+  requestBudget?: RequestBudget | null;
+  throttle?: ThrottlePolicy;
+  outage?: OutageRetryPolicy;
+}
+
+export interface ProviderLimits {
+  concurrency: number | null;
+  requestBudget: RequestBudget | null;
+  throttle: ThrottlePolicy;
+  outage: OutageRetryPolicy;
+  perModel: Record<string, LimitOverrides>;
+}
+
+/** A configured Provider. The API key is never here — only `hasKey` and the mask. */
+export interface Provider {
+  id: string;
+  name: string;
+  kind: ProviderKind;
+  baseUrl: string | null;
+  api: string | null;
+  models: ModelMetadata[];
+  limits: ProviderLimits;
+  hasKey: boolean;
+  keyMask: string | null;
+  builtIn: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface CatalogProviderSummary {
+  id: string;
+  name: string;
+  baseUrl: string | null;
+  modelCount: number;
+  configured: boolean;
+}
+
+export interface ModelMetadataPatch {
+  name?: string | null;
+  contextWindow?: number | null;
+  maxTokens?: number | null;
+  reasoningLevels?: string[] | null;
+  cost?: ModelPricing | null;
+}
+
 /** The token the Operator entered, or null. */
 export function storedToken(): string | null {
   try {
@@ -114,6 +202,109 @@ async function request<T>(token: string, path: string, init: RequestInit = {}): 
     throw new Error(message);
   }
   return body as T;
+}
+
+/** `GET /api/providers`: every configured Provider. */
+export async function fetchProviders(token: string, signal?: AbortSignal): Promise<Provider[]> {
+  const body = await request<{ providers: Provider[] }>(token, "/api/providers", signal === undefined ? {} : { signal });
+  return body.providers;
+}
+
+/** `GET /api/providers/catalog`: the Providers this build can add from pi-ai's catalog. */
+export async function fetchCatalog(token: string, signal?: AbortSignal): Promise<CatalogProviderSummary[]> {
+  const body = await request<{ providers: CatalogProviderSummary[] }>(
+    token,
+    "/api/providers/catalog",
+    signal === undefined ? {} : { signal },
+  );
+  return body.providers;
+}
+
+/** `POST /api/providers`: add a catalog Provider or a custom OpenAI-compatible endpoint. */
+export async function createProvider(
+  token: string,
+  body: {
+    kind: "catalog" | "custom";
+    id: string;
+    name?: string;
+    baseUrl?: string;
+    apiKey?: string;
+    models?: string[];
+    discoverModels?: boolean;
+  },
+): Promise<Provider> {
+  return await request<Provider>(token, "/api/providers", { method: "POST", body: JSON.stringify(body) });
+}
+
+/** `PATCH /api/providers/{id}`: rename a Provider or change a custom one's base URL. */
+export async function updateProvider(
+  token: string,
+  id: string,
+  body: { name?: string; baseUrl?: string },
+): Promise<Provider> {
+  return await request<Provider>(token, `/api/providers/${encodeURIComponent(id)}`, {
+    method: "PATCH",
+    body: JSON.stringify(body),
+  });
+}
+
+/** `DELETE /api/providers/{id}`: delete a Provider, its models and its key. */
+export async function deleteProvider(token: string, id: string): Promise<void> {
+  await request<null>(token, `/api/providers/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+/** `PUT /api/providers/{id}/key`: set the API key. The key never comes back. */
+export async function setProviderKey(token: string, id: string, apiKey: string): Promise<Provider> {
+  return await request<Provider>(token, `/api/providers/${encodeURIComponent(id)}/key`, {
+    method: "PUT",
+    body: JSON.stringify({ apiKey }),
+  });
+}
+
+/** `DELETE /api/providers/{id}/key`: forget the API key. */
+export async function deleteProviderKey(token: string, id: string): Promise<Provider> {
+  return await request<Provider>(token, `/api/providers/${encodeURIComponent(id)}/key`, { method: "DELETE" });
+}
+
+/** `PUT /api/providers/{id}/limits`: change the concurrency cap, the budget or the retry policies. */
+export async function setProviderLimits(token: string, id: string, body: unknown): Promise<Provider> {
+  return await request<Provider>(token, `/api/providers/${encodeURIComponent(id)}/limits`, {
+    method: "PUT",
+    body: JSON.stringify(body),
+  });
+}
+
+/** `PUT /api/providers/{id}/models/{modelId}`: pin (or clear) model metadata. */
+export async function putModelMetadata(
+  token: string,
+  id: string,
+  modelId: string,
+  patch: ModelMetadataPatch,
+): Promise<Provider> {
+  return await request<Provider>(
+    token,
+    `/api/providers/${encodeURIComponent(id)}/models/${encodeURIComponent(modelId)}`,
+    { method: "PUT", body: JSON.stringify(patch) },
+  );
+}
+
+/** `DELETE /api/providers/{id}/models/{modelId}`: drop a model from a Provider. */
+export async function deleteModelMetadata(token: string, id: string, modelId: string): Promise<Provider> {
+  return await request<Provider>(
+    token,
+    `/api/providers/${encodeURIComponent(id)}/models/${encodeURIComponent(modelId)}`,
+    { method: "DELETE" },
+  );
+}
+
+/** `POST /api/providers/{id}/discover`: ask a custom endpoint for its model list. */
+export async function discoverModels(token: string, id: string): Promise<Provider> {
+  const body = await request<{ provider: Provider }>(
+    token,
+    `/api/providers/${encodeURIComponent(id)}/discover`,
+    { method: "POST", body: JSON.stringify({}) },
+  );
+  return body.provider;
 }
 
 /** Call `GET /api/health` with the token. */
