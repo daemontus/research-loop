@@ -17,7 +17,7 @@ import { Value } from "typebox/value";
 import { ConfigRecord } from "../schema.ts";
 
 /** Schema version written by this build. */
-export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION = 2;
 
 const MIGRATIONS: string[] = [
   // 1: the configuration records and the Factory's own metadata.
@@ -32,13 +32,138 @@ const MIGRATIONS: string[] = [
     updated_at TEXT NOT NULL
   );
   `,
+  // 2: Sessions and the Agents that take part in them.
+  `
+  CREATE TABLE sessions (
+    id TEXT PRIMARY KEY,
+    workflow TEXT NOT NULL,
+    prompt TEXT NOT NULL,
+    model TEXT NOT NULL,
+    auto_approve_final INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL,
+    error TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE agents (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    slot TEXT NOT NULL,
+    role TEXT NOT NULL,
+    model TEXT NOT NULL,
+    status TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    UNIQUE (session_id, slot)
+  );
+  CREATE INDEX agents_session ON agents(session_id);
+  `,
 ];
+
+/** A Session as stored. */
+export interface SessionRow {
+  id: string;
+  workflow: string;
+  prompt: string;
+  model: string;
+  autoApproveFinal: boolean;
+  status: string;
+  error: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** An Agent as stored. */
+export interface AgentRow {
+  id: string;
+  sessionId: string;
+  slot: string;
+  role: string;
+  model: string;
+  status: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** What is needed to record a new Session. */
+export interface NewSession {
+  id: string;
+  workflow: string;
+  prompt: string;
+  model: string;
+  autoApproveFinal: boolean;
+  status: string;
+}
+
+/** What is needed to record a new Agent. */
+export interface NewAgent {
+  id: string;
+  sessionId: string;
+  slot: string;
+  role: string;
+  model: string;
+  status: string;
+}
 
 /** A configuration record as stored. */
 export interface SettingRow {
   key: string;
   value: string;
   updatedAt: string;
+}
+
+interface RawSession {
+  id: string;
+  workflow: string;
+  prompt: string;
+  model: string;
+  auto_approve_final: number;
+  status: string;
+  error: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+interface RawAgent {
+  id: string;
+  session_id: string;
+  slot: string;
+  role: string;
+  model: string;
+  status: string;
+  created_at: string;
+  updated_at: string;
+}
+
+const SESSION_COLUMNS =
+  "SELECT id, workflow, prompt, model, auto_approve_final, status, error, created_at, updated_at";
+const AGENT_COLUMNS = "SELECT id, session_id, slot, role, model, status, created_at, updated_at";
+
+function toSessionRow(row: RawSession): SessionRow {
+  return {
+    id: row.id,
+    workflow: row.workflow,
+    prompt: row.prompt,
+    model: row.model,
+    autoApproveFinal: row.auto_approve_final === 1,
+    status: row.status,
+    error: row.error,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function toAgentRow(row: RawAgent): AgentRow {
+  return {
+    id: row.id,
+    sessionId: row.session_id,
+    slot: row.slot,
+    role: row.role,
+    model: row.model,
+    status: row.status,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
 }
 
 /** The Factory's SQLite store. Close it when the daemon stops. */
@@ -131,6 +256,82 @@ export class FactoryStore {
       updated_at: string;
     }>;
     return rows.map((row) => ({ key: row.key, value: row.value, updatedAt: row.updated_at }));
+  }
+
+  // -- Sessions -----------------------------------------------------------
+
+  /** Record a new Session. */
+  createSession(session: NewSession): SessionRow {
+    const now = new Date().toISOString();
+    this.#db
+      .prepare(
+        `INSERT INTO sessions (id, workflow, prompt, model, auto_approve_final, status, error, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+      )
+      .run(session.id, session.workflow, session.prompt, session.model, session.autoApproveFinal ? 1 : 0, session.status, now, now);
+    const row = this.getSession(session.id);
+    if (row === null) throw new Error(`the Session ${session.id} was not stored`);
+    return row;
+  }
+
+  /** Read one Session, or null when there is none with that id. */
+  getSession(id: string): SessionRow | null {
+    const row = this.#db.prepare(`${SESSION_COLUMNS} FROM sessions WHERE id = ?`).get(id) as unknown as
+      | RawSession
+      | undefined;
+    return row === undefined ? null : toSessionRow(row);
+  }
+
+  /** Every Session, newest first. */
+  listSessions(): SessionRow[] {
+    const rows = this.#db.prepare(`${SESSION_COLUMNS} FROM sessions ORDER BY rowid DESC`).all() as unknown as RawSession[];
+    return rows.map(toSessionRow);
+  }
+
+  /** Set a Session's status (and its error text, null when there is none). */
+  setSessionStatus(id: string, status: string, error: string | null = null): void {
+    this.#db
+      .prepare("UPDATE sessions SET status = ?, error = ?, updated_at = ? WHERE id = ?")
+      .run(status, error, new Date().toISOString(), id);
+  }
+
+  // -- Agents -------------------------------------------------------------
+
+  /** Record a new Agent. */
+  createAgent(agent: NewAgent): AgentRow {
+    const now = new Date().toISOString();
+    this.#db
+      .prepare(
+        `INSERT INTO agents (id, session_id, slot, role, model, status, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(agent.id, agent.sessionId, agent.slot, agent.role, agent.model, agent.status, now, now);
+    const row = this.getAgent(agent.sessionId, agent.slot);
+    if (row === null) throw new Error(`the Agent ${agent.slot} of ${agent.sessionId} was not stored`);
+    return row;
+  }
+
+  /** One Agent by its Slot in a Session, or null. */
+  getAgent(sessionId: string, slot: string): AgentRow | null {
+    const row = this.#db
+      .prepare(`${AGENT_COLUMNS} FROM agents WHERE session_id = ? AND slot = ?`)
+      .get(sessionId, slot) as unknown as RawAgent | undefined;
+    return row === undefined ? null : toAgentRow(row);
+  }
+
+  /** Every Agent of a Session, in the order they were created (Slot order). */
+  listAgents(sessionId: string): AgentRow[] {
+    const rows = this.#db
+      .prepare(`${AGENT_COLUMNS} FROM agents WHERE session_id = ? ORDER BY rowid`)
+      .all(sessionId) as unknown as RawAgent[];
+    return rows.map(toAgentRow);
+  }
+
+  /** Set an Agent's status. */
+  setAgentStatus(sessionId: string, slot: string, status: string): void {
+    this.#db
+      .prepare("UPDATE agents SET status = ?, updated_at = ? WHERE session_id = ? AND slot = ?")
+      .run(status, new Date().toISOString(), sessionId, slot);
   }
 
   /** Close the database. Safe to call twice. */

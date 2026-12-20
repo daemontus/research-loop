@@ -1,15 +1,21 @@
 /**
  * The Factory daemon: one long-running service per machine.
  *
- * This ticket gives it the shell the later tickets build on: a SQLite store in
- * the data directory, token auth on every API request, a localhost bind by
- * default, the health endpoint and the static Dashboard.
+ * It owns the SQLite store in the data directory, token auth on every API
+ * request, a localhost bind by default, the static Dashboard, and the REST
+ * API that launches Sessions, reports them and takes the Operator's Final
+ * approval (see `docs/v2/api.md`).
  */
 import http from "node:http";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 
-import { ApiError, HealthResponse } from "../schema.ts";
+import { errorMessage, FactoryError } from "../errors.ts";
+import type { Factory } from "../sessions/manager.ts";
+import { Factory as SessionFactory } from "../sessions/manager.ts";
+import { HealthResponse, LaunchSessionRequest, FinalApprovalRequest } from "../schema.ts";
 import { PACKAGE_NAME, VERSION } from "../version.ts";
+import { readJsonBody, sendApiError, sendJson, validateBody } from "./http.ts";
 import { defaultWebRoot, serveStatic } from "./static-files.ts";
 import { resolvePaths, type DaemonPaths } from "./paths.ts";
 import { FactoryStore } from "./store.ts";
@@ -33,7 +39,7 @@ export interface DaemonOptions {
   webRoot?: string;
   /** Where startup lines go. Silent in tests by default. */
   log?: (line: string) => void;
-  /** Environment used for `PAT_A_MAT_TOKEN`. */
+  /** Environment used for `PAT_A_MAT_TOKEN`, `PAT_A_MAT_FAUX_SCRIPT` and Podman. */
   env?: NodeJS.ProcessEnv;
 }
 
@@ -46,30 +52,101 @@ export interface Daemon {
   paths: DaemonPaths;
   token: ResolvedToken;
   store: FactoryStore;
-  /** Stop listening and close the store. */
+  /** The Session manager, for tests that drive the daemon in-process. */
+  factory: Factory;
+  /** Stop listening, stop running Sessions and close the store. */
   close(): Promise<void>;
 }
 
-function sendJson(res: http.ServerResponse, status: number, body: unknown, headers: Record<string, string> = {}): void {
-  const payload = JSON.stringify(body);
-  res.writeHead(status, {
-    "Content-Type": "application/json; charset=utf-8",
-    "Content-Length": String(Buffer.byteLength(payload)),
-    "Cache-Control": "no-store",
-    ...headers,
-  });
-  res.end(payload);
+const READ_METHODS = new Set(["GET", "HEAD"]);
+
+function decodeSegment(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    throw new FactoryError(400, "invalid_request", `the path holds an invalid escape: ${raw}`);
+  }
 }
 
-function sendApiError(
-  res: http.ServerResponse,
-  status: number,
-  code: string,
-  message: string,
-  headers: Record<string, string> = {},
-): void {
-  const body: ApiError = { error: { code, message } };
-  sendJson(res, status, body, headers);
+function methodNotAllowed(res: ServerResponse, req: IncomingMessage, pathname: string): void {
+  sendApiError(res, 405, "method_not_allowed", `${req.method ?? "?"} is not allowed on ${pathname}`);
+}
+
+/** Route one `/api/*` request. Every route here has already passed token auth. */
+async function handleApi(
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  factory: Factory,
+  startedAt: Date,
+): Promise<void> {
+  const method = req.method ?? "GET";
+  const pathname = url.pathname;
+  const parts = pathname.split("/").filter((part) => part !== "");
+
+  if (pathname === "/api/health") {
+    if (!READ_METHODS.has(method)) return methodNotAllowed(res, req, pathname);
+    const body: HealthResponse = {
+      status: "ok",
+      name: PACKAGE_NAME,
+      version: VERSION,
+      startedAt: startedAt.toISOString(),
+      uptimeSeconds: Math.round((Date.now() - startedAt.getTime()) / 100) / 10,
+    };
+    sendJson(res, 200, body);
+    return;
+  }
+
+  if (parts[1] === "sessions") {
+    // /api/sessions
+    if (parts.length === 2) {
+      if (READ_METHODS.has(method)) {
+        sendJson(res, 200, { sessions: factory.listSessions() });
+        return;
+      }
+      if (method === "POST") {
+        const request = validateBody(LaunchSessionRequest, await readJsonBody(req));
+        const session = await factory.launch(request);
+        sendJson(res, 201, session, { Location: `/api/sessions/${session.id}` });
+        return;
+      }
+      return methodNotAllowed(res, req, pathname);
+    }
+
+    const sessionId = decodeSegment(parts[2] ?? "");
+
+    // /api/sessions/{id}
+    if (parts.length === 3) {
+      if (!READ_METHODS.has(method)) return methodNotAllowed(res, req, pathname);
+      sendJson(res, 200, factory.getSession(sessionId));
+      return;
+    }
+
+    // /api/sessions/{id}/final-approval
+    if (parts.length === 4 && parts[3] === "final-approval") {
+      if (method !== "POST") return methodNotAllowed(res, req, pathname);
+      const request = validateBody(FinalApprovalRequest, await readJsonBody(req));
+      sendJson(res, 200, factory.giveFinalApproval(sessionId, request.note));
+      return;
+    }
+
+    // /api/sessions/{id}/agents/{slot}/transcript
+    if (parts.length === 6 && parts[3] === "agents" && parts[5] === "transcript") {
+      if (!READ_METHODS.has(method)) return methodNotAllowed(res, req, pathname);
+      const slot = decodeSegment(parts[4] ?? "");
+      sendJson(
+        res,
+        200,
+        factory.transcript(sessionId, slot, {
+          ...(url.searchParams.get("after") === null ? {} : { after: url.searchParams.get("after") ?? "" }),
+          ...(url.searchParams.get("limit") === null ? {} : { limit: url.searchParams.get("limit") ?? "" }),
+        }),
+      );
+      return;
+    }
+  }
+
+  sendApiError(res, 404, "not_found", `no API route ${method} ${pathname}`);
 }
 
 /** Start the Factory daemon and resolve once it is listening. */
@@ -81,11 +158,14 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   const webRoot = options.webRoot ?? defaultWebRoot();
   const startedAt = new Date();
   const host = options.host ?? DEFAULT_HOST;
+  const env = options.env ?? process.env;
 
   // The Factory records the version that created its store.
   if (store.getSetting("factory.version") === null) {
     store.setSetting("factory.version", JSON.stringify({ version: VERSION }));
   }
+
+  const factory = new SessionFactory({ home: paths.home, store, env, log });
 
   const server = http.createServer((req, res) => {
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
@@ -93,7 +173,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
 
     if (!pathname.startsWith("/api/")) {
       if (req.method !== "GET" && req.method !== "HEAD") {
-        sendApiError(res, 405, "method_not_allowed", `${req.method} is not allowed on ${pathname}`);
+        methodNotAllowed(res, req, pathname);
         return;
       }
       serveStatic(req, res, pathname, webRoot);
@@ -109,24 +189,18 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
       return;
     }
 
-    if (req.method !== "GET" && req.method !== "HEAD") {
-      sendApiError(res, 405, "method_not_allowed", `${req.method} is not allowed on ${pathname}`);
-      return;
-    }
-
-    if (pathname === "/api/health") {
-      const body: HealthResponse = {
-        status: "ok",
-        name: PACKAGE_NAME,
-        version: VERSION,
-        startedAt: startedAt.toISOString(),
-        uptimeSeconds: Math.round((Date.now() - startedAt.getTime()) / 100) / 10,
-      };
-      sendJson(res, 200, body);
-      return;
-    }
-
-    sendApiError(res, 404, "not_found", `no API route ${pathname}`);
+    void handleApi(req, res, url, factory, startedAt).catch((error: unknown) => {
+      if (res.headersSent) {
+        res.end();
+        return;
+      }
+      if (error instanceof FactoryError) {
+        sendApiError(res, error.status, error.code, error.message);
+        return;
+      }
+      log(`api error on ${req.method ?? "?"} ${pathname}: ${errorMessage(error)}`);
+      sendApiError(res, 500, "internal_error", errorMessage(error));
+    });
   });
 
   const port = await new Promise<number>((resolve, reject) => {
@@ -162,12 +236,14 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
     paths,
     token,
     store,
+    factory,
     close: async () => {
       if (closed) return;
       closed = true;
       const stopped = new Promise<void>((resolve) => server.close(() => resolve()));
       server.closeAllConnections?.();
       await stopped;
+      await factory.close();
       store.close();
     },
   };

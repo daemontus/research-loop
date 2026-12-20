@@ -1,0 +1,134 @@
+/**
+ * Control tools: the only way an Agent hands control to the Workflow.
+ *
+ * A Workflow declares its control tools and validates every call. A legal
+ * call records the handoff and ends the Agent's turn; an illegal one — the
+ * wrong Role, the wrong state, a second call in the same turn, or a control
+ * tool called alongside other tools — changes nothing at all and returns a
+ * correction to the model, which may then call a legal tool on its own.
+ *
+ * Ticket 18's generic engine reuses this binder: the same validation, with
+ * the states and legal tools declared by the Workflow's state machine.
+ */
+import type { AgentTool } from "@earendil-works/pi-agent-core";
+import type { TObject } from "typebox";
+
+import type { AgentRole } from "../schema.ts";
+import { defineTool, type ToolResultBody } from "../tools/tool.ts";
+
+/** What an Agent handed over when its control tool call was accepted. */
+export interface Handoff {
+  tool: string;
+  params: Record<string, unknown>;
+  /** When the Workflow accepted it. */
+  at: string;
+}
+
+/** The state a Workflow keeps while one Agent's phase runs. */
+export interface ControlState {
+  /** The Session's current status: the Workflow's state name. */
+  status: string;
+  /** The Slot whose turn it is; only that Agent can hand off. */
+  activeSlot: string | null;
+  /** The control tools the active Slot may call right now. */
+  legal: string[];
+  /** The handoff accepted in this phase, if any. */
+  handoff: Handoff | null;
+}
+
+/** A control tool a Workflow offers. */
+export interface ControlToolSpec {
+  name: string;
+  label: string;
+  description: string;
+  /** The Roles whose Agents may call it. */
+  roles: readonly AgentRole[];
+  parameters: TObject;
+  /** What the Agent is told once the handoff is accepted. */
+  accepted: string;
+}
+
+/** Options for binding a Workflow's control tools to one Agent. */
+export interface BindControlToolsOptions {
+  /** The Slot of the Agent that gets the tools. */
+  slot: string;
+  /** The live Workflow state, shared with the code that runs the phase. */
+  state: ControlState;
+  /** How many tool calls the assistant turn being executed holds. */
+  toolCallsInCurrentTurn: () => number;
+  /** Called with every illegal move, for the daemon log. */
+  onIllegal?: (detail: { tool: string; reason: string }) => void;
+}
+
+/** A fresh control state, before any phase has begun. */
+export function newControlState(): ControlState {
+  return { status: "", activeSlot: null, legal: [], handoff: null };
+}
+
+/** Why a call is illegal, or null when it is legal. */
+export function invalidReason(
+  spec: ControlToolSpec,
+  options: BindControlToolsOptions,
+): string | null {
+  const { state, slot } = options;
+  if (state.handoff !== null) {
+    return `you already called ${state.handoff.tool} in this turn; a turn takes one control tool call.`;
+  }
+  if (state.activeSlot !== slot) {
+    return `it is not the ${slot}'s turn (${state.activeSlot === null ? "nothing is running" : `${state.activeSlot} is working`}).`;
+  }
+  if (!spec.roles.includes(slot as AgentRole)) {
+    return `${spec.name} belongs to the ${spec.roles.join(" or ")} Role; you are the ${slot}.`;
+  }
+  if (!state.legal.includes(spec.name)) {
+    return `${spec.name} is not a legal control tool in the state ${state.status}.`;
+  }
+  if (options.toolCallsInCurrentTurn() > 1) {
+    return `a control tool must be the only tool call in its turn, and this turn calls ${options.toolCallsInCurrentTurn()} tools.`;
+  }
+  return null;
+}
+
+/**
+ * Wrap a Workflow's control tools for one Agent: legal calls hand over and
+ * end the turn, illegal ones return a correction and change nothing.
+ */
+export function bindControlTools(specs: readonly ControlToolSpec[], options: BindControlToolsOptions): AgentTool[] {
+  return specs.map((spec) =>
+    defineTool({
+      name: spec.name,
+      label: spec.label,
+      description: spec.description,
+      parameters: spec.parameters,
+      execute: async (params): Promise<ToolResultBody> => {
+        const reason = invalidReason(spec, options);
+        if (reason !== null) {
+          options.onIllegal?.({ tool: spec.name, reason });
+          const legal = options.state.legal.length === 0 ? "none" : options.state.legal.join(", ");
+          return {
+            content: [
+              {
+                type: "text",
+                text:
+                  `Correction: ${reason} Nothing changed, and the Session has not moved on. ` +
+                  `Legal control tools for you now: ${legal}. Call one of them as the only tool call in its turn.`,
+              },
+            ],
+            details: {},
+            isError: true,
+          };
+        }
+        options.state.handoff = {
+          tool: spec.name,
+          params: params as Record<string, unknown>,
+          at: new Date().toISOString(),
+        };
+        return {
+          content: [{ type: "text", text: spec.accepted }],
+          details: {},
+          terminate: true,
+        };
+      },
+    }),
+  );
+}
