@@ -54,7 +54,7 @@ import {
 import { isDerivedPath } from "../sandbox/format.ts";
 import { SessionCaches, derivedPathsOf, ensureCacheMountPoints } from "./caches.ts";
 import { systemPromptFor } from "./environment-prompt.ts";
-import type { AgentRow, FactoryStore, SessionRow } from "../daemon/store.ts";
+import type { AgentRow, FactoryStore, HumanMessageRow, SessionRow } from "../daemon/store.ts";
 import { conflict, errorMessage, notFound, FactoryError } from "../errors.ts";
 import { resolveModel } from "../models/model.ts";
 import type { AgentHooks } from "../providers/limits.ts";
@@ -85,7 +85,9 @@ import {
   type AgentRole,
   type AgentStatus,
   type AgentSummary,
+  type ContainerState,
   type Environment,
+  type HumanMessage,
   type LaunchSessionRequest,
   type SandboxSourceSpec,
   type Session,
@@ -106,6 +108,8 @@ import type { FactoryEventSink } from "../daemon/events.ts";
 import { makeGenericTools } from "../tools/generic.ts";
 import { bindControlTools, newControlState, type ControlState, type Handoff } from "./control-tools.ts";
 import { SessionGate } from "./gate.ts";
+import { humanMessageText, toHumanMessage } from "./human.ts";
+import { IdleMonitor } from "./idle.ts";
 import {
   ACCEPT_RESULT,
   APPROVE_SKILL_INSTALL,
@@ -166,6 +170,13 @@ interface AgentRun {
   entries: TranscriptEntry[];
   /** The Cache path views mounted into this Agent's Container. */
   cacheMounts: readonly CacheMount[];
+  /**
+   * True while the Agent is idle (ticket 12): no model request in flight, no
+   * tool executing, not queued for a Provider slot and not parked at the pause
+   * gate waiting to make one — the idle monitor stops its Container after the
+   * grace period.
+   */
+  idle: boolean;
 }
 
 /** A Session the daemon is running now. */
@@ -177,10 +188,18 @@ interface RunningSession {
   aborted: boolean;
   /** Holds back new model requests while the Session is paused. */
   gate: SessionGate;
-  /** Resolved when the Operator gives Final approval. */
-  approve: (() => void) | null;
+  /** Set when the Operator gives Final approval: the run stops waiting for it. */
+  approved: boolean;
+  /**
+   * Wakes the run when it waits for Final approval: a Final approval, a human
+   * message for one of its Agents (ticket 12), a resume, an abort or a Factory
+   * shutdown.
+   */
+  wake: (() => void) | null;
   /** The conversation whose turn is running, for an abort on shutdown. */
   active: AgentConversation | null;
+  /** The Environment the Session runs in (its Cache paths, for tool mounts). */
+  environment: Environment | null;
   agents: AgentRun[];
   /** The Session's Sandbox store, opened for the run. */
   store: SandboxStore | null;
@@ -208,6 +227,17 @@ interface PhaseSpec {
   /** The message that opens the phase, built from what came before it. */
   opening: () => string;
 }
+
+/** One step of a phase: continue the conversation as it stands, or send a Factory message. */
+type PhaseStep =
+  | { kind: "continue" }
+  | {
+      kind: "send";
+      text: string;
+      purpose: TranscriptPurpose;
+      /** Set for a human message the Operator sent (ticket 12). */
+      humanMessageId?: string;
+    };
 
 /** What an Agent's transcript shows about a phase. */
 interface PhaseInspection {
@@ -298,7 +328,7 @@ function exportSandbox(store: SandboxStore): ExportResult {
   }
 }
 
-function toAgentSummary(row: AgentRow): AgentSummary {
+function toAgentSummary(row: AgentRow, container: ContainerState): AgentSummary {
   return {
     id: row.id,
     sessionId: row.sessionId,
@@ -306,6 +336,7 @@ function toAgentSummary(row: AgentRow): AgentSummary {
     role: row.role as AgentRole,
     model: row.model,
     status: row.status as AgentStatus,
+    container,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
   };
@@ -524,6 +555,7 @@ export class Factory {
   #helpers: HarnessHelpers | null | undefined;
   #nestedConfig: string | null = null;
   #events: FactoryEventSink | undefined;
+  #idle: IdleMonitor;
 
   constructor(options: FactoryOptions) {
     this.#home = path.resolve(options.home);
@@ -550,7 +582,15 @@ export class Factory {
         secrets: secretFile,
         log: this.#log,
       });
-    this.#settings = new SettingsService(this.#store);
+    // The idle monitor (ticket 12): one timer for the Factory that stops the
+    // Container of every Agent that has been idle for the idle grace period.
+    this.#idle = new IdleMonitor({
+      graceMs: () => this.#settings.idleGraceMs(),
+      log: this.#log,
+    });
+    // A settings change re-plans the idle timer at once, so a shorter grace
+    // period applies to Agents that are already idle.
+    this.#settings = new SettingsService(this.#store, { onChange: () => this.#idle.reconfigure() });
     this.#uploads = new UploadStore(this.#home);
     this.#environments =
       options.environments ??
@@ -599,9 +639,17 @@ export class Factory {
     return this.#secrets.redactAll(text);
   }
 
-  /** The Operator's settings: the Import roots a host-path source may copy from. */
+  /** The Operator's settings: the Import roots and the Container idle grace period. */
   get settings(): SettingsService {
     return this.#settings;
+  }
+
+  /**
+   * The idle monitor (ticket 12): the one timer that stops an idle Agent's
+   * Container after the grace period. Exposed for diagnostics and tests.
+   */
+  get idle(): IdleMonitor {
+    return this.#idle;
   }
 
   /** The archives the Operator uploaded, waiting for the launch that consumes them. */
@@ -611,13 +659,21 @@ export class Factory {
 
   /** Every Session, newest first. */
   listSessions(): Session[] {
-    return this.#store.listSessions().map((row) => toSession(row, this.#store.listAgents(row.id).map(toAgentSummary)));
+    return this.#store.listSessions().map((row) => toSession(row, this.#agentsOf(row.id)));
   }
 
   /** One Session. Throws a 404 `FactoryError` when there is no such Session. */
   getSession(id: string): Session {
     const row = this.#requireSession(id);
-    return toSession(row, this.#store.listAgents(id).map(toAgentSummary));
+    return toSession(row, this.#agentsOf(id));
+  }
+
+  /** A Session's Agents as the API reports them, with whether a Container is up right now. */
+  #agentsOf(sessionId: string): AgentSummary[] {
+    return this.#store.listAgents(sessionId).map((row) => {
+      const live = this.#running.get(sessionId)?.agents.find((agent) => agent.slot === row.slot);
+      return toAgentSummary(row, live?.container.hasContainer === true ? "running" : "stopped");
+    });
   }
 
   #requireSession(id: string): SessionRow {
@@ -656,14 +712,62 @@ export class Factory {
     return readTranscript(file, { after, limit, agentId: agent.id, slot });
   }
 
+  /**
+   * Send a human message to one Agent of a Session (ticket 12).
+   *
+   * The message is stored first, as a **pending** human message, so a daemon
+   * restart delivers what is still pending; then it is delivered:
+   *
+   * - an Agent parked at `awaiting_final_approval` **wakes at once**: it runs a
+   *   turn with the message (a Factory message with purpose `human`, source
+   *   `operator`) and the Session returns to waiting for Final approval;
+   * - an Agent in a phase gets it at its **next turn boundary**: after the turn
+   *   in progress ends and after the phase's opening message has been sent,
+   *   before any nudge;
+   * - a **paused** Session delivers nothing until it is resumed.
+   *
+   * A terminal Session (`completed`, `failed` or `aborted`) takes no message:
+   * that is `409 invalid_state`. An unknown Session or Slot is `404 not_found`.
+   * An empty (or blank) message is `400 invalid_request`.
+   */
+  sendHumanMessage(sessionId: string, slot: string, text: string): HumanMessage {
+    const row = this.#requireSession(sessionId);
+    if (this.#store.getAgent(sessionId, slot) === null) {
+      throw notFound(`the Session ${sessionId} has no Agent in Slot ${JSON.stringify(slot)}`);
+    }
+    if (isTerminalStatus(row.status)) {
+      throw conflict("invalid_state", `the Session ${sessionId} is ${row.status}, so it cannot take a human message`);
+    }
+    if (text.trim() === "") throw invalid("the message must not be empty");
+    const message = this.#store.createHumanMessage({ sessionId, slot, text });
+    this.#log(
+      `session ${sessionId}: the Operator sent a message to the ${slot} (${message.text.length} characters)`,
+    );
+    // Wake the run: at `awaiting_final_approval` it delivers the message now; in
+    // a phase the turn boundary picks it up; a paused Session keeps it pending.
+    this.#running.get(sessionId)?.wake?.();
+    return toHumanMessage(message);
+  }
+
+  /** Every human message the Operator sent to one Agent, oldest first (pending and delivered). */
+  humanMessages(sessionId: string, slot: string): HumanMessage[] {
+    this.#requireSession(sessionId);
+    if (this.#store.getAgent(sessionId, slot) === null) {
+      throw notFound(`the Session ${sessionId} has no Agent in Slot ${JSON.stringify(slot)}`);
+    }
+    return this.#store
+      .listHumanMessages(sessionId)
+      .filter((message) => message.slot === slot)
+      .map(toHumanMessage);
+  }
+
   /** Publish a Session's current record to the live-event sink (ticket 11). */
   #sessionChanged(sessionId: string): void {
     if (this.#events === undefined) return;
     try {
       const row = this.#store.getSession(sessionId);
       if (row === null) return;
-      const agents = this.#store.listAgents(sessionId).map(toAgentSummary);
-      this.#events.sessionChanged(toSession(row, agents));
+      this.#events.sessionChanged(toSession(row, this.#agentsOf(sessionId)));
     } catch (error) {
       this.#log(`session ${sessionId}: the change event could not be published: ${errorMessage(error)}`);
     }
@@ -978,7 +1082,10 @@ export class Factory {
     }
     if (!row.paused) return this.getSession(sessionId);
     this.#store.setSessionPaused(sessionId, false);
-    this.#running.get(sessionId)?.gate.resume();
+    const running = this.#running.get(sessionId);
+    running?.gate.resume();
+    // A resumed Session also delivers any human message that waited for it.
+    running?.wake?.();
     this.#log(`session ${sessionId}: resumed by the Operator`);
     return this.getSession(sessionId);
   }
@@ -1008,7 +1115,7 @@ export class Factory {
     }
     running.aborted = true;
     running.gate.abort();
-    running.approve?.();
+    running.wake?.();
     running.active?.abort();
     await waitAtMost(running.done, 15_000);
     const settled = this.#store.getSession(sessionId);
@@ -1050,7 +1157,8 @@ export class Factory {
       }
       return this.getSession(sessionId);
     }
-    running.approve?.();
+    running.approved = true;
+    running.wake?.();
     await waitAtMost(running.done, 15_000);
     return this.getSession(sessionId);
   }
@@ -1062,11 +1170,14 @@ export class Factory {
    */
   async close(): Promise<void> {
     this.#closed = true;
+    // No idle timer may fire while the Factory stops: every Container goes with
+    // its run, and the next start recovers the Sessions from their transcripts.
+    this.#idle.close();
     const running = [...this.#running.values()];
     for (const session of running) {
       session.closed = true;
       session.gate.close();
-      session.approve?.();
+      session.wake?.();
       session.active?.abort();
     }
     if (running.length === 0) return;
@@ -1087,8 +1198,10 @@ export class Factory {
       closed: false,
       aborted: false,
       gate,
-      approve: null,
+      approved: false,
+      wake: null,
       active: null,
+      environment,
       agents: [],
       store: null,
       workerOverlay: null,
@@ -1347,18 +1460,15 @@ export class Factory {
       }
 
       // Final approval is either the launch flag's auto-approval or the
-      // Operator's, given through the API.
+      // Operator's, given through the API. While the Session waits for it, both
+      // Agents are idle — their Containers are stopped after the idle grace
+      // period — and a human message the Operator sends wakes the Agent it is
+      // addressed to (ticket 12).
       if (!row.autoApproveFinal) {
         this.#setStatus(running, "awaiting_final_approval");
         this.#log(`session ${sessionId}: awaiting Final approval`);
-        await new Promise<void>((resolve) => {
-          running.approve = (): void => {
-            running.approve = null;
-            resolve();
-          };
-          if (running.closed || running.aborted) running.approve();
-        });
-        running.approve = null;
+        await this.#awaitFinalApproval(running);
+        running.wake = null;
       }
       this.#checkStopped(running);
       // A completed Session has nothing left running: the Containers go
@@ -1384,6 +1494,9 @@ export class Factory {
         this.#fail(running, errorMessage(error));
       }
     } finally {
+      // The Session is over for this run: no idle timer of its Agents may fire
+      // any more (every Container goes with `#disposeContainers` below).
+      this.#idle.forget(sessionId);
       await this.#disposeContainers(running);
       if (!completed) {
         if (running.closed && !running.aborted) {
@@ -1610,6 +1723,9 @@ export class Factory {
         ...(helpers === null ? {} : { helpers: { host: helpers.dir } }),
         ...(environment.nestedPodman ? { nestedPodman: { config: this.#nestedPodmanConfig() } } : {}),
       },
+      // A Container starting or being stopped (the idle grace period, ticket
+      // 12) changes the Agent's `container` state: publish the Session.
+      onChange: () => this.#sessionChanged(sessionId),
     });
     // The Session's granted Secrets as they are right now: their values are
     // read from the owner-only secrets file, never from the Session record.
@@ -1686,6 +1802,13 @@ export class Factory {
       onMessage: (record) => {
         const entry = transcript.append(record);
         entries.push(entry);
+        // A human message's entry is in the transcript now: mark the durable
+        // message delivered (ticket 12). A crash before this line leaves it
+        // pending, and `#pendingHumanMessage` finds the entry in the transcript
+        // and marks it delivered without sending it again.
+        if (entry.humanMessageId !== undefined) {
+          this.#store.markHumanMessageDelivered(entry.humanMessageId);
+        }
         // The finalized entry goes to every client subscribed to this Agent's
         // transcript (ticket 11). Partial tokens are never recorded.
         this.#events?.transcriptEntry(entry);
@@ -1699,7 +1822,17 @@ export class Factory {
       // Provider's limits are taken after it, inside the resolved model's
       // stream function, and released when the stream settles.
       beforeRequest: async (_context, signal) => {
-        await running.gate.pass(signal);
+        // Parked at the pause gate, the Agent has no request in flight: it is
+        // idle, and its Container may be stopped after the grace period. The
+        // request goes out (and the Agent is busy again) when the Session is
+        // resumed.
+        const parked = running.gate.paused;
+        if (parked) this.#setAgentIdleSlot(running, slot, true);
+        try {
+          await running.gate.pass(signal);
+        } finally {
+          if (parked) this.#setAgentIdleSlot(running, slot, false);
+        }
       },
     });
     conversationRef.current = conversation;
@@ -1713,8 +1846,12 @@ export class Factory {
       conversation,
       entries,
       cacheMounts: agentCaches.mounts,
+      idle: false,
     };
     running.agents.push(agent);
+    // A fresh Agent is idle: from here until its first turn, and again whenever
+    // a turn ends, the idle monitor counts the grace period (ticket 12).
+    this.#setAgentIdle(running, agent, true);
     return agent;
   }
 
@@ -1760,9 +1897,208 @@ export class Factory {
         if (current.status !== next) this.#store.setAgentStatus(sessionId, slot, next);
       },
       waitWhilePaused: async (signal: AbortSignal): Promise<void> => {
-        await running.gate.pass(signal);
+        // The same park as in `beforeRequest` (a request that was already past
+        // that gate when the Session was paused waits here): parked, the Agent
+        // is idle (ticket 12).
+        const parked = running.gate.paused;
+        if (parked) this.#setAgentIdleSlot(running, slot, true);
+        try {
+          await running.gate.pass(signal);
+        } finally {
+          if (parked) this.#setAgentIdleSlot(running, slot, false);
+        }
       },
       isPaused: (): boolean => running.gate.paused,
+    };
+  }
+
+  /**
+   * Tell the idle monitor whether an Agent is idle (ticket 12). An idle Agent
+   * is watched: after the idle grace period its Container is stopped
+   * (removed). An Agent that becomes active again is forgotten, which cancels
+   * the pending stop. Nothing is watched once the run is stopping.
+   */
+  #setAgentIdle(running: RunningSession, agent: AgentRun, idle: boolean): void {
+    if (running.closed || running.aborted) return;
+    if (agent.idle === idle) return;
+    agent.idle = idle;
+    if (idle) {
+      this.#idle.watch({
+        sessionId: running.id,
+        slot: agent.slot,
+        stop: () => this.#stopIdleContainer(running, agent),
+        // Asked again when the grace is over: an Agent with a live Job must
+        // never lose its Container (ticket 24).
+        isIdle: () => agent.idle && !this.#hasLiveJobs(agent),
+      });
+    } else {
+      this.#idle.forget(running.id, agent.slot);
+    }
+  }
+
+  /** `#setAgentIdle` for a Slot, for the hooks that run before the AgentRun is at hand. */
+  #setAgentIdleSlot(running: RunningSession, slot: string, idle: boolean): void {
+    const agent = running.agents.find((candidate) => candidate.slot === slot);
+    if (agent === undefined) return;
+    this.#setAgentIdle(running, agent, idle);
+  }
+
+  /**
+   * True while the Agent has a background Job of its own that is still alive.
+   * Always false in this build: **ticket 24** (Background Jobs) hooks in here —
+   * a Container must never be stopped while any of its Agent's Jobs is alive.
+   */
+  #hasLiveJobs(_agent: AgentRun): boolean {
+    return false;
+  }
+
+  /**
+   * Stop an idle Agent's Container: **remove** it (`podman stop` + `rm`), so
+   * `podman ps -a` shows no Container for the Agent. The handle keeps its spec
+   * and every mount (the Sandbox view, the scratch space, Notes, `/skills`, the
+   * Cache path views and their uppers) stays: the next tool call starts a new
+   * Container from the same spec, so files survive and processes do not.
+   */
+  async #stopIdleContainer(running: RunningSession, agent: AgentRun): Promise<void> {
+    if (running.closed || running.aborted || !agent.idle || this.#hasLiveJobs(agent)) return;
+    const had = agent.container.hasContainer;
+    await agent.container.remove();
+    if (had) {
+      this.#log(
+        `session ${running.id}: the ${agent.slot} Container was stopped after ` +
+          `${Math.round(this.#settings.idleGraceMs() / 1000)} s of idleness; its files stay in its mounts`,
+      );
+    }
+  }
+
+  /**
+   * The oldest human message waiting for a live Agent — of one Slot, or of any
+   * Slot of the Session — or null. A message whose entry is already in the
+   * Agent's transcript was recorded before a crash: it is marked delivered and
+   * never sent a second time.
+   */
+  #pendingHumanMessage(running: RunningSession, slot?: string): HumanMessageRow | null {
+    if (running.closed || running.aborted) return null;
+    for (const message of this.#store.pendingHumanMessages(running.id)) {
+      if (slot !== undefined && message.slot !== slot) continue;
+      const agent = running.agents.find((candidate) => candidate.slot === message.slot);
+      if (agent === undefined) continue;
+      if (agent.entries.some((entry) => entry.humanMessageId === message.id)) {
+        this.#store.markHumanMessageDelivered(message.id);
+        continue;
+      }
+      return message;
+    }
+    return null;
+  }
+
+  /**
+   * Wait at `awaiting_final_approval` until the Operator gives Final approval
+   * (or the Session is aborted or the Factory stops) — and wake an Agent for
+   * every human message the Operator sends while the Session waits (ticket 12).
+   * The Session stays in `awaiting_final_approval` before, during and after
+   * such a turn. A paused Session delivers nothing until it is resumed.
+   */
+  async #awaitFinalApproval(running: RunningSession): Promise<void> {
+    for (;;) {
+      if (running.closed || running.aborted || running.approved) return;
+      if (!running.gate.paused) {
+        const message = this.#pendingHumanMessage(running);
+        if (message !== null) {
+          await this.#runHumanTurn(running, message);
+          continue;
+        }
+      }
+      await new Promise<void>((resolve) => {
+        running.wake = resolve;
+      });
+      running.wake = null;
+    }
+  }
+
+  /**
+   * Wake one Agent for a human message: run a turn with the message as a
+   * Factory message with purpose `human` and source `operator`. The Session's
+   * state does not change; no control tool is legal while the turn runs (one
+   * called anyway returns a `Correction:` and changes nothing), and the Agent's
+   * Container starts lazily on its first tool call, from the spec it last had.
+   */
+  async #runHumanTurn(running: RunningSession, message: HumanMessageRow): Promise<void> {
+    const sessionId = running.id;
+    const agent = running.agents.find((candidate) => candidate.slot === message.slot);
+    if (agent === undefined) return;
+    this.#checkStopped(running);
+    if (running.gate.paused) return;
+    this.#log(`session ${sessionId}: waking the ${agent.slot} with a human message (${message.text.length} characters)`);
+    const view = await this.#humanTurnView(running, agent);
+    const state = agent.control;
+    state.status = this.#store.getSession(sessionId)?.status ?? "awaiting_final_approval";
+    state.activeSlot = null;
+    state.legal = [];
+    state.handoff = null;
+    this.#store.setAgentStatus(sessionId, agent.slot, "working");
+    this.#setAgentIdle(running, agent, false);
+    running.active = agent.conversation;
+    try {
+      // A pause may have arrived while the view was prepared: the message
+      // stays pending and is delivered when the Session is resumed.
+      if (running.gate.paused) return;
+      const outcome = await agent.conversation.send(humanMessageText(message.text), {
+        purpose: "human",
+        source: "operator",
+        humanMessageId: message.id,
+      });
+      this.#checkStopped(running);
+      if (outcome.reason === "error") {
+        throw new Error(`${agent.slot}: the model request failed: ${outcome.error ?? "unknown error"}`);
+      }
+      if (outcome.reason === "aborted") {
+        throw new Error(`${agent.slot}: the model request was aborted`);
+      }
+    } finally {
+      running.active = null;
+      state.handoff = null;
+      state.activeSlot = null;
+      state.legal = [];
+      await view?.release();
+      const current = this.#store.getAgent(sessionId, agent.slot);
+      if (!running.closed && !running.aborted && (current?.status === "working" || current?.status === "queued")) {
+        this.#store.setAgentStatus(sessionId, agent.slot, "idle");
+      }
+      this.#setAgentIdle(running, agent, true);
+    }
+  }
+
+  /**
+   * The Sandbox view an Agent sees during a human-message turn (ticket 12).
+   * The worker's is its own Overlay, as it has been all Session, so everything
+   * it wrote is there. The reviewer's last Review view was discarded with its
+   * review round: it gets a throw-away Overlay over the current Sandbox stack,
+   * discarded with the turn (whatever it writes there vanishes, as in a review
+   * round). Returns what to release when the turn is over.
+   */
+  async #humanTurnView(
+    running: RunningSession,
+    agent: AgentRun,
+  ): Promise<{ release: () => Promise<void> } | null> {
+    const environment = running.environment;
+    const sandbox = running.store;
+    if (environment === null || sandbox === null) return null;
+    if (agent.role === "worker") {
+      ensureCacheMountPoints(agent.container.spec.sandbox.host, environment.cachePaths);
+      return null;
+    }
+    const overlay = sandbox.openOverlay({ label: "operator message" });
+    await agent.container.remove();
+    this.#pointSandboxAt(agent, overlay.view, environment);
+    return {
+      release: async (): Promise<void> => {
+        try {
+          await agent.container.remove();
+        } finally {
+          sandbox.discardOverlay(overlay);
+        }
+      },
     };
   }
 
@@ -1798,7 +2134,7 @@ export class Factory {
 
     // What the loop does first: the opening message, a nudge, or continuing
     // the conversation the transcript already holds.
-    let step: { kind: "send"; text: string; purpose: TranscriptPurpose } | { kind: "continue" };
+    let step: PhaseStep;
     let nudges = inspection.nudges;
     if (inspection.next === "continue") {
       step = { kind: "continue" };
@@ -1816,6 +2152,8 @@ export class Factory {
 
     this.#setStatus(running, status);
     this.#store.setAgentStatus(running.id, agent.slot, "working");
+    // A turn is running: the Agent is not idle, whatever becomes of its Container.
+    this.#setAgentIdle(running, agent, false);
     running.active = agent.conversation;
 
     let recorded: Handoff | null = null;
@@ -1824,7 +2162,12 @@ export class Factory {
         const outcome =
           step.kind === "continue"
             ? await agent.conversation.continue()
-            : await agent.conversation.send(step.text, { purpose: step.purpose });
+            : await agent.conversation.send(step.text, {
+                purpose: step.purpose,
+                ...(step.humanMessageId === undefined
+                  ? {}
+                  : { source: "operator" as const, humanMessageId: step.humanMessageId }),
+              });
         this.#checkStopped(running);
         if (outcome.reason === "error") {
           throw new Error(`${agent.slot}: the model request failed: ${outcome.error ?? "unknown error"}`);
@@ -1835,6 +2178,16 @@ export class Factory {
         if (state.handoff !== null) {
           recorded = state.handoff;
           break;
+        }
+        // A turn ended without a control tool. A human message the Operator
+        // sent to this Agent is delivered first: it is not a nudge and does not
+        // count as one (ticket 12). The opening message of the phase always
+        // went out before any human message (the step above).
+        const human = this.#pendingHumanMessage(running, agent.slot);
+        if (human !== null) {
+          this.#log(`session ${running.id}: delivering a human message to ${agent.slot}`);
+          step = { kind: "send", text: humanMessageText(human.text), purpose: "human", humanMessageId: human.id };
+          continue;
         }
         nudges += 1;
         if (nudges > MAX_NUDGES) {
@@ -1851,6 +2204,9 @@ export class Factory {
       if (!running.closed && !running.aborted && (current?.status === "working" || current?.status === "queued")) {
         this.#store.setAgentStatus(running.id, agent.slot, "idle");
       }
+      // The turn is over: the Agent is idle again and its Container's grace
+      // period starts (ticket 12).
+      this.#setAgentIdle(running, agent, true);
     }
 
     state.handoff = null;

@@ -143,6 +143,25 @@ export const SessionSkill = Type.Object(
 );
 export type SessionSkill = Static<typeof SessionSkill>;
 
+/**
+ * Whether an Agent's Container exists right now (ticket 12):
+ *
+ * - `running`: a Container for the Agent is there (its `sleep infinity` runs
+ *   and tool calls execute in it);
+ * - `stopped`: there is none — it never started, it was stopped after the idle
+ *   grace period, or it was removed with the Session.
+ *
+ * A stopped Container is **removed** (`podman stop` + `rm`): its processes and
+ * anything in its rootfs are gone, while every mount (the Sandbox view, the
+ * Agent's scratch space, its Notes, the Session's skills, its Cache path views)
+ * stays and the Container is started again from the same spec when the Agent
+ * wakes.
+ */
+export const ContainerState = Type.Union([Type.Literal("running"), Type.Literal("stopped")], {
+  $id: "ContainerState",
+});
+export type ContainerState = Static<typeof ContainerState>;
+
 /** One Agent of a Session, as the API reports it. */
 export const AgentSummary = Type.Object(
   {
@@ -153,6 +172,7 @@ export const AgentSummary = Type.Object(
     role: AgentRole,
     model: Type.String({ description: "the model string the Agent runs on, e.g. `faux/m1`" }),
     status: AgentStatus,
+    container: ContainerState,
     createdAt: Type.String({ format: "date-time" }),
     updatedAt: Type.String({ format: "date-time" }),
   },
@@ -603,9 +623,23 @@ export const UploadResponse = Type.Object(
 export type UploadResponse = Static<typeof UploadResponse>;
 
 /**
- * `GET /api/settings` and `PUT /api/settings`: the Operator's settings. Today
- * that is the list of **Import roots**: host directories allowed to seed new
- * Sandboxes, each an absolute path to an existing directory.
+ * The default idle grace period of a Container (ticket 12): 10 minutes. A
+ * Container is stopped once its Agent has been idle for this long.
+ */
+export const DEFAULT_IDLE_GRACE_SECONDS = 600;
+/** The shortest an idle grace period may be configured to (fractions are allowed, for tests). */
+export const MIN_IDLE_GRACE_SECONDS = 0.1;
+/** The longest an idle grace period may be configured to: one day. */
+export const MAX_IDLE_GRACE_SECONDS = 86_400;
+
+/**
+ * `GET /api/settings` and `PUT /api/settings`: the Operator's settings.
+ *
+ * - `importRoots`: the **Import roots** — host directories allowed to seed new
+ *   Sandboxes, each an absolute path to an existing directory (ticket 07);
+ * - `idleGraceSeconds`: how long an Agent must be idle before its Container is
+ *   stopped (ticket 12). Default 600 (10 minutes); at least 0.1 and at most
+ *   86400. Fractions are allowed, so a test can use a fraction of a second.
  */
 export const Settings = Type.Object(
   {
@@ -613,22 +647,81 @@ export const Settings = Type.Object(
       maxItems: 100,
       description: "host directories a host-path Sandbox source may copy from",
     }),
+    idleGraceSeconds: Type.Number({
+      minimum: MIN_IDLE_GRACE_SECONDS,
+      maximum: MAX_IDLE_GRACE_SECONDS,
+      description:
+        "how long an Agent must be idle before its Container is stopped (default 600 s: 10 minutes; " +
+        "0.1 s to 86400 s, fractions allowed)",
+    }),
   },
   { $id: "Settings", additionalProperties: false },
 );
 export type Settings = Static<typeof Settings>;
 
-/** `PUT /api/settings`: replace the Import roots. */
+/**
+ * `PUT /api/settings`: change the settings. Every field is optional; a field
+ * that is absent keeps the value it has, and an empty body changes nothing.
+ */
 export const UpdateSettingsRequest = Type.Object(
   {
-    importRoots: Type.Array(Type.String({ maxLength: 4096 }), {
-      maxItems: 100,
-      description: "the whole list, replacing what was stored",
-    }),
+    importRoots: Type.Optional(
+      Type.Array(Type.String({ maxLength: 4096 }), {
+        maxItems: 100,
+        description: "the whole list, replacing what was stored",
+      }),
+    ),
+    idleGraceSeconds: Type.Optional(
+      Type.Number({
+        minimum: MIN_IDLE_GRACE_SECONDS,
+        maximum: MAX_IDLE_GRACE_SECONDS,
+        description: "the idle grace period of a Container, in seconds (0.1 to 86400)",
+      }),
+    ),
   },
   { $id: "UpdateSettingsRequest", additionalProperties: false },
 );
 export type UpdateSettingsRequest = Static<typeof UpdateSettingsRequest>;
+
+/**
+ * A human message the Operator sent to one Agent of a Session (ticket 12), as
+ * the API reports it. `deliveredAt` is null while the message is still
+ * **pending** — stored durably and not yet recorded in the Agent's transcript.
+ */
+export const HumanMessage = Type.Object(
+  {
+    id: Type.String({ description: "`hmsg_` and twelve hex characters" }),
+    sessionId: Type.String(),
+    slot: Type.String(),
+    text: Type.String(),
+    createdAt: Type.String({ format: "date-time" }),
+    deliveredAt: Type.Union([Type.String({ format: "date-time" }), Type.Null()], {
+      description: "when the message was recorded in the Agent's transcript; null while it is still pending",
+    }),
+  },
+  { $id: "HumanMessage", additionalProperties: false },
+);
+export type HumanMessage = Static<typeof HumanMessage>;
+
+/** `POST /api/sessions/{id}/agents/{slot}/messages`: a message from the Operator to one Agent. */
+export const HumanMessageRequest = Type.Object(
+  {
+    text: Type.String({
+      minLength: 1,
+      maxLength: 100_000,
+      description: "what the Operator wants to tell the Agent",
+    }),
+  },
+  { $id: "HumanMessageRequest", additionalProperties: false },
+);
+export type HumanMessageRequest = Static<typeof HumanMessageRequest>;
+
+/** `GET /api/sessions/{id}/agents/{slot}/messages`: every message sent to one Agent, oldest first. */
+export const HumanMessageListResponse = Type.Object(
+  { messages: Type.Array(HumanMessage) },
+  { $id: "HumanMessageListResponse", additionalProperties: false },
+);
+export type HumanMessageListResponse = Static<typeof HumanMessageListResponse>;
 
 /** `GET /api/sessions`: every Session, newest first. */
 export const SessionListResponse = Type.Object(
@@ -658,11 +751,16 @@ export type SessionControlRequest = Static<typeof SessionControlRequest>;
 // Transcripts
 // ---------------------------------------------------------------------------
 
-/** Who produced a transcript entry: the system prompt, the Factory, the Agent or a tool. */
+/**
+ * Who produced a transcript entry: the system prompt, the Factory, the Agent,
+ * a tool — or the Operator (`operator`, a human message the Operator sent to
+ * this Agent, ticket 12).
+ */
 export const TranscriptSource = Type.Union(
   [
     Type.Literal("system-prompt"),
     Type.Literal("factory"),
+    Type.Literal("operator"),
     Type.Literal("agent"),
     Type.Literal("tool"),
   ],
@@ -670,7 +768,7 @@ export const TranscriptSource = Type.Union(
 );
 export type TranscriptSource = Static<typeof TranscriptSource>;
 
-/** Why the Factory sent a message into a conversation. */
+/** Why the Factory sent a message into a conversation. `human` is a message the Operator sent (ticket 12). */
 export const TranscriptPurpose = Type.Union(
   [
     Type.Literal("task"),
@@ -680,6 +778,7 @@ export const TranscriptPurpose = Type.Union(
     Type.Literal("skill-review"),
     Type.Literal("skill-approved"),
     Type.Literal("skill-rejected"),
+    Type.Literal("human"),
   ],
   { $id: "TranscriptPurpose" },
 );
@@ -708,6 +807,13 @@ export const TranscriptEntry = Type.Object(
     role: TranscriptRole,
     source: TranscriptSource,
     purpose: Type.Optional(TranscriptPurpose),
+    humanMessageId: Type.Optional(
+      Type.String({
+        description:
+          "for an `operator` message (ticket 12): the id of the human message this entry carries, so a " +
+          "message interrupted by a crash is delivered exactly once",
+      }),
+    ),
     message: Type.Unknown({ description: "the pi-ai message object, verbatim" }),
   },
   { $id: "TranscriptEntry", additionalProperties: false },

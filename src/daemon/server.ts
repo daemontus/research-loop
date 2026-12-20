@@ -28,6 +28,7 @@ import {
   EnvironmentBuildRequest,
   FinalApprovalRequest,
   HealthResponse,
+  HumanMessageRequest,
   InstallSkillRequest,
   LaunchSessionRequest,
   PinSkillRequest,
@@ -600,6 +601,21 @@ async function handleApi(
             : await factory.abort(sessionId);
       sendJson(res, 200, session);
       return;
+    }
+
+    // /api/sessions/{id}/agents/{slot}/messages: a human message to one Agent (ticket 12).
+    if (parts.length === 6 && parts[3] === "agents" && parts[5] === "messages") {
+      const slot = decodeSegment(parts[4] ?? "");
+      if (READ_METHODS.has(method)) {
+        sendJson(res, 200, { messages: factory.humanMessages(sessionId, slot) });
+        return;
+      }
+      if (method === "POST") {
+        const request = validateBody(HumanMessageRequest, await readJsonBody(req));
+        sendJson(res, 201, factory.sendHumanMessage(sessionId, slot, request.text));
+        return;
+      }
+      return methodNotAllowed(res, req, pathname);
     }
 
     // /api/sessions/{id}/agents/{slot}/transcript

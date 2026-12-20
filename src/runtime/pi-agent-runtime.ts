@@ -52,6 +52,9 @@ class PiAgentConversation implements AgentConversation {
   #toolCallsInCurrentTurn = 0;
   /** The label of the factory message sent next, until its `message_end` arrives. */
   #pendingPurpose: SendOptions["purpose"] | null = null;
+  /** Who the message being sent is from, and the human message it carries (ticket 12). */
+  #pendingSource: SendOptions["source"] | null = null;
+  #pendingHumanMessageId: string | null = null;
   /**
    * True when the before-request gate refused a request (the Session was
    * paused and then aborted or closed). pi ends such a run with an assistant
@@ -142,8 +145,17 @@ class PiAgentConversation implements AgentConversation {
     const message = event.message as Message;
     if (message.role === "user") {
       const purpose = this.#pendingPurpose ?? "task";
+      const source = this.#pendingSource ?? "factory";
+      const humanMessageId = this.#pendingHumanMessageId;
       this.#pendingPurpose = null;
-      this.#record({ source: "factory", purpose, message });
+      this.#pendingSource = null;
+      this.#pendingHumanMessageId = null;
+      this.#record({
+        source,
+        purpose,
+        ...(humanMessageId === null ? {} : { humanMessageId }),
+        message,
+      });
       return;
     }
     if (message.role === "system") {
@@ -157,6 +169,8 @@ class PiAgentConversation implements AgentConversation {
         // recorded (nor replayed after a restart).
         this.#refused = false;
         this.#pendingPurpose = null;
+        this.#pendingSource = null;
+        this.#pendingHumanMessageId = null;
         // No entry follows a refused request: tell subscribers to drop the
         // partial text of any stream that started before the refusal.
         this.#delta({ phase: "reset" });
@@ -179,10 +193,14 @@ class PiAgentConversation implements AgentConversation {
     this.#requests = 0;
     this.#refused = false;
     this.#pendingPurpose = options.purpose;
+    this.#pendingSource = options.source ?? null;
+    this.#pendingHumanMessageId = options.humanMessageId ?? null;
     try {
       await this.#agent.prompt(message);
     } catch (error) {
       this.#pendingPurpose = null;
+      this.#pendingSource = null;
+      this.#pendingHumanMessageId = null;
       return {
         reason: "error",
         turns: this.#requests,
@@ -190,6 +208,8 @@ class PiAgentConversation implements AgentConversation {
       };
     }
     this.#pendingPurpose = null;
+    this.#pendingSource = null;
+    this.#pendingHumanMessageId = null;
     return this.#outcome();
   }
 
@@ -197,6 +217,8 @@ class PiAgentConversation implements AgentConversation {
     this.#requests = 0;
     this.#refused = false;
     this.#pendingPurpose = null;
+    this.#pendingSource = null;
+    this.#pendingHumanMessageId = null;
     try {
       await this.#agent.continue();
     } catch (error) {

@@ -33,10 +33,16 @@ export interface ResolvedModel {
 
 /** One message that was sent to or received from the runtime. */
 export interface RecordedMessage {
-  /** Who produced it: the system prompt, the Factory, the Agent or a tool. */
+  /** Who produced it: the system prompt, the Factory, the Operator, the Agent or a tool. */
   source: TranscriptSource;
   /** Why the Factory sent it, for a message the Factory injected. */
   purpose?: TranscriptPurpose;
+  /**
+   * For a message the Operator sent (ticket 12): the id of the human message it
+   * carries, so the durable message row and the transcript entry can be
+   * matched up — a crash between the two never delivers the message twice.
+   */
+  humanMessageId?: string;
   /** The pi-ai message object, verbatim; its `role` says what it is. */
   message: Message;
 }
@@ -61,6 +67,13 @@ export interface StreamDelta {
 /** Why the Factory put a message into a conversation. */
 export interface SendOptions {
   purpose: TranscriptPurpose;
+  /**
+   * Who the message is from: `factory` (the Workflow) by default, or
+   * `operator` for a human message the Operator sent to this Agent (ticket 12).
+   */
+  source?: TranscriptSource;
+  /** Sets the transcript entry's `humanMessageId` (ticket 12). */
+  humanMessageId?: string;
 }
 
 /** Why a run of the loop ended. */

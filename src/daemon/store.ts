@@ -9,6 +9,7 @@
  * Node's built-in `node:sqlite` is used, so the daemon has no native module to
  * build and no dependency to install for its store.
  */
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -17,7 +18,7 @@ import { Value } from "typebox/value";
 import { ConfigRecord } from "../schema.ts";
 
 /** Schema version written by this build. */
-export const SCHEMA_VERSION = 7;
+export const SCHEMA_VERSION = 8;
 
 const MIGRATIONS: string[] = [
   // 1: the configuration records and the Factory's own metadata.
@@ -145,6 +146,22 @@ const MIGRATIONS: string[] = [
   );
   ALTER TABLE sessions ADD COLUMN skills TEXT NOT NULL DEFAULT '[]';
   `,
+  // 8: human messages (ticket 12). A message the Operator sends to one Agent of
+  // a Session is stored here first, `delivered_at` NULL, so it survives a
+  // daemon restart; it is marked delivered when its entry reaches the Agent's
+  // transcript. The transcript records the message's id, so a crash between
+  // the two never delivers it twice.
+  `
+  CREATE TABLE human_messages (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    slot TEXT NOT NULL,
+    text TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    delivered_at TEXT
+  );
+  CREATE INDEX human_messages_session ON human_messages(session_id);
+  `,
 ];
 
 /** A Session as stored. */
@@ -259,6 +276,26 @@ export interface AgentRow {
   status: string;
   createdAt: string;
   updatedAt: string;
+}
+
+/**
+ * A human message the Operator sent to one Agent of a Session (ticket 12).
+ * `deliveredAt` is null while the message is still pending.
+ */
+export interface HumanMessageRow {
+  id: string;
+  sessionId: string;
+  slot: string;
+  text: string;
+  createdAt: string;
+  deliveredAt: string | null;
+}
+
+/** What is needed to record a human message. */
+export interface NewHumanMessage {
+  sessionId: string;
+  slot: string;
+  text: string;
 }
 
 /** A Provider as stored. `limits` is the JSON text of its Provider limits. */
@@ -401,6 +438,15 @@ interface RawAgent {
   status: string;
   created_at: string;
   updated_at: string;
+}
+
+interface RawHumanMessage {
+  id: string;
+  session_id: string;
+  slot: string;
+  text: string;
+  created_at: string;
+  delivered_at: string | null;
 }
 
 interface RawProvider {
@@ -550,6 +596,17 @@ function toAgentRow(row: RawAgent): AgentRow {
     status: row.status,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+  };
+}
+
+function toHumanMessageRow(row: RawHumanMessage): HumanMessageRow {
+  return {
+    id: row.id,
+    sessionId: row.session_id,
+    slot: row.slot,
+    text: row.text,
+    createdAt: row.created_at,
+    deliveredAt: row.delivered_at,
   };
 }
 
@@ -812,6 +869,66 @@ export class FactoryStore {
       .prepare("UPDATE agents SET status = ?, updated_at = ? WHERE session_id = ? AND slot = ?")
       .run(status, new Date().toISOString(), sessionId, slot);
     this.#changed(sessionId);
+  }
+
+  // -- Human messages (ticket 12) ------------------------------------------
+
+  /**
+   * Record a message the Operator sent to one Agent of a Session. It starts
+   * **pending** (`deliveredAt` null): the daemon delivers it when the Agent
+   * can take it, and a restart delivers what is still pending.
+   */
+  createHumanMessage(message: NewHumanMessage): HumanMessageRow {
+    const id = `hmsg_${crypto.randomBytes(6).toString("hex")}`;
+    const createdAt = new Date().toISOString();
+    this.#db
+      .prepare(
+        `INSERT INTO human_messages (id, session_id, slot, text, created_at, delivered_at)
+         VALUES (?, ?, ?, ?, ?, NULL)`,
+      )
+      .run(id, message.sessionId, message.slot, message.text, createdAt);
+    const row = this.getHumanMessage(id);
+    if (row === null) throw new Error(`the human message ${id} was not stored`);
+    return row;
+  }
+
+  /** One human message by id, or null. */
+  getHumanMessage(id: string): HumanMessageRow | null {
+    const row = this.#db
+      .prepare(
+        "SELECT id, session_id, slot, text, created_at, delivered_at FROM human_messages WHERE id = ?",
+      )
+      .get(id) as unknown as RawHumanMessage | undefined;
+    return row === undefined ? null : toHumanMessageRow(row);
+  }
+
+  /** Every human message of a Session, oldest first (pending and delivered). */
+  listHumanMessages(sessionId: string): HumanMessageRow[] {
+    const rows = this.#db
+      .prepare(
+        `SELECT id, session_id, slot, text, created_at, delivered_at FROM human_messages
+         WHERE session_id = ? ORDER BY rowid`,
+      )
+      .all(sessionId) as unknown as RawHumanMessage[];
+    return rows.map(toHumanMessageRow);
+  }
+
+  /** The human messages of a Session that were not delivered yet, oldest first. */
+  pendingHumanMessages(sessionId: string): HumanMessageRow[] {
+    const rows = this.#db
+      .prepare(
+        `SELECT id, session_id, slot, text, created_at, delivered_at FROM human_messages
+         WHERE session_id = ? AND delivered_at IS NULL ORDER BY rowid`,
+      )
+      .all(sessionId) as unknown as RawHumanMessage[];
+    return rows.map(toHumanMessageRow);
+  }
+
+  /** Mark a human message delivered: its entry is in the Agent's transcript. */
+  markHumanMessageDelivered(id: string): void {
+    this.#db
+      .prepare("UPDATE human_messages SET delivered_at = ? WHERE id = ? AND delivered_at IS NULL")
+      .run(new Date().toISOString(), id);
   }
 
   // -- Providers ----------------------------------------------------------
