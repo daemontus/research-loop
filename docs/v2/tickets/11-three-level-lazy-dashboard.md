@@ -12,7 +12,7 @@
 - One-shot Sessions skip the session page.
 
 **Acceptance criteria**
-- [ ] API test: transcript paging returns stable cursors, and no endpoint returns a whole transcript.
-- [ ] A synthetic Session with 20k transcript entries stays responsive. Use a Playwright test that measures time to first render and scroll, with thresholds documented.
-- [ ] WebSocket test: a client subscribed to one Agent receives no events from other Sessions.
+- [x] API test: transcript paging returns stable cursors, and no endpoint returns a whole transcript.
+- [x] A synthetic Session with 20k transcript entries stays responsive. Use a Playwright test that measures time to first render and scroll, with thresholds documented.
+- [x] WebSocket test: a client subscribed to one Agent receives no events from other Sessions.
 

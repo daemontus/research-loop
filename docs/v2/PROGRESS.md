@@ -14,7 +14,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
 - [x] 08: Environments  (`08-environments.md`)
 - [x] 09: Secrets  (`09-secrets.md`)
 - [x] 10: Skill library  (`10-skill-library.md`)
-- [ ] 11: Three-level lazy dashboard  (`11-three-level-lazy-dashboard.md`)
+- [x] 11: Three-level lazy dashboard  (`11-three-level-lazy-dashboard.md`)
 - [ ] 12: Container lifecycle  (`12-container-lifecycle.md`)
 - [ ] 13: Usage and cost  (`13-usage-and-cost.md`)
 - [ ] 14: Disk and retention  (`14-disk-and-retention.md`)
@@ -1512,6 +1512,44 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     source `{kind:"skills.sh", ref:"anthropics/skills", skill:"brand-guidelines"}`.
     The library copy held `SKILL.md` + `LICENSE.txt`.
 
+- **11 (read before 12, 13, 14, 15, 16, 18, 19, 20, 21, 31, R1; the API is in
+  `docs/v2/api.md` → "Live events: one WebSocket per client" and the transcript
+  endpoint, the decision in `docs/adr/0005-dashboard-live-events-and-cursor-paging.md`):**
+
+  - **Where the code is.**
+    - `src/daemon/events.ts`: `EventHub` (implements `FactoryEventSink`: `sessionChanged(session)`, `transcriptEntry(entry)`, `transcriptDelta(delta)`), `EventConnection` (auth, subscriptions, per-connection event `seq`, bounded queue + resync + dead-client close) and the `ConnectionSink` abstraction; `src/daemon/ws-sink.ts` adapts a `ws` WebSocket (`ws@8.23.4`, new root dependency; `@types/ws` is a dev dependency). `EventHubOptions` has `authTimeoutMs` (default 5000), `maxQueuedFrames` (256), `maxQueuedBytes` (1 MiB), `maxBufferedBytes` (1 MiB), `drainPollMs` (10), `maxCongestedMs` (30 s).
+    - `src/daemon/server.ts`: the upgrade handler for `/api/events` (`noServer: true`, `maxPayload` 64 KiB), a plain HTTP GET there is `401`/`426 upgrade_required`, and `closeAll(1001)` on daemon shutdown. `DaemonOptions.wsAuthTimeoutMs` lets an in-process daemon shorten the auth timeout (the spawned daemon uses 5 s).
+    - `src/daemon/store.ts`: `FactoryStore.setChangeListener((sessionId) => …)` fires after `createSession`, `createAgent`, `setSessionStatus`, `setSessionPaused`, `setSessionSkills` and `setAgentStatus`. `Factory` (with `options.events` set) turns every one into a `session` event with the fresh `Session` record; without `events` the listener is not installed (existing Factory tests are untouched).
+    - `src/sessions/manager.ts`: `FactoryOptions.events`; `#openAgent` publishes `transcriptEntry` for every `transcript.append` (including the `Interrupted:` result appended while reopening an Agent) and passes `onDelta` to `AgentRuntime.open`; `Factory.transcript(sessionId, slot, { after?, before?, limit? })` now parses `before` and clamps `limit`; `MAX_TRANSCRIPT_PAGE = 500`, `DEFAULT_TRANSCRIPT_PAGE = 200` are imported from `src/transcripts/transcript.ts` and re-exported from the manager.
+    - `src/runtime/types.ts` + `src/runtime/pi-agent-runtime.ts`: `OpenConversationOptions.onDelta?: (delta: StreamDelta) => void` with `StreamDelta = { phase: "start"|"delta"|"reset"; field?: "text"|"thinking"; text?: string }`; fed by pi `message_start` (assistant) and `message_update` (`text_delta` / `thinking_delta`); `reset` on the refused-request branch. `toolcall_*` deltas are not forwarded (the finalized entry carries them). Partials are never recorded.
+    - `src/models/faux.ts`: the faux script gained an optional top-level `"tokensPerSecond"` (a positive number) passed to pi-ai's `fauxProvider`, so the faux Provider paces its chunks and a test can watch partial tokens arrive over time. Without it chunks burst as before.
+    - `src/transcripts/transcript.ts`: `readTranscript` is now a cursor pager over a per-file **line-offset index** (in-memory, `MAX_INDEXED_TRANSCRIPTS = 128`, keyed by absolute path and validated by inode + size + mtimeNs). The same inode/size/mtime reuses the index; a larger size on the same inode scans only the bytes after `validBytes`; a smaller file (truncation), a different inode (replacement) or same size + different mtime (in-place rewrite) re-indexes from 0. `readTranscript(file, { after?, before?, limit?, agentId?, slot? })` (both cursors is an Error); `MAX_TRANSCRIPT_PAGE = 500`, `DEFAULT_TRANSCRIPT_PAGE = 200`; `transcriptIndexStats()` (`scans`, `incrementalScans`, `bytesScanned`, `cacheHits`) and `resetTranscriptIndex()` are exported for tests. A page seeks to the line offsets and parses only its lines; if a line cannot be parsed the index is dropped and read once more.
+    - `src/schema.ts`: `TranscriptPage` gained `prevCursor`, `hasMore`, `hasOlder`, `index`, `lastSeq` (keep `entries`, `nextCursor`, `total`); `EventView`, `EventClientMessage` (`auth` / `subscribe` / `unsubscribe`), `FactoryEvent` (`session`, `transcript.entry`, `transcript.delta`), `EventServerMessage` (`auth.ok`, `subscribed`, `unsubscribed`, `event` with connection `seq`, `resync` with `lastSeq`, `error`), plus the named event schemas.
+    - Dashboard: `web/src/events.ts` (`EventClient`: one socket, first-frame `auth`, resubscribes all wanted views after `auth.ok`, reconnects with 0.4 s doubling to 4 s, emits `resync` on reconnect / `resync` frame / `seq` gap; `useEventView(client, view, onEvent, onResync)` hooks a view), `web/src/views/SessionControls.tsx` (status + paused badges, `session-secrets`/`session-secret`, pause/resume/abort/final-approval/export-session — shared by the Session page and the transcript page), `web/src/views/TaskTree.tsx` (`taskTreeOf(session)` + renderer; the extension point for T19/T20), rewritten `SessionsView` (the **factory overview**, subscribes `{kind:"overview"}`), `SessionView` (subscribes `{kind:"session", sessionId}`), `TranscriptView` (subscribes `{kind:"transcript", sessionId, slot}`; TanStack Virtual, `@tanstack/react-virtual@3.15.4` is a new root dependency), `web/src/App.tsx` (one `EventClient` per unlocked page, `connection-status` element, one-shot routing). **No Dashboard view polls any more**: `SessionsView`, `SessionView` and `TranscriptView` fetch once over REST and then follow the socket; Providers, Environments, Secrets, Skills and Settings were already fetch-once.
+    - **Routes:** unchanged hashes: `#/` (overview), `#/sessions/<id>` (Session page), `#/sessions/<id>/agents/<slot>` (transcript), `#/providers`, `#/secrets`, `#/environments`, `#/skills`, `#/settings`. `App.openSession(session)` sends a `one-shot` Session straight to `#/sessions/<id>/agents/<slot>` (launch form and overview row alike); the slot is `primaryAgentSlot(session)` — the agent that is `working`/`queued`, else the first slot. A direct `#/sessions/<id>` still renders the Session page for every workflow (it is the deep link, and it is the page T19/T20 use); the transcript page shows no `open-session-page` link for a one-shot Session. Existing dashboard tests needed **no assertion changes**: launch lands on the transcript, which now carries `session-status`, `session-paused`, `give-final-approval` / `pause-session` / `resume-session` / `abort-session` / `export-session`, `session-secrets` and the Agent tabs `agent-link-<slot>`.
+  - **New test ids:** `connection-status` (`data-status` = `connecting` | `live` | `reconnecting`), `open-session` (overview row link), `session-progress`, `session-active-agents`, `session-cost`, `session-disk` (both placeholders show `—` with "not tracked yet"), `back-to-overview`, `open-session-page` (non-one-shot transcripts only), `session-page-skipped-note`, `task-tree`, `task-tree-root` (`data-workflow`), `task-node` (`data-task-node`, `data-slot`), `plans`, `plans-empty`, `reviews`, `review-summary`, `agent-tabs`, `agent-link-<slot>` (transcript page: Agent tab with `data-active`; Session page: tree link), `transcript-window` (`data-loaded`, `data-first-seq`, `data-last-seq`, `data-has-older`), `transcript-entry` now carries `data-seq`, `transcript-partial` (the streaming message, `data-role="assistant"`), `transcript-range`, `loading-older`.
+  - **For 12 (Container lifecycle):** publish lifecycle changes either as `session` events (a Container start/stop changes nothing on the Session record today — add the fact to `Session.agents[]` or a new field and the existing `store` listener will carry it) or as a new `FactoryEvent` kind in `EventHub`; match it to the owning `sessionId`/`slot` in `EventConnection.#matches` and add subscription coverage in `docs/v2/api.md`. Agent statuses (`idle`/`queued`/`working`/`done`/`failed`) already stream on `session` events; a stopped-but-waiting Agent will need its own status in `AgentStatus`.
+  - **For 13 (Usage and cost):** replace the `session-cost` placeholder in `SessionsView` (`—` + "not tracked yet") with the Session's cost; to stream it, add the cost field to the `Session` event or a `usage` event kind, and a `session` view subscriber already gets it. The overview placeholder is in `web/src/views/SessionsView.tsx` (`data-testid="session-cost"`).
+  - **For 14 (Disk and retention):** replace the `session-disk` placeholder the same way; a disk-guard event is a new `FactoryEvent` kind (subscribe to `overview` or a new view). `Session` events do not carry Layer usage today.
+  - **For 15 (Notifications):** the Dashboard's browser notifications can subscribe to `overview` (or a dedicated view) and watch `session` events for `awaiting_final_approval` / `failed` / `completed` — but a "blocked" event (disk guard, token budget) should be its own `FactoryEvent` kind matched to every Dashboard socket. Do not reuse `transcript.delta` for notifications.
+  - **For 16 (CLI):** the CLI is REST-only. Use `GET …/transcript?after=<seq>&limit=<n>` (cap 500) to page; `before=` exists for tail-like reads (learn `lastSeq` from any page first). The WebSocket is browser-facing; a CLI that wants live events can open `/api/events` with the same first-frame auth (Node 22+ has a global `WebSocket`, but the token is in the frame, not a header).
+  - **For 18/19/20/21 (session page extension points):**
+    - `web/src/views/TaskTree.tsx`: `taskTreeOf(session)` returns `TaskNode[]` (`{ id, label, detail?, status?, updatedAt?, slot?, children[] }`); render `children` recursively when Subagents arrive (today's renderer shows child labels only, extend it there). Keep `agent-link-<slot>` and `agent-status-<slot>` test ids for Agent nodes.
+    - `web/src/views/SessionView.tsx`: the `plans` section (`plans-empty` today) and the `reviews` section (`review-summary`, `reviewSummary(session)` in `web/src/format.ts`) are where Plans and review rounds go; `Session` has no plans/reviews fields yet — add them to `Session` (or a `plan` event kind on the socket) and the existing `session` view subscription carries them.
+    - One-shot keeps skipping the session page: `skipsSessionPage(workflow)` in `web/src/format.ts` returns `workflow === "one-shot"`; planned/multi-task return false, so `openSession` routes to the Session page automatically.
+    - `maxRenderedRows`/virtualizer: `TranscriptView` keeps `PAGE_SIZE = 200` and `CATCH_UP_PAGE = 500`; a Subagent transcript is just another `{kind:"transcript", sessionId, slot}` subscription (slots are unique per Session today; `EventConnection.#matches` compares `sessionId` + `slot`).
+  - **For 31 (GitHub watching):** a GitHub event should be a new `FactoryEvent` kind delivered to the `session` view / `transcript` view of the Agent it wakes (match on `sessionId`, and `slot` where relevant); `wait` (ticket 25) has its own event bus — keep that separate from the WebSocket hub (`src/daemon/events.ts` is only for Dashboard delivery).
+  - **For R1:** the fixed-wait style in the new browser tests is `waitFor` polling locators/attributes; the 20k test prints its measurements via `t.diagnostic` + `console.log` (`20k transcript measurements: {…}`) and should stay under ~2 s on a quiet host (~10–30 s on a loaded one is still under thresholds). The 224-test suite took **212 s** with `--test-concurrency=2` on this host at load ~1–2.
+  - **Test helpers added:** `test/helpers/seed.ts` — `seedCompletedSession(home, { id?, prompt?, status?, transcripts: [{ slot, role, count, text? }] })` writes a finished `one-shot` Session and JSONL transcripts with `FactoryStore` + `TranscriptWriter` into a temporary data directory before starting a daemon (no HTTP endpoint, no env hook, no Podman). `fillerText(seq)` is ~380 bytes.
+  - **Gotchas:**
+    - `EventConnection` is constructed with the hub's token and view lookup; a `subscribe` to a Session/Slot is checked against the factory at that moment (subscribe after the REST fetch, not before launch). `EventHub.attach(sink)` starts the auth timer — a fake sink in a unit test must `receive(auth)` or let the timer close it.
+    - `EventConnection.#matches`: a `transcript` subscription also receives `session` events for its Session (the transcript page's status badge/controls). An `overview` subscription receives only `session` events. `transcript.entry`/`transcript.delta` go only to the exact `{sessionId, slot}` transcript subscription.
+    - `TranscriptView`'s initial load is **two requests** (`after=0&limit=1` → `lastSeq`, then `before=lastSeq+1&limit=200`) plus a catch-up `after=<last seq>`; the one-entry page is tiny and the index build is server-side (~32 ms for 20k entries). A transcript edit/truncation detected by catch-up (`page.lastSeq < last held seq`) reloads the newest page.
+    - The `transcript-window` scroll handler loads an older page when `scrollTop < 240`; `layoutEffect` uses `virtualizer.scrollToIndex(olderCount, { align: "start" })` to keep the reading position, and follows the bottom while `stickToBottomRef` is true (toggled by `onScroll` when >80 px from the bottom).
+    - `EventClient.subscribe(view)` returns an unsubscribe; `useEventView` keys subscriptions by `viewKeyOf(view)` (kind + ids/slot) and keeps the handler in refs so a re-render does not resubscribe. In `App`, the `EventClient` is recreated only when the token or health changes.
+    - `page.evaluate("(el) => …")` on a locator: a **string** argument is evaluated as an expression, so it is not called with the element (use `page.evaluate("document.querySelector(…).scrollTop = 0")` or a real function). This cost one timeout while writing the 20k test.
+    - `window.waitForFunction` with DOM callbacks does not typecheck: the root `tsconfig.json` has no DOM lib, so browser tests must use `page.evaluate("…")` strings or `waitFor(...)` from Node.
+
 ## Decisions for human review
 
 - **01:** Verdict **viable with changes** (see `docs/v2/prototypes/01-overlay.md`).
@@ -2794,5 +2832,154 @@ What the new tests cover, against the acceptance criteria of `09-secrets.md`:
   - **`skills` is per Session, not per Slot** — the spec says "for each
     session or each slot"; per-Slot skills are left to agent definitions
     (ticket 18) and are noted as deliberately not here yet.
+
+
+### 11 acceptance demo and measured thresholds
+
+Run by `npm test` (and by hand against the sandbox). Everything below was
+observed on this host (`Pop!_OS 24.04`, Node 26.15.1, Playwright 1.66.1 with
+Chromium **161.0.8219.4**, rootless Podman 4.9.3, faux Provider only):
+
+```
+$ node --test --test-global-setup=test/global-setup.ts test/transcript-paging.test.ts
+  6 tests pass (cursor paging stable under appends, `before` paging, 500-entry
+  cap, index under truncation/torn/rewrite/replacement, index-only pages: a
+  page scans 0 bytes and an append scans only the appended bytes,
+  API: seeded 1200-entry transcript, huge limit returns 500 entries,
+  `after=0&limit=100000` -> 500, Session detail has no transcript content)
+
+$ node --test --test-global-setup=test/global-setup.ts test/events-websocket.test.ts
+  3 tests pass (plain GET 401/426; query token ignored; wrong token -> 4401;
+  silent socket -> 4401 after 5 s; two Sessions A/B: a client subscribed to
+  A/worker got A's transcript.entry + transcript.delta + session events and
+  ZERO raw frames containing B's id, while the control client on B got B's
+  events; overview got both Sessions' session events and no transcript
+  events; session view got A only; unsubscribe stopped A while the control
+  kept receiving; a streaming turn sent start + text deltas then exactly one
+  finalized assistant entry, and the JSONL holds it once with no delta record)
+
+$ node --test --test-global-setup=test/global-setup.ts test/dashboard-lazy.test.ts
+  3 Playwright tests pass (one-shot launch/overview skip the Session page;
+  overview placeholders; Session page shows task tree/Plans/reviews and no
+  transcript; pause/resume/Final approval work there; streaming shows the
+  partial row then one final entry; daemon SIGKILL + restart reconnects,
+  resyncs and shows every entry once — including the Interrupted result)
+
+$ node --test test/dashboard-transcript-20k.test.ts
+  20k transcript measurements: {"chromium":"161.0.8219.4",
+  "firstRenderMs":121,"olderPageMs":19,
+  "olderPages":[15,15,13,21,15],"scrollStepAvgMs":32.9,
+  "scrollStepMaxMs":33.4,"renderedRows":17,"transcriptEntries":20000}
+  (further runs: firstRenderMs 118–126, olderPageMs 8–28, older pages
+   11–21 ms, scroll step avg 32.9–33.1 ms / max 33.5 ms, 17 rows every time)
+```
+
+**What is timed and the thresholds** (`test/dashboard-transcript-20k.test.ts`):
+
+| Metric | Method | Measured (quiet host) | Threshold |
+| --- | --- | --- | --- |
+| `firstRenderMs` | **cold** new page, `page.goto` straight to the transcript route with the token in `localStorage` (via `addInitScript`), until `transcript-window[data-loaded=true]` and the entry `data-seq="20000"` are visible (includes navigation, bundle, the REST pages and paint) | 118–126 ms over 5 runs | **≤ 4000 ms** |
+| `olderPageMs` | scroll the window to the top; time until `data-first-seq` changes from 19801 to 19601 (one `before=` page of 200 entries parsed, rendered, prepended) | 8–28 ms | **≤ 2000 ms** |
+| the next 5 older pages | same, five times in a row (19601 → 18601) | 12–21 ms each | **≤ 2000 ms** each |
+| `scrollStepAvgMs` / `scrollStepMaxMs` | 20 steps of 700 px up inside the page, each awaited two `requestAnimationFrame`s | avg 32.9 ms, max 33.4 ms (two frames ≈ 33 ms) | **≤ 200 ms avg, ≤ 600 ms max** |
+| rendered rows | `[data-testid="transcript-entry"]` count at any point (initial, after each older page, during scroll) | 17 | **≤ 80** |
+
+The test is a **built bundle** (vite production build, served by the daemon),
+not the Vite dev server, and a fresh Chromium page per run. The numbers are
+sanity bounds on a shared host, **not a benchmark**: the host's load varies
+(these tickets saw the suite stretch 2–3× at load 5), so the thresholds are
+set roughly 6–100× above the quiet-host measurements; the meaningful check is
+the scale of the numbers (20 000 entries: first paint in ~0.1 s, 17 DOM rows,
+one older page in ~20 ms, no request reading the whole transcript).
+
+**Seeding the 20 000 entries.** There is **no** endpoint or environment hook:
+`test/helpers/seed.ts` writes a `completed` Session row and the
+`worker`/`reviewer` JSONL files into a temporary `PAT_A_MAT_HOME` with the
+daemon's own `FactoryStore` + `TranscriptWriter` before the daemon starts. A
+`completed` Session is never recovered, so the daemon needs no Podman image or
+Container for this test.
+
+Suite size and time: **224 tests, 224 pass** on four consecutive full runs
+(`node --test --test-concurrency=2`, real rootless Podman; 212 s, 260 s, 337 s
+and 366 s on this host as its load varied — 3.5 to 6 min; 200 existing tests
+of tickets 01–10 unchanged + 24 new: 6 transcript paging, 9 events-hub unit, 3
+real-WebSocket, 2 streaming unit, 3 dashboard-lazy browser, 1 20k browser). `cd v1 && npm test`: 229 pass. After the run `podman ps -a` and
+`podman images` were empty, no `/tmp/pat-a-mat-*` directory, no daemon or
+`sleep` process and no fuse mount was left.
+
+- **11:** the three-level lazy Dashboard, one WebSocket with per-view
+  subscriptions, cursor-paged transcripts. Decisions worth a human look:
+  - **WS library and auth (`docs/adr/0005-dashboard-live-events-and-cursor-paging.md`).**
+    `ws@8.23.4` is a new root dependency for the server side (it was already
+    in the tree transitively); `@types/ws` is a dev dependency. The token is
+    the **first frame** (`{type:"auth", token}`); the upgrade request carries
+    no credentials and a `?token=` query is ignored. Bad/absent auth (or
+    anything else sent first) is answered with `{type:"error", code:"unauthorized"}`
+    and close code **4401**; `auth` is due within 5 s; daemon shutdown closes
+    with **1001**; a client congested for 30 s is closed with **1008**.
+    Plain HTTP to `/api/events` is 401 without the token and 426
+    `upgrade_required` with it (new error row in `api.md`).
+  - **Protocol shapes** are typebox schemas shared by the daemon and the
+    docs (`EventView`, `EventClientMessage`, `EventServerMessage`,
+    `FactoryEvent`) and mirrored in `web/src/api.ts` (the web app does not
+    import daemon code). Client frames: `auth`, `subscribe {view}`,
+    `unsubscribe {view}`; the server acks with `subscribed`/`unsubscribed` and
+    refuses an unknown Session/Slot subscription with `not_found`.
+  - **Event list:** `session` (the whole Session record: status, paused,
+    Agents, error, Secrets names, skills), `transcript.entry` (one finalized
+    entry), `transcript.delta` (`start` / `delta` with `field: text|thinking`
+    and incremental `text` / `reset`). Tool-call argument deltas are not
+    forwarded (the final entry carries them); partial tokens are never
+    written to JSONL.
+  - **Scoping:** `overview` gets `session` for every Session and never
+    transcript content; `session` gets `session` for its Session only; a
+    `transcript` view gets `transcript.entry`/`transcript.delta` for that
+    exact Session+Slot and `session` events for its Session (the header).
+  - **Backpressure/resync:** per-connection queue bounded at 256 frames or
+    1 MiB while the socket's `bufferedAmount` is over 1 MiB; overflow drops
+    the queue, drops further events until drained, then sends
+    `{type:"resync", lastSeq}` (the last frame actually delivered). Event
+    frames carry a per-connection `seq` from 1 so a gap is detected too. On
+    reconnect the browser sends `auth` and all subscriptions again and
+    refetches from REST (`after=<last entry seq>` for a transcript; 0.4 s
+    doubling to 4 s reconnect backoff). **No event replay across reconnects**
+    — deliberately, per ADR-0005.
+  - **Transcript paging:** `after`/`before` are `seq` cursors, mutually
+    exclusive; no cursor = oldest page (existing callers unchanged); `limit`
+    default 200, **clamped to 500** (a larger number is not an error any more,
+    a non-positive or non-numeric one is 400 — the old 1..1000 range and the
+    400 for `limit=2000` changed; no existing test depended on it). The page
+    gained `prevCursor`, `hasMore`, `hasOlder`, `index`, `lastSeq`.
+  - **Transcript index:** in-memory per file, validated by inode + size +
+    mtimeNs; grows incrementally on appends; re-indexes on truncation,
+    replacement or in-place rewrite. 20k entries (7.7 MB): index build ~32
+    ms, page ~1–2 ms, append scan only the appended bytes (measured in the
+    unit test). LRU cap 128 transcripts.
+  - **One-shot sessions skip the Session page** by navigation: the launch
+    form and the overview row open `#/sessions/<id>/agents/<slot>` directly
+    for `workflow: "one-shot"` (slot = the `working`/`queued` Agent, else the
+    first); the transcript page shows no Session link for a one-shot. The
+    Session page itself still exists and renders on a direct
+    `#/sessions/<id>` link (for review and for T19/T20's workflows), with a
+    note that a one-shot Session opens to its transcript.
+  - **No Dashboard polling remains**; the three session views load once over
+    REST and follow the WebSocket. `SessionsView`, `SessionView` and
+    `TranscriptView` were rewritten; Providers/Environments/Secrets/Skills/
+    Settings were already fetch-once. All existing dashboard tests pass with
+    **no assertion changes** — the transcript page now carries the Session
+    controls (`session-status`, `pause-session`, `resume-session`,
+    `abort-session`, `give-final-approval`, `export-session`, `session-secrets`)
+    and the Agent tabs reuse `agent-link-<slot>`.
+  - **New web dependencies:** `@tanstack/react-virtual@3.15.4` (windowed
+    transcript list) and `ws@8.23.4` (root, server side).
+  - **Faux script addition:** optional top-level `"tokensPerSecond"` paces
+    faux chunks so streaming tests observe partial tokens over time (test
+    seam; documented in `api.md`).
+  - **Cost and disk placeholders:** the overview shows `—` with "not tracked
+    yet" (`session-cost`, `session-disk`); T13/T14 replace them.
+  - **Review section:** the Session page's `reviews` section is derived from
+    the Session status (`reviewSummary`) and points at the reviewer's
+    transcript; there is no stored review-round list yet (T20's extension
+    point), and the page loads no transcript content.
 
 ## Milestone summaries
