@@ -157,6 +157,58 @@ export const Session = Type.Object(
 );
 export type Session = Static<typeof Session>;
 
+/**
+ * Where a new Sandbox's content comes from (`LaunchSessionRequest.source`,
+ * ticket 07). All four sources are offered by the launch form:
+ *
+ * - `empty`: an empty Sandbox;
+ * - `clone`: a `git clone` of `url`, optionally of one `branch` (credentials
+ *   come with ticket 30's Git identity);
+ * - `host-path`: a copy of the host directory `path`, which must be inside one
+ *   of the Operator's Import roots (settings);
+ * - `archive`: an uploaded tar archive, named by the `upload` id that
+ *   `POST /api/uploads` returned.
+ */
+export const SandboxSourceSpec = Type.Union(
+  [
+    Type.Object(
+      { kind: Type.Literal("empty") },
+      { $id: "EmptySandboxSource", additionalProperties: false },
+    ),
+    Type.Object(
+      {
+        kind: Type.Literal("clone"),
+        url: Type.String({ minLength: 1, maxLength: 2000, description: "repository URL or local path" }),
+        branch: Type.Optional(Type.String({ minLength: 1, maxLength: 200, description: "the branch to check out" })),
+      },
+      { $id: "CloneSandboxSource", additionalProperties: false },
+    ),
+    Type.Object(
+      {
+        kind: Type.Literal("host-path"),
+        path: Type.String({
+          minLength: 1,
+          maxLength: 4096,
+          description: "an absolute host directory inside one of the Import roots",
+        }),
+      },
+      { $id: "HostPathSandboxSource", additionalProperties: false },
+    ),
+    Type.Object(
+      {
+        kind: Type.Literal("archive"),
+        upload: Type.String({
+          pattern: "^upl_[0-9a-f]{12}$",
+          description: "the id of an uploaded archive from `POST /api/uploads`",
+        }),
+      },
+      { $id: "ArchiveSandboxSource", additionalProperties: false },
+    ),
+  ],
+  { $id: "SandboxSourceSpec" },
+);
+export type SandboxSourceSpec = Static<typeof SandboxSourceSpec>;
+
 /** `POST /api/sessions`: launch a Session. */
 export const LaunchSessionRequest = Type.Object(
   {
@@ -166,10 +218,52 @@ export const LaunchSessionRequest = Type.Object(
     autoApproveFinal: Type.Optional(
       Type.Boolean({ description: "skip waiting for Final approval (default false)" }),
     ),
+    source: Type.Optional(SandboxSourceSpec),
   },
   { $id: "LaunchSessionRequest", additionalProperties: false },
 );
 export type LaunchSessionRequest = Static<typeof LaunchSessionRequest>;
+
+/** `POST /api/uploads`: one uploaded archive, as the daemon recorded it. */
+export const UploadResponse = Type.Object(
+  {
+    id: Type.String({ description: "`upl_` and twelve hex characters; name it in `source.upload`" }),
+    name: Type.Union([Type.String(), Type.Null()], { description: "the Operator's file name, for display" }),
+    bytes: Type.Integer({ minimum: 0 }),
+    sha256: Type.String({ description: "SHA-256 of the uploaded bytes" }),
+    createdAt: Type.String({ format: "date-time" }),
+  },
+  { $id: "UploadResponse", additionalProperties: false },
+);
+export type UploadResponse = Static<typeof UploadResponse>;
+
+/**
+ * `GET /api/settings` and `PUT /api/settings`: the Operator's settings. Today
+ * that is the list of **Import roots**: host directories allowed to seed new
+ * Sandboxes, each an absolute path to an existing directory.
+ */
+export const Settings = Type.Object(
+  {
+    importRoots: Type.Array(Type.String({ description: "an absolute host directory" }), {
+      maxItems: 100,
+      description: "host directories a host-path Sandbox source may copy from",
+    }),
+  },
+  { $id: "Settings", additionalProperties: false },
+);
+export type Settings = Static<typeof Settings>;
+
+/** `PUT /api/settings`: replace the Import roots. */
+export const UpdateSettingsRequest = Type.Object(
+  {
+    importRoots: Type.Array(Type.String({ maxLength: 4096 }), {
+      maxItems: 100,
+      description: "the whole list, replacing what was stored",
+    }),
+  },
+  { $id: "UpdateSettingsRequest", additionalProperties: false },
+);
+export type UpdateSettingsRequest = Static<typeof UpdateSettingsRequest>;
 
 /** `GET /api/sessions`: every Session, newest first. */
 export const SessionListResponse = Type.Object(

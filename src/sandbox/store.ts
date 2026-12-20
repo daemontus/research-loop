@@ -45,6 +45,7 @@ import {
   type LowerLayer,
 } from "./format.ts";
 import { emptyDir, isMounted, listMounts, mountView, removeTree, unmountView } from "./fuse.ts";
+import { applySandboxSource } from "./sources.ts";
 import { writeTarFile } from "./tar.ts";
 import {
   SandboxError,
@@ -202,6 +203,11 @@ export class OverlayHandle implements Overlay {
 export interface CreateSandboxOptions {
   root: string;
   source?: SandboxSource;
+  /**
+   * The Operator's Import roots (ticket 07): a `host-path` source is refused
+   * unless its directory is inside one of them. Read from settings at launch.
+   */
+  importRoots?: readonly string[];
 }
 
 export interface OpenSandboxOptions {
@@ -231,6 +237,8 @@ export interface IntegrateOptions {
 
 export interface SandboxStoreOptions {
   log?: (line: string) => void;
+  /** The Operator's Import roots, for the `host-path` source (ticket 07). */
+  importRoots?: readonly string[];
 }
 
 /** Open the store at an existing Sandbox root. */
@@ -238,12 +246,18 @@ export function openSandbox(options: OpenSandboxOptions, storeOptions: SandboxSt
   return SandboxStore.open(options.root, storeOptions);
 }
 
-/** Create a new Sandbox store. Only the `empty` source exists in this ticket. */
+/** Create a new Sandbox store, its bottom Layer filled from a source (ticket 07). */
 export function createSandbox(
   options: CreateSandboxOptions,
   storeOptions: SandboxStoreOptions = {},
 ): SandboxStore {
-  return SandboxStore.create(options.root, options.source ?? { kind: "empty" }, storeOptions);
+  return SandboxStore.create(
+    options.root,
+    options.source ?? { kind: "empty" },
+    options.importRoots === undefined
+      ? storeOptions
+      : { ...storeOptions, importRoots: options.importRoots },
+  );
 }
 
 /** The Sandbox store behind its interface. */
@@ -261,35 +275,34 @@ export class SandboxStore {
     this.#log = options.log ?? (() => {});
   }
 
-  /** Create a Sandbox. `empty` seeds one empty base Layer; ticket 07 adds the other sources. */
+  /**
+   * Create a Sandbox from a source: `empty`, `clone`, `host-path` or
+   * `archive` (ticket 07). The source fills the bottom Layer, which is then
+   * an ordinary immutable Layer: nothing else about the store changes. A
+   * source that cannot be used throws and leaves no store behind.
+   */
   static create(root: string, source: SandboxSource, options: SandboxStoreOptions = {}): SandboxStore {
     const resolved = path.resolve(root);
     if (fs.existsSync(storeFilePath(resolved))) {
       throw new SandboxError("already_exists", `a Sandbox store already exists at ${resolved}`);
     }
-    if (source.kind !== "empty") {
-      throw new SandboxError(
-        "unsupported_source",
-        `the ${source.kind} Sandbox source is implemented by ticket 07; this build creates empty Sandboxes only`,
-      );
-    }
-    fs.mkdirSync(resolved, { recursive: true, mode: 0o700 });
+    const existedBefore = fs.existsSync(resolved);
     const baseId = "L0001";
+    const layerDir = path.join(resolved, "layers", baseId);
     const tree = layerTreePath(resolved, baseId);
-    fs.mkdirSync(tree, { recursive: true, mode: 0o700 });
-    const manifest = manifestOf(tree);
+    fs.mkdirSync(layerDir, { recursive: true, mode: 0o700 });
     const base: LayerRecord = {
       id: baseId,
       kind: "base",
-      label: "base",
+      label: source.kind === "empty" ? "base" : `base (${source.kind})`,
       createdAt: now(),
       base: [],
       changes: [],
       opaqueDirs: [],
-      manifestHash: manifest.hash,
-      bytes: manifest.bytes,
-      diskBytes: manifest.diskBytes,
-      entries: manifest.entries,
+      manifestHash: "",
+      bytes: 0,
+      diskBytes: 0,
+      entries: 0,
     };
     const state: State = {
       version: 1,
@@ -304,7 +317,23 @@ export class SandboxStore {
       archived: null,
     };
     const store = new SandboxStore(resolved, state, options);
-    store.#persist();
+    try {
+      applySandboxSource(source, tree, {
+        ...(options.importRoots === undefined ? {} : { importRoots: options.importRoots }),
+        ...(options.log === undefined ? {} : { log: options.log }),
+      });
+      const manifest = manifestOf(tree);
+      base.manifestHash = manifest.hash;
+      base.bytes = manifest.bytes;
+      base.diskBytes = manifest.diskBytes;
+      base.entries = manifest.entries;
+      store.#persist();
+    } catch (error) {
+      // A source that cannot be used leaves nothing behind.
+      removeTree(layerDir);
+      if (!existedBefore) removeTree(resolved);
+      throw error;
+    }
     return store;
   }
 

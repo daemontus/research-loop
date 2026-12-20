@@ -1,10 +1,28 @@
-import { useCallback, useEffect, useState, type FormEvent, type JSX } from "react";
+import { useCallback, useEffect, useState, type ChangeEvent, type FormEvent, type JSX } from "react";
 
-import { fetchProviders, fetchSessions, launchSession, type Provider, type Session } from "../api.ts";
+import {
+  fetchProviders,
+  fetchSessions,
+  launchSession,
+  uploadArchive,
+  type Provider,
+  type SandboxSourceSpec,
+  type Session,
+} from "../api.ts";
 import { statusLabel, timeLabel } from "../format.ts";
 
 /** How often the page asks the daemon for the Session list (ticket 11 replaces this with a WebSocket). */
 const POLL_MS = 2000;
+
+/** The four Sandbox sources the launch form offers (ticket 07). */
+export type SourceKind = "empty" | "clone" | "host-path" | "archive";
+
+const SOURCE_LABELS: Record<SourceKind, string> = {
+  empty: "Empty Sandbox",
+  clone: "Git clone (URL and branch)",
+  "host-path": "Host path inside an Import root",
+  archive: "Uploaded archive (tar)",
+};
 
 interface Props {
   token: string;
@@ -17,9 +35,15 @@ export function SessionsView({ token, onOpen }: Props): JSX.Element {
   const [sessions, setSessions] = useState<Session[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [prompt, setPrompt] = useState("");
+  const [promptFile, setPromptFile] = useState<string | null>(null);
   const [model, setModel] = useState("");
   const [providers, setProviders] = useState<Provider[]>([]);
   const [providerId, setProviderId] = useState("");
+  const [sourceKind, setSourceKind] = useState<SourceKind>("empty");
+  const [cloneUrl, setCloneUrl] = useState("");
+  const [cloneBranch, setCloneBranch] = useState("");
+  const [hostPath, setHostPath] = useState("");
+  const [archiveFile, setArchiveFile] = useState<File | null>(null);
   const [busy, setBusy] = useState(false);
   const [launchError, setLaunchError] = useState<string | null>(null);
 
@@ -91,17 +115,61 @@ export function SessionsView({ token, onOpen }: Props): JSX.Element {
     [providers],
   );
 
+  /** Reading a prompt file fills the prompt field; the file itself is never sent. */
+  const choosePromptFile = useCallback((event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0] ?? null;
+    if (file === null) return;
+    setPromptFile(file.name);
+    void file
+      .text()
+      .then((text) => {
+        setPrompt(text);
+        setLaunchError(null);
+      })
+      .catch((cause: unknown) => {
+        setPromptFile(null);
+        setLaunchError(cause instanceof Error ? cause.message : String(cause));
+      });
+  }, []);
+
+  /** Is the chosen source complete enough to launch? */
+  const sourceReady =
+    sourceKind === "empty" ||
+    (sourceKind === "clone" && cloneUrl.trim() !== "") ||
+    (sourceKind === "host-path" && hostPath.trim() !== "") ||
+    (sourceKind === "archive" && archiveFile !== null);
+
   const launch = useCallback(
     (event: FormEvent<HTMLFormElement>) => {
       event.preventDefault();
       const trimmedPrompt = prompt.trim();
       const trimmedModel = model.trim();
-      if (trimmedPrompt === "" || trimmedModel === "") return;
+      if (trimmedPrompt === "" || trimmedModel === "" || !sourceReady) return;
       setBusy(true);
       setLaunchError(null);
-      launchSession(token, { prompt: trimmedPrompt, model: trimmedModel })
+      const chosen: SourceKind = sourceKind;
+      void (async () => {
+        let source: SandboxSourceSpec;
+        if (chosen === "clone") {
+          source = {
+            kind: "clone",
+            url: cloneUrl.trim(),
+            ...(cloneBranch.trim() === "" ? {} : { branch: cloneBranch.trim() }),
+          };
+        } else if (chosen === "host-path") {
+          source = { kind: "host-path", path: hostPath.trim() };
+        } else if (chosen === "archive") {
+          if (archiveFile === null) throw new Error("choose an archive file first");
+          const upload = await uploadArchive(token, archiveFile);
+          source = { kind: "archive", upload: upload.id };
+        } else {
+          source = { kind: "empty" };
+        }
+        return await launchSession(token, { prompt: trimmedPrompt, model: trimmedModel, source });
+      })()
         .then((session) => {
           setPrompt("");
+          setPromptFile(null);
           setSessions((current) => [session, ...(current ?? []).filter((item) => item.id !== session.id)]);
           onOpen(session.id);
         })
@@ -110,7 +178,7 @@ export function SessionsView({ token, onOpen }: Props): JSX.Element {
         })
         .finally(() => setBusy(false));
     },
-    [model, onOpen, prompt, token],
+    [archiveFile, cloneBranch, cloneUrl, hostPath, model, onOpen, prompt, sourceKind, sourceReady, token],
   );
 
   return (
@@ -126,8 +194,93 @@ export function SessionsView({ token, onOpen }: Props): JSX.Element {
             rows={4}
             placeholder="What should the Session do?"
             value={prompt}
-            onChange={(event) => setPrompt(event.target.value)}
+            onChange={(event) => {
+              setPrompt(event.target.value);
+              setPromptFile(null);
+            }}
           />
+          <label htmlFor="launch-prompt-file">…or load a prompt file</label>
+          <input
+            id="launch-prompt-file"
+            data-testid="launch-prompt-file"
+            name="promptFile"
+            type="file"
+            accept=".txt,.md,text/plain,text/markdown"
+            onChange={choosePromptFile}
+          />
+          {promptFile !== null ? (
+            <p className="muted" data-testid="launch-prompt-file-name">
+              Loaded the prompt from {promptFile}
+            </p>
+          ) : null}
+          <label htmlFor="launch-source">Sandbox source</label>
+          <select
+            id="launch-source"
+            data-testid="launch-source"
+            name="source"
+            value={sourceKind}
+            onChange={(event) => setSourceKind(event.target.value as SourceKind)}
+          >
+            {(Object.keys(SOURCE_LABELS) as SourceKind[]).map((kind) => (
+              <option key={kind} value={kind}>
+                {SOURCE_LABELS[kind]}
+              </option>
+            ))}
+          </select>
+          {sourceKind === "clone" ? (
+            <>
+              <label htmlFor="launch-clone-url">Repository URL or local path</label>
+              <input
+                id="launch-clone-url"
+                data-testid="launch-clone-url"
+                name="cloneUrl"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="https://github.com/you/project.git"
+                value={cloneUrl}
+                onChange={(event) => setCloneUrl(event.target.value)}
+              />
+              <label htmlFor="launch-clone-branch">Branch (optional)</label>
+              <input
+                id="launch-clone-branch"
+                data-testid="launch-clone-branch"
+                name="cloneBranch"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="main"
+                value={cloneBranch}
+                onChange={(event) => setCloneBranch(event.target.value)}
+              />
+            </>
+          ) : null}
+          {sourceKind === "host-path" ? (
+            <>
+              <label htmlFor="launch-host-path">Host path (inside an Import root)</label>
+              <input
+                id="launch-host-path"
+                data-testid="launch-host-path"
+                name="hostPath"
+                autoComplete="off"
+                spellCheck={false}
+                placeholder="/home/me/projects/thing"
+                value={hostPath}
+                onChange={(event) => setHostPath(event.target.value)}
+              />
+            </>
+          ) : null}
+          {sourceKind === "archive" ? (
+            <>
+              <label htmlFor="launch-archive">Archive file (tar or tar.gz)</label>
+              <input
+                id="launch-archive"
+                data-testid="launch-archive"
+                name="archive"
+                type="file"
+                accept=".tar,.tar.gz,.tgz,application/x-tar,application/gzip"
+                onChange={(event) => setArchiveFile(event.target.files?.[0] ?? null)}
+              />
+            </>
+          ) : null}
           <label htmlFor="launch-provider">Provider</label>
           <select
             id="launch-provider"
@@ -161,7 +314,7 @@ export function SessionsView({ token, onOpen }: Props): JSX.Element {
               <option key={entry.id} value={`${selectedProvider?.id ?? ""}/${entry.id}`} />
             ))}
           </datalist>
-          <button type="submit" disabled={busy || prompt.trim() === "" || model.trim() === ""}>
+          <button type="submit" disabled={busy || prompt.trim() === "" || model.trim() === "" || !sourceReady}>
             {busy ? "Launching…" : "Launch"}
           </button>
         </form>

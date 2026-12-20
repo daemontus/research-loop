@@ -156,6 +156,27 @@ export interface CatalogProviderSummary {
   configured: boolean;
 }
 
+/** Where a new Sandbox's content comes from (ticket 07). */
+export type SandboxSourceSpec =
+  | { kind: "empty" }
+  | { kind: "clone"; url: string; branch?: string }
+  | { kind: "host-path"; path: string }
+  | { kind: "archive"; upload: string };
+
+/** The Operator's settings: the Import roots a host-path source may copy from. */
+export interface Settings {
+  importRoots: string[];
+}
+
+/** One uploaded archive, as `POST /api/uploads` answers. */
+export interface UploadRecord {
+  id: string;
+  name: string | null;
+  bytes: number;
+  sha256: string;
+  createdAt: string;
+}
+
 export interface ModelMetadataPatch {
   name?: string | null;
   contextWindow?: number | null;
@@ -323,10 +344,10 @@ export async function fetchSession(token: string, id: string, signal?: AbortSign
   return await request<Session>(token, `/api/sessions/${encodeURIComponent(id)}`, signal === undefined ? {} : { signal });
 }
 
-/** `POST /api/sessions`: launch a Session with a prompt and a model. */
+/** `POST /api/sessions`: launch a Session with a prompt, a model and a Sandbox source. */
 export async function launchSession(
   token: string,
-  request_: { prompt: string; model: string },
+  request_: { prompt: string; model: string; autoApproveFinal?: boolean; source?: SandboxSourceSpec },
   signal?: AbortSignal,
 ): Promise<Session> {
   return await request<Session>(token, "/api/sessions", {
@@ -334,6 +355,55 @@ export async function launchSession(
     body: JSON.stringify(request_),
     ...(signal === undefined ? {} : { signal }),
   });
+}
+
+/** `GET /api/settings`: the Operator's settings (the Import roots). */
+export async function fetchSettings(token: string, signal?: AbortSignal): Promise<Settings> {
+  return await request<Settings>(token, "/api/settings", signal === undefined ? {} : { signal });
+}
+
+/** `PUT /api/settings`: replace the Import roots. */
+export async function saveSettings(token: string, settings: Settings): Promise<Settings> {
+  return await request<Settings>(token, "/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+}
+
+/** `POST /api/uploads`: send an archive's bytes and get the id to launch with. */
+export async function uploadArchive(token: string, file: File): Promise<UploadRecord> {
+  const response = await fetch(`/api/uploads?name=${encodeURIComponent(file.name)}`, {
+    method: "POST",
+    headers: { Authorization: `Bearer ${token}`, "Content-Type": "application/octet-stream" },
+    body: await file.arrayBuffer(),
+  });
+  const body: unknown = await response.json().catch(() => null);
+  if (!response.ok) {
+    const message =
+      body !== null && typeof body === "object" && "error" in body
+        ? (body as ApiError).error.message
+        : `HTTP ${response.status}`;
+    throw new Error(message);
+  }
+  return body as UploadRecord;
+}
+
+/** `GET /api/sessions/{id}/export`: the Session's Sandbox as a tar archive. */
+export async function fetchSessionExport(
+  token: string,
+  id: string,
+): Promise<{ blob: Blob; filename: string }> {
+  const response = await fetch(`/api/sessions/${encodeURIComponent(id)}/export`, {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (!response.ok) {
+    const body: unknown = await response.json().catch(() => null);
+    const message =
+      body !== null && typeof body === "object" && "error" in body
+        ? (body as ApiError).error.message
+        : `HTTP ${response.status}`;
+    throw new Error(message);
+  }
+  const disposition = response.headers.get("Content-Disposition") ?? "";
+  const match = /filename="([^"]+)"/.exec(disposition);
+  return { blob: await response.blob(), filename: match?.[1] ?? `pat-a-mat-${id}.tar` };
 }
 
 /** `POST /api/sessions/{id}/pause`: stop new model requests for the Session. */

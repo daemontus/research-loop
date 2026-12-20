@@ -9,11 +9,13 @@
  * On start it resumes every Session the previous run of the daemon left
  * unfinished (`Factory.recover`), before it listens for requests.
  */
+import fs from "node:fs";
 import http from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 
 import { errorMessage, FactoryError } from "../errors.ts";
+import { ARCHIVE_LIMITS } from "../sandbox/tar.ts";
 import type { Factory } from "../sessions/manager.ts";
 import { Factory as SessionFactory } from "../sessions/manager.ts";
 import {
@@ -26,9 +28,10 @@ import {
   SetProviderKeyRequest,
   UpdateProviderRequest,
   ModelMetadataPatch,
+  UpdateSettingsRequest,
 } from "../schema.ts";
 import { PACKAGE_NAME, VERSION } from "../version.ts";
-import { readJsonBody, sendApiError, sendJson, validateBody } from "./http.ts";
+import { readJsonBody, readRawBody, sendApiError, sendJson, validateBody } from "./http.ts";
 import { defaultWebRoot, serveStatic } from "./static-files.ts";
 import { resolvePaths, type DaemonPaths } from "./paths.ts";
 import { FactoryStore } from "./store.ts";
@@ -226,6 +229,41 @@ async function handleApi(
     return;
   }
 
+  // /api/settings: the Operator's settings (the Import roots, ticket 07).
+  if (parts[1] === "settings") {
+    if (parts.length !== 2) {
+      sendApiError(res, 404, "not_found", `no API route ${method} ${pathname}`);
+      return;
+    }
+    if (READ_METHODS.has(method)) {
+      sendJson(res, 200, factory.settings.get());
+      return;
+    }
+    if (method === "PUT") {
+      const request = validateBody(UpdateSettingsRequest, await readJsonBody(req));
+      sendJson(res, 200, factory.settings.update(request));
+      return;
+    }
+    return methodNotAllowed(res, req, pathname);
+  }
+
+  // /api/uploads: an uploaded archive for the `archive` Sandbox source.
+  if (parts[1] === "uploads") {
+    if (parts.length !== 2) {
+      sendApiError(res, 404, "not_found", `no API route ${method} ${pathname}`);
+      return;
+    }
+    if (method !== "POST") return methodNotAllowed(res, req, pathname);
+    const body = await readRawBody(req, ARCHIVE_LIMITS.maxBytes);
+    if (body.length === 0) {
+      sendApiError(res, 400, "invalid_request", "the upload is empty: send the archive's bytes as the request body");
+      return;
+    }
+    const record = factory.uploads.save(body, url.searchParams.get("name"));
+    sendJson(res, 201, record, { Location: `/api/uploads/${record.id}` });
+    return;
+  }
+
   if (parts[1] === "providers") {
     return await handleProviders(req, res, url, parts, factory);
   }
@@ -252,6 +290,33 @@ async function handleApi(
     if (parts.length === 3) {
       if (!READ_METHODS.has(method)) return methodNotAllowed(res, req, pathname);
       sendJson(res, 200, factory.getSession(sessionId));
+      return;
+    }
+
+    // /api/sessions/{id}/export: download the Sandbox as a tar archive.
+    if (parts.length === 4 && parts[3] === "export") {
+      if (!READ_METHODS.has(method)) return methodNotAllowed(res, req, pathname);
+      const result = factory.exportSession(sessionId);
+      const size = fs.statSync(result.file).size;
+      const headers = {
+        "Content-Type": "application/x-tar",
+        "Content-Disposition": `attachment; filename="${result.filename}"`,
+        "Content-Length": String(size),
+        "Cache-Control": "no-store",
+        "X-Export-Sha256": result.sha256,
+      };
+      if (method === "HEAD") {
+        res.writeHead(200, headers);
+        res.end();
+        return;
+      }
+      await new Promise<void>((resolve, reject) => {
+        res.writeHead(200, headers);
+        const stream = fs.createReadStream(result.file);
+        stream.on("error", reject);
+        res.on("close", () => resolve());
+        stream.pipe(res);
+      });
       return;
     }
 

@@ -43,17 +43,7 @@ export function sendApiError(
 
 /** Read a JSON request body. An empty body reads as `{}`. */
 export async function readJsonBody(req: IncomingMessage, maxBytes: number = MAX_BODY_BYTES): Promise<unknown> {
-  const chunks: Buffer[] = [];
-  let total = 0;
-  for await (const chunk of req) {
-    const buffer = typeof chunk === "string" ? Buffer.from(chunk) : (chunk as Buffer);
-    total += buffer.length;
-    if (total > maxBytes) {
-      throw new FactoryError(413, "payload_too_large", `the request body is larger than ${maxBytes} bytes`);
-    }
-    chunks.push(buffer);
-  }
-  const text = Buffer.concat(chunks).toString("utf8").trim();
+  const text = (await readRawBody(req, maxBytes)).toString("utf8").trim();
   if (text === "") return {};
   try {
     return JSON.parse(text) as unknown;
@@ -64,6 +54,24 @@ export async function readJsonBody(req: IncomingMessage, maxBytes: number = MAX_
       `the request body is not valid JSON: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
+}
+
+/**
+ * Read a request body as raw bytes, refusing anything over `maxBytes` with
+ * `413 payload_too_large` before it is held in memory.
+ */
+export async function readRawBody(req: IncomingMessage, maxBytes: number = MAX_BODY_BYTES): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buffer = typeof chunk === "string" ? Buffer.from(chunk) : (chunk as Buffer);
+    total += buffer.length;
+    if (total > maxBytes) {
+      throw new FactoryError(413, "payload_too_large", `the request body is larger than ${maxBytes} bytes`);
+    }
+    chunks.push(buffer);
+  }
+  return Buffer.concat(chunks);
 }
 
 /** Validate a request body against a schema, or fail with a 400 that says why. */

@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState, type JSX } from "react";
 import {
   abortSession,
   fetchSession,
+  fetchSessionExport,
   giveFinalApproval,
   pauseSession,
   resumeSession,
@@ -72,6 +73,25 @@ export function SessionView({ token, sessionId, onOpenTranscript, onBack }: Prop
   );
 
   const approve = useCallback(() => apply(giveFinalApproval), [apply]);
+
+  /** Download the Sandbox as a tar archive: the file is fetched with the token and saved by the browser. */
+  const exportSandbox = useCallback(() => {
+    setBusy(true);
+    fetchSessionExport(token, sessionId)
+      .then(({ blob, filename }) => {
+        const url = URL.createObjectURL(blob);
+        const anchor = document.createElement("a");
+        anchor.href = url;
+        anchor.download = filename;
+        document.body.appendChild(anchor);
+        anchor.click();
+        anchor.remove();
+        window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+        setError(null);
+      })
+      .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)))
+      .finally(() => setBusy(false));
+  }, [sessionId, token]);
 
   return (
     <div className="stack">
@@ -154,6 +174,9 @@ export function SessionView({ token, sessionId, onOpenTranscript, onBack }: Prop
                   Give Final approval
                 </button>
               ) : null}
+              <button type="button" data-testid="export-session" disabled={busy} onClick={exportSandbox}>
+                Export Sandbox
+              </button>
             </div>
 
             <h3>Agents</h3>

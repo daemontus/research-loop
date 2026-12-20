@@ -173,6 +173,17 @@ export function pathsOverlap(a: string, b: string): boolean {
   return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
 }
 
+/**
+ * Is `candidate` the directory `parent` itself or a path below it? Compared on
+ * path components, never on a string prefix: `/roots/a` does not admit
+ * `/roots/ab`. Both paths must already be resolved (absolute, no `..`).
+ */
+export function isWithin(parent: string, candidate: string): boolean {
+  if (candidate === parent) return true;
+  const prefix = parent.endsWith(path.sep) ? parent : `${parent}${path.sep}`;
+  return candidate.startsWith(prefix);
+}
+
 function runCopyTool(command: string, args: string[]): { ok: boolean; detail: string } {
   const result = spawnSync(command, args, { encoding: "utf8" });
   if (result.error !== undefined) return { ok: false, detail: result.error.message };

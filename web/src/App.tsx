@@ -4,6 +4,7 @@ import { fetchHealth, forgetToken, storeToken, storedToken, type Health } from "
 import { ProvidersView } from "./views/ProvidersView.tsx";
 import { SessionView } from "./views/SessionView.tsx";
 import { SessionsView } from "./views/SessionsView.tsx";
+import { SettingsView } from "./views/SettingsView.tsx";
 import { TranscriptView } from "./views/TranscriptView.tsx";
 
 /**
@@ -12,6 +13,7 @@ import { TranscriptView } from "./views/TranscriptView.tsx";
  *   #/sessions/<id>                   one Session
  *   #/sessions/<id>/agents/<slot>     one Agent's transcript
  *   #/providers                       Providers, their keys, limits and models
+ *   #/settings                        the Operator's settings (Import roots)
  *
  * Ticket 11 replaces this minimal Dashboard with the three-level lazy one,
  * with real routes and a WebSocket instead of polling.
@@ -19,12 +21,14 @@ import { TranscriptView } from "./views/TranscriptView.tsx";
 type Route =
   | { view: "sessions" }
   | { view: "providers" }
+  | { view: "settings" }
   | { view: "session"; sessionId: string }
   | { view: "transcript"; sessionId: string; slot: string };
 
 function parseHash(hash: string): Route {
   const parts = hash.replace(/^#\/?/, "").split("/").filter((part) => part !== "");
   if (parts[0] === "providers") return { view: "providers" };
+  if (parts[0] === "settings") return { view: "settings" };
   if (parts[0] === "sessions" && parts[1] !== undefined && parts[1] !== "") {
     const sessionId = decodeURIComponent(parts[1]);
     if (parts[2] === "agents" && parts[3] !== undefined && parts[3] !== "") {
@@ -37,6 +41,7 @@ function parseHash(hash: string): Route {
 
 function routeHash(route: Route): string {
   if (route.view === "providers") return "#/providers";
+  if (route.view === "settings") return "#/settings";
   if (route.view === "session") return `#/sessions/${encodeURIComponent(route.sessionId)}`;
   if (route.view === "transcript") {
     return `#/sessions/${encodeURIComponent(route.sessionId)}/agents/${encodeURIComponent(route.slot)}`;
@@ -160,6 +165,8 @@ export function App(): JSX.Element {
           <SessionsView token={token} onOpen={(sessionId) => navigate({ view: "session", sessionId })} />
         ) : route.view === "providers" ? (
           <ProvidersView token={token} />
+        ) : route.view === "settings" ? (
+          <SettingsView token={token} />
         ) : route.view === "session" ? (
           <SessionView
             token={token}
@@ -197,6 +204,14 @@ export function App(): JSX.Element {
               onClick={() => navigate({ view: "providers" })}
             >
               Providers
+            </button>
+            <button
+              type="button"
+              className="link"
+              data-testid="nav-settings"
+              onClick={() => navigate({ view: "settings" })}
+            >
+              Settings
             </button>
           </nav>
           <button type="button" className="link" onClick={lock}>

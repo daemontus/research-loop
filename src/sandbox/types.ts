@@ -54,7 +54,17 @@ export interface LayerInfo {
   entries: number;
 }
 
-/** Where a new Sandbox's content comes from. Ticket 07 fills the other three in. */
+/**
+ * Where a new Sandbox's bottom Layer comes from (ticket 07):
+ *
+ * - `empty`: an empty base Layer;
+ * - `clone`: a `git clone` of `url`, optionally of one `branch` (credentials
+ *   are ticket 30's, through `SourceOptions.credentials`);
+ * - `host-path`: a copy of the host directory `path`, which must be inside one
+ *   of the Operator's Import roots;
+ * - `archive`: the tar archive at `file` (the host path of an uploaded
+ *   archive), extracted safely.
+ */
 export type SandboxSource =
   | { kind: "empty" }
   | { kind: "clone"; url: string; branch?: string }
@@ -65,8 +75,12 @@ export type SandboxSource =
 export type SandboxErrorCode =
   | "not_found"
   | "already_exists"
+  /** The source cannot be used: a bad URL, branch, missing path, corrupt archive. */
   | "invalid_source"
-  | "unsupported_source"
+  /** A host path (or a symlink inside one) is outside the configured Import roots. */
+  | "import_root_denied"
+  /** An archive is over the documented size, entry or content cap. */
+  | "archive_too_large"
   | "invalid_argument"
   | "views_mounted"
   | "overlay_mechanism_unavailable"

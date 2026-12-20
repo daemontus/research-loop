@@ -44,6 +44,7 @@ import { ProviderService } from "../providers/service.ts";
 import { SecretFile } from "../secrets/secrets-file.ts";
 import { PiAgentRuntime } from "../runtime/pi-agent-runtime.ts";
 import type { AgentConversation, AgentRuntime } from "../runtime/types.ts";
+import { removeTree } from "../sandbox/fuse.ts";
 import { cleanupOrphanViews } from "../sandbox/orphans.ts";
 import {
   createSandbox,
@@ -52,13 +53,17 @@ import {
   storeFilePath,
   type SandboxStore,
 } from "../sandbox/store.ts";
-import type { Checkpoint, Overlay, ReviewView } from "../sandbox/types.ts";
+import { SandboxError, type Checkpoint, type ExportResult, type Overlay, type ReviewView } from "../sandbox/types.ts";
+import type { SandboxSource } from "../sandbox/types.ts";
+import { SettingsService } from "../settings.ts";
+import { UploadStore } from "../uploads.ts";
 import {
   TERMINAL_SESSION_STATUSES,
   type AgentRole,
   type AgentStatus,
   type AgentSummary,
   type LaunchSessionRequest,
+  type SandboxSourceSpec,
   type Session,
   type SessionStatus,
   type TranscriptEntry,
@@ -196,6 +201,45 @@ function newAgentId(): string {
 /** True when a Session is over: it never runs again. */
 export function isTerminalStatus(status: string): boolean {
   return (TERMINAL_SESSION_STATUSES as readonly string[]).includes(status);
+}
+
+/**
+ * The API's answer for a Sandbox source that cannot be used: a `400` naming
+ * what was wrong (an Import root denial, a bad URL or archive, an oversized
+ * archive, an entry that cannot be imported). Anything else is a `500`.
+ */
+function sourceError(error: unknown): FactoryError {
+  if (error instanceof FactoryError) return error;
+  if (error instanceof SandboxError) {
+    switch (error.code) {
+      case "import_root_denied":
+        return new FactoryError(400, "import_root_denied", error.message);
+      case "invalid_source":
+        return new FactoryError(400, "invalid_source", error.message);
+      case "unsupported_entry":
+        return new FactoryError(400, "unsupported_entry", error.message);
+      case "archive_too_large":
+        return new FactoryError(400, "archive_too_large", error.message);
+      default:
+        return new FactoryError(500, "internal_error", `the Sandbox could not be created: ${error.message}`);
+    }
+  }
+  return new FactoryError(500, "internal_error", errorMessage(error));
+}
+
+/** Export a Sandbox store, turning a store error into the API's answer. */
+function exportSandbox(store: SandboxStore): ExportResult {
+  try {
+    return store.export();
+  } catch (error) {
+    if (error instanceof SandboxError) {
+      if (error.code === "invalid_argument") {
+        throw conflict("invalid_state", `the Sandbox cannot be exported: ${error.message}`);
+      }
+      throw new FactoryError(500, "internal_error", `the Sandbox could not be exported: ${error.message}`);
+    }
+    throw error;
+  }
 }
 
 function toAgentSummary(row: AgentRow): AgentSummary {
@@ -400,6 +444,8 @@ export class Factory {
   #running = new Map<string, RunningSession>();
   #environment: EnvironmentImage | null = null;
   #closed = false;
+  #settings: SettingsService;
+  #uploads: UploadStore;
 
   constructor(options: FactoryOptions) {
     this.#home = path.resolve(options.home);
@@ -415,11 +461,23 @@ export class Factory {
         secrets: new SecretFile(path.join(this.#home, "secrets.json")),
         log: this.#log,
       });
+    this.#settings = new SettingsService(this.#store);
+    this.#uploads = new UploadStore(this.#home);
   }
 
   /** The Provider records: keys, model metadata and Provider limits. */
   get providers(): ProviderService {
     return this.#providers;
+  }
+
+  /** The Operator's settings: the Import roots a host-path source may copy from. */
+  get settings(): SettingsService {
+    return this.#settings;
+  }
+
+  /** The archives the Operator uploaded, waiting for the launch that consumes them. */
+  get uploads(): UploadStore {
+    return this.#uploads;
   }
 
   /** Every Session, newest first. */
@@ -461,9 +519,14 @@ export class Factory {
 
   /**
    * Launch a Session. Validates everything it can up front — the model string
-   * of every Slot, and the default Environment image, which is built on first
-   * launch — so a launch that cannot run fails the request instead of leaving
-   * a broken Session behind.
+   * of every Slot, the default Environment image (built on first launch), and
+   * the Sandbox source — so a launch that cannot run fails the request instead
+   * of leaving a broken Session behind.
+   *
+   * The Sandbox's bottom Layer is filled from the source here, before the
+   * Session is recorded: an Import root denial, an unusable archive or a clone
+   * that fails is a `400` on the launch request and leaves no Session, no
+   * Sandbox and no leftover upload behind.
    */
   async launch(request: LaunchSessionRequest): Promise<Session> {
     if (this.#closed) throw conflict("shutting_down", "the Factory is shutting down and cannot launch a Session");
@@ -480,23 +543,110 @@ export class Factory {
     const sessionId = newSessionId();
     const autoApproveFinal = request.autoApproveFinal === true;
     const status: SessionStatus = "worker_working";
-    this.#store.createSession({
-      id: sessionId,
-      workflow,
-      prompt: request.prompt,
-      model: request.model,
-      autoApproveFinal,
-      status,
-    });
-    for (const { slot, role } of ONE_SHOT_SLOTS) {
-      this.#store.createAgent({ id: newAgentId(), sessionId, slot, role, model: request.model, status: "idle" });
+    const upload = request.source?.kind === "archive" ? request.source.upload : null;
+    const sessionDir = path.join(this.#home, "sessions", sessionId);
+    try {
+      createSandbox(
+        {
+          root: sandboxStoreRoot(this.#home, sessionId),
+          source: this.#sandboxSourceOf(request.source),
+          importRoots: this.#settings.importRoots(),
+        },
+        { log: this.#log },
+      );
+    } catch (error) {
+      removeTree(sessionDir);
+      throw sourceError(error);
+    }
+    // The upload has been copied into the Layer: it is consumed by this launch.
+    if (upload !== null) this.#uploads.delete(upload);
+
+    try {
+      this.#store.createSession({
+        id: sessionId,
+        workflow,
+        prompt: request.prompt,
+        model: request.model,
+        autoApproveFinal,
+        status,
+      });
+      for (const { slot, role } of ONE_SHOT_SLOTS) {
+        this.#store.createAgent({ id: newAgentId(), sessionId, slot, role, model: request.model, status: "idle" });
+      }
+    } catch (error) {
+      removeTree(sessionDir);
+      throw error;
     }
     this.#log(
-      `session ${sessionId}: launched (${workflow}, model ${request.model}` +
-        `${autoApproveFinal ? ", final approval auto-approved" : ""})`,
+      `session ${sessionId}: launched (${workflow}, model ${request.model}, ` +
+        `source ${request.source?.kind ?? "empty"}${autoApproveFinal ? ", final approval auto-approved" : ""})`,
     );
     this.#startRun(sessionId, new SessionGate(false), image);
     return this.getSession(sessionId);
+  }
+
+  /** Turn the API's source into the store's: an archive names an upload, the store a file. */
+  #sandboxSourceOf(source: SandboxSourceSpec | undefined): SandboxSource {
+    if (source === undefined) return { kind: "empty" };
+    switch (source.kind) {
+      case "empty":
+        return { kind: "empty" };
+      case "clone":
+        return {
+          kind: "clone",
+          url: source.url,
+          ...(source.branch === undefined ? {} : { branch: source.branch }),
+        };
+      case "host-path":
+        return { kind: "host-path", path: source.path };
+      case "archive": {
+        const file = this.#uploads.file(source.upload);
+        if (file === null) {
+          throw new FactoryError(
+            400,
+            "invalid_source",
+            `there is no uploaded archive ${source.upload}; upload it with POST /api/uploads first`,
+          );
+        }
+        return { kind: "archive", file };
+      }
+      default: {
+        const unknown = source as { kind?: unknown };
+        throw new FactoryError(400, "invalid_source", `unknown Sandbox source: ${JSON.stringify(unknown.kind)}`);
+      }
+    }
+  }
+
+  /**
+   * Export a Session's Sandbox as a tar archive: the content of its current
+   * Layer stack, and nothing else — no transcript, no Notes, no store
+   * metadata. Work that is still only in an Agent's Overlay (a running
+   * Session's unsubmitted changes) is not part of it. An archived Sandbox has
+   * nothing to export (`409 invalid_state`).
+   */
+  exportSession(sessionId: string): ExportResult & { filename: string } {
+    this.#requireSession(sessionId);
+    const root = sandboxStoreRoot(this.#home, sessionId);
+    const filename = `pat-a-mat-${sessionId}.tar`;
+    const live = this.#running.get(sessionId)?.store ?? null;
+    if (live !== null) {
+      try {
+        return { ...exportSandbox(live), filename };
+      } catch (error) {
+        // A run that finished between the two lines closed its store; a fresh
+        // handle on the same root exports the same Layers.
+        if (!/was closed/.test(errorMessage(error))) throw error;
+      }
+    }
+    if (!fs.existsSync(storeFilePath(root))) {
+      throw conflict("invalid_state", `the Session ${sessionId} has no Sandbox to export`);
+    }
+    const store = openSandbox({ root }, { log: this.#log });
+    try {
+      return { ...exportSandbox(store), filename };
+    } finally {
+      store.close();
+    }
   }
 
   /**
