@@ -25,8 +25,19 @@ export interface DaemonHandle {
   home: string;
   /** The token a client must send. */
   token: string;
+  /** The process id of the daemon. */
+  pid: number;
   output(): string;
-  /** Stop the daemon and delete its data directory. */
+  /**
+   * Kill the daemon with SIGKILL and leave its data directory exactly as it
+   * was: a crash. Start another daemon on the same `home` to pick the
+   * Sessions up again.
+   */
+  crash(): Promise<void>;
+  /**
+   * Stop the daemon (SIGTERM) and delete its data directory — unless the test
+   * supplied `home` itself, in which case the test owns it.
+   */
   stop(): Promise<void>;
 }
 
@@ -70,6 +81,7 @@ function waitForExit(child: ChildProcess, timeoutMs: number): Promise<void> {
 export async function startDaemonProcess(
   options: { args?: string[]; env?: Record<string, string>; home?: string } = {},
 ): Promise<DaemonHandle> {
+  const ownsHome = options.home === undefined;
   const home = options.home ?? testHome();
   const env: NodeJS.ProcessEnv = { ...baseEnv(), PAT_A_MAT_HOME: home, ...options.env };
   const child = spawn(process.execPath, [CLI, "serve", "--port", "0", "--home", home, ...(options.args ?? [])], {
@@ -109,11 +121,16 @@ export async function startDaemonProcess(
     port,
     home,
     token,
+    pid: child.pid ?? 0,
     output: () => output,
+    crash: async () => {
+      child.kill("SIGKILL");
+      await waitForExit(child, 5_000);
+    },
     stop: async () => {
       child.kill("SIGTERM");
       await waitForExit(child, 5_000);
-      fs.rmSync(home, { recursive: true, force: true });
+      if (ownsHome) fs.rmSync(home, { recursive: true, force: true });
     },
   };
 }

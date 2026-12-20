@@ -10,7 +10,13 @@ import type { UserMessage } from "@earendil-works/pi-ai";
 import { Value } from "typebox/value";
 
 import { TranscriptEntry, TranscriptPage } from "../src/schema.ts";
-import { TranscriptWriter, lastSeq, readTranscript, transcriptPath } from "../src/transcripts/transcript.ts";
+import {
+  TranscriptWriter,
+  lastSeq,
+  readTranscript,
+  scanTranscript,
+  transcriptPath,
+} from "../src/transcripts/transcript.ts";
 
 function tempDir(t: { after: (fn: () => void) => void }): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pat-a-mat-transcript-"));
@@ -118,6 +124,46 @@ test("a page returns entries after a cursor and never the whole transcript at on
   assert.deepEqual(beyond.entries, []);
   assert.equal(beyond.nextCursor, null);
   assert.equal(beyond.total, 7);
+});
+
+test("a half-written last line is a torn append: it is ignored and cut off when the transcript is reopened", (t) => {
+  const dir = tempDir(t);
+  const file = transcriptPath(dir, "ses_3", "worker");
+  const meta = { sessionId: "ses_3", agentId: "agt_3", slot: "worker" };
+  const writer = new TranscriptWriter(file, meta);
+  writer.append({ source: "system-prompt", message: { role: "system", content: "prompt", timestamp: 1 } });
+  writer.append({ source: "factory", purpose: "task", message: userMessage("do it") });
+  writer.close();
+
+  // A crash in the middle of an append: the line has no newline and no end.
+  const complete = fs.readFileSync(file, "utf8");
+  const torn = '{"seq":3,"id":"half","at":"2026-01-01T00:00:00.000Z","sessionId":"ses_3","message":{"role":"assi';
+  fs.appendFileSync(file, torn);
+
+  // Reading never fails: the two complete entries are the transcript.
+  const scan = scanTranscript(file);
+  assert.equal(scan.entries.length, 2);
+  assert.equal(scan.torn, true);
+  assert.equal(scan.validBytes, Buffer.byteLength(complete));
+  const page = readTranscript(file, { agentId: "agt_3", slot: "worker" });
+  assert.equal(page.total, 2);
+  assert.equal(page.entries.length, 2);
+  assert.equal(lastSeq(file), 2);
+
+  // Reopening cuts the half line off and continues the sequence.
+  const reopened = new TranscriptWriter(file, meta);
+  assert.equal(reopened.repairedTornTail, true);
+  assert.equal(reopened.existing.length, 2);
+  const next = reopened.append({ source: "factory", purpose: "nudge", message: userMessage("nudge") });
+  reopened.close();
+
+  assert.equal(next.seq, 3, "the sequence continues without a gap or a duplicate");
+  assert.ok(!fs.readFileSync(file, "utf8").includes("half"), "the half line is gone");
+  assert.deepEqual(
+    scanTranscript(file).entries.map((entry) => entry.seq),
+    [1, 2, 3],
+  );
+  assert.equal(scanTranscript(file).torn, false);
 });
 
 test("reading a transcript that does not exist yet is an empty page", (t) => {
