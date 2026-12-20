@@ -1555,7 +1555,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
   message endpoints; the Setting in "`GET /api/settings` and `PUT /api/settings`"):**
 
   - **Where the code is.** `src/sessions/idle.ts` (`IdleMonitor`: one timer for
-    the Factory; `watch`, `forget`, `reconfigure`, `close`, `size`, `armed`,
+    the Factory; `markIdle`, `clear`, `reconfigure`, `close`, `size`, `armed`,
     `graceMs`, `deadlineOf(sessionId, slot)`), `src/sessions/human.ts`
     (`humanMessageText`, `toHumanMessage`), `Factory.idle` (the monitor, for
     diagnostics/tests), `Factory.sendHumanMessage`/`humanMessages`,
@@ -1588,7 +1588,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     `waitWhilePaused` mark the Agent idle while `gate.pass` waits) —
     `onWait`/`queued` stays busy. Between phases (e.g. `awaiting_final_approval`,
     the worker while the reviewer reviews) the Agent is idle. `#openAgent`
-    watches a fresh Agent right away.
+    marks a fresh Agent idle right away.
   - **Stop = remove.** `#stopIdleContainer` calls `agent.container.remove()`
     (`podman rm -f -t 0`) and keeps the `ContainerSpec`;
     `ManagedContainer.remove` serialises a removal against the next `exec`
@@ -1633,7 +1633,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     turn's `finally` — nothing of it outlives the turn, and it is never in the
     stack.
   - **For 18/20/21 (Agent definitions, Subagents):** every Agent opened with
-    `#openAgent` gets the same lifecycle (watch on open, busy while its own
+    `#openAgent` gets the same lifecycle (idle from open, busy while its own
     turn runs, stop after the grace). `activeSlot = null` and `legal = []` is
     how a human turn refuses every control tool; a generic engine should keep
     "no control tool is legal outside a phase". `#runHumanTurn` runs only at
@@ -3125,7 +3125,7 @@ faux Provider only):
 ```
 $ node --test --test-global-setup=test/global-setup.ts test/idle-monitor.test.ts
   8 tests pass (one timer for all idle Agents and none left after; a repeated
-  watch keeps the idle spell; forget cancels; isIdle second look; the grace is
+  markIdle keeps the idle spell; clear cancels; isIdle second look; the grace is
   read fresh and reconfigure applies a shorter one; close clears; a failing
   stop is logged and does not stop the others; the Setting's default 600 s,
   bounds 0.1–86400 s and absent-field semantics over the service and the HTTP
@@ -3198,7 +3198,7 @@ podman inspect --format '{{json .Mounts}}' pat-a-mat-<id>-worker -> same Destina
     `UpdateSettingsRequest` fields became optional (absent = keep), so
     `PUT {importRoots: [...]}` no longer clears the grace and `PUT {}` is valid.
   - **One timer per Factory**, never one per Agent: the `IdleMonitor` keeps the
-    earliest deadline and clears its timer with the last watched Agent; it is
+    earliest deadline and clears its timer with the last idle Agent; it is
     `unref`ed and `Factory.close()` closes it, so SIGTERM exits promptly and a
     Session that ends before its grace leaves no pending stop (both asserted).
   - **Human message endpoint:** `POST /api/sessions/{id}/agents/{slot}/messages`

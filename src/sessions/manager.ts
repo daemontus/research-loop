@@ -1496,7 +1496,7 @@ export class Factory {
     } finally {
       // The Session is over for this run: no idle timer of its Agents may fire
       // any more (every Container goes with `#disposeContainers` below).
-      this.#idle.forget(sessionId);
+      this.#idle.clear(sessionId);
       await this.#disposeContainers(running);
       if (!completed) {
         if (running.closed && !running.aborted) {
@@ -1914,16 +1914,16 @@ export class Factory {
 
   /**
    * Tell the idle monitor whether an Agent is idle (ticket 12). An idle Agent
-   * is watched: after the idle grace period its Container is stopped
-   * (removed). An Agent that becomes active again is forgotten, which cancels
-   * the pending stop. Nothing is watched once the run is stopping.
+   * gets a deadline: after the idle grace period its Container is stopped
+   * (removed). An Agent that becomes active again is cleared, which cancels the
+   * pending stop. Nothing gets a deadline once the run is stopping.
    */
   #setAgentIdle(running: RunningSession, agent: AgentRun, idle: boolean): void {
     if (running.closed || running.aborted) return;
     if (agent.idle === idle) return;
     agent.idle = idle;
     if (idle) {
-      this.#idle.watch({
+      this.#idle.markIdle({
         sessionId: running.id,
         slot: agent.slot,
         stop: () => this.#stopIdleContainer(running, agent),
@@ -1932,7 +1932,7 @@ export class Factory {
         isIdle: () => agent.idle && !this.#hasLiveJobs(agent),
       });
     } else {
-      this.#idle.forget(running.id, agent.slot);
+      this.#idle.clear(running.id, agent.slot);
     }
   }
 

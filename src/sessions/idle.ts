@@ -7,17 +7,17 @@
  * (`queued`) and it has no live Jobs. In this build that is: an Agent parked
  * at `awaiting_final_approval`, an Agent parked at the pause gate of a paused
  * Session, and an Agent between its turns while the other Agent works. When an
- * Agent becomes idle the Factory `watch`es it here; after the **idle grace
- * period** (`idleGraceSeconds`: 600 s, ten minutes, by default — a Setting)
- * the monitor calls the entry's `stop`, which removes the Agent's Container.
- * When the Agent becomes active again the Factory `forget`s it, which cancels
- * the pending stop.
+ * Agent becomes idle the Factory records it here with `markIdle`; after the
+ * **idle grace period** (`idleGraceSeconds`: 600 s, ten minutes, by default — a
+ * Setting) the monitor calls the entry's `stop`, which removes the Agent's
+ * Container. When the Agent becomes active again the Factory `clear`s it, which
+ * cancels the pending stop.
  *
  * Two properties this class is responsible for:
  *
  * - **One timer.** The monitor keeps a single `setTimeout` for the earliest
- *   deadline, never one per Agent, and it is cleared as soon as nothing is
- *   watched — so a finished Session leaves no pending stop behind and a daemon
+ *   deadline, never one per Agent, and it is cleared as soon as no Agent is
+ *   idle — so a finished Session leaves no pending stop behind and a daemon
  *   that is shutting down has nothing left to wait for (the timer is also
  *   `unref`ed, so it can never hold the process open by itself).
  * - **The grace period is read when it is needed.** A Settings change is
@@ -32,7 +32,7 @@
  * processes do not.
  */
 
-/** One idle Agent the monitor is watching. */
+/** One idle Agent the monitor is holding a deadline for. */
 export interface IdleEntry {
   sessionId: string;
   slot: string;
@@ -89,18 +89,17 @@ export class IdleMonitor {
 
   /** When the idle spell of one Agent ends, in ms since the epoch, or null when it is not idle. */
   deadlineOf(sessionId: string, slot: string): number | null {
-    const watched = this.#entries.get(keyOf(sessionId, slot));
-    if (watched === undefined) return null;
-    return watched.since + this.graceMs;
+    const recorded = this.#entries.get(keyOf(sessionId, slot));
+    if (recorded === undefined) return null;
+    return recorded.since + this.graceMs;
   }
 
   /**
    * Record that an Agent is idle: after the grace period its Container is
-   * stopped. Watching an Agent that is already watched keeps the original
-   * start of its idle spell — the grace period is not extended by a repeated
-   * call.
+   * stopped. Marking an Agent that is already idle keeps the original start of
+   * its idle spell — the grace period is not extended by a repeated call.
    */
-  watch(entry: IdleEntry): void {
+  markIdle(entry: IdleEntry): void {
     if (this.#closed) return;
     const key = keyOf(entry.sessionId, entry.slot);
     if (!this.#entries.has(key)) {
@@ -110,7 +109,7 @@ export class IdleMonitor {
   }
 
   /** The Agent is active again (or its Session ended): cancel its pending stop. */
-  forget(sessionId: string, slot?: string): void {
+  clear(sessionId: string, slot?: string): void {
     if (slot === undefined) {
       for (const key of [...this.#entries.keys()]) {
         if (key.startsWith(`${sessionId}\u0000`)) this.#entries.delete(key);
@@ -126,7 +125,7 @@ export class IdleMonitor {
     this.#schedule();
   }
 
-  /** Forget every Agent and clear the timer (the Factory is stopping). */
+  /** Drop every Agent and clear the timer (the Factory is stopping). */
   close(): void {
     this.#closed = true;
     this.#entries.clear();
@@ -145,8 +144,8 @@ export class IdleMonitor {
     if (this.#closed || this.#entries.size === 0) return;
     const grace = this.#graceMs();
     let earliest = Number.POSITIVE_INFINITY;
-    for (const watched of this.#entries.values()) {
-      earliest = Math.min(earliest, watched.since + grace);
+    for (const recorded of this.#entries.values()) {
+      earliest = Math.min(earliest, recorded.since + grace);
     }
     const delay = Math.max(0, earliest - this.#now());
     const timer = setTimeout(() => {
@@ -166,10 +165,10 @@ export class IdleMonitor {
     const grace = this.#graceMs();
     const now = this.#now();
     const due: IdleEntry[] = [];
-    for (const [key, watched] of [...this.#entries]) {
-      if (now - watched.since < grace) continue;
+    for (const [key, recorded] of [...this.#entries]) {
+      if (now - recorded.since < grace) continue;
       this.#entries.delete(key);
-      due.push(watched.entry);
+      due.push(recorded.entry);
     }
     for (const entry of due) {
       try {
@@ -187,7 +186,7 @@ export class IdleMonitor {
         );
       }
     }
-    // A stop may have watched something new; the timer follows the map.
+    // A stop may have marked something new idle; the timer follows the map.
     this.#schedule();
   }
 }

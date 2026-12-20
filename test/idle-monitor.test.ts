@@ -46,12 +46,12 @@ function sleep(ms: number): Promise<void> {
   });
 }
 
-test("the idle monitor stops a watched Agent once the grace has passed, with one timer for all of them", async () => {
+test("the idle monitor stops an idle Agent once the grace has passed, with one timer for all of them", async () => {
   const stopped: string[] = [];
   const logs: string[] = [];
   const monitor = new IdleMonitor({ graceMs: () => 60, log: (line) => logs.push(line) });
   for (const slot of ["worker", "reviewer", "planner"]) {
-    monitor.watch({
+    monitor.markIdle({
       sessionId: "ses_a",
       slot,
       stop: async () => {
@@ -66,7 +66,7 @@ test("the idle monitor stops a watched Agent once the grace has passed, with one
   await until("every idle Agent to be stopped", () => stopped.length === 3);
   assert.deepEqual([...stopped].sort(), ["planner", "reviewer", "worker"]);
   assert.equal(monitor.size, 0);
-  assert.equal(monitor.armed, false, "no timer is left once nothing is watched");
+  assert.equal(monitor.armed, false, "no timer is left once no Agent is idle");
 
   // Nothing fires a second time.
   await sleep(120);
@@ -75,31 +75,31 @@ test("the idle monitor stops a watched Agent once the grace has passed, with one
   monitor.close();
 });
 
-test("a repeated watch keeps the start of the idle spell, and forgetting cancels the pending stop", async () => {
+test("a repeated markIdle keeps the start of the idle spell, and clearing cancels the pending stop", async () => {
   const stopped: string[] = [];
   const monitor = new IdleMonitor({ graceMs: () => 300 });
-  monitor.watch({ sessionId: "ses_a", slot: "worker", stop: async () => void stopped.push("worker") });
+  monitor.markIdle({ sessionId: "ses_a", slot: "worker", stop: async () => void stopped.push("worker") });
   const deadline = monitor.deadlineOf("ses_a", "worker");
   assert.ok(deadline !== null);
   await sleep(30);
-  // Watching again (the same Agent is still idle) does not extend its grace.
-  monitor.watch({ sessionId: "ses_a", slot: "worker", stop: async () => void stopped.push("worker") });
+  // Marking it idle again (it still is) does not extend its grace.
+  monitor.markIdle({ sessionId: "ses_a", slot: "worker", stop: async () => void stopped.push("worker") });
   assert.equal(monitor.deadlineOf("ses_a", "worker"), deadline);
 
-  // A forgotten Agent never stops; the timer goes with it.
-  monitor.watch({ sessionId: "ses_a", slot: "reviewer", stop: async () => void stopped.push("reviewer") });
-  monitor.forget("ses_a", "reviewer");
+  // A cleared Agent never stops; the timer goes with it.
+  monitor.markIdle({ sessionId: "ses_a", slot: "reviewer", stop: async () => void stopped.push("reviewer") });
+  monitor.clear("ses_a", "reviewer");
   assert.equal(monitor.deadlineOf("ses_a", "reviewer"), null);
-  monitor.forget("ses_a", "worker");
+  monitor.clear("ses_a", "worker");
   assert.equal(monitor.size, 0);
   assert.equal(monitor.armed, false);
 
   // A short grace: this is not about the timers above, just that nothing fires.
   const quick = new IdleMonitor({ graceMs: () => 30 });
-  quick.watch({ sessionId: "ses_b", slot: "worker", stop: async () => void stopped.push("b-worker") });
-  quick.forget("ses_b");
+  quick.markIdle({ sessionId: "ses_b", slot: "worker", stop: async () => void stopped.push("b-worker") });
+  quick.clear("ses_b");
   await sleep(80);
-  assert.deepEqual(stopped, [], "forgotten Agents are never stopped");
+  assert.deepEqual(stopped, [], "cleared Agents are never stopped");
   quick.close();
 });
 
@@ -107,7 +107,7 @@ test("an Agent that is no longer idle when the grace ends is not stopped", async
   const stopped: string[] = [];
   let idle = false;
   const monitor = new IdleMonitor({ graceMs: () => 30 });
-  monitor.watch({
+  monitor.markIdle({
     sessionId: "ses_a",
     slot: "worker",
     stop: async () => void stopped.push("worker"),
@@ -120,7 +120,7 @@ test("an Agent that is no longer idle when the grace ends is not stopped", async
   // The same entry with `isIdle` true is stopped.
   const stoppedAgain: string[] = [];
   const monitor2 = new IdleMonitor({ graceMs: () => 30 });
-  monitor2.watch({
+  monitor2.markIdle({
     sessionId: "ses_a",
     slot: "worker",
     stop: async () => void stoppedAgain.push("worker"),
@@ -135,7 +135,7 @@ test("the grace period is read when it is needed, and a reconfigure applies a sh
   let grace = 60_000;
   const stopped: string[] = [];
   const monitor = new IdleMonitor({ graceMs: () => grace });
-  monitor.watch({ sessionId: "ses_a", slot: "worker", stop: async () => void stopped.push("worker") });
+  monitor.markIdle({ sessionId: "ses_a", slot: "worker", stop: async () => void stopped.push("worker") });
   await sleep(50);
   assert.deepEqual(stopped, [], "60 s of grace is not over after 50 ms");
   grace = 30;
@@ -149,14 +149,14 @@ test("closing the monitor clears every pending stop, and a failing stop does not
   const logs: string[] = [];
   const monitor = new IdleMonitor({ graceMs: () => 40, log: (line) => logs.push(line) });
   const stopped: string[] = [];
-  monitor.watch({
+  monitor.markIdle({
     sessionId: "ses_a",
     slot: "worker",
     stop: async () => {
       throw new Error("podman said no");
     },
   });
-  monitor.watch({ sessionId: "ses_a", slot: "reviewer", stop: async () => void stopped.push("reviewer") });
+  monitor.markIdle({ sessionId: "ses_a", slot: "reviewer", stop: async () => void stopped.push("reviewer") });
   await until("the reviewer to be stopped and the failure to be logged", () => {
     return stopped.length === 1 && logs.some((line) => line.includes("podman said no"));
   });
@@ -164,7 +164,7 @@ test("closing the monitor clears every pending stop, and a failing stop does not
 
   const quiet = new IdleMonitor({ graceMs: () => 30 });
   let fired = false;
-  quiet.watch({
+  quiet.markIdle({
     sessionId: "ses_b",
     slot: "worker",
     stop: async () => {
@@ -176,8 +176,8 @@ test("closing the monitor clears every pending stop, and a failing stop does not
   assert.equal(quiet.armed, false, "the timer is cleared at once");
   await sleep(80);
   assert.equal(fired, false, "a closed monitor never stops anything");
-  // A watch after close is ignored.
-  quiet.watch({ sessionId: "ses_b", slot: "reviewer", stop: async () => void (fired = true) });
+  // A markIdle after close is ignored.
+  quiet.markIdle({ sessionId: "ses_b", slot: "reviewer", stop: async () => void (fired = true) });
   assert.equal(quiet.size, 0);
   monitor.close();
 });
