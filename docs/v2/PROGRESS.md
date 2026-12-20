@@ -1727,82 +1727,6 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     Environment images and cache directories (14), restricting network per
     Environment (Out of Scope).
 
-- **09:** Named Secrets, their grants, per-exec injection and redaction.
-  Decisions worth a human look:
-  - **No new ADR.** ADR-0001 (secrets never leave the host) and the SPEC's
-    "secrets enter a container only as per-exec environment variables for
-    sessions that were granted them" are implemented as written; the
-    mechanism, the marker and the name rules are recorded in `api.md` →
-    "Secrets (ticket 09)". Nothing architectural changed.
-  - **The Secret's name is the environment variable** (`OPENALEX_KEY`), with no
-    second mapping to maintain. Reserved: the Factory's own (`CONTAINER_ENV`,
-    the shell's, Podman's `container`), **Podman's client variables**
-    (`CONTAINER_HOST`, `CONTAINERS_CONF`, `REGISTRY_AUTH_FILE`, … — the value is
-    handed over through the `podman` child's environment, so a Secret named like
-    one of those would be read by Podman itself) and anything under
-    `PAT_A_MAT_`. This is what ticket 15 (`SMTP_PASSWORD`) and ticket 30
-    (`GITHUB_TOKEN`) need.
-  - **A value must be 8–8192 characters, no control characters.** The shortest
-    value that can be stored is 8 characters, so "a one-character Secret that
-    redacts every occurrence of that character" cannot be created: it is a
-    `400 invalid_secret` that says why. The matcher is the **literal value**,
-    case-sensitive; longer values first; two Secrets with one value name the
-    first by name. `test/secrets-redact.test.ts` and the API test pin all of
-    this, including the short-value refusal.
-  - **The marker is `[REDACTED:<NAME>]`.** It names the Secret (useful to the
-    Agent and the Operator) and holds no part of the value, nor anything
-    derived from it.
-  - **How the value reaches the exec (and the `ps` trade-off):** `podman exec
-    --env NAME` **without** `=VALUE` — Podman copies the value from its own
-    client process's environment, which the daemon sets for that one exec.
-    Chosen over `--env NAME=VALUE` (value in the host argv: visible in `ps`
-    and `/proc/<pid>/cmdline` to every user) and over an `--env-file` (a
-    value-bearing file on disk to clean up, and a leftover on a crash). The
-    value is then in `/proc/<pid>/environ` of the short-lived `podman` child —
-    readable **only by its owner** (the Operator who already owns
-    `secrets.json`), and gone when the exec ends. Measured on this host
-    (Podman 4.9.3): `podman inspect` (`Config.Env`, `ExecIDs`), `/proc/1/environ`
-    and a later exec carry nothing, and values with spaces, quotes, `$` and `=`
-    arrive byte-for-byte. `test/secrets-e2e.test.ts` asserts it.
-  - **Which tools get the env:** every generic tool's exec (see notes). The
-    Factory wraps the Container instead of teaching every tool about Secrets;
-    `ContainerSpec` stays secret-free.
-  - **Deletion while granted:** allowed at any time. The grant is a name on the
-    Session and stays; from the next exec on there is no variable for it, and
-    no marker either (nothing left to redact). A Session's `secrets` field, its
-    transcript and its log therefore keep saying which Secret it *was* granted.
-  - **Redaction across cuts:** redact first, cut after. `bash`'s output is
-    redacted before `truncateMiddle`, `read_file`'s text before
-    `formatLineRange`, a `grep` match before `clip`, and output the runtime
-    capped by bytes gets its last `maxLength - 1` characters dropped (a byte
-    cap can split a value, and half a value is no longer a literal match).
-    Tested with a value placed exactly where `truncateMiddle` cuts (a 41 kB
-    output), with several occurrences on several lines, and by unit tests for
-    `Redactor.capped`.
-  - **Transcript redaction is the backstop:** `TranscriptWriter` applies the
-    redactor to every message it writes, so the stored transcript cannot hold a
-    granted value even if a tool forgot something (and an Operator-pasted value
-    is stored redacted too — it still reaches the model as prompt text).
-  - **The grants are not mentioned in the system prompt.** Ticket 09 does not
-    ask for it and adding text to every Session's system prompt would churn the
-    transcripts of every existing test. The Operator names the variable in the
-    prompt, and an Agent can see it with `env` (as `NAME=[REDACTED:NAME]`). If
-    the human wants the Agents told automatically, that is a small change to
-    `src/sessions/environment-prompt.ts`.
-  - **No masked value in the API.** Unlike a Provider key (which reports
-    `keyMask`), a Secret reports nothing derived from its value; the Dashboard
-    shows the name, the environment variable and two timestamps.
-  - **`SCHEMA_VERSION` is 6** (`sessions.secrets`, `secret_meta`). The secrets
-    file format is unchanged (`version: 1`, `secret/<NAME>` keys next to
-    `provider/<id>`).
-  - **Residual channels, on purpose:** a value written into a file in the
-    Sandbox stays there (and in the Sandbox's export and `store.json`'s change
-    list if the *file name* holds it); a value the Agent transforms is not
-    matched; a value pasted into the prompt reaches the model. The sweep test
-    (whole data directory, minus `secrets.json` and the Session's Sandbox) finds
-    the value nowhere else — not in transcripts, not in SQLite (WAL included),
-    not in the trace, not in the log.
-
 ### 02 acceptance demo
 
 Run by hand with `PAT_A_MAT_HOME` pointing at a temporary directory inside the
@@ -2525,5 +2449,81 @@ What the new tests cover, against the acceptance criteria of `09-secrets.md`:
 - **The 166 tests of tickets 01–08 pass**, and `cd v1 && npm test` is still
   229. One existing file changed: `test/provider-limits.test.ts`'s fixed
   slow-turn windows (see the notes above) — no assertion was touched.
+
+- **09:** Named Secrets, their grants, per-exec injection and redaction.
+  Decisions worth a human look:
+  - **No new ADR.** ADR-0001 (secrets never leave the host) and the SPEC's
+    "secrets enter a container only as per-exec environment variables for
+    sessions that were granted them" are implemented as written; the
+    mechanism, the marker and the name rules are recorded in `api.md` →
+    "Secrets (ticket 09)". Nothing architectural changed.
+  - **The Secret's name is the environment variable** (`OPENALEX_KEY`), with no
+    second mapping to maintain. Reserved: the Factory's own (`CONTAINER_ENV`,
+    the shell's, Podman's `container`), **Podman's client variables**
+    (`CONTAINER_HOST`, `CONTAINERS_CONF`, `REGISTRY_AUTH_FILE`, … — the value is
+    handed over through the `podman` child's environment, so a Secret named like
+    one of those would be read by Podman itself) and anything under
+    `PAT_A_MAT_`. This is what ticket 15 (`SMTP_PASSWORD`) and ticket 30
+    (`GITHUB_TOKEN`) need.
+  - **A value must be 8–8192 characters, no control characters.** The shortest
+    value that can be stored is 8 characters, so "a one-character Secret that
+    redacts every occurrence of that character" cannot be created: it is a
+    `400 invalid_secret` that says why. The matcher is the **literal value**,
+    case-sensitive; longer values first; two Secrets with one value name the
+    first by name. `test/secrets-redact.test.ts` and the API test pin all of
+    this, including the short-value refusal.
+  - **The marker is `[REDACTED:<NAME>]`.** It names the Secret (useful to the
+    Agent and the Operator) and holds no part of the value, nor anything
+    derived from it.
+  - **How the value reaches the exec (and the `ps` trade-off):** `podman exec
+    --env NAME` **without** `=VALUE` — Podman copies the value from its own
+    client process's environment, which the daemon sets for that one exec.
+    Chosen over `--env NAME=VALUE` (value in the host argv: visible in `ps`
+    and `/proc/<pid>/cmdline` to every user) and over an `--env-file` (a
+    value-bearing file on disk to clean up, and a leftover on a crash). The
+    value is then in `/proc/<pid>/environ` of the short-lived `podman` child —
+    readable **only by its owner** (the Operator who already owns
+    `secrets.json`), and gone when the exec ends. Measured on this host
+    (Podman 4.9.3): `podman inspect` (`Config.Env`, `ExecIDs`), `/proc/1/environ`
+    and a later exec carry nothing, and values with spaces, quotes, `$` and `=`
+    arrive byte-for-byte. `test/secrets-e2e.test.ts` asserts it.
+  - **Which tools get the env:** every generic tool's exec (see notes). The
+    Factory wraps the Container instead of teaching every tool about Secrets;
+    `ContainerSpec` stays secret-free.
+  - **Deletion while granted:** allowed at any time. The grant is a name on the
+    Session and stays; from the next exec on there is no variable for it, and
+    no marker either (nothing left to redact). A Session's `secrets` field, its
+    transcript and its log therefore keep saying which Secret it *was* granted.
+  - **Redaction across cuts:** redact first, cut after. `bash`'s output is
+    redacted before `truncateMiddle`, `read_file`'s text before
+    `formatLineRange`, a `grep` match before `clip`, and output the runtime
+    capped by bytes gets its last `maxLength - 1` characters dropped (a byte
+    cap can split a value, and half a value is no longer a literal match).
+    Tested with a value placed exactly where `truncateMiddle` cuts (a 41 kB
+    output), with several occurrences on several lines, and by unit tests for
+    `Redactor.capped`.
+  - **Transcript redaction is the backstop:** `TranscriptWriter` applies the
+    redactor to every message it writes, so the stored transcript cannot hold a
+    granted value even if a tool forgot something (and an Operator-pasted value
+    is stored redacted too — it still reaches the model as prompt text).
+  - **The grants are not mentioned in the system prompt.** Ticket 09 does not
+    ask for it and adding text to every Session's system prompt would churn the
+    transcripts of every existing test. The Operator names the variable in the
+    prompt, and an Agent can see it with `env` (as `NAME=[REDACTED:NAME]`). If
+    the human wants the Agents told automatically, that is a small change to
+    `src/sessions/environment-prompt.ts`.
+  - **No masked value in the API.** Unlike a Provider key (which reports
+    `keyMask`), a Secret reports nothing derived from its value; the Dashboard
+    shows the name, the environment variable and two timestamps.
+  - **`SCHEMA_VERSION` is 6** (`sessions.secrets`, `secret_meta`). The secrets
+    file format is unchanged (`version: 1`, `secret/<NAME>` keys next to
+    `provider/<id>`).
+  - **Residual channels, on purpose:** a value written into a file in the
+    Sandbox stays there (and in the Sandbox's export and `store.json`'s change
+    list if the *file name* holds it); a value the Agent transforms is not
+    matched; a value pasted into the prompt reaches the model. The sweep test
+    (whole data directory, minus `secrets.json` and the Session's Sandbox) finds
+    the value nowhere else — not in transcripts, not in SQLite (WAL included),
+    not in the trace, not in the log.
 
 ## Milestone summaries
