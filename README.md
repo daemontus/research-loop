@@ -116,8 +116,17 @@ roots** configured in the Dashboard's Settings page, or an uploaded `archive`
 **Sandbox** as a tar archive — the same archive an `archive` source accepts. See
 [`docs/v2/api.md`](docs/v2/api.md).
 
-The daemon builds its default **Environment** image (a small Debian image with bash and
-coreutils) in `<data dir>/environments/default` on the first launch and reuses it.
+**Environments** are created, edited and built in the Dashboard's Environments page
+(`#/environments`) or through `/api/environments`. An **Environment** is a Dockerfile
+(kept as a plain file in `<data dir>/environments/<id>/Dockerfile`), an agent-facing
+description that is injected into the Agent's system prompt, its **Cache paths** and a
+nested-rootless-Podman flag. Images are tagged by the Dockerfile's content hash
+(`localhost/pat-a-mat/env:<hash12>`), so an edit makes a new image and an unchanged
+Dockerfile reuses its own; `POST /api/environments/{id}/build` streams the build log.
+Harness helpers (a static `rg`) are mounted read-only into every Container, so an image
+needs only bash and coreutils. The built-in `default` **Environment** (a small Debian
+image) is built on the first launch that needs it and reused after that. See
+[`docs/v2/api.md`](docs/v2/api.md).
 
 ## Test
 
@@ -131,9 +140,10 @@ cd v1 && npm install && npm test    # frozen v1: 229 tests
 `npm test` at the root runs Node's own test runner over the TypeScript tests. The
 end-to-end tests start a real `pat-a-mat serve` on a free port with a temporary data
 directory, run real rootless Podman **Containers**, and use pi-ai's faux provider — no
-real LLM, no API keys. The run's global setup (`test/global-setup.ts`) builds the
-default **Environment** image once and its teardown removes what the test run created, so
-Podman is left as it was found.
+real LLM, no API keys. The run's global setup (`test/global-setup.ts`) builds the two
+images a run needs — the default **Environment** image and the nested-Podman base image
+(Debian with Podman, plus the saved `hello-world` image the nested test loads offline) —
+and its teardown removes what the test run created, so Podman is left as it was found.
 
 The Dashboard browser test needs Playwright's Chromium once:
 
@@ -166,7 +176,7 @@ src/sandbox/             the layered Sandbox store, its sources and the determin
 src/settings.ts          the Operator's settings (the Import roots)
 src/uploads.ts           uploaded archives waiting for the launch that consumes them
 src/container/           the ContainerRuntime seam and its rootless Podman implementation
-src/environments/        the default Environment image definition
+src/environments/        Environments: records, image builds, harness helpers, the default Environment
 src/tools/               the generic tools (bash, read_file, list_dir, grep, write_file, edit_file, read_image)
 src/transcripts/         append-only JSONL transcripts per Agent
 src/util/                small shared helpers (child processes)

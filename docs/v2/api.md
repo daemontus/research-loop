@@ -351,7 +351,10 @@ does not change this: one build log is one response, not an event stream.
 `POST /api/environments/{id}/build` body (`EnvironmentBuildRequest`):
 `{ "force": true }` builds even when the Dockerfile did not change. Concurrent
 builds of the same tag are serialised by a lock file in the system temp folder
-(so two daemons, or two test files, never build the same tag twice).
+(so two daemons, or two test files, never build the same tag twice). The
+response streams the whole log; the **recorded** `buildLog` is capped at 512 KiB
+(its head and tail are kept, with a note saying how much was dropped), and one
+build may produce at most 16 MiB of output before `podman` is stopped.
 
 #### Nested rootless Podman
 

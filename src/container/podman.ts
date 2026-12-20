@@ -87,6 +87,8 @@ cgroups = "disabled"
 
 const PODMAN_GLOBAL_ARGS = ["--log-level=error"];
 const BUILD_LOCK_TIMEOUT_MS = 120_000;
+/** Most build output one build may produce before the runtime stops it. */
+const BUILD_LOG_CAP = 16 * 1024 * 1024;
 
 /** The name of the Container for one Agent of one Session. */
 export function containerName(sessionId: string, slot: string): string {
@@ -260,7 +262,7 @@ export class PodmanRuntime implements ContainerRuntime {
 
   async #podman(
     args: string[],
-    options: { stdin?: string; timeoutMs?: number; onOutput?: (chunk: string) => void } = {},
+    options: { stdin?: string; timeoutMs?: number; maxOutputBytes?: number; onOutput?: (chunk: string) => void } = {},
   ): Promise<ProcessResult> {
     return runProcess(this.#binary, [...PODMAN_GLOBAL_ARGS, ...args], {
       env: this.#env,
@@ -307,6 +309,9 @@ export class PodmanRuntime implements ContainerRuntime {
         ["build", "--isolation=chroot", "--progress=plain", "-f", path.join(request.context, dockerfile), "-t", request.tag, request.context],
         {
           timeoutMs: request.timeoutMs ?? 900_000,
+          // A build log is streamed and kept; the cap only stops a runaway
+          // build from filling memory (the recorded log is clipped separately).
+          maxOutputBytes: BUILD_LOG_CAP,
           onOutput: (chunk) => {
             chunks.push(chunk);
             request.onLog?.(chunk);

@@ -45,6 +45,21 @@ export const SANDBOX_PREFIX = "/sandbox/";
 /** Most Cache paths one Environment may declare. */
 export const MAX_CACHE_PATHS = 20;
 
+/** Most of a build log that is recorded on the Environment (the head and the tail are kept). */
+export const MAX_RECORDED_BUILD_LOG = 512 * 1024;
+
+/**
+ * Keep a recorded build log readable: a log longer than the cap keeps its first
+ * and its last lines, with a note in between saying how much was dropped. (The
+ * `text/plain` build response still streams the whole log.)
+ */
+export function clipBuildLog(log: string): string {
+  if (log.length <= MAX_RECORDED_BUILD_LOG) return log;
+  const head = log.slice(0, 64 * 1024);
+  const tail = log.slice(log.length - (MAX_RECORDED_BUILD_LOG - 64 * 1024));
+  return `${head}\n[pat-a-mat] … ${log.length - head.length - tail.length} characters of the build log were dropped here …\n${tail}`;
+}
+
 function invalid(message: string): FactoryError {
   return new FactoryError(400, "invalid_request", message);
 }
@@ -305,7 +320,7 @@ export class EnvironmentService {
         imageId: result.imageId,
         builtHash: hash,
         builtAt: new Date().toISOString(),
-        buildLog: result.built ? `${log}${note}` : log,
+        buildLog: clipBuildLog(result.built ? `${log}${note}` : log),
         buildError: null,
       });
       return { environment: this.get(id), built: result.built, reused: !result.built, error: null };
@@ -319,7 +334,7 @@ export class EnvironmentService {
         imageId: row.imageId,
         builtHash: row.builtHash,
         builtAt: row.builtAt,
-        buildLog: log,
+        buildLog: clipBuildLog(`${log}${note}`),
         buildError: message,
       });
       this.#log(`environments: the build of ${id} (${tag}) failed: ${message}`);

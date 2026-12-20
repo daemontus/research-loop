@@ -1067,7 +1067,9 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     reuses the older image. `POST /api/environments/{id}/build` answers
     `200 text/plain` and streams `podman build --progress=plain` output as it
     arrives (one response per build, not an event stream — ticket 11's
-    WebSocket does not change that); a failed build is **not** an HTTP error:
+    WebSocket does not change that; the recorded `buildLog` is capped at 512 KiB
+    and a build may print at most 16 MiB); a failed build is **not** an HTTP
+    error:
     the stream ends with `[pat-a-mat] the build of … FAILED: …`, `buildError`
     and `buildLog` are recorded, and the last working `image`/`builtHash` stay.
     `force: true` rebuilds an unchanged Dockerfile; without it the stream is one
@@ -1549,15 +1551,19 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     `copyDeltaTree`, `copyMergedView` and the `integrate` `exclude` predicate.
     A directory that also holds real files is still a change (only empty
     ancestors of a Cache path are skipped).
-  - **Harness helpers meet the spec's "static ripgrep" with no deviation:**
-    `@vscode/ripgrep@1.18.0` ships a statically linked ripgrep 15 inside its
-    npm platform packages (no postinstall, no GitHub download). The helper
-    directory is read-only, first on `PATH` (`CONTAINER_PATH` replaces the
-    image's own `PATH`, which is why it lists the standard directories), with a
-    `/etc/profile.d` drop-in because `bash -l` rebuilds `PATH`. The `grep` tool
-    probes by running `rg --version`, so an `rg` that cannot start falls back to
-    the daemon-side walker (both paths tested; `PAT_A_MAT_HELPERS=none` is the
-    seam the fallback test uses).
+  - **Harness helpers meet the spec's "static ripgrep" with no deviation, and
+    there is no glibc assumption:** `@vscode/ripgrep@1.18.0` ships a
+    **statically linked (static-PIE)** ripgrep 15 inside its npm platform
+    packages (no postinstall, no GitHub download, nothing fetched at test time).
+    A static binary needs no libc, so it also starts in a musl/Alpine image; and
+    because the `grep` tool probes by **running** `rg --version` rather than
+    with `command -v`, any image where it still cannot start falls back to the
+    daemon-side walker — both paths are tested, the fallback through
+    `PAT_A_MAT_HELPERS=none` (a documented seam, like
+    `PAT_A_MAT_XATTR_HELPER`). The helper directory is read-only, first on
+    `PATH` (`CONTAINER_PATH` replaces the image's own `PATH`, which is why it
+    lists the standard directories), with a `/etc/profile.d` drop-in because
+    `bash -l` rebuilds `PATH`.
   - **Image naming and tagging:** `localhost/pat-a-mat/env:<sha256(dockerfile)[0:12]>`
     — the content hash alone, not per Environment id, so two Environments with
     the same Dockerfile share one image (and editing back to an old Dockerfile
@@ -2159,8 +2165,11 @@ The acceptance criteria and where they are proven:
     entries — while a real file next to a Cache path (`.cargo/config.toml`) and
     the directory that holds it are;
   - seam 1, a live Session: the worker writes into `/sandbox/target` and
-    `/sandbox/.cargo/registry`, sees both on a **later** call, the reviewer's
-    `ls` of both is `[] []`, every Layer's `changes` in `store.json` is free of
+    `/sandbox/.cargo/registry`, sees both on a **later** call and again after
+    the reviewer asked for changes (its Overlay was reset over its Checkpoint
+    and its Container restarted, and its cache is still its own), the reviewer's
+    `ls` of both is `[] []` in **both** rounds, every Layer's `changes` in
+    `store.json` is free of
     `target`/`.cargo`, the flattened Sandbox holds only the worker's real file,
     the export tar holds no Cache path, and `sessions/<id>/caches` is gone after
     the Session completes;

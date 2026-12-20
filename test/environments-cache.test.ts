@@ -241,10 +241,42 @@ test("a Session's Cache paths are its Agents' own and never part of the Sandbox"
         },
         { toolCalls: [{ name: "write_file", arguments: { path: "notes.txt", content: "built it\n" } }] },
         { toolCalls: [{ name: "submit_result", arguments: { summary: "built it", report: "Built it with a cache." } }] },
+        // After the reviewer asked for changes: the worker's Overlay was reset
+        // over its Checkpoint and its Container restarted, but its cache is its
+        // own and is still there.
+        {
+          toolCalls: [
+            {
+              name: "bash",
+              arguments: { command: "echo [$(ls -A /sandbox/target)]" },
+            },
+          ],
+        },
+        { toolCalls: [{ name: "write_file", arguments: { path: "notes.txt", content: "built it, twice\n" } }] },
+        { toolCalls: [{ name: "submit_result", arguments: { summary: "built it twice", report: "Fixed it." } }] },
       ],
       reviewer: [
         // The reviewer has its own cache: it sees neither the worker's output
         // nor anything else in the Cache paths.
+        {
+          toolCalls: [
+            {
+              name: "bash",
+              arguments: {
+                command: "echo [$(ls -A /sandbox/target)] [$(ls -A /sandbox/.cargo/registry 2>/dev/null)]",
+              },
+            },
+          ],
+        },
+        { toolCalls: [{ name: "read_file", arguments: { path: "notes.txt" } }] },
+        {
+          toolCalls: [
+            {
+              name: "request_result_changes",
+              arguments: { feedback: "say it twice", required: ["write notes.txt again"] },
+            },
+          ],
+        },
         {
           toolCalls: [
             {
@@ -290,18 +322,20 @@ test("a Session's Cache paths are its Agents' own and never part of the Sandbox"
   const finished = await waitForStatus(daemon, session.id, ["completed", "failed"]);
   assert.equal(finished.status, "completed", `the Session failed: ${finished.error ?? ""}`);
 
-  // The worker saw its own cache writes, on the call that made them and later.
+  // The worker saw its own cache writes, on the call that made them, on a later
+  // call and after the Overlay was reset and its Container restarted.
   const worker = await transcriptOf(daemon, session.id, "worker");
   const bash = toolResults(worker, "bash").map((entry) => textOf(entry));
-  assert.equal(bash.length, 2);
+  assert.equal(bash.length, 3);
   assert.match(bash[0] ?? "", /cache-out/);
   assert.match(bash[0] ?? "", /reg\b/);
   assert.equal(bash[1]?.trim(), "[out.txt] [reg.bin]", "the worker's cache is still there on its next call");
+  assert.equal(bash[2]?.trim(), "[out.txt]", "and after its Overlay was reset and its Container restarted");
 
-  // The reviewer's cache is its own: empty of the worker's output.
+  // The reviewer's cache is its own: empty of the worker's output, in both rounds.
   const reviewer = await transcriptOf(daemon, session.id, "reviewer");
-  const reviewerBash = textOf(toolResults(reviewer, "bash")[0] as never).trim();
-  assert.equal(reviewerBash, "[] []", "the reviewer sees an empty cache");
+  const reviewerBash = toolResults(reviewer, "bash").map((entry) => textOf(entry).trim());
+  assert.deepEqual(reviewerBash, ["[] []", "[] []"], "the reviewer sees an empty cache in every round");
 
   // Nothing the worker wrote into a Cache path is in the Sandbox, its
   // Checkpoints, the flattened Layer or the export.
@@ -317,7 +351,7 @@ test("a Session's Cache paths are its Agents' own and never part of the Sandbox"
       );
     }
   }
-  assert.equal(readFlattenedFile(daemon.home, session.id, "notes.txt"), "built it\n");
+  assert.equal(readFlattenedFile(daemon.home, session.id, "notes.txt"), "built it, twice\n");
   assert.equal(flattenedHas(daemon.home, session.id, "target"), false, "the Cache path is not in the flattened Sandbox");
   assert.equal(flattenedHas(daemon.home, session.id, ".cargo"), false, "nor its parent directory");
 
