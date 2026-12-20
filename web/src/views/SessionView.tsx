@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type JSX } from "react";
 
 import { fetchSession, type Session } from "../api.ts";
+import { costLabel, requestsLabel, tokenBreakdown, tokensLabel } from "../cost.ts";
 import { useEventView, type EventClient, type ResyncInfo } from "../events.ts";
 import { reviewSummary, skipsSessionPage, timeLabel } from "../format.ts";
 import { SessionControls } from "./SessionControls.tsx";
@@ -27,6 +28,11 @@ interface Props {
  * the transcript directly); the page still renders for a direct link and for
  * the Workflows of tickets 19 and 20 that extend `TaskTree` and the Plans and
  * Reviews sections.
+ *
+ * The usage section (ticket 13) shows what the Session's model requests used
+ * and are estimated to have cost, in total and per Agent. It is part of the
+ * Session record, so it moves live with the `session` events and needs no
+ * other request.
  */
 export function SessionView({ token, sessionId, events, onOpenTranscript, onBack }: Props): JSX.Element {
   const [session, setSession] = useState<Session | null>(null);
@@ -114,6 +120,50 @@ export function SessionView({ token, sessionId, events, onOpenTranscript, onBack
                 {session.error}
               </p>
             ) : null}
+
+            <h3>Usage and cost</h3>
+            <section className="usage" data-testid="session-usage">
+              <p>
+                <span data-testid="session-usage-cost">{costLabel(session.usage).text}</span>{" "}
+                <span className="muted" data-testid="session-usage-tokens">
+                  {tokensLabel(session.usage)}
+                </span>{" "}
+                <span className="muted">· {requestsLabel(session.usage)}</span>
+                {costLabel(session.usage).note === null ? null : (
+                  <>
+                    {" "}
+                    <span className="muted" data-testid="session-usage-cost-note">
+                      ({costLabel(session.usage).note})
+                    </span>
+                  </>
+                )}
+              </p>
+              {session.usage.requests === 0 ? null : (
+                <p className="muted" data-testid="session-usage-breakdown">
+                  {tokenBreakdown(session.usage.tokens)}
+                </p>
+              )}
+              <ul className="usage-agents">
+                {session.agents.map((agent) => {
+                  const label = costLabel(agent.usage);
+                  return (
+                    <li key={agent.id} data-testid="agent-usage" data-slot={agent.slot}>
+                      <code>{agent.slot}</code>{" "}
+                      <span data-testid="agent-usage-cost">{label.text}</span>{" "}
+                      <span className="muted" data-testid="agent-usage-tokens">
+                        {tokensLabel(agent.usage)} · {requestsLabel(agent.usage)}
+                      </span>
+                      {label.note === null ? null : <span className="muted"> ({label.note})</span>}
+                    </li>
+                  );
+                })}
+              </ul>
+              <p className="muted">
+                An estimate: each request&apos;s token counts times the price of its model at the time it was made.
+                Edit a model&apos;s price on the Providers page and later requests use it; the totals already recorded
+                keep the price they had.
+              </p>
+            </section>
 
             <h3>Task tree</h3>
             <TaskTree session={session} onOpenTranscript={onOpenTranscript} />

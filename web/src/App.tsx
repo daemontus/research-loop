@@ -18,6 +18,7 @@ import { SessionsView } from "./views/SessionsView.tsx";
 import { SettingsView } from "./views/SettingsView.tsx";
 import { SkillsView } from "./views/SkillsView.tsx";
 import { TranscriptView } from "./views/TranscriptView.tsx";
+import { UsageView } from "./views/UsageView.tsx";
 
 /**
  * The route the page shows, kept in the URL fragment. The Dashboard has
@@ -28,7 +29,8 @@ import { TranscriptView } from "./views/TranscriptView.tsx";
  *                                     overview and the launcher open its Agent transcript directly.
  *   #/sessions/<id>/agents/<slot>     level 3: one Agent's transcript, windowed and paged by cursor
  *
- * The configuration pages stay reachable from the footer:
+ * The other pages stay reachable from the footer:
+ *   #/usage (ticket 13: what the model requests used and cost),
  *   #/providers, #/secrets, #/environments, #/skills, #/settings
  *
  * One WebSocket per unlocked page (`/api/events`) carries live events for the
@@ -36,6 +38,7 @@ import { TranscriptView } from "./views/TranscriptView.tsx";
  */
 type Route =
   | { view: "sessions" }
+  | { view: "usage" }
   | { view: "providers" }
   | { view: "secrets" }
   | { view: "environments" }
@@ -46,6 +49,7 @@ type Route =
 
 function parseHash(hash: string): Route {
   const parts = hash.replace(/^#\/?/, "").split("/").filter((part) => part !== "");
+  if (parts[0] === "usage") return { view: "usage" };
   if (parts[0] === "providers") return { view: "providers" };
   if (parts[0] === "secrets") return { view: "secrets" };
   if (parts[0] === "environments") return { view: "environments" };
@@ -62,6 +66,7 @@ function parseHash(hash: string): Route {
 }
 
 function routeHash(route: Route): string {
+  if (route.view === "usage") return "#/usage";
   if (route.view === "providers") return "#/providers";
   if (route.view === "secrets") return "#/secrets";
   if (route.view === "environments") return "#/environments";
@@ -223,6 +228,8 @@ export function App(): JSX.Element {
           </section>
         ) : route.view === "sessions" ? (
           <SessionsView token={token} events={events} onOpen={openSession} />
+        ) : route.view === "usage" ? (
+          <UsageView token={token} events={events} />
         ) : route.view === "providers" ? (
           <ProvidersView token={token} />
         ) : route.view === "secrets" ? (
@@ -266,6 +273,14 @@ export function App(): JSX.Element {
               onClick={() => navigate({ view: "sessions" })}
             >
               Sessions
+            </button>
+            <button
+              type="button"
+              className="link"
+              data-testid="nav-usage"
+              onClick={() => navigate({ view: "usage" })}
+            >
+              Usage
             </button>
             <button
               type="button"

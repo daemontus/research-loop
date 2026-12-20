@@ -47,6 +47,21 @@ function levelsOf(value: string): string[] {
     .filter((part) => part !== "");
 }
 
+/** A price field: a non-negative number, or null when the field is blank (or not a number). */
+function priceOrNull(value: string): number | null {
+  const trimmed = value.trim();
+  if (trimmed === "") return null;
+  const parsed = Number(trimmed);
+  return Number.isFinite(parsed) && parsed >= 0 ? parsed : null;
+}
+
+/** A model's price as it reads at a glance (ticket 13), or that it has none. */
+function priceSummary(model: ModelMetadata): string {
+  if (model.cost === null) return "unpriced";
+  const { input, output, cacheRead, cacheWrite } = model.cost;
+  return `price per Mtok: in ${input} · out ${output} · cache read ${cacheRead} · cache write ${cacheWrite}`;
+}
+
 /** One model's metadata, with the fields the Operator can pin. */
 function ModelRow({
   token,
@@ -66,6 +81,10 @@ function ModelRow({
   const [maxTokens, setMaxTokens] = useState(model.maxTokens === null ? "" : String(model.maxTokens));
   const [levels, setLevels] = useState(model.reasoningLevels.join(", "));
   const [name, setName] = useState(model.name ?? "");
+  const [priceIn, setPriceIn] = useState(model.cost === null ? "" : String(model.cost.input));
+  const [priceOut, setPriceOut] = useState(model.cost === null ? "" : String(model.cost.output));
+  const [priceCacheRead, setPriceCacheRead] = useState(model.cost === null ? "" : String(model.cost.cacheRead));
+  const [priceCacheWrite, setPriceCacheWrite] = useState(model.cost === null ? "" : String(model.cost.cacheWrite));
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
@@ -73,6 +92,10 @@ function ModelRow({
     setMaxTokens(model.maxTokens === null ? "" : String(model.maxTokens));
     setLevels(model.reasoningLevels.join(", "));
     setName(model.name ?? "");
+    setPriceIn(model.cost === null ? "" : String(model.cost.input));
+    setPriceOut(model.cost === null ? "" : String(model.cost.output));
+    setPriceCacheRead(model.cost === null ? "" : String(model.cost.cacheRead));
+    setPriceCacheWrite(model.cost === null ? "" : String(model.cost.cacheWrite));
   }, [model]);
 
   const save = useCallback(() => {
@@ -86,6 +109,29 @@ function ModelRow({
     if (output !== model.maxTokens) patch.maxTokens = output;
     const levelList = levelsOf(levels);
     if (levelList.join(",") !== model.reasoningLevels.join(",")) patch.reasoningLevels = levelList;
+    // The price (ticket 13): four rates per million tokens, or none at all.
+    // Empty fields mean the model has no price — its requests are counted as
+    // unpriced. Only a change is sent, so a model left alone keeps following
+    // the catalog's price.
+    const priceFields = [priceIn, priceOut, priceCacheRead, priceCacheWrite].map(priceOrNull);
+    const nextPrice =
+      priceFields.every((value) => value === null)
+        ? null
+        : {
+            input: priceFields[0] ?? 0,
+            output: priceFields[1] ?? 0,
+            cacheRead: priceFields[2] ?? 0,
+            cacheWrite: priceFields[3] ?? 0,
+          };
+    const priceChanged =
+      nextPrice === null
+        ? model.cost !== null
+        : model.cost === null ||
+          nextPrice.input !== model.cost.input ||
+          nextPrice.output !== model.cost.output ||
+          nextPrice.cacheRead !== model.cost.cacheRead ||
+          nextPrice.cacheWrite !== model.cost.cacheWrite;
+    if (priceChanged) patch.cost = nextPrice;
     if (Object.keys(patch).length === 0) {
       setOpen(false);
       return;
@@ -99,7 +145,20 @@ function ModelRow({
       })
       .catch((cause: unknown) => onError(cause instanceof Error ? cause.message : String(cause)))
       .finally(() => setBusy(false));
-  }, [contextWindow, levels, maxTokens, model, onChanged, onError, provider.id, token]);
+  }, [
+    contextWindow,
+    levels,
+    maxTokens,
+    model,
+    onChanged,
+    onError,
+    priceCacheRead,
+    priceCacheWrite,
+    priceIn,
+    priceOut,
+    provider.id,
+    token,
+  ]);
 
   const remove = useCallback(() => {
     setBusy(true);
@@ -120,7 +179,8 @@ function ModelRow({
         <span className="muted">
           context {model.contextWindow === null ? "unknown" : model.contextWindow} · max output{" "}
           {model.maxTokens === null ? "unknown" : model.maxTokens} · reasoning{" "}
-          {model.reasoningLevels.length === 0 ? "none" : model.reasoningLevels.join(", ")}
+          {model.reasoningLevels.length === 0 ? "none" : model.reasoningLevels.join(", ")} ·{" "}
+          <span data-testid="model-price">{priceSummary(model)}</span>
         </span>
         {model.overrides.length > 0 ? (
           <span className="badge" data-testid="model-pinned">
@@ -166,6 +226,42 @@ function ModelRow({
             value={levels}
             onChange={(event) => setLevels(event.target.value)}
           />
+          <label htmlFor={`model-price-in-${model.id}`}>Price per million tokens: input (USD)</label>
+          <input
+            id={`model-price-in-${model.id}`}
+            data-testid="model-price-input"
+            inputMode="decimal"
+            placeholder="unpriced"
+            value={priceIn}
+            onChange={(event) => setPriceIn(event.target.value)}
+          />
+          <label htmlFor={`model-price-out-${model.id}`}>Price per million tokens: output (USD)</label>
+          <input
+            id={`model-price-out-${model.id}`}
+            data-testid="model-price-output"
+            inputMode="decimal"
+            placeholder="unpriced"
+            value={priceOut}
+            onChange={(event) => setPriceOut(event.target.value)}
+          />
+          <label htmlFor={`model-price-cache-read-${model.id}`}>Price per million tokens: cache read (USD)</label>
+          <input
+            id={`model-price-cache-read-${model.id}`}
+            data-testid="model-price-cache-read"
+            inputMode="decimal"
+            placeholder="the input price"
+            value={priceCacheRead}
+            onChange={(event) => setPriceCacheRead(event.target.value)}
+          />
+          <label htmlFor={`model-price-cache-write-${model.id}`}>Price per million tokens: cache write (USD)</label>
+          <input
+            id={`model-price-cache-write-${model.id}`}
+            data-testid="model-price-cache-write"
+            inputMode="decimal"
+            placeholder="the input price"
+            value={priceCacheWrite}
+            onChange={(event) => setPriceCacheWrite(event.target.value)}
+          />
           <div className="row-actions">
             <button type="button" data-testid="save-model-metadata" disabled={busy} onClick={save}>
               Save model
@@ -174,7 +270,11 @@ function ModelRow({
               Remove model
             </button>
           </div>
-          <p className="muted">An empty field unpins it: the discovered value applies again.</p>
+          <p className="muted">
+            An empty metadata field unpins it: the discovered value applies again. A model with no price is
+            unpriced: its requests are counted in the usage totals but add no cost. A cache price left at or
+            set to 0 is charged at the input price.
+          </p>
         </div>
       ) : null}
     </li>

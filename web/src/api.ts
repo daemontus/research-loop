@@ -39,6 +39,59 @@ export interface SessionSkill {
 /** Whether an Agent's Container is up right now (ticket 12). */
 export type ContainerState = "running" | "stopped";
 
+/** The token counts of one request, or of a rollup (ticket 13). */
+export interface UsageTokens {
+  input: number;
+  output: number;
+  cacheRead: number;
+  cacheWrite: number;
+  total: number;
+}
+
+/**
+ * What a group of model requests used and what it is estimated to have cost
+ * (ticket 13). `costMicros` is in micro-USD (one millionth of a US dollar);
+ * `unpricedRequests` counts the requests made on a model with no price, which
+ * add tokens but no cost.
+ */
+export interface UsageTotals {
+  requests: number;
+  unpricedRequests: number;
+  tokens: UsageTokens;
+  costMicros: number;
+}
+
+/** `GET /api/usage`: one UTC day's usage, newest day first. */
+export interface UsageDayTotal extends UsageTotals {
+  day: string;
+}
+
+/** `GET /api/usage`: one Provider's usage. */
+export interface UsageProviderTotal extends UsageTotals {
+  providerId: string;
+}
+
+/** `GET /api/usage`: one Session's usage, whether or not its record still exists. */
+export interface UsageSessionTotal extends UsageTotals {
+  sessionId: string;
+}
+
+/** `GET /api/usage`: one Agent's usage. */
+export interface UsageAgentTotal extends UsageTotals {
+  sessionId: string;
+  agentId: string;
+  slot: string;
+}
+
+/** `GET /api/usage`: every recorded model request, rolled up every way (ticket 13). */
+export interface UsageReport {
+  totals: UsageTotals;
+  byDay: UsageDayTotal[];
+  byProvider: UsageProviderTotal[];
+  bySession: UsageSessionTotal[];
+  byAgent: UsageAgentTotal[];
+}
+
 export interface AgentSummary {
   id: string;
   sessionId: string;
@@ -52,6 +105,8 @@ export interface AgentSummary {
    * not (never started, stopped after the idle grace period, or removed).
    */
   container: ContainerState;
+  /** What this Agent's model requests used and are estimated to have cost (ticket 13). */
+  usage: UsageTotals;
   createdAt: string;
   updatedAt: string;
 }
@@ -74,6 +129,8 @@ export interface Session {
   /** The skills installed into the Session's /skills view (ticket 10). */
   skills: SessionSkill[];
   error: string | null;
+  /** What every model request of the Session used and is estimated to have cost (ticket 13). */
+  usage: UsageTotals;
   createdAt: string;
   updatedAt: string;
   agents: AgentSummary[];
@@ -554,6 +611,11 @@ export async function discoverModels(token: string, id: string): Promise<Provide
 /** Call `GET /api/health` with the token. */
 export async function fetchHealth(token: string, signal?: AbortSignal): Promise<Health> {
   return await request<Health>(token, "/api/health", signal === undefined ? {} : { signal });
+}
+
+/** `GET /api/usage`: the usage report — totals overall and per day, Provider, Session and Agent (ticket 13). */
+export async function fetchUsage(token: string, signal?: AbortSignal): Promise<UsageReport> {
+  return await request<UsageReport>(token, "/api/usage", signal === undefined ? {} : { signal });
 }
 
 /** `GET /api/sessions`: every Session, newest first. */

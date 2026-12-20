@@ -15,6 +15,7 @@ import {
   type Session,
   type Skill,
 } from "../api.ts";
+import { costLabel, sumUsage, tokensLabel } from "../cost.ts";
 import { useEventView, type EventClient } from "../events.ts";
 import { activeAgentsLabel, progressLabel, statusLabel, timeLabel } from "../format.ts";
 
@@ -53,9 +54,11 @@ function upsertSession(current: Session[] | null, next: Session): Session[] {
 
 /**
  * The factory overview (ticket 11): launch a Session, and every Session with
- * its status, rough progress, active Agents and the cost and disk placeholders
- * that tickets 13 and 14 fill in. It updates live from the `overview` view of
- * the page's one WebSocket — there is no polling.
+ * its status, rough progress, active Agents, its token usage and estimated
+ * cost (ticket 13) and the disk placeholder ticket 14 fills in. It updates
+ * live from the `overview` view of the page's one WebSocket — there is no
+ * polling — and a Session's cost moves as its requests complete, because the
+ * Session event carries its usage totals.
  */
 export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
   const [sessions, setSessions] = useState<Session[] | null>(null);
@@ -185,6 +188,9 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
   }, [token]);
 
   const selectedProvider = providers.find((provider) => provider.id === providerId) ?? null;
+  // The cost of the Sessions listed here: each Session's usage totals come
+  // with the Session record, so the overview needs no second request.
+  const totalUsage = sessions === null ? null : sumUsage(sessions.map((session) => session.usage));
 
   /** Choosing a Provider offers its first model, so the form stays one click. */
   const chooseProvider = useCallback(
@@ -516,6 +522,19 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
 
       <section className="panel">
         <h2>Sessions</h2>
+        {totalUsage === null || totalUsage.requests === 0 ? null : (
+          <p className="muted" data-testid="sessions-usage-total">
+            <span data-testid="sessions-total-tokens">{tokensLabel(totalUsage)}</span> in{" "}
+            {totalUsage.requests} {totalUsage.requests === 1 ? "request" : "requests"}
+            {" · "}
+            <span data-testid="sessions-total-cost">{costLabel(totalUsage).text}</span> estimated cost
+            {totalUsage.unpricedRequests > 0
+              ? ` (${totalUsage.unpricedRequests} unpriced ${
+                  totalUsage.unpricedRequests === 1 ? "request" : "requests"
+                } not included)`
+              : ""}
+          </p>
+        )}
         {error !== null ? (
           <p className="error" role="alert">
             {error}
@@ -554,10 +573,23 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
                   <dd data-testid="session-active-agents">{activeAgentsLabel(session)}</dd>
                   <dt>Cost</dt>
                   <dd>
-                    <span data-testid="session-cost" title="Cost tracking arrives with ticket 13">
-                      —
+                    <span
+                      data-testid="session-cost"
+                      title="Estimated from the token usage and the model's price"
+                    >
+                      {costLabel(session.usage).text}
                     </span>{" "}
-                    <span className="muted">not tracked yet</span>
+                    <span className="muted" data-testid="session-tokens">
+                      {tokensLabel(session.usage)}
+                    </span>
+                    {costLabel(session.usage).note === null ? null : (
+                      <>
+                        {" "}
+                        <span className="muted" data-testid="session-cost-note">
+                          {costLabel(session.usage).note}
+                        </span>
+                      </>
+                    )}
                   </dd>
                   <dt>Disk</dt>
                   <dd>
