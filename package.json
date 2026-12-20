@@ -16,7 +16,7 @@
     "build:web": "vite build --config web/vite.config.ts",
     "dev:web": "vite --config web/vite.config.ts",
     "pretest": "npm run build:web",
-    "test": "node --test --test-global-setup=test/global-setup.ts test/*.test.ts",
+    "test": "node --test --test-concurrency=4 --test-global-setup=test/global-setup.ts test/*.test.ts",
     "typecheck": "tsc -p tsconfig.json --noEmit && tsc -p web/tsconfig.json --noEmit"
   },
   "dependencies": {

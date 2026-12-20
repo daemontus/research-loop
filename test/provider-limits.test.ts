@@ -72,7 +72,7 @@ async function agentsOf(daemon: DaemonHandle, sessionId: string): Promise<Array<
 }
 
 /** Poll until an Agent of a Session reports `queued`, and return which one. */
-async function waitForQueued(daemon: DaemonHandle, sessionId: string, timeoutMs = 20_000): Promise<string> {
+async function waitForQueued(daemon: DaemonHandle, sessionId: string, timeoutMs = 45_000): Promise<string> {
   return await waitFor(
     `an Agent of ${sessionId} to be queued`,
     async () => {
@@ -84,7 +84,7 @@ async function waitForQueued(daemon: DaemonHandle, sessionId: string, timeoutMs 
 }
 
 /** Poll until an Agent of any of these Sessions reports `queued`. */
-async function waitForAnyQueued(daemon: DaemonHandle, sessionIds: string[], timeoutMs = 20_000): Promise<string> {
+async function waitForAnyQueued(daemon: DaemonHandle, sessionIds: string[], timeoutMs = 45_000): Promise<string> {
   return await waitFor(
     `an Agent of ${sessionIds.join(" or ")} to be queued`,
     async () => {
@@ -228,11 +228,13 @@ test("a request budget delays the requests beyond it until the window rolls over
   const [first, second, third] = spans as [TraceSpan, TraceSpan, TraceSpan];
   assert.ok((second.start as number) < (first.end as number) + windowMs, "the second request used the same window");
   const gap = third.start - first.start;
+  // A loaded host can stretch everything, so only the wait itself is asserted:
+  // the third request cannot start before the window the first two used up has
+  // rolled over.
   assert.ok(
     gap >= windowMs - 50,
     `the third request waited for a new window: it started ${gap} ms after the first (window ${windowMs} ms)`,
   );
-  assert.ok(gap < windowMs * 3, `and only for one window (${gap} ms)`);
 });
 
 test("a faux 429 backs off with a growing delay, then succeeds without leaving a failed turn behind", async (t) => {
@@ -256,7 +258,7 @@ test("a faux 429 backs off with a growing delay, then succeeds without leaving a
   t.after(() => daemon.stop());
 
   await setLimits(daemon, {
-    throttle: { baseMs: 150, maxMs: 2000, maxRetries: 3, jitter: 0 },
+    throttle: { baseMs: 300, maxMs: 5000, maxRetries: 3, jitter: 0 },
     outage: { baseMs: 100, maxMs: 1000, budgetMs: 0, jitter: 0 },
   });
 
@@ -276,9 +278,12 @@ test("a faux 429 backs off with a growing delay, then succeeds without leaving a
     const after = spans[index + 1] as TraceSpan;
     return after.start - (before.end as number);
   });
-  assert.ok(waits[0]! >= 140, `the first backoff was about 150 ms (${waits[0]} ms)`);
-  assert.ok(waits[1]! > waits[0]!, `the second backoff grew (${waits[0]} → ${waits[1]} ms)`);
-  assert.ok(waits[2]! > waits[1]!, `the third backoff grew again (${waits[1]} → ${waits[2]} ms)`);
+  // 300 ms, then 600 ms, then 1200 ms: the delay doubles with every throttle.
+  assert.ok(waits[0]! >= 290, `the first backoff was about 300 ms (${waits[0]} ms)`);
+  assert.ok(waits[1]! >= 590, `the second backoff doubled (${waits[1]} ms)`);
+  assert.ok(waits[2]! >= 1190, `the third backoff doubled again (${waits[2]} ms)`);
+  assert.ok(waits[1]! > waits[0]!, `the delay grew (${waits[0]} → ${waits[1]} → ${waits[2]} ms)`);
+  assert.ok(waits[2]! > waits[1]!, `the delay grew again (${waits[0]} → ${waits[1]} → ${waits[2]} ms)`);
 
   // A retried request is invisible to the conversation: one assistant turn.
   const worker = await transcriptOf(daemon, session, "worker");
@@ -287,7 +292,7 @@ test("a faux 429 backs off with a growing delay, then succeeds without leaving a
     1,
     "the three failed attempts left no turn in the transcript",
   );
-  assert.match(daemon.output(), /throttled \(HTTP 429 Too Many Requests\); retry 1 of 3 in 150 ms/);
+  assert.match(daemon.output(), /throttled \(HTTP 429 Too Many Requests\); retry 1 of 3 in 300 ms/);
 });
 
 test("a usage-limit error backs off and the request succeeds on the retry", async (t) => {
@@ -307,7 +312,7 @@ test("a usage-limit error backs off and the request succeeds on the retry", asyn
   });
   t.after(() => daemon.stop());
 
-  await setLimits(daemon, { throttle: { baseMs: 120, maxMs: 2000, maxRetries: 2, jitter: 0 } });
+  await setLimits(daemon, { throttle: { baseMs: 200, maxMs: 2000, maxRetries: 2, jitter: 0 } });
   const session = await launch(daemon, "hit the usage limit");
   const done = await waitForStatus(daemon, session, ["completed", "failed"], 30_000);
   assert.equal(done.status, "completed", `the Session: ${done.error ?? ""}`);
@@ -315,7 +320,7 @@ test("a usage-limit error backs off and the request succeeds on the retry", asyn
   const spans = traceSpans(trace).filter((span) => span.slot === "worker");
   assert.equal(spans.length, 2);
   const wait = (spans[1] as TraceSpan).start - ((spans[0] as TraceSpan).end as number);
-  assert.ok(wait >= 110, `the usage limit was backed off (${wait} ms)`);
+  assert.ok(wait >= 190, `the usage limit was backed off (${wait} ms)`);
   assert.match(daemon.output(), /usage limit/);
 });
 
@@ -333,7 +338,7 @@ test("v1's outage retry policy waits out a 503, and gives up once the outage bud
 
   // A long outage budget: two 503s are waited out and the third attempt works.
   await setLimits(daemon, {
-    outage: { baseMs: 120, maxMs: 1000, budgetMs: 10_000, jitter: 0 },
+    outage: { baseMs: 200, maxMs: 2000, budgetMs: 10_000, jitter: 0 },
     throttle: { baseMs: 100, maxMs: 1000, maxRetries: 0, jitter: 0 },
   });
   const session = await launch(daemon, "survive the outage");
@@ -343,7 +348,8 @@ test("v1's outage retry policy waits out a 503, and gives up once the outage bud
   assert.equal(spans.length, 3, "two outages and the attempt that worked");
   const first = (spans[1] as TraceSpan).start - ((spans[0] as TraceSpan).end as number);
   const second = (spans[2] as TraceSpan).start - ((spans[1] as TraceSpan).end as number);
-  assert.ok(first >= 110, `the first wait was about the base delay (${first} ms)`);
+  assert.ok(first >= 190, `the first wait was about the base delay (${first} ms)`);
+  assert.ok(second >= 390, `the second wait doubled (${second} ms)`);
   assert.ok(second > first, `the wait grew, as v1's schedule does (${first} → ${second} ms)`);
   assert.match(daemon.output(), /503 Service Unavailable; retrying in/);
 

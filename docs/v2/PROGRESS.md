@@ -637,7 +637,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
 - **05 (read before 06, 09, 11, 12, 13, 14, 15, 16, 18, 22, 26; the API is in
   `docs/v2/api.md` → "Providers, model metadata and Provider limits"):**
   Providers, model metadata and Provider limits are in. `npm test` =
-  **116 tests in ~17–19 s** (45 new: 21 `test/provider-limits-logic.test.ts`,
+  **116 tests in ~23 s** (45 new: 21 `test/provider-limits-logic.test.ts`,
   10 `test/provider-limits.test.ts`, 9 `test/providers-api.test.ts`, 3
   `test/secrets-file.test.ts`, 2 `test/dashboard-providers.test.ts`);
   `cd v1 && npm test` still 229. Two existing tests were adapted, neither
@@ -645,6 +645,13 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
   for `anthropic/claude-sonnet` (ticket 05 arrived; the message no longer says
   "ticket 05"), and `test/helpers/session.ts`'s `readTrace` skips the new
   `kind: "end"` lines of the trace. No other existing test changed.
+  - **`npm test` now passes `--test-concurrency=4`.** With twelve test files
+    (seven of them Podman-heavy) running at once on a host that is shared with
+    other work, the suite used to stretch from 19 s to 60–70 s under load and
+    the timing-sensitive Podman tests started failing (both 04's recovery tests
+    and 05's limits tests). Four files at a time keeps the wall clock at
+    23–36 s and the suite green. Anyone adding Podman-heavy files should keep
+    this in mind.
   - **Never launch a Session on a catalog or custom Provider in a test**, even
     with a fake key: resolution succeeds and pi-ai would make a real request.
     Only `faux/m1` Sessions run in the suite. (This happened once during
