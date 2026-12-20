@@ -1,4 +1,24 @@
-# research-loop
+# research-loop (v1, frozen)
+
+> **This is the frozen v1 implementation.** It lives in `v1/` since pat-a-mat v2
+> took over the repository root (see the [root README](../README.md)). It is kept
+> runnable so old runs can still be resumed and viewed, and it is no longer
+> developed: `v1/` is only touched to keep it working.
+>
+> **Run everything from the `v1/` folder.** Every path in this document is
+> relative to `v1/`, so `cd v1` first:
+>
+> ```bash
+> cd v1
+> npm install
+> npm test
+> node orchestrator/run.mjs --task "..." --faux --auto-approve
+> docker build -f Dockerfile.agent -t research-loop-agent:latest .
+> ```
+>
+> The protocol specification stays at the repository root, in
+> [`docs/PROTOCOL.md`](../docs/PROTOCOL.md); regenerate its transition table from
+> `v1/` with `node scripts/protocol-doc.mjs`.
 
 A two-agent research assistant built on [`@earendil-works/pi-agent-core`](https://github.com/earendil-works/pi).
 
@@ -232,7 +252,10 @@ provider on `localhost`: it must listen on an address the containers can reach.
 
 ## Quick start
 
+All commands below run from the `v1/` folder.
+
 ```bash
+cd v1
 npm install
 
 # Fully offline demo (no API keys): fake models, two local processes, auto-approve.
@@ -653,6 +676,9 @@ id is derived from the run id and the role (one per agent, stable across
 
 ## Repository layout
 
+Paths are relative to `v1/` (the frozen v1 folder). Shared documents stay at the
+repository root: `../docs/PROTOCOL.md`, `../docs/adr/`, `../GLOSSARY.md`.
+
 ```
 agent/
   main.mjs                 # container entrypoint: session loop
@@ -691,10 +717,16 @@ config/{researcher,advisor}/
   TOOLS.md                 # role tooling notes
   skills/                  # optional skill packs (SKILL.md + README.md)
 Dockerfile.agent           # single image for both roles
-docs/PROTOCOL.md           # protocol specification (state machines, goals)
-scripts/protocol-doc.mjs   # regenerate the transition table in docs/PROTOCOL.md
+.dockerignore              # build context is this folder: docker build -f Dockerfile.agent -t <image> .
+docker-entrypoint.sh       # image entrypoint (privilege drop + agent main)
+pi_config.json             # provider and model definitions
+scripts/protocol-doc.mjs   # regenerate the transition table in ../docs/PROTOCOL.md
 scripts/reasoning-params.mjs # show the reasoning parameters sent per model and level
 ```
+
+The protocol specification, [docs/PROTOCOL.md](../docs/PROTOCOL.md), and the
+architecture decisions in [docs/adr/](../docs/adr/) stay at the repository root,
+shared with pat-a-mat v2.
 
 ## Preserved harness features
 
@@ -710,10 +742,13 @@ sidecar so its operational behavior is preserved:
 
 ## Development
 
+The one command for the v1 suite, from `v1/`:
+
 ```bash
-npm test                       # unit + in-process end-to-end (faux provider)
-npm test -- test/agent-loop.test.mjs
+cd v1 && npm install && npm test    # unit + in-process end-to-end (faux provider), 229 tests
 ```
+
+To run a single file: `cd v1 && node --test test/agent-loop.test.mjs`.
 
 The end-to-end test drives the full protocol through the real broker using
 pi-ai's `fauxProvider`, with no network access.

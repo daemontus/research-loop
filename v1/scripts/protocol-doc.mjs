@@ -6,7 +6,8 @@ import { fileURLToPath } from "node:url";
 
 import { renderTransitionTable } from "../control-plane/state-machine.mjs";
 
-const doc = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "docs", "PROTOCOL.md");
+// The protocol document lives at the repository root (docs/ is shared with pat-a-mat v2).
+const doc = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "docs", "PROTOCOL.md");
 const text = fs.readFileSync(doc, "utf8");
 const begin = "<!-- BEGIN GENERATED TRANSITIONS -->";
 const end = "<!-- END GENERATED TRANSITIONS -->";

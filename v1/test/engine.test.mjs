@@ -246,8 +246,9 @@ test("resume marks lost contexts and re-prompts the acting agent", () => {
 });
 
 test("docs/PROTOCOL.md embeds the current transition table", () => {
-  const doc = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "docs", "PROTOCOL.md"), "utf8");
+  // docs/ stays at the repository root, two levels above v1/test.
+  const doc = fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "..", "docs", "PROTOCOL.md"), "utf8");
   const m = doc.match(/<!-- BEGIN GENERATED TRANSITIONS -->\n([\s\S]*?)\n<!-- END GENERATED TRANSITIONS -->/);
   assert.ok(m, "markers present");
-  assert.equal(m[1], renderTransitionTable(), "regenerate with: node scripts/protocol-doc.mjs");
+  assert.equal(m[1], renderTransitionTable(), "regenerate with: node v1/scripts/protocol-doc.mjs");
 });
