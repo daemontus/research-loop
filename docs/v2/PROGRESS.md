@@ -12,7 +12,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
 - [x] 06: Layered Sandbox store  (`06-layered-sandbox-store.md`)
 - [x] 07: Sandbox sources and export  (`07-sandbox-sources-and-export.md`)
 - [x] 08: Environments  (`08-environments.md`)
-- [ ] 09: Secrets  (`09-secrets.md`)
+- [x] 09: Secrets  (`09-secrets.md`)
 - [ ] 10: Skill library  (`10-skill-library.md`)
 - [ ] 11: Three-level lazy dashboard  (`11-three-level-lazy-dashboard.md`)
 - [ ] 12: Container lifecycle  (`12-container-lifecycle.md`)
@@ -1216,6 +1216,131 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     always-present "(no Provider configured)" placeholder satisfies; it now
     waits for `option[value="faux"]`.
 
+- **09 (read before 10, 11, 12, 14, 15, 16, 18, 20/21, 30, R1; the API is in
+  `docs/v2/api.md` → "Secrets (ticket 09)"):**
+  Named Secrets are in: stored in the owner-only secrets file, listed and
+  managed in the Dashboard, granted per Session at launch, injected into that
+  Session's tool execs only, and their literal values redacted from all tool
+  output before it is stored, sent to the LLM or shown anywhere. `npm test` =
+  **180 tests** (14 new: 7 `test/secrets-redact.test.ts`, 2
+  `test/secrets-api.test.ts`, 4 `test/secrets-e2e.test.ts`, 1
+  `test/dashboard-secrets.test.ts`), 148 s on a host at load ~3 (2m31 wall,
+  including the ~18 s of the new end-to-end file); `cd v1 && npm test` still
+  229. **No existing test was changed.**
+  - **Where the code is:** `src/secrets/service.ts` (`SecretsService`: the
+    named Secrets, their validation, metadata and `redactAll`),
+    `src/secrets/redact.ts` (`Redactor`, `redactionMarker`, `SecretValue`),
+    `src/secrets/exec-env.ts` (`containerWithSecretEnv`, `secretEnvOf`),
+    `SecretFile.entries()` (one read of the whole file),
+    `Container.exec(argv, { env })` (`src/container/types.ts`,
+    `src/container/podman.ts`), the redacting tools in `src/tools/generic.ts`,
+    the redacting `TranscriptWriter` (`src/transcripts/transcript.ts`), the
+    routes in `src/daemon/server.ts` (`handleSecrets`),
+    `web/src/views/SecretsView.tsx`, store migration 6
+    (`SCHEMA_VERSION` **6**: `sessions.secrets` + a `secret_meta` table).
+  - **The name is the environment variable.** A Secret named `OPENALEX_KEY` is
+    injected as `OPENALEX_KEY`; `Secret.envVar` reports it (today: the name
+    itself). Names match `^[A-Za-z_][A-Za-z0-9_]{0,63}$`; the Factory's own
+    (`PATH`, `HOME`, `TERM`, `HOSTNAME`, `PWD`, `OLDPWD`, `USER`, `LOGNAME`,
+    `SHELL`, `IFS`, `ENV`, `BASH_ENV`, `LD_PRELOAD`, `LD_LIBRARY_PATH`,
+    `container`), Podman's client variables (`CONTAINER_HOST`,
+    `CONTAINER_CONNECTION`, `CONTAINER_SSHKEY`, `CONTAINERS_CONF`,
+    `REGISTRY_AUTH_FILE`) and anything under `PAT_A_MAT_` are refused. A value must be
+    **8 to 8192 characters** with no control characters — the minimum exists so
+    that a trivial value cannot blank out all tool output.
+  - **The API never returns a value — not even masked.** `Secret` is
+    `{ name, envVar, createdAt, updatedAt }`. `POST /api/secrets` creates
+    (`409 already_exists` on a duplicate), `PUT /api/secrets/{name}` replaces
+    the value (`404` when there is no such Secret), `DELETE` removes it
+    (`204`), `GET /api/secrets` and `GET /api/secrets/{name}` return metadata.
+    Timestamps live in SQLite (`secret_meta`: name + two times); the value only
+    ever lives in `<data dir>/secrets.json` under `secret/<NAME>`.
+  - **A grant is a name on the Session.** `LaunchSessionRequest.secrets` →
+    `Session.secrets` (stored as JSON in `sessions.secrets`). A name that is
+    not a stored Secret is `400 unknown_secret`, checked **before** any
+    Session, Sandbox or upload is created; a malformed name is
+    `400 invalid_request`; a duplicate name is granted once.
+  - **Injection is per exec, by `podman exec --env NAME`.** The value travels
+    in the `podman` client process's environment (the daemon sets it for that
+    one exec), so it is **never on a command line** (`ps`,
+    `/proc/<pid>/cmdline`), never in `podman inspect` / `Config.Env`, never in
+    `/proc/1/environ`, and never in a file. `Container.exec(argv, { env })` is
+    the seam; `ContainerSpec` still has no secret field, and
+    `CONTAINER_ENV` + the helper `PATH` are unchanged. **Every generic tool**
+    gets the env (`bash`, `read_file`, `list_dir`, `grep`'s ripgrep exec,
+    `write_file`, `edit_file`, `read_image`) because the Factory wraps the
+    Container (`containerWithSecretEnv`) rather than changing the tools; the
+    daemon-side grep walker runs in the daemon and has no env of its own.
+  - **Values are resolved per tool call** from the secrets file, keyed by the
+    Session's granted names (and the parsed file is cached by size+mtime), so a
+    replaced value applies to the next exec, a deleted Secret stops being
+    injected, and `Factory.recover` re-injects exactly the names on the row.
+    A Session granted a Secret that is deleted keeps the **name** in
+    `Session.secrets`; there is simply no variable for it any more.
+  - **Redaction:** `[REDACTED:<NAME>]`, applied to the **raw** tool output
+    before any cut — `truncateMiddle` for `bash`, `formatLineRange` for
+    `read_file`, `clip` for a `grep` match, and `Redactor.capped()` for output
+    the Container runtime already capped by bytes (it drops the last
+    `maxLength - 1` chars, longer than any fragment a byte cap can leave).
+    Then `TranscriptWriter` redacts every message before writing it (the
+    single path into the transcript), and the daemon's `log`, its API error
+    bodies and a Session's `error` field pass the redactor of **all** stored
+    Secrets. The matcher is the literal value, case-sensitive, longest first.
+  - **Not redacted, on purpose (documented residual channels):** a value the
+    Agent transforms (split, base64, hashed, escaped); a value written into a
+    file inside the Sandbox (it stays in the Sandbox and its export); a file
+    *name* holding the value (it shows up in the Sandbox store's change list,
+    `store.json`); a value the Operator pastes into the prompt, which reaches
+    the model as the task text even though the stored transcript redacts it.
+    Inside a granted exec, `env` shows `NAME=[REDACTED:NAME]`, so an Agent can
+    see that the variable exists.
+  - **For 11 (Dashboard):** new page at `#/secrets` (`SecretsView`), nav
+    `nav-secrets`; test ids `secrets-warning`, `new-secret-name`,
+    `new-secret-value`, `create-secret`, `secret` (+`data-secret-name`),
+    `secret-name`, `secret-variable`, `secret-replace-value`,
+    `save-secret-value`, `delete-secret`, `secrets-error`, `secrets-notice`,
+    `secrets-empty`. The launch form gained a `launch-secrets` fieldset with
+    `launch-secrets-warning` (the prominent grant warning, shown whenever a
+    Secret can be granted), `launch-secret` checkboxes
+    (`data-secret-name`) and `launch-secrets-empty`; the Session page shows
+    `session-secrets` with `session-secret` items. **The value fields are
+    write-only and cleared on save** — keep it that way in the three-level
+    Dashboard: no API route can send a value, so never pre-fill one.
+  - **For 12 (Container lifecycle):** nothing to carry across a Container
+    restart — grants are per exec, so a restarted Container gets them on its
+    next exec like any other.
+  - **For 14 (disk & retention):** `secrets.json` (with the Provider keys) is
+    not part of any Session and is never archived; a value an Agent copied into
+    its Sandbox leaves with the Sandbox's export/archive — that is the Agent's
+    own workspace. `secret_meta` rows are removed when a Secret is deleted.
+  - **For 15 (Notifications):** an SMTP password is just another named Secret
+    (`SMTP_PASSWORD`): `factory.secrets.create({name, value})` /
+    `factory.secrets.values(["SMTP_PASSWORD"])`. It is **not** a grant — the
+    notification path reads the value directly. Because `redactAll` covers
+    every stored Secret, a mail-transport error that echoes the password is
+    already redacted in the log; redact it in anything you send the Operator.
+  - **For 16 (CLI):** `GET/POST /api/secrets`, `GET/PUT/DELETE
+    /api/secrets/{name}`; the launch body's `secrets` is an array of names.
+    Error codes to print: `unknown_secret`, `invalid_secret`. Never print a
+    value: no response carries one.
+  - **For 18/20/21 (Agent definitions, Subagents):** grants are Session-wide
+    and applied where an Agent's tools are built (`Factory.#openAgent`), so a
+    Subagent spawned from the same Session inherits them with no extra work —
+    **keep `containerWithSecretEnv` + the `redact` option on every new Agent's
+    tools**, and do not move the environment into `ContainerSpec`.
+  - **For 30 (Git identity, Projects):** a GitHub token is a named Secret
+    (`GITHUB_TOKEN` / `GH_TOKEN`). The **clone** runs on the host before any
+    Container exists, so it cannot use a grant: read the value with
+    `factory.secrets.values(["GITHUB_TOKEN"])` and hand it to
+    `SourceOptions.credentials` (`env`, `config`) in `src/sandbox/sources.ts`.
+    Inside a Container, the credential helper of ticket 30 gets the value from
+    the same per-exec `env`.
+  - **R1 note:** `test/provider-limits.test.ts`'s two 500 ms-window tests
+    ("concurrency limit of 1 … reports queued", "pausing a Session frees its
+    slot") flaked at load ~5 during this ticket (45 s timeouts) and passed at
+    load ~3; they are the fixed-window tests T05's notes already flagged.
+    `test/secrets-e2e.test.ts` is the new slow file (~18 s).
+
 ## Decisions for human review
 
 - **01:** Verdict **viable with changes** (see `docs/v2/prototypes/01-overlay.md`).
@@ -1592,6 +1717,82 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
   - **Not built (out of scope / later):** per-Slot Environments (18), pruning
     Environment images and cache directories (14), restricting network per
     Environment (Out of Scope).
+
+- **09:** Named Secrets, their grants, per-exec injection and redaction.
+  Decisions worth a human look:
+  - **No new ADR.** ADR-0001 (secrets never leave the host) and the SPEC's
+    "secrets enter a container only as per-exec environment variables for
+    sessions that were granted them" are implemented as written; the
+    mechanism, the marker and the name rules are recorded in `api.md` →
+    "Secrets (ticket 09)". Nothing architectural changed.
+  - **The Secret's name is the environment variable** (`OPENALEX_KEY`), with no
+    second mapping to maintain. Reserved: the Factory's own (`CONTAINER_ENV`,
+    the shell's, Podman's `container`), **Podman's client variables**
+    (`CONTAINER_HOST`, `CONTAINERS_CONF`, `REGISTRY_AUTH_FILE`, … — the value is
+    handed over through the `podman` child's environment, so a Secret named like
+    one of those would be read by Podman itself) and anything under
+    `PAT_A_MAT_`. This is what ticket 15 (`SMTP_PASSWORD`) and ticket 30
+    (`GITHUB_TOKEN`) need.
+  - **A value must be 8–8192 characters, no control characters.** The shortest
+    value that can be stored is 8 characters, so "a one-character Secret that
+    redacts every occurrence of that character" cannot be created: it is a
+    `400 invalid_secret` that says why. The matcher is the **literal value**,
+    case-sensitive; longer values first; two Secrets with one value name the
+    first by name. `test/secrets-redact.test.ts` and the API test pin all of
+    this, including the short-value refusal.
+  - **The marker is `[REDACTED:<NAME>]`.** It names the Secret (useful to the
+    Agent and the Operator) and holds no part of the value, nor anything
+    derived from it.
+  - **How the value reaches the exec (and the `ps` trade-off):** `podman exec
+    --env NAME` **without** `=VALUE` — Podman copies the value from its own
+    client process's environment, which the daemon sets for that one exec.
+    Chosen over `--env NAME=VALUE` (value in the host argv: visible in `ps`
+    and `/proc/<pid>/cmdline` to every user) and over an `--env-file` (a
+    value-bearing file on disk to clean up, and a leftover on a crash). The
+    value is then in `/proc/<pid>/environ` of the short-lived `podman` child —
+    readable **only by its owner** (the Operator who already owns
+    `secrets.json`), and gone when the exec ends. Measured on this host
+    (Podman 4.9.3): `podman inspect` (`Config.Env`, `ExecIDs`), `/proc/1/environ`
+    and a later exec carry nothing, and values with spaces, quotes, `$` and `=`
+    arrive byte-for-byte. `test/secrets-e2e.test.ts` asserts it.
+  - **Which tools get the env:** every generic tool's exec (see notes). The
+    Factory wraps the Container instead of teaching every tool about Secrets;
+    `ContainerSpec` stays secret-free.
+  - **Deletion while granted:** allowed at any time. The grant is a name on the
+    Session and stays; from the next exec on there is no variable for it, and
+    no marker either (nothing left to redact). A Session's `secrets` field, its
+    transcript and its log therefore keep saying which Secret it *was* granted.
+  - **Redaction across cuts:** redact first, cut after. `bash`'s output is
+    redacted before `truncateMiddle`, `read_file`'s text before
+    `formatLineRange`, a `grep` match before `clip`, and output the runtime
+    capped by bytes gets its last `maxLength - 1` characters dropped (a byte
+    cap can split a value, and half a value is no longer a literal match).
+    Tested with a value placed exactly where `truncateMiddle` cuts (a 41 kB
+    output), with several occurrences on several lines, and by unit tests for
+    `Redactor.capped`.
+  - **Transcript redaction is the backstop:** `TranscriptWriter` applies the
+    redactor to every message it writes, so the stored transcript cannot hold a
+    granted value even if a tool forgot something (and an Operator-pasted value
+    is stored redacted too — it still reaches the model as prompt text).
+  - **The grants are not mentioned in the system prompt.** Ticket 09 does not
+    ask for it and adding text to every Session's system prompt would churn the
+    transcripts of every existing test. The Operator names the variable in the
+    prompt, and an Agent can see it with `env` (as `NAME=[REDACTED:NAME]`). If
+    the human wants the Agents told automatically, that is a small change to
+    `src/sessions/environment-prompt.ts`.
+  - **No masked value in the API.** Unlike a Provider key (which reports
+    `keyMask`), a Secret reports nothing derived from its value; the Dashboard
+    shows the name, the environment variable and two timestamps.
+  - **`SCHEMA_VERSION` is 6** (`sessions.secrets`, `secret_meta`). The secrets
+    file format is unchanged (`version: 1`, `secret/<NAME>` keys next to
+    `provider/<id>`).
+  - **Residual channels, on purpose:** a value written into a file in the
+    Sandbox stays there (and in the Sandbox's export and `store.json`'s change
+    list if the *file name* holds it); a value the Agent transforms is not
+    matched; a value pasted into the prompt reaches the model. The sweep test
+    (whole data directory, minus `secrets.json` and the Session's Sandbox) finds
+    the value nowhere else — not in transcripts, not in SQLite (WAL included),
+    not in the trace, not in the log.
 
 ### 02 acceptance demo
 
@@ -2224,5 +2425,94 @@ The acceptance criteria and where they are proven:
   adaptations were shapes that legitimately grew (`Session.environment`,
   `Session.image`, `SCHEMA_VERSION` 5) plus the `dashboard-providers` race fix
   noted above.
+
+### 09 acceptance demo
+
+Run by hand against a temporary data directory inside the sandbox (deleted
+afterwards) with a faux script whose worker counts the characters of
+`$OPENALEX_KEY`, prints it, writes it into `/sandbox/leak.txt` and reads it
+back, and whose reviewer counts it again — real rootless Podman, faux Provider
+only:
+
+```
+$ POST /api/secrets {"name":"OPENALEX_KEY","value":"sk-live-OPENALEX-0123456789"}
+{"name":"OPENALEX_KEY","envVar":"OPENALEX_KEY","createdAt":"…","updatedAt":"…"}
+$ POST /api/secrets again                     409 {"error":{"code":"already_exists",…}}
+$ POST /api/secrets {"name":"SHORT","value":"ab"}
+  {"error":{"code":"invalid_secret","message":"a Secret value must be at least 8 characters: …"}}
+$ POST /api/secrets {"name":"PATH","value":"…"}
+  {"error":{"code":"invalid_secret","message":"PATH is reserved: every Container and shell uses it for its own environment"}}
+$ GET /api/secrets        both names, and no value anywhere in the body
+$ POST /api/sessions {"secrets":["NOPE"], …}   400 {"error":{"code":"unknown_secret",…}}
+$ POST /api/sessions {"secrets":["OPENALEX_KEY"], …}   201, "secrets": ["OPENALEX_KEY"]
+$ GET /api/sessions/ses_…   {"status":"completed","secrets":["OPENALEX_KEY"],"error":null}
+
+worker's tool results:
+  '27\n'                                 echo -n $OPENALEX_KEY | wc -c  → the right length
+  'v=[REDACTED:OPENALEX_KEY]\nrc=1\n'    echo "v=$OPENALEX_KEY"; printenv OTHER_KEY  → marker, and the ungranted one absent
+  'wrote\n'
+  '1\tkey=[REDACTED:OPENALEX_KEY]'       read_file of the file it just wrote
+reviewer's tool results:
+  '27\n'                                 grants are Session-wide, and redacted there too
+
+$ grep -rl 'sk-live' <data dir>
+  secrets.json                                                   (where the value belongs)
+  sessions/ses_…/sandbox/layers/L0003/tree/leak.txt                (the file the Agent wrote it into: the Sandbox is its own)
+$ grep -c 'sk-live' trace.jsonl → 0 ; grep -o 'REDACTED:OPENALEX_KEY' trace.jsonl | wc -l → 2
+$ daemon log: "Secrets granted: OPENALEX_KEY" and no value; "secret OPENALEX_KEY: stored (27 characters)"
+$ podman ps -a: empty after the Session completed
+```
+
+`npm test`: **180 tests, 180 pass**, 148 s (`node --test`, concurrency 2, real
+rootless Podman, faux Provider only; the run includes the ~18 s of
+`test/secrets-e2e.test.ts`; the wall clock was 2m31 including the vite build
+and the global setup's image builds, on a host at load ~3). `cd v1 && npm test`:
+229 pass. After the run `podman ps -a` and `podman images` were empty and no
+`/tmp/pat-a-mat-*` directory was left.
+
+What the new tests cover, against the acceptance criteria of `09-secrets.md`:
+
+- **A granted Secret is usable and redacted everywhere else**
+  (`test/secrets-e2e.test.ts`): `echo -n $OPENALEX_KEY | wc -c` gives the value's
+  length (27) in the worker's Container and in the reviewer's;
+  `["[REDACTED:OPENALEX_KEY]\nrc=1\n"]`; the marker appears in `bash`
+  output, `read_file`, `list_dir` (a file named after the value), `grep` (a
+  match that holds it), and in output longer than the truncation budget with the
+  value placed exactly where `truncateMiddle` cuts (no value, no `sk-live`
+  fragment). The transcript, the faux request trace, every API response (Session
+  list, Session detail, Secrets list, Secrets entry, transcript page) and the
+  daemon log hold no value and no fragment of it, and a sweep of the whole data
+  directory finds it only in `secrets.json` and inside the Session's Sandbox
+  (`leak.txt`, and `store.json`'s change list for the file *name*).
+- **An ungranted Secret is absent from the exec environment**
+  (`test/secrets-e2e.test.ts`, second and first tests): `printenv
+  UNGRANTED_KEY` gives `rc=1`, `env | grep -c UNGRANTED_KEY` gives `0`, and the
+  ungranted value appears in no response and no file; a launch naming a Secret
+  that is not stored is `400 unknown_secret` and creates no Session and no
+  Sandbox directory.
+- **Secret values are never returned by the API** (`test/secrets-api.test.ts`):
+  create, list, get, replace, delete, every error body and the Session bodies
+  are scanned for the value; the secrets file is `0600` holding
+  `secret/OPENALEX_KEY`; SQLite (with its WAL) holds the granted **name** and no
+  value; the value fields of the Dashboard are write-only and cleared on save,
+  and the page content never holds a value (`test/dashboard-secrets.test.ts`).
+- **Never in the Container** (`test/secrets-e2e.test.ts`): while the worker's
+  Container runs, `podman inspect` (the whole JSON), `Config.Env`, `ExecIDs`
+  (empty) and `/proc/1/environ` hold no Secret value and no grant; host
+  sentinels are absent from the exec env, the inspect output and
+  `/proc/1/environ`; a later exec in the same Container gets nothing once the
+  Secret is deleted.
+- **Recovery** (`test/secrets-e2e.test.ts`): SIGKILL mid-Session, restart on
+  the same data directory — the resumed worker's exec still has the grant
+  (it counts 27 characters again) and the transcript, trace and log hold no
+  value.
+- **Dashboard** (`test/dashboard-secrets.test.ts`, Playwright): the Secrets
+  page stores, replaces and deletes a Secret; the launch form shows
+  `launch-secrets-warning` and one checkbox per Secret whenever a Secret can be
+  granted (and `launch-secrets-empty` with no warning when none can); a Session
+  launched with the grant lists it on its page; the page content never holds a
+  value.
+- **The 166 tests of tickets 01–08 pass unchanged**, and `cd v1 && npm test` is
+  still 229.
 
 ## Milestone summaries
