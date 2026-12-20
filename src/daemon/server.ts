@@ -13,6 +13,7 @@ import fs from "node:fs";
 import http from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import { WebSocketServer, type WebSocket } from "ws";
 
 import { errorMessage, FactoryError } from "../errors.ts";
 import { ARCHIVE_LIMITS } from "../sandbox/tar.ts";
@@ -38,13 +39,16 @@ import {
   ModelMetadataPatch,
   UpdateEnvironmentRequest,
   UpdateSettingsRequest,
+  type EventView,
 } from "../schema.ts";
 import { PACKAGE_NAME, VERSION } from "../version.ts";
+import { EventHub, WS_CLOSE_GOING_AWAY } from "./events.ts";
 import { readJsonBody, readRawBody, sendApiError, sendJson, validateBody } from "./http.ts";
 import { defaultWebRoot, serveStatic } from "./static-files.ts";
 import { resolvePaths, type DaemonPaths } from "./paths.ts";
 import { FactoryStore } from "./store.ts";
 import { bearerToken, loadOrCreateToken, tokenMatches, type ResolvedToken } from "./token.ts";
+import { wsSink } from "./ws-sink.ts";
 
 /** Default TCP port of the Dashboard and API. */
 export const DEFAULT_PORT = 8787;
@@ -66,6 +70,11 @@ export interface DaemonOptions {
   log?: (line: string) => void;
   /** Environment used for `PAT_A_MAT_TOKEN`, `PAT_A_MAT_FAUX_SCRIPT` and Podman. */
   env?: NodeJS.ProcessEnv;
+  /**
+   * How long a new WebSocket connection has to authenticate (ticket 11);
+   * defaults to 5 s. Tests start in-process daemons with a short timeout.
+   */
+  wsAuthTimeoutMs?: number;
 }
 
 /** A running daemon. */
@@ -602,6 +611,7 @@ async function handleApi(
         200,
         factory.transcript(sessionId, slot, {
           ...(url.searchParams.get("after") === null ? {} : { after: url.searchParams.get("after") ?? "" }),
+          ...(url.searchParams.get("before") === null ? {} : { before: url.searchParams.get("before") ?? "" }),
           ...(url.searchParams.get("limit") === null ? {} : { limit: url.searchParams.get("limit") ?? "" }),
         }),
       );
@@ -610,6 +620,18 @@ async function handleApi(
   }
 
   sendApiError(res, 404, "not_found", `no API route ${method} ${pathname}`);
+}
+
+/** True when a client may subscribe to this view: its Session (and Slot) exists now. */
+function eventViewExists(factory: Factory, view: EventView): boolean {
+  if (view.kind === "overview") return true;
+  try {
+    const session = factory.getSession(view.sessionId);
+    if (view.kind === "session") return true;
+    return session.agents.some((agent) => agent.slot === view.slot);
+  } catch {
+    return false;
+  }
 }
 
 /** Start the Factory daemon and resolve once it is listening. */
@@ -636,7 +658,18 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   }
 
   const secrets = new SecretsService({ secrets: new SecretFile(paths.secrets), store, log });
-  const factory = new SessionFactory({ home: paths.home, store, env, log, secrets });
+  // The live event hub: one WebSocket per Dashboard client, a subscription per
+  // view (ticket 11). The Factory publishes Session changes, finalized
+  // transcript entries and partial tokens through it.
+  let factoryRef: Factory | null = null;
+  const hub = new EventHub({
+    token: token.token,
+    lookup: { exists: (view: EventView): boolean => factoryRef !== null && eventViewExists(factoryRef, view) },
+    ...(options.wsAuthTimeoutMs === undefined ? {} : { authTimeoutMs: options.wsAuthTimeoutMs }),
+    log,
+  });
+  const factory = new SessionFactory({ home: paths.home, store, env, log, secrets, events: hub });
+  factoryRef = factory;
   redact = (text: string): string => factory.redactAll(text);
   // The built-in faux Provider of tests and demos is a real record, so its
   // limits can be edited like any other Provider's.
@@ -668,6 +701,20 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
       return;
     }
 
+    // A plain HTTP request to the event endpoint: the token was fine, but the
+    // live stream is a WebSocket (ticket 11).
+    if (pathname === "/api/events") {
+      sendApiError(
+        res,
+        426,
+        "upgrade_required",
+        "the live event stream is a WebSocket: connect to /api/events with `Upgrade: websocket` and send " +
+          '{ "type": "auth", "token": ... } as the first frame',
+        { Upgrade: "websocket", Connection: "Upgrade" },
+      );
+      return;
+    }
+
     void handleApi(req, res, url, factory, startedAt).catch((error: unknown) => {
       if (res.headersSent) {
         res.end();
@@ -680,6 +727,31 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
       const message = factory.redactAll(errorMessage(error));
       log(`api error on ${req.method ?? "?"} ${pathname}: ${message}`);
       sendApiError(res, 500, "internal_error", message);
+    });
+  });
+
+  // `/api/events` is the one WebSocket endpoint. The upgrade request carries no
+  // credentials — the browser cannot set an Authorization header on a
+  // WebSocket, and a token in the URL would end up in logs and history — so the
+  // token arrives in the first frame (`{ type: "auth", token }`). A query
+  // string is ignored.
+  const wss = new WebSocketServer({ noServer: true, maxPayload: 64 * 1024 });
+  server.on("upgrade", (req, socket, head) => {
+    const pathname = new URL(req.url ?? "/", "http://localhost").pathname;
+    if (pathname !== "/api/events") {
+      socket.destroy();
+      return;
+    }
+    wss.handleUpgrade(req, socket, head, (ws: WebSocket) => {
+      const connection = hub.attach(wsSink(ws));
+      ws.on("message", (data: unknown) => {
+        if (typeof data === "string") connection.receive(data);
+        else if (Buffer.isBuffer(data)) connection.receive(data.toString("utf8"));
+        else if (Array.isArray(data)) connection.receive(Buffer.concat(data as Buffer[]).toString("utf8"));
+        else connection.receive(Buffer.from(data as ArrayBuffer).toString("utf8"));
+      });
+      ws.on("close", () => connection.socketClosed());
+      ws.on("error", () => connection.socketClosed());
     });
   });
 
@@ -720,6 +792,11 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
     close: async () => {
       if (closed) return;
       closed = true;
+      // WebSocket clients get a close frame (`1001 going away`) and the server
+      // stops accepting connections; a client that does not finish the closing
+      // handshake is terminated by the sink so shutdown never waits on it.
+      hub.closeAll(WS_CLOSE_GOING_AWAY, "the Factory is shutting down");
+      wss.close();
       const stopped = new Promise<void>((resolve) => server.close(() => resolve()));
       server.closeAllConnections?.();
       await stopped;

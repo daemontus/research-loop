@@ -91,13 +91,75 @@ export interface TranscriptEntry {
   message: unknown;
 }
 
+/**
+ * One page of an Agent's transcript (ticket 11). `nextCursor` is the `after`
+ * cursor of the next newer page (null at the newest entry); `prevCursor` is the
+ * `before` cursor of the next older page (null at entry 1). A page never holds
+ * more than the server's page cap, whatever `limit` it asked for.
+ */
 export interface TranscriptPage {
   agentId: string;
   slot: string;
   entries: TranscriptEntry[];
   nextCursor: string | null;
+  prevCursor: string | null;
+  hasMore: boolean;
+  hasOlder: boolean;
+  /** 0-based index of `entries[0]` in the whole transcript; null when the page is empty. */
+  index: number | null;
   total: number;
+  lastSeq: number;
 }
+
+// ---------------------------------------------------------------------------
+// Live events over the one WebSocket (`/api/events`, ticket 11)
+// ---------------------------------------------------------------------------
+
+/** What a Dashboard client subscribes to on the WebSocket: one subscription per view. */
+export type EventView =
+  | { kind: "overview" }
+  | { kind: "session"; sessionId: string }
+  | { kind: "transcript"; sessionId: string; slot: string };
+
+/** A Session changed: status, pause, Agents, error, Secrets grant or skills. */
+export interface SessionEvent {
+  kind: "session";
+  session: Session;
+}
+
+/** A finalized entry was appended to an Agent's transcript. */
+export interface TranscriptEntryEvent {
+  kind: "transcript.entry";
+  sessionId: string;
+  slot: string;
+  entry: TranscriptEntry;
+}
+
+/**
+ * Partial tokens of the assistant message streaming right now — never part of
+ * the JSONL transcript. `start` clears the partial text, `delta` appends to
+ * `field` (`text` or `thinking`), `reset` drops it; the final message arrives
+ * as a `transcript.entry` event.
+ */
+export interface TranscriptDeltaEvent {
+  kind: "transcript.delta";
+  sessionId: string;
+  slot: string;
+  phase: "start" | "delta" | "reset";
+  field?: "text" | "thinking";
+  text?: string;
+}
+
+export type FactoryEvent = SessionEvent | TranscriptEntryEvent | TranscriptDeltaEvent;
+
+/** A frame the server sends on `/api/events`. */
+export type EventServerFrame =
+  | { type: "auth.ok" }
+  | { type: "subscribed"; view: EventView }
+  | { type: "unsubscribed"; view: EventView }
+  | { type: "event"; seq: number; event: FactoryEvent }
+  | { type: "resync"; lastSeq: number }
+  | { type: "error"; code: string; message: string };
 
 export type ProviderKind = "catalog" | "custom" | "faux";
 
@@ -684,19 +746,26 @@ export async function giveFinalApproval(token: string, id: string, signal?: Abor
   });
 }
 
-/** `GET /api/sessions/{id}/agents/{slot}/transcript`: one page of an Agent's transcript. */
+/**
+ * `GET /api/sessions/{id}/agents/{slot}/transcript`: one page of an Agent's
+ * transcript by cursor. `after` pages towards newer entries, `before` pages
+ * towards older ones; without either the oldest page comes back.
+ */
 export async function fetchTranscript(
   token: string,
   id: string,
   slot: string,
-  after: number,
-  limit = 200,
+  query: { after?: number; before?: number; limit?: number } = {},
   signal?: AbortSignal,
 ): Promise<TranscriptPage> {
-  const query = `after=${after}&limit=${limit}`;
+  const params = new URLSearchParams();
+  if (query.after !== undefined) params.set("after", String(query.after));
+  if (query.before !== undefined) params.set("before", String(query.before));
+  if (query.limit !== undefined) params.set("limit", String(query.limit));
+  const suffix = params.toString();
   return await request<TranscriptPage>(
     token,
-    `/api/sessions/${encodeURIComponent(id)}/agents/${encodeURIComponent(slot)}/transcript?${query}`,
+    `/api/sessions/${encodeURIComponent(id)}/agents/${encodeURIComponent(slot)}/transcript${suffix === "" ? "" : `?${suffix}`}`,
     signal === undefined ? {} : { signal },
   );
 }

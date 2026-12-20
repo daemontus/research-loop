@@ -714,19 +714,238 @@ export const TranscriptEntry = Type.Object(
 );
 export type TranscriptEntry = Static<typeof TranscriptEntry>;
 
-/** `GET /api/sessions/{id}/agents/{slot}/transcript`: one page of an Agent's transcript. */
+/**
+ * `GET /api/sessions/{id}/agents/{slot}/transcript`: one page of an Agent's
+ * transcript (ticket 11). A transcript is read through two cursors:
+ *
+ * - `nextCursor` is the `after` value of the next **newer** page (the last
+ *   entry's seq), or null when this page reaches the newest entry;
+ * - `prevCursor` is the `before` value of the next **older** page (the first
+ *   entry's seq), or null when this page reaches entry 1.
+ *
+ * `hasMore` / `hasOlder` say the same thing as a boolean, `index` is the
+ * 0-based position of `entries[0]` in the whole transcript (null when the page
+ * is empty), `total` is how many entries the transcript holds so far and
+ * `lastSeq` the seq of its newest entry (0 when empty). A page never holds more
+ * than the page cap (`MAX_TRANSCRIPT_PAGE`), however big a `limit` it asked for.
+ * Cursors are `seq` values: transcripts are append-only and `seq` is never
+ * reused, so paging with a cursor never duplicates or skips an entry when more
+ * entries are appended while a client pages.
+ */
 export const TranscriptPage = Type.Object(
   {
     agentId: Type.String(),
     slot: Type.String(),
     entries: Type.Array(TranscriptEntry),
-    /** Pass this to `after` for the next page; null when `entries` reaches the end of the transcript. */
-    nextCursor: Type.Union([Type.String(), Type.Null()]),
+    nextCursor: Type.Union([Type.String(), Type.Null()], {
+      description: "pass this as `after` for the next newer page; null when this page reaches the newest entry",
+    }),
+    prevCursor: Type.Union([Type.String(), Type.Null()], {
+      description: "pass this as `before` for the next older page; null when this page reaches entry 1",
+    }),
+    hasMore: Type.Boolean({ description: "true when the transcript holds entries newer than this page" }),
+    hasOlder: Type.Boolean({ description: "true when the transcript holds entries older than this page" }),
+    index: Type.Union([Type.Integer({ minimum: 0 }), Type.Null()], {
+      description: "0-based index of `entries[0]` within the transcript; null when `entries` is empty",
+    }),
     total: Type.Integer({ minimum: 0, description: "entries in the Agent's transcript so far" }),
+    lastSeq: Type.Integer({ minimum: 0, description: "the seq of the newest entry in the transcript so far; 0 when empty" }),
   },
   { $id: "TranscriptPage", additionalProperties: false },
 );
 export type TranscriptPage = Static<typeof TranscriptPage>;
+
+// ---------------------------------------------------------------------------
+// Live events (ticket 11): one WebSocket per client, a subscription per view
+// ---------------------------------------------------------------------------
+
+/**
+ * What a Dashboard client subscribes to on the WebSocket (`/api/events`). One
+ * subscription per view; the server sends an event only to clients whose
+ * subscription covers it.
+ *
+ * - `overview`: the factory overview — a `session` event for every Session;
+ * - `session`: one Session's page and controls — `session` events for that
+ *   Session only;
+ * - `transcript`: one Agent's transcript — `transcript.entry` and
+ *   `transcript.delta` events for that Agent, plus `session` events for the
+ *   Session it belongs to (its status badge and controls).
+ */
+export const EventView = Type.Union(
+  [
+    Type.Object({ kind: Type.Literal("overview") }, { additionalProperties: false }),
+    Type.Object(
+      { kind: Type.Literal("session"), sessionId: Type.String({ minLength: 1 }) },
+      { additionalProperties: false },
+    ),
+    Type.Object(
+      {
+        kind: Type.Literal("transcript"),
+        sessionId: Type.String({ minLength: 1 }),
+        slot: Type.String({ minLength: 1 }),
+      },
+      { additionalProperties: false },
+    ),
+  ],
+  { $id: "EventView" },
+);
+export type EventView = Static<typeof EventView>;
+
+/**
+ * The first frame a client sends on the WebSocket: the API token. The token is
+ * never put in the WebSocket URL (browsers cannot set an Authorization header
+ * on a WebSocket, and a token in a URL ends up in logs and history); it arrives
+ * in this frame instead. A connection that does not authenticate within the
+ * timeout, or sends anything else first, is closed with code `4401`.
+ */
+export const EventAuthMessage = Type.Object(
+  { type: Type.Literal("auth"), token: Type.String({ minLength: 1 }) },
+  { $id: "EventAuthMessage", additionalProperties: false },
+);
+export type EventAuthMessage = Static<typeof EventAuthMessage>;
+
+/** Subscribe to one view (idempotent). */
+export const EventSubscribeMessage = Type.Object(
+  { type: Type.Literal("subscribe"), view: EventView },
+  { $id: "EventSubscribeMessage", additionalProperties: false },
+);
+export type EventSubscribeMessage = Static<typeof EventSubscribeMessage>;
+
+/** Stop receiving events for one view. */
+export const EventUnsubscribeMessage = Type.Object(
+  { type: Type.Literal("unsubscribe"), view: EventView },
+  { $id: "EventUnsubscribeMessage", additionalProperties: false },
+);
+export type EventUnsubscribeMessage = Static<typeof EventUnsubscribeMessage>;
+
+/** Every frame a client may send. */
+export const EventClientMessage = Type.Union(
+  [EventAuthMessage, EventSubscribeMessage, EventUnsubscribeMessage],
+  { $id: "EventClientMessage" },
+);
+export type EventClientMessage = Static<typeof EventClientMessage>;
+
+/**
+ * A Session changed: its status, `paused` flag, Agents, error, Secrets grant or
+ * skills. Sent for an `overview` subscriber (every Session), a `session`
+ * subscriber of that Session, and a `transcript` subscriber of an Agent of it.
+ */
+export const SessionEvent = Type.Object(
+  { kind: Type.Literal("session"), session: Session },
+  { $id: "SessionEvent", additionalProperties: false },
+);
+export type SessionEvent = Static<typeof SessionEvent>;
+
+/** A finalized entry was appended to an Agent's transcript (ticket 11). */
+export const TranscriptEntryEvent = Type.Object(
+  {
+    kind: Type.Literal("transcript.entry"),
+    sessionId: Type.String(),
+    slot: Type.String(),
+    entry: TranscriptEntry,
+  },
+  { $id: "TranscriptEntryEvent", additionalProperties: false },
+);
+export type TranscriptEntryEvent = Static<typeof TranscriptEntryEvent>;
+
+/**
+ * Partial tokens of the assistant message that is streaming right now — the
+ * one thing that is **not** in the JSONL transcript (only finalized messages
+ * are written there).
+ *
+ * - `phase: "start"`: a new assistant message began streaming; the client
+ *   clears whatever partial text it shows;
+ * - `phase: "delta"`: append `text` to the partial message's field (`text` or
+ *   `thinking`);
+ * - `phase: "reset"`: the stream ended without recording an entry (the request
+ *   was refused by the pause gate); the client drops its partial text.
+ *
+ * The final assistant message arrives as a `transcript.entry` event; its text
+ * holds the whole answer and replaces the partial one.
+ */
+export const TranscriptDeltaEvent = Type.Object(
+  {
+    kind: Type.Literal("transcript.delta"),
+    sessionId: Type.String(),
+    slot: Type.String(),
+    phase: Type.Union([Type.Literal("start"), Type.Literal("delta"), Type.Literal("reset")]),
+    field: Type.Optional(Type.Union([Type.Literal("text"), Type.Literal("thinking")])),
+    text: Type.Optional(Type.String()),
+  },
+  { $id: "TranscriptDeltaEvent", additionalProperties: false },
+);
+export type TranscriptDeltaEvent = Static<typeof TranscriptDeltaEvent>;
+
+/** What a subscribed view can receive. */
+export const FactoryEvent = Type.Union([SessionEvent, TranscriptEntryEvent, TranscriptDeltaEvent], {
+  $id: "FactoryEvent",
+});
+export type FactoryEvent = Static<typeof FactoryEvent>;
+
+/** The server accepted the token; subscribe frames may follow. */
+export const EventAuthOk = Type.Object(
+  { type: Type.Literal("auth.ok") },
+  { $id: "EventAuthOk", additionalProperties: false },
+);
+export type EventAuthOk = Static<typeof EventAuthOk>;
+
+/** The server recorded a subscription (sent for every `subscribe`). */
+export const EventSubscribed = Type.Object(
+  { type: Type.Literal("subscribed"), view: EventView },
+  { $id: "EventSubscribed", additionalProperties: false },
+);
+export type EventSubscribed = Static<typeof EventSubscribed>;
+
+/** The server dropped a subscription (sent for every `unsubscribe`). */
+export const EventUnsubscribed = Type.Object(
+  { type: Type.Literal("unsubscribed"), view: EventView },
+  { $id: "EventUnsubscribed", additionalProperties: false },
+);
+export type EventUnsubscribed = Static<typeof EventUnsubscribed>;
+
+/**
+ * One event frame. `seq` numbers the event frames of this connection from 1,
+ * so a client can see a gap; a gap (or a `resync` frame) means the client
+ * refetches its views over REST from the cursors it holds.
+ */
+export const EventFrame = Type.Object(
+  {
+    type: Type.Literal("event"),
+    seq: Type.Integer({ minimum: 1, description: "event frame number within this connection, from 1" }),
+    event: FactoryEvent,
+  },
+  { $id: "EventFrame", additionalProperties: false },
+);
+export type EventFrame = Static<typeof EventFrame>;
+
+/**
+ * The server dropped events for a slow client (its outbound buffer or queue
+ * hit the bound) and is telling it to refetch: `lastSeq` is the last event
+ * frame `seq` that was delivered before the drop. Events published while a
+ * resync is pending are dropped too; normal delivery resumes after this frame.
+ */
+export const EventResync = Type.Object(
+  {
+    type: Type.Literal("resync"),
+    lastSeq: Type.Integer({ minimum: 0, description: "the last event frame seq delivered before the drop" }),
+  },
+  { $id: "EventResync", additionalProperties: false },
+);
+export type EventResync = Static<typeof EventResync>;
+
+/** A refused or malformed frame; a connection is closed after an auth error. */
+export const EventServerError = Type.Object(
+  { type: Type.Literal("error"), code: Type.String(), message: Type.String() },
+  { $id: "EventServerError", additionalProperties: false },
+);
+export type EventServerError = Static<typeof EventServerError>;
+
+/** Every frame the server may send. */
+export const EventServerMessage = Type.Union(
+  [EventAuthOk, EventSubscribed, EventUnsubscribed, EventFrame, EventResync, EventServerError],
+  { $id: "EventServerMessage" },
+);
+export type EventServerMessage = Static<typeof EventServerMessage>;
 
 // ---------------------------------------------------------------------------
 // Providers, model metadata and Provider limits

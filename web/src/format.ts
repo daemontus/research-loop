@@ -1,7 +1,7 @@
 /**
  * Turning what the API returns into what the Dashboard shows.
  */
-import type { TranscriptEntry } from "./api.ts";
+import type { Session, TranscriptEntry } from "./api.ts";
 
 /** `awaiting_final_approval` reads as "awaiting final approval". */
 export function statusLabel(status: string): string {
@@ -76,4 +76,86 @@ export function readMessage(entry: TranscriptEntry): MessageView {
     view.tool = { name: typeof message.toolName === "string" ? message.toolName : "tool", isError: message.isError === true };
   }
   return view;
+}
+
+/**
+ * One-shot Sessions skip the Session page (ticket 11): the overview and the
+ * launch form open the Agent transcript directly. Workflows with a task tree
+ * worth a page of its own (planned one-shot, multi-task) do not skip it.
+ */
+export function skipsSessionPage(workflow: string): boolean {
+  return workflow === "one-shot";
+}
+
+/** The Agent a Session's direct link opens: one that is working or queued, else the first Slot. */
+export function primaryAgentSlot(session: Session): string {
+  const active = session.agents.find((agent) => agent.status === "working" || agent.status === "queued");
+  return active?.slot ?? session.agents[0]?.slot ?? "worker";
+}
+
+/** Rough progress of a Session, derived honestly from its status (the phase it is in). */
+export function progressLabel(session: Session): string {
+  switch (session.status) {
+    case "worker_working":
+      return "worker working on the task";
+    case "reviewer_reviewing":
+      return "reviewer reviewing the worker's result";
+    case "reviewer_skill_review":
+      return "reviewer deciding a skill install";
+    case "awaiting_final_approval":
+      return "waiting for your Final approval";
+    case "completed":
+      return "completed";
+    case "failed":
+      return "failed";
+    case "aborted":
+      return "stopped by the Operator";
+    default:
+      return statusLabel(String(session.status));
+  }
+}
+
+/** The Agents that are working or queued right now, as a short label. */
+export function activeAgentsLabel(session: Session): string {
+  const active = session.agents.filter((agent) => agent.status === "working" || agent.status === "queued");
+  if (active.length === 0) return "none";
+  return active.map((agent) => `${agent.slot} (${agent.status})`).join(", ");
+}
+
+/** What the Session page says about this Session's review (ticket 11: no transcript content is loaded there). */
+export function reviewSummary(session: Session): string {
+  switch (session.status) {
+    case "worker_working":
+      return "Review starts after the worker submits its result.";
+    case "reviewer_reviewing":
+      return "The reviewer is reviewing the worker's result.";
+    case "reviewer_skill_review":
+      return "The reviewer is deciding a skill install proposal.";
+    case "awaiting_final_approval":
+      return "The reviewer accepted the result; the Session waits for your Final approval.";
+    case "completed":
+      return "The reviewer accepted the result and the Session is completed.";
+    case "failed":
+      return "The Session failed before a review finished.";
+    case "aborted":
+      return "The Session was stopped by the Operator.";
+    default:
+      return statusLabel(String(session.status));
+  }
+}
+
+/** The body text a transcript entry carries, for tests and list rows. */
+export function entryRoleTitle(role: string): string {
+  switch (role) {
+    case "system":
+      return "system prompt";
+    case "user":
+      return "Factory";
+    case "assistant":
+      return "Agent";
+    case "toolResult":
+      return "tool";
+    default:
+      return role;
+  }
 }

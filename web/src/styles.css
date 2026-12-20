@@ -510,3 +510,194 @@ label.secret-grant input {
 code.secret-name {
   margin-right: 0.35rem;
 }
+
+/* The three-level lazy Dashboard (ticket 11). */
+
+.session-list li.session-row {
+  display: block;
+  padding-bottom: 0.75rem;
+}
+
+.session-row-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+}
+
+.session-row-facts {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 0.15rem 0.75rem;
+  margin: 0.4rem 0 0;
+  font-size: 0.85rem;
+}
+
+.session-row-facts dt {
+  color: var(--muted);
+}
+
+.session-row-facts dd {
+  margin: 0;
+}
+
+.session-controls {
+  display: grid;
+  gap: 0.4rem;
+  margin: 0.5rem 0 0.85rem;
+}
+
+.session-state {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.4rem;
+}
+
+.session-id {
+  font-family: ui-monospace, "SF Mono", Menlo, monospace;
+}
+
+.session-grants {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem;
+  align-items: center;
+  font-size: 0.85rem;
+}
+
+.session-actions {
+  margin-top: 0.2rem;
+}
+
+.crumbs {
+  display: flex;
+  gap: 1rem;
+  align-items: center;
+  margin-bottom: 0.25rem;
+}
+
+.agent-tabs {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  margin: 0.5rem 0 0.75rem;
+}
+
+.agent-tabs .tab {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  background: none;
+  border: 1px solid color-mix(in srgb, var(--fg) 20%, transparent);
+  color: inherit;
+  padding: 0.25rem 0.6rem;
+  border-radius: 999px;
+  font-size: 0.85rem;
+}
+
+.agent-tabs .tab.active {
+  border-color: var(--accent);
+  color: var(--accent);
+}
+
+.transcript-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.75rem;
+  align-items: baseline;
+  min-height: 1.2rem;
+  font-size: 0.85rem;
+}
+
+/* The windowed transcript list: only the rows in this box are rendered. */
+.transcript-window {
+  position: relative;
+  height: 65vh;
+  min-height: 20rem;
+  overflow-y: auto;
+  margin-top: 0.5rem;
+  border: 1px solid color-mix(in srgb, var(--fg) 10%, transparent);
+  border-radius: 0.5rem;
+  padding: 0.25rem;
+}
+
+.transcript-inner {
+  position: relative;
+  width: 100%;
+}
+
+.transcript-row {
+  padding: 0.3rem 0.35rem;
+}
+
+.transcript-row .entry {
+  margin: 0;
+}
+
+.entry.partial {
+  border-style: dashed;
+  border-left: 3px solid var(--accent);
+}
+
+/* Session page sections (ticket 11). */
+
+.task-tree {
+  border: 1px solid color-mix(in srgb, var(--fg) 10%, transparent);
+  border-radius: 0.5rem;
+  padding: 0.6rem 0.75rem;
+}
+
+.task-root {
+  display: flex;
+  gap: 0.5rem;
+  align-items: baseline;
+  padding-bottom: 0.4rem;
+  border-bottom: 1px solid color-mix(in srgb, var(--fg) 8%, transparent);
+}
+
+.task-label {
+  font-weight: 600;
+}
+
+.task-nodes,
+.task-children {
+  list-style: none;
+  margin: 0.4rem 0 0;
+  padding-left: 1rem;
+  display: grid;
+  gap: 0.35rem;
+}
+
+.task-nodes > li {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: baseline;
+}
+
+.plans,
+.reviews {
+  border: 1px solid color-mix(in srgb, var(--fg) 10%, transparent);
+  border-radius: 0.5rem;
+  padding: 0.6rem 0.75rem;
+}
+
+.plans p,
+.reviews p {
+  margin: 0.25rem 0;
+}
+
+.conn {
+  font-size: 0.78rem;
+  color: var(--muted);
+}
+
+.conn-live {
+  color: var(--accent);
+}
+
+.conn-reconnecting,
+.conn-connecting {
+  color: #b58900;
+}

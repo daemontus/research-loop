@@ -41,6 +41,23 @@ export interface RecordedMessage {
   message: Message;
 }
 
+/**
+ * A partial token event of the assistant message that is streaming right now
+ * (ticket 11). Nothing here is ever written to the transcript: only the final
+ * message, at `message_end`, becomes a `TranscriptEntry`.
+ *
+ * - `start`: a new assistant message began streaming; drop any partial text;
+ * - `delta`: append `text` to the partial message's `field` (`text` or
+ *   `thinking`);
+ * - `reset`: the stream ended without a message that is recorded (the pause
+ *   gate refused the request).
+ */
+export interface StreamDelta {
+  phase: "start" | "delta" | "reset";
+  field?: "text" | "thinking";
+  text?: string;
+}
+
 /** Why the Factory put a message into a conversation. */
 export interface SendOptions {
   purpose: TranscriptPurpose;
@@ -81,6 +98,11 @@ export interface OpenConversationOptions {
   history?: Message[];
   /** Called for every message appended to the conversation, in order. */
   onMessage: (record: RecordedMessage) => void;
+  /**
+   * Called for every partial token of the assistant message that is streaming
+   * (ticket 11). Optional, and never part of the durable transcript.
+   */
+  onDelta?: (delta: StreamDelta) => void;
   /**
    * Awaited before every model request: the gate for pause/resume (ticket 04)
    * and Provider limits (ticket 05). Throwing ends the run with an error.

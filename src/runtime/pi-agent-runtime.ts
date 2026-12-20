@@ -21,6 +21,7 @@ import type {
   RecordedMessage,
   RunOutcome,
   SendOptions,
+  StreamDelta,
 } from "./types.ts";
 
 /** How many model requests one `send` may make before the loop is stopped. */
@@ -45,6 +46,7 @@ class PiAgentConversation implements AgentConversation {
   readonly slot: string;
   #agent: Agent;
   #onMessage: (record: RecordedMessage) => void;
+  #onDelta: ((delta: StreamDelta) => void) | undefined;
   #maxRequestsPerRun: number;
   #requests = 0;
   #toolCallsInCurrentTurn = 0;
@@ -60,6 +62,7 @@ class PiAgentConversation implements AgentConversation {
   constructor(options: OpenConversationOptions, maxRequestsPerRun: number) {
     this.slot = options.slot;
     this.#onMessage = options.onMessage;
+    this.#onDelta = options.onDelta;
     this.#maxRequestsPerRun = maxRequestsPerRun;
 
     const agent = new Agent({
@@ -114,7 +117,27 @@ class PiAgentConversation implements AgentConversation {
     this.#onMessage(entry);
   }
 
+  #delta(delta: StreamDelta): void {
+    this.#onDelta?.(delta);
+  }
+
   #handleEvent(event: AgentEvent): void {
+    // Partial tokens (ticket 11): the assistant message that is streaming right
+    // now. They are forwarded to whoever subscribed to the transcript and are
+    // never recorded — only a `message_end` message becomes a transcript entry.
+    if (event.type === "message_start") {
+      if ((event.message as Message).role === "assistant") this.#delta({ phase: "start" });
+      return;
+    }
+    if (event.type === "message_update") {
+      const update = event.assistantMessageEvent;
+      if (update.type === "text_delta") {
+        this.#delta({ phase: "delta", field: "text", text: update.delta });
+      } else if (update.type === "thinking_delta") {
+        this.#delta({ phase: "delta", field: "thinking", text: update.delta });
+      }
+      return;
+    }
     if (event.type !== "message_end") return;
     const message = event.message as Message;
     if (message.role === "user") {
@@ -134,6 +157,9 @@ class PiAgentConversation implements AgentConversation {
         // recorded (nor replayed after a restart).
         this.#refused = false;
         this.#pendingPurpose = null;
+        // No entry follows a refused request: tell subscribers to drop the
+        // partial text of any stream that started before the refusal.
+        this.#delta({ phase: "reset" });
         return;
       }
       this.#toolCallsInCurrentTurn = message.content.filter((block) => block.type === "toolCall").length;

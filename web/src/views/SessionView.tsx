@@ -1,21 +1,16 @@
 import { useCallback, useEffect, useState, type JSX } from "react";
 
-import {
-  abortSession,
-  fetchSession,
-  fetchSessionExport,
-  giveFinalApproval,
-  pauseSession,
-  resumeSession,
-  type Session,
-} from "../api.ts";
-import { isTerminalStatus, statusLabel, timeLabel } from "../format.ts";
-
-const POLL_MS = 2000;
+import { fetchSession, type Session } from "../api.ts";
+import { useEventView, type EventClient, type ResyncInfo } from "../events.ts";
+import { reviewSummary, skipsSessionPage, timeLabel } from "../format.ts";
+import { SessionControls } from "./SessionControls.tsx";
+import { TaskTree } from "./TaskTree.tsx";
 
 interface Props {
   token: string;
   sessionId: string;
+  /** The page's one WebSocket client; this page subscribes to the `session` view. */
+  events: EventClient | null;
   /** Open one Agent's transcript page. */
   onOpenTranscript: (sessionId: string, slot: string) => void;
   /** Go back to the factory overview. */
@@ -23,81 +18,63 @@ interface Props {
 }
 
 /**
- * One Session: what was asked, its status, its Agents, and its controls — pause,
- * resume, abort, and Final approval while the Session waits for it.
+ * The Session page (level 2 of the Dashboard hierarchy, ticket 11): the task
+ * tree, Plans, statuses and reviews — and **no transcript content**. It loads
+ * the Session record from REST, then follows the `session` view of the page's
+ * one WebSocket. Transcripts are one click away on each Agent's own page.
+ *
+ * One-shot Sessions skip this page in the Launcher and the overview (they open
+ * the transcript directly); the page still renders for a direct link and for
+ * the Workflows of tickets 19 and 20 that extend `TaskTree` and the Plans and
+ * Reviews sections.
  */
-export function SessionView({ token, sessionId, onOpenTranscript, onBack }: Props): JSX.Element {
+export function SessionView({ token, sessionId, events, onOpenTranscript, onBack }: Props): JSX.Element {
   const [session, setSession] = useState<Session | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
 
   const refresh = useCallback(
-    (signal: AbortSignal) => {
+    (signal?: AbortSignal) => {
       fetchSession(token, sessionId, signal)
         .then((result) => {
           setSession(result);
           setError(null);
         })
         .catch((cause: unknown) => {
-          if (signal.aborted) return;
+          if (signal?.aborted === true) return;
           setError(cause instanceof Error ? cause.message : String(cause));
         });
     },
     [sessionId, token],
   );
 
+  // The Session record comes from REST on open and after a resync; everything
+  // else arrives as `session` events for the subscribed view.
   useEffect(() => {
     const controller = new AbortController();
+    setSession(null);
+    setError(null);
     refresh(controller.signal);
-    const timer = window.setInterval(() => {
-      refresh(controller.signal);
-    }, POLL_MS);
-    return () => {
-      controller.abort();
-      window.clearInterval(timer);
-    };
+    return () => controller.abort();
   }, [refresh]);
 
-  const apply = useCallback(
-    (action: (token: string, id: string) => Promise<Session>) => {
-      setBusy(true);
-      action(token, sessionId)
-        .then((result) => {
-          setSession(result);
-          setError(null);
-        })
-        .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)))
-        .finally(() => setBusy(false));
+  useEventView(
+    events,
+    { kind: "session", sessionId },
+    (event) => {
+      if (event.kind !== "session" || event.session.id !== sessionId) return;
+      setSession(event.session);
+      setError(null);
     },
-    [sessionId, token],
+    (_info: ResyncInfo) => {
+      refresh();
+    },
   );
-
-  const approve = useCallback(() => apply(giveFinalApproval), [apply]);
-
-  /** Download the Sandbox as a tar archive: the file is fetched with the token and saved by the browser. */
-  const exportSandbox = useCallback(() => {
-    setBusy(true);
-    fetchSessionExport(token, sessionId)
-      .then(({ blob, filename }) => {
-        const url = URL.createObjectURL(blob);
-        const anchor = document.createElement("a");
-        anchor.href = url;
-        anchor.download = filename;
-        document.body.appendChild(anchor);
-        anchor.click();
-        anchor.remove();
-        window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
-        setError(null);
-      })
-      .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)))
-      .finally(() => setBusy(false));
-  }, [sessionId, token]);
 
   return (
     <div className="stack">
       <section className="panel">
-        <button type="button" className="link" onClick={onBack}>
-          ← All Sessions
+        <button type="button" className="link" data-testid="back-to-overview" onClick={onBack}>
+          ← Factory
         </button>
         {error !== null ? (
           <p className="error" role="alert">
@@ -109,38 +86,26 @@ export function SessionView({ token, sessionId, onOpenTranscript, onBack }: Prop
         ) : (
           <>
             <h2 className="session-title">{session.prompt}</h2>
+            {skipsSessionPage(session.workflow) ? (
+              <p className="muted" data-testid="session-page-skipped-note">
+                A {session.workflow} Session opens straight to its Agent&apos;s transcript; this is its Session page.
+              </p>
+            ) : null}
+            <SessionControls
+              token={token}
+              session={session}
+              onChange={(next) => setSession(next)}
+              onError={(message) => setError(message)}
+            />
             <dl className="facts">
-              <dt>Status</dt>
-              <dd>
-                <span className={`badge status-${session.status}`} data-testid="session-status">
-                  {statusLabel(session.status)}
-                </span>{" "}
-                {session.paused ? (
-                  <span className="badge status-paused" data-testid="session-paused">
-                    paused
-                  </span>
-                ) : null}
-              </dd>
-              <dt>Session</dt>
-              <dd>{session.id}</dd>
               <dt>Workflow</dt>
               <dd>{session.workflow}</dd>
               <dt>Model</dt>
               <dd>{session.model}</dd>
-              <dt>Secrets granted</dt>
-              <dd data-testid="session-secrets">
-                {session.secrets.length === 0 ? (
-                  <span className="muted">none</span>
-                ) : (
-                  session.secrets.map((name) => (
-                    <code key={name} className="secret-name" data-testid="session-secret" data-secret-name={name}>
-                      {name}
-                    </code>
-                  ))
-                )}
-              </dd>
+              <dt>Environment</dt>
+              <dd>{session.environment}</dd>
               <dt>Launched</dt>
-              <dd>{session.createdAt}</dd>
+              <dd>{timeLabel(session.createdAt)}</dd>
               <dt>Final approval</dt>
               <dd>{session.autoApproveFinal ? "auto-approved by the launch flag" : "given by the Operator"}</dd>
             </dl>
@@ -149,70 +114,25 @@ export function SessionView({ token, sessionId, onOpenTranscript, onBack }: Prop
                 {session.error}
               </p>
             ) : null}
-            <div className="session-actions">
-              {!isTerminalStatus(session.status) && !session.paused ? (
-                <button
-                  type="button"
-                  data-testid="pause-session"
-                  disabled={busy}
-                  onClick={() => apply(pauseSession)}
-                >
-                  Pause
-                </button>
-              ) : null}
-              {!isTerminalStatus(session.status) && session.paused ? (
-                <button
-                  type="button"
-                  data-testid="resume-session"
-                  disabled={busy}
-                  onClick={() => apply(resumeSession)}
-                >
-                  Resume
-                </button>
-              ) : null}
-              {!isTerminalStatus(session.status) ? (
-                <button
-                  type="button"
-                  className="danger"
-                  data-testid="abort-session"
-                  disabled={busy}
-                  onClick={() => apply(abortSession)}
-                >
-                  Abort
-                </button>
-              ) : null}
-              {session.status === "awaiting_final_approval" ? (
-                <button type="button" data-testid="give-final-approval" disabled={busy} onClick={approve}>
-                  Give Final approval
-                </button>
-              ) : null}
-              <button type="button" data-testid="export-session" disabled={busy} onClick={exportSandbox}>
-                Export Sandbox
-              </button>
-            </div>
 
-            <h3>Agents</h3>
-            <ul className="agent-list">
-              {session.agents.map((agent) => (
-                <li key={agent.id}>
-                  <button
-                    type="button"
-                    className="link"
-                    data-testid={`agent-link-${agent.slot}`}
-                    onClick={() => onOpenTranscript(session.id, agent.slot)}
-                  >
-                    {agent.slot}
-                  </button>
-                  <span className="muted">
-                    {agent.role} ·{" "}
-                    <span className={`badge status-${agent.status}`} data-testid={`agent-status-${agent.slot}`}>
-                      {agent.status}
-                    </span>{" "}
-                    · updated {timeLabel(agent.updatedAt)}
-                  </span>
-                </li>
-              ))}
-            </ul>
+            <h3>Task tree</h3>
+            <TaskTree session={session} onOpenTranscript={onOpenTranscript} />
+
+            <h3>Plans</h3>
+            <section className="plans" data-testid="plans">
+              <p className="muted" data-testid="plans-empty">
+                No Plan for this Session. A planned Workflow submits a Plan here for the reviewer to approve.
+              </p>
+            </section>
+
+            <h3>Reviews</h3>
+            <section className="reviews" data-testid="reviews">
+              <p data-testid="review-summary">{reviewSummary(session)}</p>
+              <p className="muted">
+                Review rounds and feedback are the reviewer Agent&apos;s conversation; this page never loads
+                transcript content, so open the reviewer&apos;s transcript from the task tree.
+              </p>
+            </section>
           </>
         )}
       </section>

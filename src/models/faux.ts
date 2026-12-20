@@ -106,6 +106,12 @@ export interface FauxTurn {
 /** A script of turns, one list per Slot name. */
 export interface FauxScript {
   agents: Record<string, FauxTurn[]>;
+  /**
+   * Optional streaming pace (ticket 11): how many faux tokens per second the
+   * Provider emits, so a test can watch partial tokens arrive over time instead
+   * of in one burst. Absent means no pacing (every chunk is emitted at once).
+   */
+  tokensPerSecond?: number;
 }
 
 function invalid(message: string): FactoryError {
@@ -170,6 +176,13 @@ export function parseFauxScript(raw: unknown): FauxScript {
   for (const [slot, turns] of Object.entries(agents as Record<string, unknown>)) {
     if (!Array.isArray(turns)) throw invalid(`agents.${slot} must be an array of turns`);
     script.agents[slot] = turns.map((turn, index) => parseTurn(turn, `agents.${slot}[${index}]`));
+  }
+  const rate = (raw as { tokensPerSecond?: unknown }).tokensPerSecond;
+  if (rate !== undefined) {
+    if (typeof rate !== "number" || !Number.isFinite(rate) || rate <= 0) {
+      throw invalid("`tokensPerSecond` must be a positive number");
+    }
+    script.tokensPerSecond = rate;
   }
   return script;
 }
@@ -372,7 +385,11 @@ export function resolveFauxModel(
   }
   const consumed = Math.max(0, Math.floor(options.consumed ?? 0));
   const remaining = turns.slice(Math.min(consumed, turns.length));
-  const faux = fauxProvider({ provider: FAUX_PROVIDER, models: [{ id: options.modelId }] });
+  const faux = fauxProvider({
+    provider: FAUX_PROVIDER,
+    models: [{ id: options.modelId }],
+    ...(script.tokensPerSecond === undefined ? {} : { tokensPerSecond: script.tokensPerSecond }),
+  });
   faux.setResponses(fauxTurnsToResponses(remaining));
   const model = faux.getModel(options.modelId);
   if (model === undefined) throw new Error(`the faux provider did not create model ${options.modelId}`);

@@ -557,6 +557,12 @@ function toAgentRow(row: RawAgent): AgentRow {
 export class FactoryStore {
   readonly file: string;
   #db: DatabaseSync;
+  /**
+   * Called with a Session id after every write that changes a Session or one of
+   * its Agents (ticket 11: the daemon turns these into live events for the
+   * Dashboard's WebSocket subscribers).
+   */
+  #changeListener: ((sessionId: string) => void) | null = null;
 
   constructor(file: string) {
     this.file = path.resolve(file);
@@ -584,6 +590,15 @@ export class FactoryStore {
     if (this.getMeta("createdAt") === null) {
       this.#setMeta("createdAt", new Date().toISOString());
     }
+  }
+
+  /** Set (or clear) the listener told about Session and Agent writes. */
+  setChangeListener(listener: ((sessionId: string) => void) | null): void {
+    this.#changeListener = listener;
+  }
+
+  #changed(sessionId: string): void {
+    this.#changeListener?.(sessionId);
   }
 
   /** The schema version of the database on disk (0 for an empty database). */
@@ -716,6 +731,7 @@ export class FactoryStore {
       );
     const row = this.getSession(session.id);
     if (row === null) throw new Error(`the Session ${session.id} was not stored`);
+    this.#changed(session.id);
     return row;
   }
 
@@ -738,6 +754,7 @@ export class FactoryStore {
     this.#db
       .prepare("UPDATE sessions SET status = ?, error = ?, updated_at = ? WHERE id = ?")
       .run(status, error, new Date().toISOString(), id);
+    this.#changed(id);
   }
 
   /** Pause or resume a Session. The flag is durable: it survives a restart. */
@@ -745,6 +762,7 @@ export class FactoryStore {
     this.#db
       .prepare("UPDATE sessions SET paused = ?, updated_at = ? WHERE id = ?")
       .run(paused ? 1 : 0, new Date().toISOString(), id);
+    this.#changed(id);
   }
 
   /** Record the skills installed into a Session's /skills view. */
@@ -752,6 +770,7 @@ export class FactoryStore {
     this.#db
       .prepare("UPDATE sessions SET skills = ?, updated_at = ? WHERE id = ?")
       .run(JSON.stringify([...skills]), new Date().toISOString(), id);
+    this.#changed(id);
   }
 
   // -- Agents -------------------------------------------------------------
@@ -767,6 +786,7 @@ export class FactoryStore {
       .run(agent.id, agent.sessionId, agent.slot, agent.role, agent.model, agent.status, now, now);
     const row = this.getAgent(agent.sessionId, agent.slot);
     if (row === null) throw new Error(`the Agent ${agent.slot} of ${agent.sessionId} was not stored`);
+    this.#changed(agent.sessionId);
     return row;
   }
 
@@ -791,6 +811,7 @@ export class FactoryStore {
     this.#db
       .prepare("UPDATE agents SET status = ?, updated_at = ? WHERE session_id = ? AND slot = ?")
       .run(status, new Date().toISOString(), sessionId, slot);
+    this.#changed(sessionId);
   }
 
   // -- Providers ----------------------------------------------------------

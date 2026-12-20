@@ -15,10 +15,8 @@ import {
   type Session,
   type Skill,
 } from "../api.ts";
-import { statusLabel, timeLabel } from "../format.ts";
-
-/** How often the page asks the daemon for the Session list (ticket 11 replaces this with a WebSocket). */
-const POLL_MS = 2000;
+import { useEventView, type EventClient } from "../events.ts";
+import { activeAgentsLabel, progressLabel, statusLabel, timeLabel } from "../format.ts";
 
 /** The four Sandbox sources the launch form offers (ticket 07). */
 export type SourceKind = "empty" | "clone" | "host-path" | "archive";
@@ -32,12 +30,34 @@ const SOURCE_LABELS: Record<SourceKind, string> = {
 
 interface Props {
   token: string;
-  /** Go to one Session's page. */
-  onOpen: (sessionId: string) => void;
+  /** The page's one WebSocket client; the overview subscribes to the `overview` view. */
+  events: EventClient | null;
+  /**
+   * Open one Session: a one-shot Session goes straight to its Agent's
+   * transcript (the Session page is skipped), another Workflow to its page.
+   */
+  onOpen: (session: Session) => void;
 }
 
-/** The factory overview: launch a Session, and the list of every Session. */
-export function SessionsView({ token, onOpen }: Props): JSX.Element {
+/** Put a Session that changed into the list, newest first. */
+function upsertSession(current: Session[] | null, next: Session): Session[] {
+  if (current === null) return [next];
+  const index = current.findIndex((session) => session.id === next.id);
+  if (index >= 0) {
+    const copy = [...current];
+    copy[index] = next;
+    return copy;
+  }
+  return [next, ...current];
+}
+
+/**
+ * The factory overview (ticket 11): launch a Session, and every Session with
+ * its status, rough progress, active Agents and the cost and disk placeholders
+ * that tickets 13 and 14 fill in. It updates live from the `overview` view of
+ * the page's one WebSocket — there is no polling.
+ */
+export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
   const [sessions, setSessions] = useState<Session[] | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [prompt, setPrompt] = useState("");
@@ -60,31 +80,40 @@ export function SessionsView({ token, onOpen }: Props): JSX.Element {
   const [launchError, setLaunchError] = useState<string | null>(null);
 
   const refresh = useCallback(
-    (signal: AbortSignal) => {
+    (signal?: AbortSignal) => {
       fetchSessions(token, signal)
         .then((list) => {
           setSessions(list);
           setError(null);
         })
         .catch((cause: unknown) => {
-          if (signal.aborted) return;
+          if (signal?.aborted === true) return;
           setError(cause instanceof Error ? cause.message : String(cause));
         });
     },
     [token],
   );
 
+  // The initial list comes from REST; after that only the WebSocket's events
+  // update it (a reconnect or a dropped burst refetches it).
   useEffect(() => {
     const controller = new AbortController();
     refresh(controller.signal);
-    const timer = window.setInterval(() => {
-      refresh(controller.signal);
-    }, POLL_MS);
-    return () => {
-      controller.abort();
-      window.clearInterval(timer);
-    };
+    return () => controller.abort();
   }, [refresh]);
+
+  useEventView(
+    events,
+    { kind: "overview" },
+    (event) => {
+      if (event.kind !== "session") return;
+      setSessions((current) => upsertSession(current, event.session));
+      setError(null);
+    },
+    () => {
+      refresh();
+    },
+  );
 
   // The Provider choice and the model suggestions come from the API, once.
   useEffect(() => {
@@ -246,7 +275,7 @@ export function SessionsView({ token, onOpen }: Props): JSX.Element {
           setGranted([]);
           setChosenSkills([]);
           setSessions((current) => [session, ...(current ?? []).filter((item) => item.id !== session.id)]);
-          onOpen(session.id);
+          onOpen(session);
         })
         .catch((cause: unknown) => {
           setLaunchError(cause instanceof Error ? cause.message : String(cause));
@@ -499,21 +528,49 @@ export function SessionsView({ token, onOpen }: Props): JSX.Element {
         ) : (
           <ul className="session-list">
             {sessions.map((session) => (
-              <li key={session.id} data-testid="session" data-session-id={session.id}>
-                <button type="button" className="link" onClick={() => onOpen(session.id)}>
-                  <span className="session-prompt">{session.prompt}</span>
-                </button>
-                <span className={`badge status-${session.status}`} data-testid="session-status">
-                  {statusLabel(session.status)}
-                </span>
-                {session.paused ? (
-                  <span className="badge status-paused" data-testid="session-paused">
-                    paused
+              <li key={session.id} data-testid="session" data-session-id={session.id} className="session-row">
+                <div className="session-row-head">
+                  <button
+                    type="button"
+                    className="link"
+                    data-testid="open-session"
+                    onClick={() => onOpen(session)}
+                  >
+                    <span className="session-prompt">{session.prompt}</span>
+                  </button>
+                  <span className={`badge status-${session.status}`} data-testid="session-status">
+                    {statusLabel(session.status)}
                   </span>
-                ) : null}
-                <span className="muted">
-                  {session.id} · {session.model} · {timeLabel(session.createdAt)}
-                </span>
+                  {session.paused ? (
+                    <span className="badge status-paused" data-testid="session-paused">
+                      paused
+                    </span>
+                  ) : null}
+                </div>
+                <dl className="session-row-facts">
+                  <dt>Progress</dt>
+                  <dd data-testid="session-progress">{progressLabel(session)}</dd>
+                  <dt>Active Agents</dt>
+                  <dd data-testid="session-active-agents">{activeAgentsLabel(session)}</dd>
+                  <dt>Cost</dt>
+                  <dd>
+                    <span data-testid="session-cost" title="Cost tracking arrives with ticket 13">
+                      —
+                    </span>{" "}
+                    <span className="muted">not tracked yet</span>
+                  </dd>
+                  <dt>Disk</dt>
+                  <dd>
+                    <span data-testid="session-disk" title="Disk usage arrives with ticket 14">
+                      —
+                    </span>{" "}
+                    <span className="muted">not tracked yet</span>
+                  </dd>
+                  <dt>Launched</dt>
+                  <dd className="muted">
+                    {session.id} · {session.model} · {timeLabel(session.createdAt)}
+                  </dd>
+                </dl>
               </li>
             ))}
           </ul>

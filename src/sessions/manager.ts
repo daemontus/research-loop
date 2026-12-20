@@ -95,7 +95,14 @@ import {
   type TranscriptPurpose,
   type WorkflowName,
 } from "../schema.ts";
-import { TranscriptWriter, readTranscript, transcriptPath } from "../transcripts/transcript.ts";
+import {
+  DEFAULT_TRANSCRIPT_PAGE,
+  MAX_TRANSCRIPT_PAGE,
+  TranscriptWriter,
+  readTranscript,
+  transcriptPath,
+} from "../transcripts/transcript.ts";
+import type { FactoryEventSink } from "../daemon/events.ts";
 import { makeGenericTools } from "../tools/generic.ts";
 import { bindControlTools, newControlState, type ControlState, type Handoff } from "./control-tools.ts";
 import { SessionGate } from "./gate.ts";
@@ -128,10 +135,8 @@ import {
 export const MAX_NUDGES = 3;
 /** How many times the reviewer may send the result back before the Session fails. */
 export const MAX_REVIEW_ROUNDS = 25;
-/** Most entries one transcript page returns. */
-export const MAX_TRANSCRIPT_PAGE = 1000;
-/** Entries one transcript page returns when the request does not say. */
-export const DEFAULT_TRANSCRIPT_PAGE = 200;
+/** Most entries one transcript page returns (re-exported from the transcript pager). */
+export { MAX_TRANSCRIPT_PAGE, DEFAULT_TRANSCRIPT_PAGE };
 
 /**
  * What the model is told about a tool call that was in flight when the Factory
@@ -233,6 +238,11 @@ export interface FactoryOptions {
   environments?: EnvironmentService;
   /** The Skill library; defaults to `<home>/skills` with the `skills` CLI on the host. */
   skills?: SkillsService;
+  /**
+   * Where live events go (ticket 11: the daemon's WebSocket hub). Absent in
+   * tests that do not care; the Factory then publishes nothing.
+   */
+  events?: FactoryEventSink;
   log?: (line: string) => void;
 }
 
@@ -346,6 +356,19 @@ function integerParam(name: string, raw: string | undefined, fallback: number, m
   const value = Number.parseInt(raw.trim(), 10);
   if (value < min || value > max) throw invalid(`${name} must be between ${min} and ${max} (got ${value})`);
   return value;
+}
+
+/**
+ * Parse the transcript page's `limit` (ticket 11): default 200; a positive
+ * integer above the cap is clamped to the cap, anything else is a 400. A page
+ * never holds a whole transcript, however large a `limit` it asked for.
+ */
+function transcriptLimit(raw: string | undefined): number {
+  if (raw === undefined || raw.trim() === "") return DEFAULT_TRANSCRIPT_PAGE;
+  if (!/^\d+$/.test(raw.trim())) throw invalid(`limit must be a positive integer (got ${JSON.stringify(raw)})`);
+  const value = Number.parseInt(raw.trim(), 10);
+  if (value < 1) throw invalid(`limit must be a positive integer (got ${value})`);
+  return Math.min(value, MAX_TRANSCRIPT_PAGE);
 }
 
 /** A tool call of the conversation that has no tool result yet. */
@@ -500,6 +523,7 @@ export class Factory {
   #skills: SkillsService;
   #helpers: HarnessHelpers | null | undefined;
   #nestedConfig: string | null = null;
+  #events: FactoryEventSink | undefined;
 
   constructor(options: FactoryOptions) {
     this.#home = path.resolve(options.home);
@@ -511,6 +535,12 @@ export class Factory {
     // No line the Factory logs may carry a Secret's value: every line passes
     // the redactor of all stored Secrets first.
     this.#log = (line: string): void => rawLog(this.#secrets.redactAll(line));
+    this.#events = options.events;
+    if (this.#events !== undefined) {
+      // Every store write that changes a Session or one of its Agents becomes a
+      // live event for the Dashboard's WebSocket subscribers (ticket 11).
+      this.#store.setChangeListener((sessionId) => this.#sessionChanged(sessionId));
+    }
     this.#runtime = options.runtime ?? new PiAgentRuntime();
     this.#containers = options.containers ?? new PodmanRuntime({ env: this.#env, log: this.#log });
     this.#providers =
@@ -597,23 +627,46 @@ export class Factory {
   }
 
   /**
-   * One page of an Agent's transcript. `after` is the cursor from the previous
-   * page (a `seq`, default 0) and `limit` the page size.
+   * One page of an Agent's transcript (ticket 11). `after` returns the entries
+   * newer than that `seq`; `before` returns the page just older than it;
+   * `limit` is the page size (default 200, clamped to `MAX_TRANSCRIPT_PAGE` —
+   * a page never holds a whole transcript). No request re-reads the file: the
+   * transcript pager keeps a line-offset index per transcript.
    */
-  transcript(sessionId: string, slot: string, query: { after?: string; limit?: string } = {}): TranscriptPage {
+  transcript(
+    sessionId: string,
+    slot: string,
+    query: { after?: string; before?: string; limit?: string } = {},
+  ): TranscriptPage {
     if (this.#store.getSession(sessionId) === null) throw notFound(`no Session ${sessionId}`);
     const agent = this.#store.getAgent(sessionId, slot);
     if (agent === null) {
       throw notFound(`the Session ${sessionId} has no Agent in Slot ${JSON.stringify(slot)}`);
     }
+    const hasAfter = query.after !== undefined && query.after.trim() !== "";
+    const hasBefore = query.before !== undefined && query.before.trim() !== "";
+    if (hasAfter && hasBefore) throw invalid("pass either `after` or `before`, not both");
+    const limit = transcriptLimit(query.limit);
+    const file = transcriptPath(this.#home, sessionId, slot);
+    if (hasBefore) {
+      const before = integerParam("before", query.before, 1, 1, Number.MAX_SAFE_INTEGER);
+      return readTranscript(file, { before, limit, agentId: agent.id, slot });
+    }
     const after = integerParam("after", query.after, 0, 0, Number.MAX_SAFE_INTEGER);
-    const limit = integerParam("limit", query.limit, DEFAULT_TRANSCRIPT_PAGE, 1, MAX_TRANSCRIPT_PAGE);
-    return readTranscript(transcriptPath(this.#home, sessionId, slot), {
-      after,
-      limit,
-      agentId: agent.id,
-      slot,
-    });
+    return readTranscript(file, { after, limit, agentId: agent.id, slot });
+  }
+
+  /** Publish a Session's current record to the live-event sink (ticket 11). */
+  #sessionChanged(sessionId: string): void {
+    if (this.#events === undefined) return;
+    try {
+      const row = this.#store.getSession(sessionId);
+      if (row === null) return;
+      const agents = this.#store.listAgents(sessionId).map(toAgentSummary);
+      this.#events.sessionChanged(toSession(row, agents));
+    } catch (error) {
+      this.#log(`session ${sessionId}: the change event could not be published: ${errorMessage(error)}`);
+    }
   }
 
   /**
@@ -1578,8 +1631,10 @@ export class Factory {
     const history: Message[] = entries.map((entry) => entry.message as Message);
     for (const call of openToolCalls(history)) {
       const message = interruptedToolResult(call);
-      entries.push(transcript.append({ source: "tool", message }));
+      const interrupted = transcript.append({ source: "tool", message });
+      entries.push(interrupted);
       history.push(message);
+      this.#events?.transcriptEntry(interrupted);
       this.#log(
         `session ${sessionId}: the ${slot} tool call ${call.name} was in flight when the Factory stopped; it is reported as interrupted`,
       );
@@ -1629,7 +1684,16 @@ export class Factory {
       tools,
       ...(history.length === 0 ? {} : { history }),
       onMessage: (record) => {
-        entries.push(transcript.append(record));
+        const entry = transcript.append(record);
+        entries.push(entry);
+        // The finalized entry goes to every client subscribed to this Agent's
+        // transcript (ticket 11). Partial tokens are never recorded.
+        this.#events?.transcriptEntry(entry);
+      },
+      // Partial tokens of the assistant message that is streaming right now:
+      // a live-only event, never written into the JSONL transcript.
+      onDelta: (delta) => {
+        this.#events?.transcriptDelta({ sessionId, slot, ...delta });
       },
       // Every model request of the Session passes the pause gate here; the
       // Provider's limits are taken after it, inside the resolved model's

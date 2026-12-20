@@ -1,6 +1,15 @@
 import { useCallback, useEffect, useState, type FormEvent, type JSX } from "react";
 
-import { fetchHealth, forgetToken, storeToken, storedToken, type Health } from "./api.ts";
+import {
+  fetchHealth,
+  forgetToken,
+  storeToken,
+  storedToken,
+  type Health,
+  type Session,
+} from "./api.ts";
+import { EventClient, type ConnectionStatus } from "./events.ts";
+import { primaryAgentSlot, skipsSessionPage } from "./format.ts";
 import { EnvironmentsView } from "./views/EnvironmentsView.tsx";
 import { ProvidersView } from "./views/ProvidersView.tsx";
 import { SecretsView } from "./views/SecretsView.tsx";
@@ -11,18 +20,19 @@ import { SkillsView } from "./views/SkillsView.tsx";
 import { TranscriptView } from "./views/TranscriptView.tsx";
 
 /**
- * The route the page shows, kept in the URL fragment:
- *   #/                                the factory overview (launch + Session list)
- *   #/sessions/<id>                   one Session
- *   #/sessions/<id>/agents/<slot>     one Agent's transcript
- *   #/providers                       Providers, their keys, limits and models
- *   #/secrets                         the named Secrets an Operator grants to a Session
- *   #/environments                    Environments: Dockerfiles, descriptions, Cache paths
- *   #/settings                        the Operator's settings (Import roots)
- *   #/skills                          the Skill library (ticket 10)
+ * The route the page shows, kept in the URL fragment. The Dashboard has
+ * three levels (ticket 11):
+ *   #/                                level 1: the factory overview — launch + every Session
+ *   #/sessions/<id>                   level 2: one Session's task tree, Plans, statuses, reviews
+ *                                     (no transcripts). A one-shot Session skips it: the
+ *                                     overview and the launcher open its Agent transcript directly.
+ *   #/sessions/<id>/agents/<slot>     level 3: one Agent's transcript, windowed and paged by cursor
  *
- * Ticket 11 replaces this minimal Dashboard with the three-level lazy one,
- * with real routes and a WebSocket instead of polling.
+ * The configuration pages stay reachable from the footer:
+ *   #/providers, #/secrets, #/environments, #/skills, #/settings
+ *
+ * One WebSocket per unlocked page (`/api/events`) carries live events for the
+ * view the page is showing; there is no polling.
  */
 type Route =
   | { view: "sessions" }
@@ -76,6 +86,8 @@ export function App(): JSX.Element {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [route, setRoute] = useState<Route>(() => parseHash(window.location.hash));
+  const [events, setEvents] = useState<EventClient | null>(null);
+  const [connection, setConnection] = useState<ConnectionStatus>("connecting");
 
   useEffect(() => {
     const onHashChange = (): void => setRoute(parseHash(window.location.hash));
@@ -108,6 +120,39 @@ export function App(): JSX.Element {
       });
     return () => controller.abort();
   }, [token]);
+
+  // One WebSocket per unlocked page (ticket 11). The token is its first frame,
+  // never part of the URL; the socket is closed and replaced when the token
+  // changes or the page locks.
+  useEffect(() => {
+    if (token === "" || health === null) {
+      setEvents(null);
+      return;
+    }
+    setConnection("connecting");
+    const client = new EventClient(token, { onStatus: (status) => setConnection(status) });
+    setEvents(client);
+    return () => {
+      client.close();
+      setEvents((current) => (current === client ? null : current));
+    };
+  }, [token, health]);
+
+  /**
+   * Open a Session from the overview or after a launch. A one-shot Session
+   * skips the Session page and goes straight to its Agent's transcript; a
+   * Workflow with a task tree worth a page opens that page.
+   */
+  const openSession = useCallback(
+    (session: Session) => {
+      if (skipsSessionPage(session.workflow)) {
+        navigate({ view: "transcript", sessionId: session.id, slot: primaryAgentSlot(session) });
+        return;
+      }
+      navigate({ view: "session", sessionId: session.id });
+    },
+    [navigate],
+  );
 
   const unlock = useCallback(
     (event: FormEvent<HTMLFormElement>) => {
@@ -177,7 +222,7 @@ export function App(): JSX.Element {
             ) : null}
           </section>
         ) : route.view === "sessions" ? (
-          <SessionsView token={token} onOpen={(sessionId) => navigate({ view: "session", sessionId })} />
+          <SessionsView token={token} events={events} onOpen={openSession} />
         ) : route.view === "providers" ? (
           <ProvidersView token={token} />
         ) : route.view === "secrets" ? (
@@ -192,6 +237,7 @@ export function App(): JSX.Element {
           <SessionView
             token={token}
             sessionId={route.sessionId}
+            events={events}
             onOpenTranscript={(sessionId, slot) => navigate({ view: "transcript", sessionId, slot })}
             onBack={() => navigate({ view: "sessions" })}
           />
@@ -200,7 +246,10 @@ export function App(): JSX.Element {
             token={token}
             sessionId={route.sessionId}
             slot={route.slot}
-            onBack={() => navigate({ view: "session", sessionId: route.sessionId })}
+            events={events}
+            onOpenTranscript={(sessionId, slot) => navigate({ view: "transcript", sessionId, slot })}
+            onOpenSession={(sessionId) => navigate({ view: "session", sessionId })}
+            onBack={() => navigate({ view: "sessions" })}
           />
         )}
       </main>
@@ -259,6 +308,14 @@ export function App(): JSX.Element {
               Settings
             </button>
           </nav>
+          <span
+            className={`conn conn-${connection}`}
+            data-testid="connection-status"
+            data-status={connection}
+            title="Live updates over the page's one WebSocket"
+          >
+            {connection}
+          </span>
           <button type="button" className="link" onClick={lock}>
             Lock
           </button>

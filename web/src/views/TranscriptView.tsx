@@ -1,134 +1,498 @@
-import { useCallback, useEffect, useRef, useState, type JSX } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type JSX, type UIEvent } from "react";
+import { useVirtualizer } from "@tanstack/react-virtual";
 
-import { fetchSession, fetchTranscript, type Session, type TranscriptEntry } from "../api.ts";
-import { readMessage, statusLabel } from "../format.ts";
+import {
+  fetchSession,
+  fetchTranscript,
+  type Session,
+  type TranscriptDeltaEvent,
+  type TranscriptEntry,
+} from "../api.ts";
+import { useEventView, type EventClient, type ResyncInfo } from "../events.ts";
+import { entryRoleTitle, readMessage, skipsSessionPage } from "../format.ts";
+import { SessionControls } from "./SessionControls.tsx";
 
-const POLL_MS = 1500;
+/** Entries one page asks for; the server caps a page at 500. */
 const PAGE_SIZE = 200;
+/** Entries one catch-up page asks for after a reconnect or a frame gap. */
+const CATCH_UP_PAGE = 500;
 
 interface Props {
   token: string;
   sessionId: string;
   slot: string;
+  /** The page's one WebSocket client; this page subscribes to one Agent's transcript view. */
+  events: EventClient | null;
+  /** Open another Agent's transcript of the same Session. */
+  onOpenTranscript: (sessionId: string, slot: string) => void;
+  /** Back to the factory overview. */
   onBack: () => void;
+  /** Open the Session page when its Workflow has one (a one-shot Session skips it). */
+  onOpenSession: (sessionId: string) => void;
 }
 
-const ROLE_TITLES: Record<string, string> = {
-  system: "system prompt",
-  user: "Factory",
-  assistant: "Agent",
-  toolResult: "tool",
-};
+type Row =
+  | { kind: "entry"; key: string; entry: TranscriptEntry }
+  | { kind: "partial"; key: "partial" };
 
-/** One Agent's transcript: every message sent to or received from its AgentRuntime, in order. */
-export function TranscriptView({ token, sessionId, slot, onBack }: Props): JSX.Element {
+interface PartialMessage {
+  text: string;
+  thinking: string;
+}
+
+function errorText(cause: unknown): string {
+  return cause instanceof Error ? cause.message : String(cause);
+}
+
+/** One transcript entry: who said it, which tool it was, and its content. */
+function EntryRow({ entry }: { entry: TranscriptEntry }): JSX.Element {
+  const view = readMessage(entry);
+  return (
+    <article data-testid="transcript-entry" data-seq={entry.seq} data-role={entry.role} className={`entry role-${entry.role}`}>
+      <div className="entry-head">
+        <span className="role">{entryRoleTitle(entry.role)}</span>
+        {view.tool === undefined ? null : (
+          <span className={view.tool.isError ? "tool-name is-error" : "tool-name"}>
+            {view.tool.name}
+            {view.tool.isError ? " (error)" : ""}
+          </span>
+        )}
+        {entry.purpose === undefined ? null : <span className="muted">· {entry.purpose}</span>}
+        <span className="muted">· #{entry.seq}</span>
+      </div>
+      {entry.role === "system" ? (
+        <details>
+          <summary>{view.text.length} characters of system prompt</summary>
+          <pre className="text">{view.text}</pre>
+        </details>
+      ) : (
+        <>
+          {view.thinking === "" ? null : <pre className="text thinking">{view.thinking}</pre>}
+          {view.text === "" ? null : <pre className="text">{view.text}</pre>}
+          {view.images > 0 ? <p className="muted">[{view.images} image block]</p> : null}
+          {view.toolCalls.map((call, index) => (
+            <div className="tool-call" key={index}>
+              <span className="tool-name">{call.name}</span>
+              <pre className="text">{call.arguments}</pre>
+            </div>
+          ))}
+        </>
+      )}
+    </article>
+  );
+}
+
+/** The assistant message that is streaming right now: partial tokens, never a transcript entry. */
+function PartialRow({ partial }: { partial: PartialMessage }): JSX.Element {
+  return (
+    <article data-testid="transcript-partial" data-role="assistant" className="entry role-assistant partial">
+      <div className="entry-head">
+        <span className="role">Agent</span>
+        <span className="muted">· streaming…</span>
+      </div>
+      {partial.thinking === "" ? null : <pre className="text thinking">{partial.thinking}</pre>}
+      {partial.text === "" ? null : <pre className="text">{partial.text}</pre>}
+    </article>
+  );
+}
+
+/**
+ * One Agent's transcript (level 3 of the Dashboard hierarchy, ticket 11): a
+ * **windowed list** (TanStack Virtual) over pages of the JSONL transcript read
+ * by cursor, with live streaming.
+ *
+ * - Initial load asks for the **newest** page (a one-entry page from the start
+ *   tells the newest `seq`, then `before=<seq+1>` returns the newest entries),
+ *   so a 20 000-entry transcript opens at the end instead of the beginning.
+ * - Scrolling near the top fetches the next older page with `before=<first
+ *   seq>` and keeps the view where it was; only rendered rows are in the DOM.
+ * - The `transcript` subscription of the page's one WebSocket adds new
+ *   finalized entries (`transcript.entry`), replaces the partial text of the
+ *   streaming message (`transcript.delta`) and updates the Session header.
+ * - On reconnect, overflow or a frame gap the page catches up from the last
+ *   `seq` it holds over REST, so nothing is duplicated or lost.
+ */
+export function TranscriptView({
+  token,
+  sessionId,
+  slot,
+  events,
+  onOpenTranscript,
+  onBack,
+  onOpenSession,
+}: Props): JSX.Element {
   const [session, setSession] = useState<Session | null>(null);
   const [entries, setEntries] = useState<TranscriptEntry[]>([]);
+  const [hasOlder, setHasOlder] = useState(false);
+  const [loaded, setLoaded] = useState(false);
+  const [loading, setLoading] = useState(true);
+  const [busyOlder, setBusyOlder] = useState(false);
+  const [partial, setPartial] = useState<PartialMessage | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const cursor = useRef(0);
 
-  /** Pull everything after the cursor, page by page. */
-  const pump = useCallback(
+  const entriesRef = useRef<TranscriptEntry[]>([]);
+  const hasOlderRef = useRef(false);
+  const loadedRef = useRef(false);
+  const loadingOlderRef = useRef(false);
+  const partialRef = useRef<PartialMessage | null>(null);
+  /** Bumped on every slot change or reload so a stale response is ignored. */
+  const generationRef = useRef(0);
+  /** When a page was prepended, scroll to this row so the reading position stays put. */
+  const pendingPrependRef = useRef<number | null>(null);
+  const stickToBottomRef = useRef(true);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+
+  const commitEntries = useCallback((next: TranscriptEntry[]): void => {
+    entriesRef.current = next;
+    setEntries(next);
+  }, []);
+
+  const refreshSession = useCallback((): void => {
+    fetchSession(token, sessionId)
+      .then((result) => setSession(result))
+      .catch(() => {
+        // The transcript's own error covers a Session that cannot be read yet.
+      });
+  }, [sessionId, token]);
+
+  /** Read the newest page (and any entry appended while it loaded), then show it. */
+  const loadInitial = useCallback(
     async (signal: AbortSignal): Promise<void> => {
+      const generation = ++generationRef.current;
+      loadedRef.current = false;
+      setLoaded(false);
+      setLoading(true);
+      setError(null);
+      // One tiny page from the start tells the newest `seq` without reading
+      // the transcript; the page itself is then the newest `PAGE_SIZE` entries.
+      const head = await fetchTranscript(token, sessionId, slot, { after: 0, limit: 1 }, signal);
+      if (generationRef.current !== generation) return;
+      const page =
+        head.lastSeq === 0
+          ? head
+          : await fetchTranscript(token, sessionId, slot, { before: head.lastSeq + 1, limit: PAGE_SIZE }, signal);
+      if (generationRef.current !== generation) return;
+      commitEntries(page.entries);
+      hasOlderRef.current = page.hasOlder;
+      setHasOlder(page.hasOlder);
+      partialRef.current = null;
+      setPartial(null);
+      stickToBottomRef.current = true;
+      loadedRef.current = true;
+      setLoading(false);
+      setLoaded(true);
+      // Anything appended between the page snapshot and this point arrives as
+      // an event or was missed while loading: catch up from the cursor once.
+      let last = page.entries.at(-1)?.seq ?? 0;
       for (;;) {
-        const page = await fetchTranscript(token, sessionId, slot, cursor.current, PAGE_SIZE, signal);
-        if (page.entries.length > 0) {
-          cursor.current = page.entries[page.entries.length - 1]?.seq ?? cursor.current;
-          setEntries((current) => [...current, ...page.entries]);
-        }
-        if (page.nextCursor === null) return;
+        const extra = await fetchTranscript(token, sessionId, slot, { after: last, limit: CATCH_UP_PAGE }, signal);
+        if (generationRef.current !== generation) return;
+        if (extra.entries.length === 0) break;
+        const fresh = extra.entries.filter((entry) => entry.seq > last);
+        if (fresh.length === 0) break;
+        commitEntries([...entriesRef.current, ...fresh]);
+        last = fresh.at(-1)?.seq ?? last;
+        if (!extra.hasMore) break;
       }
     },
-    [sessionId, slot, token],
+    [commitEntries, sessionId, slot, token],
   );
 
+  /** After a reconnect, a dropped burst or a frame gap: read what is newer than the last entry held. */
+  const catchUp = useCallback(async (): Promise<void> => {
+    if (!loadedRef.current) return;
+    const generation = generationRef.current;
+    try {
+      for (let guard = 0; guard < 400; guard += 1) {
+        const last = entriesRef.current.at(-1)?.seq ?? 0;
+        const page = await fetchTranscript(token, sessionId, slot, { after: last, limit: CATCH_UP_PAGE });
+        if (generationRef.current !== generation) return;
+        if (page.lastSeq < last) {
+          // The transcript shrank under us (a truncation): start again from its newest page.
+          await loadInitial(new AbortController().signal);
+          return;
+        }
+        const fresh = page.entries.filter((entry) => entry.seq > last);
+        if (fresh.length === 0) return;
+        commitEntries([...entriesRef.current, ...fresh]);
+        if (!page.hasMore) return;
+      }
+    } catch (cause) {
+      setError(errorText(cause));
+    }
+  }, [commitEntries, loadInitial, sessionId, slot, token]);
+
+  /** The page just older than the first entry held, prepended without moving the view. */
+  const loadOlder = useCallback(async (): Promise<void> => {
+    if (loadingOlderRef.current || !hasOlderRef.current) return;
+    const firstSeq = entriesRef.current[0]?.seq;
+    if (firstSeq === undefined) return;
+    loadingOlderRef.current = true;
+    setBusyOlder(true);
+    const generation = generationRef.current;
+    try {
+      const page = await fetchTranscript(token, sessionId, slot, { before: firstSeq, limit: PAGE_SIZE });
+      if (generationRef.current !== generation) return;
+      const currentFirst = entriesRef.current[0]?.seq ?? firstSeq;
+      const older = page.entries.filter((entry) => entry.seq < currentFirst);
+      if (older.length > 0) {
+        commitEntries([...older, ...entriesRef.current]);
+        pendingPrependRef.current = older.length;
+      }
+      hasOlderRef.current = page.hasOlder;
+      setHasOlder(page.hasOlder);
+    } catch (cause) {
+      setError(errorText(cause));
+    } finally {
+      loadingOlderRef.current = false;
+      setBusyOlder(false);
+    }
+  }, [commitEntries, sessionId, slot, token]);
+
+  /** Add one finalized entry that arrived over the WebSocket. */
+  const applyLiveEntry = useCallback(
+    (entry: TranscriptEntry): void => {
+      if (!loadedRef.current) return;
+      const current = entriesRef.current;
+      const last = current.at(-1)?.seq ?? 0;
+      if (entry.seq <= last) return;
+      if (entry.seq !== last + 1) {
+        // Something was missed (for example while the socket was down): read
+        // the gap over REST rather than show a hole in the conversation.
+        void catchUp();
+        return;
+      }
+      commitEntries([...current, entry]);
+    },
+    [catchUp, commitEntries],
+  );
+
+  const applyDelta = useCallback((event: TranscriptDeltaEvent): void => {
+    if (event.phase === "reset") {
+      partialRef.current = null;
+      setPartial(null);
+      return;
+    }
+    if (event.phase === "start") {
+      const next: PartialMessage = { text: "", thinking: "" };
+      partialRef.current = next;
+      setPartial(next);
+      return;
+    }
+    const delta = event.text ?? "";
+    if (delta === "") return;
+    const current = partialRef.current ?? { text: "", thinking: "" };
+    const next: PartialMessage =
+      (event.field ?? "text") === "thinking"
+        ? { ...current, thinking: current.thinking + delta }
+        : { ...current, text: current.text + delta };
+    partialRef.current = next;
+    setPartial(next);
+  }, []);
+
+  // Open (or switch to) this Agent's transcript: fetch the newest page and the
+  // Session record, then follow the transcript view of the page's WebSocket.
   useEffect(() => {
     const controller = new AbortController();
-    cursor.current = 0;
+    entriesRef.current = [];
     setEntries([]);
-    const tick = (): void => {
-      pump(controller.signal)
-        .then(() => {
-          if (!controller.signal.aborted) setError(null);
-        })
-        .catch((cause: unknown) => {
-          if (controller.signal.aborted) return;
-          setError(cause instanceof Error ? cause.message : String(cause));
-        });
-      fetchSession(token, sessionId, controller.signal)
-        .then((result) => {
-          if (!controller.signal.aborted) setSession(result);
-        })
-        .catch(() => {
-          // The Session error is shown by the transcript error above when it matters.
-        });
-    };
-    tick();
-    const timer = window.setInterval(tick, POLL_MS);
+    hasOlderRef.current = false;
+    setHasOlder(false);
+    partialRef.current = null;
+    setPartial(null);
+    loadedRef.current = false;
+    setLoaded(false);
+    refreshSession();
+    loadInitial(controller.signal).catch((cause: unknown) => {
+      if (controller.signal.aborted) return;
+      setError(errorText(cause));
+      setLoading(false);
+    });
     return () => {
       controller.abort();
-      window.clearInterval(timer);
+      generationRef.current += 1;
     };
-  }, [pump, sessionId, token]);
+  }, [loadInitial, refreshSession]);
+
+  useEventView(
+    events,
+    { kind: "transcript", sessionId, slot },
+    (event, view) => {
+      if (view.kind !== "transcript") return;
+      if (event.kind === "session") {
+        if (event.session.id === sessionId) setSession(event.session);
+        return;
+      }
+      if (event.sessionId !== sessionId || event.slot !== slot) return;
+      if (event.kind === "transcript.entry") {
+        // The finalized message replaces whatever partial text the stream showed.
+        if (partialRef.current !== null) {
+          partialRef.current = null;
+          setPartial(null);
+        }
+        applyLiveEntry(event.entry);
+        return;
+      }
+      applyDelta(event);
+    },
+    (_info: ResyncInfo) => {
+      refreshSession();
+      void catchUp();
+    },
+  );
+
+  const rows = useMemo<Row[]>(() => {
+    const list: Row[] = entries.map((entry) => ({ kind: "entry", key: `e:${entry.seq}`, entry }));
+    if (partial !== null && (partial.text !== "" || partial.thinking !== "")) {
+      list.push({ kind: "partial", key: "partial" });
+    }
+    return list;
+  }, [entries, partial]);
+
+  const virtualizer = useVirtualizer({
+    count: rows.length,
+    getScrollElement: () => scrollRef.current,
+    estimateSize: () => 88,
+    overscan: 6,
+    getItemKey: (index) => rows[index]?.key ?? index,
+  });
+  const virtualItems = virtualizer.getVirtualItems();
+
+  // Keep the view anchored: after a prepend, the row that was on top stays on
+  // top; while the Operator is following the end of the conversation, stay at
+  // the bottom.
+  useLayoutEffect(() => {
+    const target = pendingPrependRef.current;
+    if (target !== null) {
+      pendingPrependRef.current = null;
+      virtualizer.scrollToIndex(target, { align: "start" });
+      return;
+    }
+    const scrollToBottom = (): void => {
+      const element = scrollRef.current;
+      if (element !== null) element.scrollTop = element.scrollHeight;
+    };
+    if (stickToBottomRef.current) {
+      scrollToBottom();
+      const frame = window.requestAnimationFrame(scrollToBottom);
+      return () => window.cancelAnimationFrame(frame);
+    }
+    return undefined;
+  }, [entries, partial, virtualizer]);
+
+  const onScroll = useCallback(
+    (event: UIEvent<HTMLDivElement>): void => {
+      const element = event.currentTarget;
+      const fromBottom = element.scrollHeight - element.scrollTop - element.clientHeight;
+      stickToBottomRef.current = fromBottom < 80;
+      if (element.scrollTop < 240) void loadOlder();
+    },
+    [loadOlder],
+  );
+
+  const showSessionLink = session !== null && !skipsSessionPage(session.workflow);
 
   return (
     <div className="stack">
-      <section className="panel">
-        <button type="button" className="link" onClick={onBack}>
-          ← Session
-        </button>
+      <section className="panel transcript-panel">
+        <div className="crumbs">
+          <button type="button" className="link" data-testid="back-to-overview" onClick={onBack}>
+            ← Factory
+          </button>
+          {showSessionLink ? (
+            <button type="button" className="link" data-testid="open-session-page" onClick={() => onOpenSession(sessionId)}>
+              Session
+            </button>
+          ) : null}
+        </div>
         <h2>
           {slot} transcript{" "}
-          {session === null ? null : (
-            <span className={`badge status-${session.status}`} data-testid="session-status">
-              {statusLabel(session.status)}
-            </span>
-          )}
+          {session === null ? null : <span className="muted">· {session.prompt}</span>}
         </h2>
         {error !== null ? (
           <p className="error" role="alert">
             {error}
           </p>
         ) : null}
-        {entries.length === 0 ? <p className="status">No messages yet.</p> : null}
-        <ol className="transcript" data-testid="transcript">
-          {entries.map((entry) => {
-            const view = readMessage(entry);
-            return (
-              <li key={entry.id} data-testid="transcript-entry" data-role={entry.role} className={`entry role-${entry.role}`}>
-                <div className="entry-head">
-                  <span className="role">{ROLE_TITLES[entry.role] ?? entry.role}</span>
-                  {view.tool === undefined ? null : (
-                    <span className={view.tool.isError ? "tool-name is-error" : "tool-name"}>
-                      {view.tool.name}
-                      {view.tool.isError ? " (error)" : ""}
-                    </span>
+        {session === null ? null : (
+          <>
+            <SessionControls
+              token={token}
+              session={session}
+              onChange={(next) => setSession(next)}
+              onError={(message) => setError(message)}
+            />
+            <div className="agent-tabs" data-testid="agent-tabs">
+              {session.agents.map((agent) => (
+                <button
+                  key={agent.id}
+                  type="button"
+                  className={agent.slot === slot ? "tab active" : "tab"}
+                  data-testid={`agent-link-${agent.slot}`}
+                  data-active={agent.slot === slot ? "true" : "false"}
+                  onClick={() => onOpenTranscript(sessionId, agent.slot)}
+                >
+                  {agent.slot}
+                  <span className={`badge status-${agent.status}`}>{agent.status}</span>
+                </button>
+              ))}
+            </div>
+          </>
+        )}
+        <div className="transcript-meta">
+          {loading ? <span className="status">Loading…</span> : null}
+          {busyOlder ? (
+            <span className="status" data-testid="loading-older">
+              Loading older entries…
+            </span>
+          ) : null}
+          {loaded && !loading && entries.length === 0 && partial === null ? (
+            <p className="status">No messages yet.</p>
+          ) : null}
+          {entries.length > 0 ? (
+            <span className="muted" data-testid="transcript-range">
+              entries {entries[0]?.seq}–{entries[entries.length - 1]?.seq}
+            </span>
+          ) : null}
+        </div>
+        <div
+          className="transcript-window"
+          data-testid="transcript-window"
+          data-loaded={loaded ? "true" : "false"}
+          data-first-seq={entries[0]?.seq ?? ""}
+          data-last-seq={entries[entries.length - 1]?.seq ?? ""}
+          data-has-older={hasOlder ? "true" : "false"}
+          ref={scrollRef}
+          onScroll={onScroll}
+        >
+          <div className="transcript-inner" style={{ height: `${virtualizer.getTotalSize()}px` }}>
+            {virtualItems.map((item) => {
+              const row = rows[item.index];
+              if (row === undefined) return null;
+              return (
+                <div
+                  key={item.key}
+                  className="transcript-row"
+                  data-index={item.index}
+                  ref={virtualizer.measureElement}
+                  style={{
+                    position: "absolute",
+                    top: 0,
+                    left: 0,
+                    width: "100%",
+                    transform: `translateY(${item.start}px)`,
+                  }}
+                >
+                  {row.kind === "entry" ? (
+                    <EntryRow entry={row.entry} />
+                  ) : (
+                    <PartialRow partial={partial ?? { text: "", thinking: "" }} />
                   )}
-                  {entry.purpose === undefined ? null : <span className="muted">· {entry.purpose}</span>}
-                  <span className="muted">· #{entry.seq}</span>
                 </div>
-                {entry.role === "system" ? (
-                  <details>
-                    <summary>{view.text.length} characters of system prompt</summary>
-                    <pre className="text">{view.text}</pre>
-                  </details>
-                ) : (
-                  <>
-                    {view.thinking === "" ? null : <pre className="text thinking">{view.thinking}</pre>}
-                    {view.text === "" ? null : <pre className="text">{view.text}</pre>}
-                    {view.images > 0 ? <p className="muted">[{view.images} image block]</p> : null}
-                    {view.toolCalls.map((call, index) => (
-                      <div className="tool-call" key={index}>
-                        <span className="tool-name">{call.name}</span>
-                        <pre className="text">{call.arguments}</pre>
-                      </div>
-                    ))}
-                  </>
-                )}
-              </li>
-            );
-          })}
-        </ol>
+              );
+            })}
+          </div>
+        </div>
       </section>
     </div>
   );
