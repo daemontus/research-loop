@@ -17,9 +17,9 @@
 - The launch form lets you choose a Provider and model.
 
 **Acceptance criteria**
-- [ ] End-to-end test: with a concurrency limit of 1 and two Sessions, at most one request is in flight at any time, and the other Agent reports `queued`.
-- [ ] Test: a window budget delays requests beyond the budget.
-- [ ] Test: a faux 429 triggers backoff, then success.
-- [ ] Test: pausing a Session frees its slot for another Session.
-- [ ] The secrets file is created with mode 0600.
+- [x] End-to-end test: with a concurrency limit of 1 and two Sessions, at most one request is in flight at any time, and the other Agent reports `queued`.
+- [x] Test: a window budget delays requests beyond the budget.
+- [x] Test: a faux 429 triggers backoff, then success.
+- [x] Test: pausing a Session frees its slot for another Session.
+- [x] The secrets file is created with mode 0600.
 
