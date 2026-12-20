@@ -1,0 +1,176 @@
+/**
+ * The one `AgentRuntime` of this build: pi-agent-core's `Agent` behind our
+ * interface (ADR-0002).
+ *
+ * It owns one conversation: the pi `Agent` with the system prompt, model and
+ * tools, the subscription that reports every message to the transcript, the
+ * `streamFn` that hosts the before-request gate, and a cap on how many model
+ * requests a single run may make.
+ */
+import { Agent } from "@earendil-works/pi-agent-core";
+import type { AgentEvent, AgentTool } from "@earendil-works/pi-agent-core";
+import type { AssistantMessage, Message, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
+
+import type {
+  AgentConversation,
+  AgentRuntime,
+  OpenConversationOptions,
+  RecordedMessage,
+  RunOutcome,
+  SendOptions,
+} from "./types.ts";
+
+/** How many model requests one `send` may make before the loop is stopped. */
+export const DEFAULT_MAX_REQUESTS_PER_RUN = 50;
+
+/** The last assistant message in a conversation. */
+function lastAssistant(messages: readonly Message[]): AssistantMessage | undefined {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index];
+    if (message?.role === "assistant") return message;
+  }
+  return undefined;
+}
+
+function errorText(message: Message | undefined): string {
+  if (message === undefined) return "the Agent stopped without a message";
+  if (message.role === "assistant" && message.errorMessage !== undefined) return message.errorMessage;
+  return `the Agent's model request ended as ${message.role === "assistant" ? message.stopReason : message.role}`;
+}
+
+class PiAgentConversation implements AgentConversation {
+  readonly slot: string;
+  #agent: Agent;
+  #onMessage: (record: RecordedMessage) => void;
+  #maxRequestsPerRun: number;
+  #requests = 0;
+  #toolCallsInCurrentTurn = 0;
+  /** The label of the factory message sent next, until its `message_end` arrives. */
+  #pendingPurpose: SendOptions["purpose"] | null = null;
+
+  constructor(options: OpenConversationOptions, maxRequestsPerRun: number) {
+    this.slot = options.slot;
+    this.#onMessage = options.onMessage;
+    this.#maxRequestsPerRun = maxRequestsPerRun;
+
+    const agent = new Agent({
+      initialState: {
+        systemPrompt: options.systemPrompt,
+        model: options.model.model,
+        thinkingLevel: "off",
+        tools: options.tools,
+        ...(options.history === undefined || options.history.length === 0 ? {} : { messages: options.history }),
+      },
+      toolExecution: options.toolExecution ?? "sequential",
+      streamFn: async (model, context, streamOptions) => {
+        // The gate: a pause waits here, a Provider slot is taken here.
+        this.#requests += 1;
+        await options.beforeRequest?.(
+          { slot: options.slot, requestIndex: this.#requests },
+          streamOptions?.signal ?? new AbortController().signal,
+        );
+        return options.model.streamSimple(model, context, streamOptions);
+      },
+      finishTurn: () => {
+        // A runaway loop must not spin forever; the Factory decides what a
+        // stopped run means (in one-shot it nudges, and fails after a few).
+        if (this.#requests >= this.#maxRequestsPerRun) return { action: "end" };
+        return undefined;
+      },
+    });
+    this.#agent = agent;
+
+    agent.subscribe((event) => {
+      this.#handleEvent(event);
+    });
+
+    // pi keeps the system prompt as the leading message of the transcript.
+    // A replayed log (ticket 04) already holds it, so only a new conversation
+    // records it.
+    const replayed = options.history !== undefined && options.history.length > 0;
+    const first = agent.state.messages[0];
+    if (!replayed && first !== undefined && first.role === "system") {
+      this.#record({ source: "system-prompt", message: first });
+    }
+  }
+
+  #record(entry: RecordedMessage): void {
+    this.#onMessage(entry);
+  }
+
+  #handleEvent(event: AgentEvent): void {
+    if (event.type !== "message_end") return;
+    const message = event.message as Message;
+    if (message.role === "user") {
+      const purpose = this.#pendingPurpose ?? "task";
+      this.#pendingPurpose = null;
+      this.#record({ source: "factory", purpose, message });
+      return;
+    }
+    if (message.role === "system") {
+      this.#record({ source: "system-prompt", message });
+      return;
+    }
+    if (message.role === "assistant") {
+      this.#toolCallsInCurrentTurn = message.content.filter((block) => block.type === "toolCall").length;
+      this.#record({ source: "agent", message });
+      return;
+    }
+    const result: ToolResultMessage = message;
+    this.#record({ source: "tool", message: result });
+  }
+
+  async send(text: string, options: SendOptions): Promise<RunOutcome> {
+    const message: UserMessage = {
+      role: "user",
+      content: [{ type: "text", text }],
+      timestamp: Date.now(),
+    };
+    this.#requests = 0;
+    this.#pendingPurpose = options.purpose;
+    try {
+      await this.#agent.prompt(message);
+    } catch (error) {
+      this.#pendingPurpose = null;
+      return {
+        reason: "error",
+        turns: this.#requests,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+    this.#pendingPurpose = null;
+    const last = lastAssistant(this.#agent.state.messages);
+    if (last?.stopReason === "error") {
+      return { reason: "error", turns: this.#requests, error: errorText(last) };
+    }
+    if (last?.stopReason === "aborted") {
+      return { reason: "aborted", turns: this.#requests, error: errorText(last) };
+    }
+    return { reason: "stopped", turns: this.#requests };
+  }
+
+  abort(): void {
+    this.#agent.abort();
+  }
+
+  toolCallsInCurrentTurn(): number {
+    return this.#toolCallsInCurrentTurn;
+  }
+}
+
+/** The `AgentRuntime` that wraps pi-agent-core's `Agent`. */
+export class PiAgentRuntime implements AgentRuntime {
+  readonly name = "pi-agent-core";
+  #maxRequestsPerRun: number;
+
+  constructor(options: { maxRequestsPerRun?: number } = {}) {
+    this.#maxRequestsPerRun = options.maxRequestsPerRun ?? DEFAULT_MAX_REQUESTS_PER_RUN;
+  }
+
+  open(options: OpenConversationOptions): AgentConversation {
+    return new PiAgentConversation(options, this.#maxRequestsPerRun);
+  }
+}
+
+/** Re-exported for tools that need the type without importing pi directly. */
+export type { AgentTool };
