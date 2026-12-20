@@ -116,7 +116,9 @@ export function hasOwnBucket(limits: ProviderLimits, modelId: string): boolean {
 export type FailureKind = "abort" | "throttle" | "outage" | "fatal";
 
 /**
- * Throttling: HTTP 429, "too many requests", provider capacity, and the
+ * The wordings a *Provider* uses when it throttles us — matched against the
+ * error text of a failed request, never the Factory's own caps (those are
+ * Provider limits): HTTP 429, "too many requests", provider capacity, and the
  * usage-limit and quota errors that reset after a while (the 5-hour and
  * monthly limits of subscription and free-tier endpoints).
  */

@@ -85,8 +85,9 @@ $ curl -s -H "Authorization: Bearer $(cat ~/.local/share/pat-a-mat/token)" \
 The **Dashboard** at `http://127.0.0.1:8787/` asks for the token once and keeps it in the
 page's `localStorage`; it is sent as an `Authorization: Bearer` header and never appears
 in a URL. It lists the **Sessions**, launches one with a prompt and a model, takes the
-**Final approval** of a Session that is waiting for it, and shows each **Agent**'s
-transcript.
+**Final approval** of a Session that is waiting for it, shows each **Agent**'s
+transcript, and has a **Providers** page for Providers, their API keys, their
+**Provider limits** and their models' metadata.
 
 The REST API and its schemas are described in [`docs/v2/api.md`](docs/v2/api.md).
 
@@ -95,8 +96,10 @@ The REST API and its schemas are described in [`docs/v2/api.md`](docs/v2/api.md)
 ```bash
 TOKEN=$(cat ~/.local/share/pat-a-mat/token)
 
-# A Session needs a model. This build runs only the faux Provider, whose turns are
-# scripted in a JSON file: no API key is read and no real LLM is called.
+# A Session needs a model. The built-in faux Provider needs no key: its turns are
+# scripted in a JSON file, so no API key is read and no real LLM is called.
+# (Real Providers are added in the Dashboard or with POST /api/providers: a catalog
+# Provider with an API key, or a custom OpenAI-compatible endpoint.)
 echo '{"agents":{"worker":["Done."],"reviewer":[]}}' > /tmp/turns.json   # see docs/v2/api.md
 PAT_A_MAT_FAUX_SCRIPT=/tmp/turns.json pat-a-mat serve &
 
@@ -149,6 +152,8 @@ src/daemon/              the Factory daemon: HTTP API, token auth, SQLite store,
 src/sessions/            the Session manager, the one-shot Workflow and its control tools
 src/runtime/             the AgentRuntime seam and its pi-agent-core implementation
 src/models/              model strings, the faux Provider and its scripted turns
+src/providers/           Provider catalog, records, model discovery and Provider limits
+src/secrets/             the owner-only secrets file (mode 0600)
 src/container/           the ContainerRuntime seam and its rootless Podman implementation
 src/environments/        the default Environment image definition
 src/tools/               the generic tools (bash, read_file, list_dir, grep, write_file, edit_file, read_image)

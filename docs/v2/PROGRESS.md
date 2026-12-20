@@ -8,7 +8,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
 - [x] 02: Freeze v1 and scaffold pat-a-mat  (`02-freeze-v1-and-scaffold-pat-a-mat.md`)
 - [x] 03: Tracer bullet: a one-shot Session end to end  (`03-tracer-bullet-a-one-shot-session-end-to-end.md`)
 - [x] 04: Durable conversations, plus pause, resume and abort  (`04-durable-conversations-plus-pause-resume-and-abort.md`)
-- [ ] 05: Providers and Provider limits  (`05-providers-and-provider-limits.md`)
+- [x] 05: Providers and Provider limits  (`05-providers-and-provider-limits.md`)
 - [ ] 06: Layered Sandbox store  (`06-layered-sandbox-store.md`)
 - [ ] 07: Sandbox sources and export  (`07-sandbox-sources-and-export.md`)
 - [ ] 08: Environments  (`08-environments.md`)
@@ -634,6 +634,148 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     transcript path and its own `consumed` count; nothing in `FactoryStore`
     carries per-Agent state today.
 
+- **05 (read before 06, 09, 11, 12, 13, 14, 15, 16, 18, 22, 26; the API is in
+  `docs/v2/api.md` → "Providers, model metadata and Provider limits"):**
+  Providers, model metadata and Provider limits are in. `npm test` =
+  **116 tests in ~17–19 s** (45 new: 21 `test/provider-limits-logic.test.ts`,
+  10 `test/provider-limits.test.ts`, 9 `test/providers-api.test.ts`, 3
+  `test/secrets-file.test.ts`, 2 `test/dashboard-providers.test.ts`);
+  `cd v1 && npm test` still 229. Two existing tests were adapted, neither
+  weakened: `test/session-e2e.test.ts` now expects `provider_not_configured`
+  for `anthropic/claude-sonnet` (ticket 05 arrived; the message no longer says
+  "ticket 05"), and `test/helpers/session.ts`'s `readTrace` skips the new
+  `kind: "end"` lines of the trace. No other existing test changed.
+  - **Never launch a Session on a catalog or custom Provider in a test**, even
+    with a fake key: resolution succeeds and pi-ai would make a real request.
+    Only `faux/m1` Sessions run in the suite. (This happened once during
+    development by mistake — the launch-refusal test now asserts each state
+    immediately after setting it up, and only ever expects a `400`.)
+  - **What is new in the schema and the store.** `AgentStatus` gained
+    `queued` (idle → **queued** → working → done/failed); `AgentSummary.status`
+    may be `queued`. SQLite schema version is now **4**: tables `providers`
+    (`limits` as JSON text) and `provider_models` (`discovered` and
+    `overrides` as two JSON columns, so an edit can hand a field back to
+    discovery). `FactoryStore` gained `createProvider/getProvider/
+    listProviders/updateProvider/deleteProvider/listProviderModels/
+    getProviderModel/upsertProviderModel/deleteProviderModel`.
+  - **New modules.** `src/providers/catalog.ts` (pi-ai's catalog),
+    `src/providers/limits.ts` (semaphore, budget window, limiter, retry
+    classifier, `limitedStream`), `src/providers/discovery.ts` (a custom
+    endpoint's `GET <baseUrl>/models`), `src/providers/service.ts` (`ProviderService`:
+    the records, the keys, the limiters, model resolution) and
+    `src/secrets/secrets-file.ts` (`SecretFile`, `maskKey`,
+    `providerKeyName`, `namedSecretName`). `Factory.providers` exposes the
+    service; `server.ts` has a `handleProviders` router.
+  - **Where the limits sit.** `resolveModel` wraps the Provider's own
+    `streamSimple` in `limitedStream({limiter, modelId, underlying, agent})`.
+    The pause gate (`beforeRequest`) still runs first, in
+    `PiAgentRuntime.streamFn`; the slot is then taken inside the wrapper and
+    released in a `finally` when the stream settles (success, error, throttle
+    or outage). **Deviation from the 04 note:** the release is in the limits
+    wrapper's `finally`, not literally in `PiAgentRuntime.streamFn`, because a
+    retried request re-acquires the slot per attempt (a retry never holds a
+    slot while it backs off).
+  - **Limiters are shared for the daemon's life** (`ProviderService.limiters`,
+    one `ProviderLimiter` per Provider id — ADR-0001's "one in-process
+    semaphore"), so every Session of the machine shares the concurrency
+    semaphore, the budget windows, the throttle level and the outage state.
+    `ProviderLimiters.for(id, limits)` re-reads the limits on every request, so
+    an edit applies to the next request. A per-model `concurrency` or
+    `requestBudget` override gets its own bucket, acquired before the
+    Provider's; **an override can only tighten a Provider cap** (the Provider's
+    own bucket still applies to the total).
+  - **The `queued` state.** `Factory.#agentHooks(running, slot)` is passed to
+    `resolveModel` as `agent`: `onWait(true|false)` writes `queued` / `working`
+    to the Agent row (only while its status is `working` or `queued`, so it can
+    never overwrite `idle`/`done`), `waitWhilePaused` is `gate.pass` and
+    `isPaused` is `gate.paused`. So the limiter parks a paused request at the
+    pause gate, holding no slot, and `enter()` re-checks the pause *after* it
+    acquires, giving the slot and the budget reservation back if the Session
+    was paused while it queued. `#phase`, `#run`, `#discardRun` now reset both
+    `working` and `queued` to `idle`. An Agent parked at the pause gate is
+    **not** `queued`. `queued` covers slot, budget and backoff waits.
+  - **Retry policy in one place.** `classifyFailure(message)` →
+    `abort | throttle | outage | fatal`. Throttle: 429, too many requests,
+    rate-limit, overload, usage-limit, quota, billing, allowance, "limit
+    reached", "at capacity", slow_down. Outage: 5xx, gateway, network,
+    connection/socket, timeout, "terminated", dropped stream, "temporarily",
+    pool/table exhausted (pi-ai's `isRetryableAssistantError` wording plus
+    v1's). Fatal (never retried): everything else — a 400, a rejected key, a
+    context overflow, the faux script running out. Throttle delay:
+    `backoffDelay(level)` with `level` doubling per throttle and halving per
+    success (one level per Provider); outage: v1's schedule under one
+    `budgetMs` per outage, cleared by any success. Every wait is a cancellable
+    `sleep(ms, signal)` (timer cleared, promise rejects on abort) so an abort
+    or a daemon shutdown returns at once.
+  - **A retried request leaves no trace in the conversation.** The wrapper
+    holds back the `start` event until real content or the terminal event
+    arrives; a failed attempt whose stream has delivered no content is dropped
+    and retried, so no failed assistant message reaches the transcript (unlike
+    v1, which trimmed them). For that to work a **faux error turn carries no
+    content** (`fauxTurnsToResponses` no longer pushes an empty text block for
+    `stopReason: error|aborted`) — a real Provider that fails mid-stream after
+    content is *not* retried.
+  - **Fixed a 04 timer leak:** `abort()` and `giveFinalApproval()` waited with
+    `Promise.race([running.done, delay(15_000)])`, whose timer was never
+    cleared and kept the daemon process alive for 15 s after SIGTERM (a test
+    that aborted a Session then stopped the daemon paid 5 s of SIGKILL). Now
+    `waitAtMost(promise, ms)` clears its timer; `close()` uses it too.
+  - **Faux script and trace additions.** A turn may have `delayMs` (a slow
+    turn). Error turns are scripted as before (`stopReason` + `errorMessage`).
+    `PAT_A_MAT_FAUX_TRACE` now writes **two** lines per request:
+    `{kind:"request", id, at, slot, provider, model, request, messages}` and
+    `{kind:"end", id, at, slot, provider, model, request, durationMs,
+    stopReason}`, where `id` carries a per-Agent tag (two Agents' first requests
+    used to collide). `test/helpers/session.ts` has `readTraceEvents`,
+    `traceSpans` and `maxInFlight(spans)` (end lines at the same millisecond
+    sort before start lines, so an honest high-water mark of overlapping
+    streams); `readTrace` still returns request lines only.
+  - **For 09 (Secrets):** reuse `SecretFile` (`src/secrets/secrets-file.ts`):
+    `get/set/delete/has/names/mode`, names `namedSecretName(name)` =
+    `secret/<NAME>`; Provider keys are `provider/<id>` in the same file. Keep
+    `maskKey` as the only way a value leaves the Factory. Grants, redaction and
+    injection into Containers are not built here. The secrets file is written
+    atomically (temp + fsync + chmod 0600 + rename) in the `0700` data dir.
+  - **For 11 (Dashboard):** new page at `#/providers` (`ProvidersView`), nav
+    buttons `nav-sessions` / `nav-providers` in the footer; test ids:
+    `provider`, `provider-name`, `provider-kind`, `provider-key-mask`,
+    `delete-provider`, `provider-kind-select`, `provider-catalog-id`,
+    `provider-custom-id`, `provider-custom-name`, `provider-base-url`,
+    `provider-models`, `provider-discover`, `provider-api-key`,
+    `save-provider`, `provider-error`, `provider-editor`, `provider-key-state`,
+    `provider-key-input`, `save-provider-key`, `remove-provider-key`,
+    `limits-concurrency`, `limits-budget-requests`, `limits-budget-window`,
+    `limits-throttle-base`, `limits-throttle-retries`, `limits-outage-base`,
+    `limits-outage-budget`, `limits-per-model`, `save-provider-limits`,
+    `discover-models`, `provider-model`, `model-pinned`, `model-name`,
+    `model-context-window`, `model-max-output`, `model-reasoning-levels`,
+    `save-model-metadata`, `delete-model`. The launch form gained
+    `launch-provider` (a `<select>` of Providers) and kept `launch-model` as an
+    `<input list>` combobox fed by `#launch-model-options` whose value is the
+    full `<provider>/<model>` string, so the existing browser tests' `fill()`
+    and every test id still work. The Session page shows
+    `agent-status-<slot>` with `.status-queued` / `.status-working` badges. The
+    Providers page fetches once (no polling); the rest still polls.
+  - **For 12 (Container lifecycle):** treat a `queued` Agent like a `working`
+    one — it is about to work, so do not stop its Container.
+  - **For 13 (usage and cost):** each model's price is in
+    `Provider.models[].cost` (USD per million tokens, discovered from the
+    catalog and editable); assistant messages in the transcript carry pi-ai
+    `usage`. Nothing sums them yet.
+  - **For 14/15:** nothing new to reuse; a Provider delete drops its key.
+  - **For 16 (CLI):** the Provider endpoints are the table in `api.md`
+    (`DELETE /api/providers/{id}` is `204` with no body); the launch body's
+    `model` is `<provider>/<model>`.
+  - **For 18/19/20/21:** a Session has one `model` string for every Slot; a
+    per-Slot model is a `LaunchSessionRequest` change, not a Provider one.
+  - **For 22 (token budget):** the seam for another cap is
+    `ProviderLimiter.enter(modelId, signal, agent)` plus `limitedStream`;
+    a per-Session budget can be composed as one more bucket there.
+  - **For 26 (compaction):** read `contextWindow` / `maxTokens` from
+    `ModelMetadata` (overrides win); `ResolvedModel.model` already carries the
+    effective values, and `reasoningLevels` says which thinking levels the
+    model supports.
+
 ## Decisions for human review
 
 - **01:** Verdict **viable with changes** (see `docs/v2/prototypes/01-overlay.md`).
@@ -677,6 +819,119 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     pinning `typescript@^5.9` needs no code change.
   - The acceptance demo (`pat-a-mat serve`, 401 without the token, 200 with it)
     is in the root `README.md`, in `test/daemon.test.ts`, and below.
+
+- **05:** Providers, model metadata and Provider limits. Decisions worth a human
+  look, in rough order of how much they would matter to change:
+  - **A Provider record per configuration, the faux Provider included.** The
+    built-in faux Provider is seeded into SQLite at daemon start (`kind:
+    "faux"`, `builtIn: true`, no key, cannot be created or deleted: `409
+    invalid_state`). That is what makes its Provider limits editable like any
+    other Provider's, which is how the tests set a concurrency cap, a budget or
+    a retry policy. Its default limits are all **off** (`throttle.maxRetries:
+    0`, `outage.budgetMs: 0`, no jitter) so a test that does not ask for limits
+    fails fast instead of waiting out an 8 h outage budget; its model list is
+    empty (the faux Provider answers any model id from its script).
+  - **Secrets file shape.** `<data dir>/secrets.json`,
+    `{"version":1,"secrets":{"provider/<id>":"…"}}`, written atomically (temp
+    file + fsync + chmod 0600 + rename) inside the 0700 data directory. Ticket
+    09 keeps its named Secrets in the same map under `secret/<NAME>`
+    (`namedSecretName`). It is a plain named key/value store with no
+    encryption: the protection is the file mode, as the spec says ("a separate
+    file readable only by the owner (mode 0600)").
+  - **Masking rule.** `maskKey(key)` = `••••` + the last four characters when
+    the key is 8 characters or more, and a fixed `••••` otherwise (so a short
+    key is never handed back whole). The API exposes only `hasKey` and
+    `keyMask`; error messages, log lines and Session files never hold a key,
+    and tests grep them for the sentinel key before and after a key change.
+  - **Model reference syntax** stays `<provider>/<model>`. A Provider id is
+    lower-case letters, digits and dashes (`[a-z0-9][a-z0-9-]{0,63}`); `catalog`
+    is reserved because it is an API path segment. A catalog Provider must use
+    the catalog's own id (`anthropic`, `openrouter`, ...), so one configuration
+    per catalog Provider; custom endpoints take an id of the Operator's
+    choosing.
+  - **Which pi-ai functions.** The catalog comes from `builtinProviders()` in
+    `@earendil-works/pi-ai/providers/all` (43 Providers, 1693 models, ~27 ms to
+    import, ~390 kB of JSON in total) plus `getSupportedThinkingLevels()`
+    (`off` filtered out → `reasoningLevels`) — not `getBuiltinProviders()`,
+    which also lists `google-ai-ultra` that needs an app-supplied Google client
+    and could not be called, so it is not offered. A request passes the stored
+    key as `options.apiKey` to the provider's own `streamSimple`; pi-ai's
+    auth/env resolution is never consulted and **no key is ever read from the
+    environment**. Custom endpoints call
+    `@earendil-works/pi-ai/api/openai-completions`'s `streamSimple` with a
+    `Model` built from the stored metadata (`api: "openai-completions"`).
+    `GET /api/providers/catalog` returns summaries and
+    `GET /api/providers/catalog/{id}` one Provider's models, because the whole
+    catalog serialises to ~400 kB.
+  - **How 429, usage-limit and outage errors are recognised.** From the failed
+    request's `AssistantMessage.errorMessage` text, in `classifyFailure`
+    (`src/providers/limits.ts`). Throttle: 429, "too many requests",
+    rate-limit, overload, usage-limit, quota, billing, allowance, "limit
+    reached", "at capacity", slow_down. Outage: 5xx, gateway, network,
+    connection/socket, timeout, "terminated", dropped stream, "temporarily",
+    pool/table exhausted — pi-ai's `isRetryableAssistantError` wording plus
+    v1's list. **Everything else is fatal and is not retried** — this is a
+    deliberate departure from v1, which retried *every* non-429 non-overflow
+    error because "a run is supervised"; for a daemon that would mean an 8 h
+    wait on a rejected key, a 400 or a context overflow. A faux error turn is
+    scripted as `{"stopReason":"error","errorMessage":"HTTP 429 Too Many
+    Requests"}`.
+  - **Backoff defaults.** Throttle: `baseMs` 1000, `maxMs` 30 000, `maxRetries`
+    4, ±20 % jitter (v1 used a 30 s base with no retry cap and the 8 h budget
+    for 429s; an adaptive per-Provider level replaces that: the delay doubles
+    with every throttle and halves after a successful request). Outage: v1's
+    numbers verbatim — `baseMs` 5000, `maxMs` 15 min, `budgetMs` 8 h, ±20 %
+    jitter. A `retry-after` hint in the error text is honoured as a floor.
+  - **Budget windows** are fixed and start with the first request that opens
+    them (not clock-aligned), so a budget of N per hour does not need N
+    requests on the hour. A request beyond the budget waits for the next
+    window with a cancellable timer. A per-model `requestBudget` is a second,
+    independent window on top of the Provider's.
+  - **Per-model overrides** are keyed by model id under `limits.perModel`; a
+    `PUT /api/providers/{id}/limits` is a merge in which `perModel` replaces
+    the whole map, and an empty override (`{"m1": {}}`) means "no override". A
+    per-model `concurrency`/`requestBudget` adds its own bucket, acquired
+    before the Provider's, so **an override can only tighten** a Provider cap,
+    never loosen it.
+  - **Discovery for custom endpoints** is `GET <baseUrl>/models` and runs only
+    when the Operator asks (`discoverModels: true` on create, or `POST
+    /api/providers/{id}/discover`); a Provider created with typed model ids
+    never touches the network. It reads `data`/`models`/array shapes and
+    `context_length`/`max_completion_tokens`/`name` when the endpoint states
+    them. A failed discovery is `400 discovery_failed` and leaves no record and
+    no key behind. A later discovery refreshes discovered values, keeps models
+    the endpoint no longer lists (`kept`), and never overrides a pinned field.
+    The one network stub in the tests is a loopback `http.server` in
+    `test/providers-api.test.ts`.
+  - **Order of the launch checks**: Provider configured → model exists → API
+    key present. A typed model the Provider does not have therefore reports the
+    model (`400 unsupported_model`, listing the models it has), and a Provider
+    that is there with no key reports `400 provider_not_configured`.
+  - **`queued`** covers a wait for a slot, a budget window **and** a backoff;
+    an Agent parked at the pause gate is not `queued` (it stays `working`).
+    `AgentStatus` gained `queued` between `idle` and `working`; no existing
+    field changed meaning.
+  - **The launch form** keeps `launch-model` as an `<input list>` combobox
+    (whose value is the full `<provider>/<model>` string) and adds
+    `launch-provider` as a `<select>`. A `<select>` for the model would be
+    tidier, but the faux Provider has no model list to choose from and the
+    existing browser tests fill the model field; a combobox keeps both working
+    while still offering the API's models as a dropdown.
+  - **`DELETE /api/providers/{id}` answers `204`** with no body (the first
+    DELETE in this API). `PUT /api/providers/{id}/models/{modelId}` is an
+    upsert, so the same call adds a model and edits one.
+  - **A retried request leaves no turn in the transcript**: the limits wrapper
+    holds back the `start` event until content or a terminal event arrives,
+    classifies a content-free failure and retries it. A real Provider that
+    fails *after* content is not retried, and its error is forwarded as the
+    answer.
+  - **Fixed a 04 timer leak** found here: `abort()` and `giveFinalApproval()`
+    raced `running.done` against an uncleared 15 s `setTimeout`, which kept the
+    daemon alive for 15 s after SIGTERM (a test that aborted then stopped paid
+    the helper's 5 s SIGKILL). `waitAtMost` now clears its timer.
+  - **No new ADR**: ADR-0001 ("Provider concurrency limits and pause become a
+    single in-process semaphore") and ADR-0002 are implemented as written; no
+    binding decision changed, so the choices above are recorded here instead.
 
 ### 02 acceptance demo
 
@@ -950,5 +1205,54 @@ bin/pat-a-mat.ts serve --port 8791`, `POST /api/sessions`, then
 `kill -9` the daemon and start it again: the log says `resuming (worker_working,
 paused) after the Factory restarted`; `POST /resume` continues,
 `POST /abort` ends it in `aborted`.
+
+### 05 acceptance demo
+
+The ticket's acceptance criteria are covered by `npm test`:
+
+- `test/provider-limits.test.ts` (real daemon, real rootless Podman, the faux
+  Provider only, limits set through `PUT /api/providers/faux/limits`):
+  concurrency 1 with two Sessions → at most one request in flight (read off
+  the start/end spans of `PAT_A_MAT_FAUX_TRACE`) and the other Agent reports
+  `queued`, both completing; a per-model override beats the Provider's cap
+  (2 → overlap 2, then `perModel.m1.concurrency: 1` → overlap 1); a request
+  budget of 2 per 900 ms delays the third request until the window rolls over;
+  three faux 429s back off with a growing delay (150 → 300 → 600 ms) and then
+  succeed with a single assistant turn in the transcript; a usage-limit error
+  backs off and succeeds; v1's outage policy waits out two 503s and gives up
+  when the budget is spent; pausing a queued Session frees its slot for the
+  other Session and makes no request until resumed; a slot is released after a
+  success, after a failed request and after an abort (a later Session still
+  gets it); aborting while queued or during a 30 s backoff returns at once and
+  the daemon stops on SIGTERM in milliseconds.
+- `test/providers-api.test.ts`: the built-in faux Provider and pi-ai's catalog;
+  a catalog Provider added with a sentinel key (secrets file mode `0600`, the
+  key in no response of create/get/list/patch/limits/key and in no Session file
+  or log line, before and after a key rotation), removal and deletion of the
+  key; a custom endpoint with typed model ids (no request made); discovery
+  against a loopback stub (asked once, with the key; re-discovery refreshes and
+  keeps; a failure is `400 discovery_failed` and stores nothing); model
+  metadata pinned, persisted across a restart, cleared back to the discovered
+  value; Provider limits round-trip and refuse bad values; a launch refused
+  with `provider_not_configured` / `unsupported_model` for an unknown Provider,
+  a keyless Provider and an unknown model; the REST errors (400/404/405/409).
+- `test/provider-limits-logic.test.ts` pins the pure parts down with
+  millisecond timings: the v1 backoff schedule, classification, retry counts,
+  adaptive level, semaphore FIFO and abort, the budget window, per-model
+  overrides, a paused request holding no slot and an aborted wait never
+  acquiring one.
+- `test/secrets-file.test.ts`: mode `0600`, atomic write, names and values,
+  the ticket-09 name space, and the masking rule.
+- `test/dashboard-providers.test.ts` (Chromium): add a catalog Provider with a
+  key on the Providers page, see only the mask afterwards, set limits, pin a
+  model's context window, rotate the key, find the Provider and its models in
+  the launch form, delete the Provider; and a Session page showing an Agent as
+  `queued` while the concurrency cap holds its request back.
+
+By hand: `PAT_A_MAT_HOME=<tmp> node bin/pat-a-mat.ts serve --port 8791`, then
+`POST /api/providers '{"kind":"catalog","id":"anthropic","apiKey":"sk-…"}'`
+→ `hasKey: true, keyMask: "••••…"`, `ls -l <tmp>/secrets.json` → `-rw-------`,
+`GET /api/providers/catalog`, `PUT /api/providers/anthropic/limits
+'{"concurrency":2}'`, and `#/providers` in the Dashboard.
 
 ## Milestone summaries
