@@ -8,7 +8,7 @@
  * requests a single run may make.
  */
 import { Agent } from "@earendil-works/pi-agent-core";
-import type { AgentEvent, AgentTool } from "@earendil-works/pi-agent-core";
+import type { AgentEvent } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, Message, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
 
 import type {
@@ -171,6 +171,3 @@ export class PiAgentRuntime implements AgentRuntime {
     return new PiAgentConversation(options, this.#maxRequestsPerRun);
   }
 }
-
-/** Re-exported for tools that need the type without importing pi directly. */
-export type { AgentTool };
