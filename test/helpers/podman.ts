@@ -59,6 +59,37 @@ export async function containersWithLabel(label: string): Promise<string[]> {
     .filter((line) => line !== "");
 }
 
+/** The id of one Container, or null when there is no Container with that name. */
+export async function containerId(name: string): Promise<string | null> {
+  const result = await podman(["inspect", "--format", "{{.Id}}", name]);
+  if (result.code !== 0) return null;
+  const id = result.stdout.toString("utf8").trim();
+  return id === "" ? null : id;
+}
+
+/** One mount of a Container: where it is mounted, what host path, and whether it is read-only. */
+export interface ContainerMount {
+  destination: string;
+  source: string;
+  readOnly: boolean;
+}
+
+/**
+ * Every mount of one Container, sorted by destination: the multiset of
+ * `(destination, host source, read-only)` pairs. Two Containers with equal
+ * mount lists mount the same things in the same places (ticket 12: a restarted
+ * Container has the same mounts as the one it replaces).
+ */
+export async function containerMountsOf(name: string): Promise<ContainerMount[]> {
+  const result = await podman(["inspect", "--format", "{{json .Mounts}}", name]);
+  if (result.code !== 0) throw new Error(`podman inspect ${name} failed: ${result.stderr.trim()}`);
+  const text = result.stdout.toString("utf8").trim();
+  const raw = JSON.parse(text === "" ? "[]" : text) as Array<{ Destination: string; Source: string; RW: boolean }>;
+  return raw
+    .map((mount) => ({ destination: mount.Destination, source: mount.Source, readOnly: mount.RW === false }))
+    .sort((a, b) => a.destination.localeCompare(b.destination));
+}
+
 /** Remove containers by name; the ones that would not go away are returned. */
 export async function removeContainers(names: readonly string[]): Promise<string[]> {
   const stuck: string[] = [];

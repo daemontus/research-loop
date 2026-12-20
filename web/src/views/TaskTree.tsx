@@ -18,6 +18,8 @@ export interface TaskNode {
   detail?: string;
   /** The Agent's status, when the node is an Agent. */
   status?: string;
+  /** Whether the Agent's Container is up (`running` or `stopped`, ticket 12). */
+  container?: string;
   /** The time the node last changed, when known. */
   updatedAt?: string;
   /** The Agent Slot whose transcript this node opens, when it is an Agent. */
@@ -32,6 +34,7 @@ export function taskTreeOf(session: Session): TaskNode[] {
     label: agent.slot,
     detail: agent.role,
     status: agent.status,
+    container: agent.container,
     updatedAt: agent.updatedAt,
     slot: agent.slot,
     children: [],
@@ -72,6 +75,15 @@ export function TaskTree({ session, onOpenTranscript }: Props): JSX.Element {
             {node.status === undefined || node.slot === undefined ? null : (
               <span className={`badge status-${node.status}`} data-testid={`agent-status-${node.slot}`}>
                 {node.status}
+              </span>
+            )}
+            {node.container === undefined || node.slot === undefined ? null : (
+              <span
+                className={`badge container-${node.container}`}
+                data-testid={`agent-container-${node.slot}`}
+                data-container={node.container}
+              >
+                container {node.container}
               </span>
             )}
             {node.updatedAt === undefined ? null : (

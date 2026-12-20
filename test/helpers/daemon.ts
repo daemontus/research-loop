@@ -41,6 +41,12 @@ export interface DaemonHandle {
    * supplied `home` itself, in which case the test owns it.
    */
   stop(): Promise<void>;
+  /**
+   * How the daemon process ended, once it has: the exit code and the signal
+   * that killed it (null when it is still running). A daemon that stopped on
+   * SIGTERM exits with code 0 and no signal.
+   */
+  exitInfo(): { code: number | null; signal: NodeJS.Signals | null } | null;
 }
 
 function testHome(): string {
@@ -118,6 +124,11 @@ export async function startDaemonProcess(
   const token = env.PAT_A_MAT_TOKEN ?? fs.readFileSync(tokenFile, "utf8").trim();
   const port = Number.parseInt(new URL(url).port, 10);
 
+  let exited: { code: number | null; signal: NodeJS.Signals | null } | null = null;
+  child.once("exit", (code, signal) => {
+    exited = { code, signal };
+  });
+
   return {
     url,
     port,
@@ -125,6 +136,7 @@ export async function startDaemonProcess(
     token,
     pid: child.pid ?? 0,
     output: () => output,
+    exitInfo: () => exited,
     crash: async () => {
       child.kill("SIGKILL");
       await waitForExit(child, 5_000);

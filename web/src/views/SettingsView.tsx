@@ -7,13 +7,19 @@ interface Props {
 }
 
 /**
- * The Factory's settings. Today that is the list of **Import roots**: the host
- * directories a Session's Sandbox may be seeded from (`source: host-path`).
- * One absolute path per line; every root must be an existing directory, and a
- * change applies to the next launch without restarting the daemon.
+ * The Factory's settings:
+ *
+ * - the list of **Import roots**: the host directories a Session's Sandbox may
+ *   be seeded from (`source: host-path`). One absolute path per line; every
+ *   root must be an existing directory, and a change applies to the next launch
+ *   without restarting the daemon;
+ * - the **Container idle grace period** (ticket 12): how long an Agent must be
+ *   idle before its Container is stopped (default 600 s, ten minutes). A
+ *   shorter period applies at once, also to Agents that are already idle.
  */
 export function SettingsView({ token }: Props): JSX.Element {
   const [draft, setDraft] = useState<string>("");
+  const [grace, setGrace] = useState<string>("");
   const [stored, setStored] = useState<Settings | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
@@ -27,7 +33,10 @@ export function SettingsView({ token }: Props): JSX.Element {
         .then((settings) => {
           if (signal.aborted) return;
           setStored(settings);
-          if (!edited.current) setDraft(settings.importRoots.join("\n"));
+          if (!edited.current) {
+            setDraft(settings.importRoots.join("\n"));
+            setGrace(String(settings.idleGraceSeconds));
+          }
           setError(null);
         })
         .catch((cause: unknown) => {
@@ -51,13 +60,18 @@ export function SettingsView({ token }: Props): JSX.Element {
         .split("\n")
         .map((line) => line.trim())
         .filter((line) => line !== "");
+      const idleGraceSeconds = Number(grace.trim());
       setBusy(true);
       setSaved(false);
-      saveSettings(token, { importRoots })
+      saveSettings(token, {
+        importRoots,
+        ...(grace.trim() === "" || !Number.isFinite(idleGraceSeconds) ? {} : { idleGraceSeconds }),
+      })
         .then((settings) => {
           edited.current = false;
           setStored(settings);
           setDraft(settings.importRoots.join("\n"));
+          setGrace(String(settings.idleGraceSeconds));
           setError(null);
           setSaved(true);
         })
@@ -67,7 +81,7 @@ export function SettingsView({ token }: Props): JSX.Element {
         })
         .finally(() => setBusy(false));
     },
-    [draft, token],
+    [draft, grace, token],
   );
 
   return (
@@ -94,13 +108,34 @@ export function SettingsView({ token }: Props): JSX.Element {
               setSaved(false);
             }}
           />
+          <label htmlFor="idle-grace-seconds">Container idle grace period (seconds)</label>
+          <p className="muted">
+            How long an Agent must be idle before its Container is stopped: waiting for Final approval, parked at a
+            pause, or between its turns. The Container&apos;s files survive; its processes do not. Default 600 s
+            (10 minutes); at least 0.1 s.
+          </p>
+          <input
+            id="idle-grace-seconds"
+            data-testid="idle-grace-seconds"
+            name="idleGraceSeconds"
+            type="number"
+            min="0.1"
+            max="86400"
+            step="any"
+            value={grace}
+            onChange={(event) => {
+              edited.current = true;
+              setGrace(event.target.value);
+              setSaved(false);
+            }}
+          />
           <button type="submit" data-testid="save-settings" disabled={busy}>
             {busy ? "Saving…" : "Save"}
           </button>
         </form>
         {saved ? (
           <p className="status" data-testid="settings-saved">
-            Saved. The next launch uses these Import roots.
+            Saved. The next launch uses these Import roots; the idle grace period applies at once.
           </p>
         ) : null}
         {error !== null ? (

@@ -1,15 +1,26 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type JSX, type UIEvent } from "react";
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+  type FormEvent,
+  type JSX,
+  type UIEvent,
+} from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 
 import {
   fetchSession,
   fetchTranscript,
+  sendHumanMessage,
   type Session,
   type TranscriptDeltaEvent,
   type TranscriptEntry,
 } from "../api.ts";
 import { useEventView, type EventClient, type ResyncInfo } from "../events.ts";
-import { entryRoleTitle, readMessage, skipsSessionPage } from "../format.ts";
+import { entryRoleTitle, isTerminalStatus, readMessage, skipsSessionPage } from "../format.ts";
 import { SessionControls } from "./SessionControls.tsx";
 
 /** Entries one page asks for; the server caps a page at 500. */
@@ -57,7 +68,9 @@ function EntryRow({ entry }: { entry: TranscriptEntry }): JSX.Element {
             {view.tool.isError ? " (error)" : ""}
           </span>
         )}
-        {entry.purpose === undefined ? null : <span className="muted">· {entry.purpose}</span>}
+        {entry.purpose === undefined ? null : (
+          <span className="muted">· {entry.source === "operator" ? "Operator" : entry.purpose}</span>
+        )}
         <span className="muted">· #{entry.seq}</span>
       </div>
       {entry.role === "system" ? (
@@ -129,6 +142,9 @@ export function TranscriptView({
   const [busyOlder, setBusyOlder] = useState(false);
   const [partial, setPartial] = useState<PartialMessage | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /** The human message the Operator is typing for this Agent (ticket 12). */
+  const [humanText, setHumanText] = useState<string>("");
+  const [sending, setSending] = useState(false);
 
   const entriesRef = useRef<TranscriptEntry[]>([]);
   const hasOlderRef = useRef(false);
@@ -392,6 +408,28 @@ export function TranscriptView({
 
   const showSessionLink = session !== null && !skipsSessionPage(session.workflow);
 
+  /** Send a human message to this Agent (ticket 12): the Agent wakes with it and its Container restarts lazily. */
+  const sendHuman = useCallback(
+    (event: FormEvent<HTMLFormElement>): void => {
+      event.preventDefault();
+      const text = humanText.trim();
+      if (text === "" || sending) return;
+      setSending(true);
+      sendHumanMessage(token, sessionId, slot, text)
+        .then(() => {
+          setHumanText("");
+          setError(null);
+        })
+        .catch((cause: unknown) => {
+          setError(errorText(cause));
+        })
+        .finally(() => {
+          setSending(false);
+        });
+    },
+    [humanText, sending, sessionId, slot, token],
+  );
+
   return (
     <div className="stack">
       <section className="panel transcript-panel">
@@ -434,9 +472,41 @@ export function TranscriptView({
                 >
                   {agent.slot}
                   <span className={`badge status-${agent.status}`}>{agent.status}</span>
+                  <span
+                    className={`badge container-${agent.container}`}
+                    data-testid={`agent-container-${agent.slot}`}
+                    data-container={agent.container}
+                  >
+                    container {agent.container}
+                  </span>
                 </button>
               ))}
             </div>
+            <form className="human-message" onSubmit={sendHuman}>
+              <label htmlFor="human-message-text">Message this Agent</label>
+              <p className="muted">
+                A human message wakes the Agent when it is waiting and stops nothing: its Container starts again with
+                the same mounts when its next tool call needs one. Files survive; processes do not.
+              </p>
+              <textarea
+                id="human-message-text"
+                data-testid="human-message-text"
+                name="text"
+                rows={2}
+                placeholder="Tell the Agent what you want it to know or do."
+                value={humanText}
+                onChange={(event) => {
+                  setHumanText(event.target.value);
+                }}
+              />
+              <button
+                type="submit"
+                data-testid="send-human-message"
+                disabled={sending || humanText.trim() === "" || isTerminalStatus(session.status)}
+              >
+                {sending ? "Sending…" : "Send"}
+              </button>
+            </form>
           </>
         )}
         <div className="transcript-meta">

@@ -431,6 +431,26 @@ label.check input {
   background: color-mix(in srgb, var(--accent) 15%, transparent);
 }
 
+/* Container lifecycle (ticket 12): whether an Agent's Container is up. */
+.badge.container-running {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+}
+
+.badge.container-stopped {
+  background: color-mix(in srgb, var(--fg) 6%, transparent);
+  opacity: 0.8;
+}
+
+.human-message {
+  display: grid;
+  gap: 0.35rem;
+  margin: 0.8rem 0;
+}
+
+.human-message button {
+  justify-self: start;
+}
+
 .provider-editor h4 {
   margin: 1.1rem 0 0.3rem;
   font-size: 0.95rem;

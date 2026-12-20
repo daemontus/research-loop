@@ -36,6 +36,9 @@ export interface SessionSkill {
   contentHash: string;
 }
 
+/** Whether an Agent's Container is up right now (ticket 12). */
+export type ContainerState = "running" | "stopped";
+
 export interface AgentSummary {
   id: string;
   sessionId: string;
@@ -44,6 +47,11 @@ export interface AgentSummary {
   model: string;
   /** `queued`: the Agent wants to make a model request and a Provider limit holds it back. */
   status: "idle" | "queued" | "working" | "done" | "failed";
+  /**
+   * `running` while a Container for the Agent is there; `stopped` when it is
+   * not (never started, stopped after the idle grace period, or removed).
+   */
+  container: ContainerState;
   createdAt: string;
   updatedAt: string;
 }
@@ -79,7 +87,8 @@ export interface TranscriptEntry {
   agentId: string;
   slot: string;
   role: "system" | "user" | "assistant" | "toolResult";
-  source: "system-prompt" | "factory" | "agent" | "tool";
+  /** `operator`: a human message the Operator sent to this Agent (ticket 12). */
+  source: "system-prompt" | "factory" | "operator" | "agent" | "tool";
   purpose?:
     | "task"
     | "review"
@@ -87,7 +96,10 @@ export interface TranscriptEntry {
     | "nudge"
     | "skill-review"
     | "skill-approved"
-    | "skill-rejected";
+    | "skill-rejected"
+    | "human";
+  /** For an `operator` message: the id of the human message it carries. */
+  humanMessageId?: string;
   message: unknown;
 }
 
@@ -361,9 +373,22 @@ export interface EnvironmentChange {
   nestedPodman?: boolean;
 }
 
-/** The Operator's settings: the Import roots a host-path source may copy from. */
+/** The Operator's settings: the Import roots and the Container idle grace period (ticket 12). */
 export interface Settings {
   importRoots: string[];
+  /** How long an Agent must be idle before its Container is stopped (default 600 s). */
+  idleGraceSeconds: number;
+}
+
+/** A human message the Operator sent to one Agent of a Session (ticket 12). */
+export interface HumanMessage {
+  id: string;
+  sessionId: string;
+  slot: string;
+  text: string;
+  createdAt: string;
+  /** When the message reached the Agent's transcript; null while it is still pending. */
+  deliveredAt: string | null;
 }
 
 /** One uploaded archive, as `POST /api/uploads` answers. */
@@ -665,9 +690,27 @@ export async function fetchSettings(token: string, signal?: AbortSignal): Promis
   return await request<Settings>(token, "/api/settings", signal === undefined ? {} : { signal });
 }
 
-/** `PUT /api/settings`: replace the Import roots. */
-export async function saveSettings(token: string, settings: Settings): Promise<Settings> {
+/** `PUT /api/settings`: change the Import roots and/or the idle grace period. */
+export async function saveSettings(
+  token: string,
+  settings: Partial<Settings>,
+): Promise<Settings> {
   return await request<Settings>(token, "/api/settings", { method: "PUT", body: JSON.stringify(settings) });
+}
+
+/** `POST /api/sessions/{id}/agents/{slot}/messages`: send a human message to one Agent (ticket 12). */
+export async function sendHumanMessage(
+  token: string,
+  sessionId: string,
+  slot: string,
+  text: string,
+  signal?: AbortSignal,
+): Promise<HumanMessage> {
+  return await request<HumanMessage>(
+    token,
+    `/api/sessions/${encodeURIComponent(sessionId)}/agents/${encodeURIComponent(slot)}/messages`,
+    { method: "POST", body: JSON.stringify({ text }), ...(signal === undefined ? {} : { signal }) },
+  );
 }
 
 /** `POST /api/uploads`: send an archive's bytes and get the id to launch with. */

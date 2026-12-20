@@ -25,6 +25,7 @@ import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 
 import { manifestOf } from "../src/sandbox/format.ts";
+import { DEFAULT_IDLE_GRACE_SECONDS } from "../src/schema.ts";
 import { openSandbox, sandboxStoreRoot } from "../src/sandbox/store.ts";
 import { ARCHIVE_LIMITS, extractTarFile, writeTarFile } from "../src/sandbox/tar.ts";
 import {
@@ -157,7 +158,8 @@ test("Import roots are settings, and a host-path source inside one reaches the w
   // No Import root is configured to begin with.
   const initial = await getJson(`${daemon.url}/api/settings`, daemon.token);
   assert.equal(initial.status, 200);
-  assert.deepEqual(initial.body, { importRoots: [] });
+  // The Settings shape grew in ticket 12: the idle grace period is a Setting too.
+  assert.deepEqual(initial.body, { importRoots: [], idleGraceSeconds: DEFAULT_IDLE_GRACE_SECONDS });
   const launchBody = {
     prompt: "Read seed.txt.",
     model: "faux/m1",
@@ -180,15 +182,22 @@ test("Import roots are settings, and a host-path source inside one reaches the w
     const refused = await putJson(`${daemon.url}/api/settings`, daemon.token, { importRoots: bad });
     assert.equal(refused.status, 400, `importRoots ${JSON.stringify(bad)} is refused`);
     assert.equal(codeOf(refused.body), "invalid_import_root");
-    assert.deepEqual((await getJson(`${daemon.url}/api/settings`, daemon.token)).body, { importRoots: [] });
+    assert.deepEqual((await getJson(`${daemon.url}/api/settings`, daemon.token)).body, {
+      importRoots: [],
+      idleGraceSeconds: DEFAULT_IDLE_GRACE_SECONDS,
+    });
   }
 
   // The Operator saves the Import root; the stored value is its real path.
   const saved = await putJson(`${daemon.url}/api/settings`, daemon.token, { importRoots: [roots] });
   assert.equal(saved.status, 200, JSON.stringify(saved.body));
-  assert.deepEqual(saved.body, { importRoots: [fs.realpathSync(roots)] });
+  assert.deepEqual(saved.body, {
+    importRoots: [fs.realpathSync(roots)],
+    idleGraceSeconds: DEFAULT_IDLE_GRACE_SECONDS,
+  });
   assert.deepEqual((await getJson(`${daemon.url}/api/settings`, daemon.token)).body, {
     importRoots: [fs.realpathSync(roots)],
+    idleGraceSeconds: DEFAULT_IDLE_GRACE_SECONDS,
   });
   assert.equal((await sendMethod(`${daemon.url}/api/settings`, daemon.token, "DELETE")).status, 405);
 
