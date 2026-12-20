@@ -5,7 +5,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
 ## Tickets
 
 - [x] 01: Prototype overlay stacking and Checkpoints in rootless Podman  (`01-prototype-overlay-stacking-and-checkpoints-in.md`)
-- [ ] 02: Freeze v1 and scaffold pat-a-mat  (`02-freeze-v1-and-scaffold-pat-a-mat.md`)
+- [x] 02: Freeze v1 and scaffold pat-a-mat  (`02-freeze-v1-and-scaffold-pat-a-mat.md`)
 - [ ] 03: Tracer bullet: a one-shot Session end to end  (`03-tracer-bullet-a-one-shot-session-end-to-end.md`)
 - [ ] 04: Durable conversations, plus pause, resume and abort  (`04-durable-conversations-plus-pause-resume-and-abort.md`)
 - [ ] 05: Providers and Provider limits  (`05-providers-and-provider-limits.md`)
@@ -122,6 +122,105 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
   - macOS script uses the kernel-in-Container mechanism and checks VM-disk
     filesystem vs virtiofs; macOS viability is unproven until run.
 
+- **02 (read before touching the root project or `v1/`):**
+  - **`v1/` is frozen from here on.** It holds the whole previous implementation
+    (agent, control-plane, orchestrator, config, scripts, tests,
+    `Dockerfile.agent`, `docker-entrypoint.sh`, `pi_config.json`, README,
+    package.json, package-lock.json, `.dockerignore`). Touch it only to keep it
+    runnable. One command: `cd v1 && npm install && npm test` (229 tests pass,
+    re-verified from a clean clone). v1's own pinned dependencies are unchanged
+    (its lockfile still resolves pi-ai / pi-agent-core 1.10.0, typebox 1.3.7).
+  - **What stayed at the repository root:** `docs/` (including
+    `docs/PROTOCOL.md`, which is shared with v2), `AGENTS.md`, `GLOSSARY.md`,
+    `.gitignore` and `scripts/v2/` (the ticket 01 prototype — not part of v1).
+    v1's `test/engine.test.mjs` and `v1/scripts/protocol-doc.mjs` now read
+    `../../docs/PROTOCOL.md`. `bash scripts/v2/prototype-overlay.sh` was re-run
+    after the restructure: exits 0 in ~13 s, all assertions pass.
+  - **Node and TypeScript.** Host runs Node **26.15.1** (npm 12.2.3). Node strips
+    types by itself: no flag, no build step, no bundler for the daemon. Tests and
+    the CLI are plain `.ts` files (`node --test test/*.test.ts`,
+    `node bin/pat-a-mat.ts serve`). `engines.node` is `>=22.18.0` (from 22.18 type
+    stripping is on by default; older 22.x would need
+    `--experimental-strip-types`). Rules that follow from type stripping and are
+    enforced by `tsconfig.json` (`strict`, `erasableSyntaxOnly`,
+    `verbatimModuleSyntax`, `allowImportingTsExtensions`, `noEmit`, module
+    `nodenext`): relative imports carry the `.ts` extension, and no enums,
+    namespaces or parameter properties. `npm run typecheck` runs
+    `tsc --noEmit` for the daemon and for `web/`. The compiler is **TypeScript
+    7.1.2** (the native one); everything in the config works with it.
+  - **SQLite: `node:sqlite`** (`DatabaseSync`), not better-sqlite3 — it ships with
+    Node, needs no native build and no dependency, and works without a flag on
+    Node 26. Store: `<data dir>/factory.db`, WAL, with `meta` and `settings`
+    tables; `src/daemon/store.ts` migrates itself (`SCHEMA_VERSION = 1`) and
+    validates every configuration record against the typebox `ConfigRecord`.
+    Later tickets add their tables as new entries in `MIGRATIONS`.
+  - **Data directory:** `--home`, then `PAT_A_MAT_HOME`, then
+    `$XDG_DATA_HOME/pat-a-mat`, else `~/.local/share/pat-a-mat`. The daemon
+    creates it (mode 0700) on first run.
+  - **Token:** created on first run in `<data dir>/token`, mode `0600`, value
+    `pat_<32 random bytes base64url>`. `PAT_A_MAT_TOKEN` overrides it (and then no
+    file is written). The daemon prints the token *path*, never the value. Every
+    `/api/*` request — `GET /api/health` included — needs
+    `Authorization: Bearer <token>`; anything else gets 401 with
+    `WWW-Authenticate: Bearer realm="pat-a-mat"` and an `ApiError` body. Static
+    Dashboard files are served without a token because they carry no data.
+  - **How the browser gets the token (ticket 11 must keep this or replace it
+    deliberately):** the page shows a token form; the Operator pastes the token,
+    the page keeps it in `localStorage` (`pat-a-mat.token`) and sends it as an
+    `Authorization: Bearer` header on `fetch`. It is never put in a URL (no query
+    string, no fragment) and never handed to an unauthenticated request — the
+    Dashboard HTML is the same static file for everyone and holds no token.
+  - **Endpoint, port, bind:** `GET /api/health` →
+    `{status:"ok", name:"pat-a-mat", version, startedAt, uptimeSeconds}`, version
+    read from `package.json` at runtime (`src/version.ts`). Default port **8787**
+    (`--port`, `PAT_A_MAT_PORT`; `0` picks a free port, which tests use). Bind
+    `127.0.0.1` by default (`--host`, `PAT_A_MAT_BIND` opt in); a non-loopback
+    bind prints a warning.
+  - **`pat-a-mat` command:** `bin/pat-a-mat.ts` (mode 100755, shebang), declared
+    in `bin`. Subcommands: `serve` (default), `--help`, `--version`. Tests spawn
+    it as `process.execPath bin/pat-a-mat.ts serve` (helper:
+    `test/helpers/daemon.ts`) so they never depend on `npm link`. `npm link` was
+    tried once and the bare `pat-a-mat serve` works; the link was removed
+    (`npm unlink -g pat-a-mat`, global bin dir clean). Ticket 16 adds the client
+    commands to the same `src/cli.ts`.
+  - **Dependencies (exact resolved versions):** `@earendil-works/pi-ai`
+    **1.10.0**, `@earendil-works/pi-agent-core` **1.10.0** (both upgraded from
+    ^1.8.0), `typebox` **1.4.10**, `playwright` **1.66.1**, `typescript` 7.1.2,
+    `vite` 8.4.4, `react` 19.3.1. **No breaking API change** for ticket 03:
+    pi-ai still exports `fauxProvider`, `fauxAssistantMessage`, `fauxText`,
+    `fauxToolCall`, `createFauxCore`, and pi-agent-core still exports `Agent`
+    (plus `agentLoop`); v1's 229 tests exercise them against 1.10.0 and pass.
+    `typebox` 1.4.x still exposes `Type` from `typebox` and `Value` from
+    `typebox/value` (v1 pinned 1.3.7; the root project uses 1.4.10).
+    `package.json` carries `allowScripts` for `protobufjs@7.6.6`, because npm 12
+    blocks unlisted postinstall scripts (same as v1).
+  - **Dashboard build:** `web/` (React + Vite, `web/vite.config.ts`, root
+    `web/`, output `dist/web`). `npm run build` / `npm run build:web` build it,
+    `npm run dev:web` runs the Vite dev server on port 5173 and proxies `/api` to
+    `127.0.0.1:8787`. `dist/` is gitignored. `npm test` has a `pretest` that runs
+    `vite build`, so a single `npm test` passes from a clean checkout; the daemon
+    serves `dist/web` with an SPA fallback (`/assets/*` and paths with a dot are
+    404 instead of the shell) and answers 503 with a hint when `dist/web` is
+    missing.
+  - **Playwright:** this environment has **no** `PLAYWRIGHT_VERSION` /
+    `PLAYWRIGHT_BROWSERS_PATH` and no preinstalled browser, so Chromium for
+    playwright 1.66.1 was installed into the default cache
+    `~/.cache/ms-playwright` (`npx playwright install chromium`, ~250 MB, outside
+    the sandbox). The browser test (`test/dashboard.test.ts`) drives the library
+    API (`chromium.launch()`) inside `node --test`, not a second test runner; if
+    the browser is missing it fails with a message telling you to run
+    `npx playwright install chromium`. CI does that with `--with-deps`.
+  - **Tests:** `npm test` at the root = `node --test test/*.test.ts` (21 tests:
+    CLI, token auth, health, store, schemas, static serving and two browser
+    tests). Test data directories are `mkdtemp` dirs under the system temp folder
+    (override with `PAT_A_MAT_TEST_HOME_ROOT`), removed by the helper's `stop()`;
+    nothing ever writes to the real default data directory. `test/helpers/` is not
+    matched by the test glob.
+  - **CI:** `.github/workflows/ci.yml` (ubuntu-latest, Node 26): `npm ci`,
+    `npx playwright install --with-deps chromium`, `npm run build`,
+    `npm run typecheck`, `npm test`, then `cd v1 && npm ci && npm test`. It cannot
+    run here; its YAML parses.
+
 ## Decisions for human review
 
 - **01:** Verdict **viable with changes** (see `docs/v2/prototypes/01-overlay.md`).
@@ -136,5 +235,71 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
   The `:O` Podman overlay volume was tested and rejected for stacking (single
   lowerdir, ephemeral upper).
   `scripts/v2/check-macos-overlay.sh` was syntax-checked only and not run.
+
+- **02:** the freeze point and the scaffold. Decisions that disambiguate the spec:
+  - `v1/` holds everything of the old implementation, `.dockerignore` included:
+    the Docker build context is `v1/` (`cd v1 && docker build -f Dockerfile.agent
+    -t <image> .`), which is what `v1/README.md` now says.
+  - `docs/PROTOCOL.md` stays at the repository root, shared with v2, rather than
+    moving into `v1/docs/`; v1's two path references were updated instead.
+  - `scripts/v2/` (ticket 01 prototype) stays at the root and is not v1.
+  - Data directory default `~/.local/share/pat-a-mat` (`$XDG_DATA_HOME/pat-a-mat`
+    when set), `PAT_A_MAT_HOME`/`--home` override; the daemon creates it.
+  - Token file `<data dir>/token`, mode 0600, created on first run;
+    `PAT_A_MAT_TOKEN` overrides it and then no file is written.
+  - Health endpoint path `GET /api/health` (the spec does not name one); it
+    requires the token like every `/api/*` route, so "answers the health check
+    with the token" is literally true. Static Dashboard files need no token.
+  - Default port **8787**, default bind **127.0.0.1** (opt-in `--host` /
+    `PAT_A_MAT_BIND`), `--port 0` for a free port.
+  - **SQLite via `node:sqlite`** (`DatabaseSync`) instead of `better-sqlite3`:
+    built into Node 26, no native build, no dependency.
+  - The browser's token mechanism for now: the page asks for the token and keeps
+    it in `localStorage`, sent as `Authorization: Bearer` (never in a URL).
+    Ticket 11 owns the real Dashboard and may replace it.
+  - Playwright 1.66.1 with Chromium in `~/.cache/ms-playwright` (this host has no
+    preinstalled browser and no `PLAYWRIGHT_BROWSERS_PATH`); the browser test
+    fails with an install hint when the browser is absent.
+  - TypeScript is 7.1.2 (the native compiler); if the human prefers the 5.x line,
+    pinning `typescript@^5.9` needs no code change.
+  - The acceptance demo (`pat-a-mat serve`, 401 without the token, 200 with it)
+    is in the root `README.md`, in `test/daemon.test.ts`, and below.
+
+### 02 acceptance demo
+
+Run by hand with `PAT_A_MAT_HOME` pointing at a temporary directory inside the
+sandbox (deleted afterwards):
+
+```
+$ PAT_A_MAT_HOME=$PWD/.tmp-demo-home node bin/pat-a-mat.ts serve --port 8791
+pat-a-mat 0.1.0
+data dir:  .../.tmp-demo-home
+database:  .../.tmp-demo-home/factory.db
+API token: .../.tmp-demo-home/token (send it as `Authorization: Bearer <token>`)
+dashboard: http://127.0.0.1:8791/
+listening on http://127.0.0.1:8791
+
+$ curl -si http://127.0.0.1:8791/api/health
+HTTP/1.1 401 Unauthorized
+Content-Type: application/json; charset=utf-8
+WWW-Authenticate: Bearer realm="pat-a-mat"
+
+{"error":{"code":"unauthorized","message":"a valid API token is required: send `Authorization: Bearer <token>`"}}
+
+$ curl -s -H "Authorization: Bearer $(cat $PAT_A_MAT_HOME/token)" http://127.0.0.1:8791/api/health
+{"status":"ok","name":"pat-a-mat","version":"0.1.0","startedAt":"2026-12-20T10:15:34.391Z","uptimeSeconds":1}
+
+$ ls -l $PAT_A_MAT_HOME/token
+-rw------- 1 worker worker 48 Dec 20 11:15 .../.tmp-demo-home/token
+
+$ curl -s http://127.0.0.1:8791/ | head -3
+<!doctype html>
+<html lang="en">
+  <head>
+```
+
+The same three checks (401 without the token, 200 with it and the version from
+package.json, Dashboard shell with "Factory" and the version in Chromium) are
+asserted by `npm test`: 21 tests pass.
 
 ## Milestone summaries

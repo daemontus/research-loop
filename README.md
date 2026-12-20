@@ -29,9 +29,9 @@ repository root.
 
 ## Requirements
 
-- **Node.js 22.18 or newer** (developed and tested on Node 26). The backend is strict
+- **Node.js 22.18 or newer** (developed and tested on Node 26). The daemon is strict
   TypeScript that Node runs directly by stripping types — there is no build step and no
-  bundler for the daemon.
+  bundler for it.
 - **rootless Podman** for **Sandboxes** (later tickets).
 
 ## Install
@@ -119,7 +119,7 @@ bin/pat-a-mat.ts         the pat-a-mat command (serve)
 src/cli.ts               argument parsing, help, serve
 src/schema.ts            shared typebox schemas (health, API errors, configuration records)
 src/version.ts           package name and version
-src/daemon/              the Factory daemon: server, token auth, SQLite store, static Dashboard
+src/daemon/              the Factory daemon: HTTP API, token auth, SQLite store, static Dashboard
 web/                     the Dashboard (React + Vite), built to dist/web
 test/                    node --test suites over TypeScript
 scripts/v2/              v2 tooling (the ticket 01 Overlay prototype)
