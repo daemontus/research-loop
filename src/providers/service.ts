@@ -29,7 +29,7 @@ import type { Api, Model } from "@earendil-works/pi-ai";
 import { streamSimple as openAiCompletionsStreamSimple } from "@earendil-works/pi-ai/api/openai-completions";
 
 import type { FactoryStore, ProviderModelRow, ProviderRow } from "../daemon/store.ts";
-import { FactoryError, conflict, errorMessage, notFound } from "../errors.ts";
+import { FactoryError, conflict, notFound } from "../errors.ts";
 import type { AgentHooks, LimiterHooks } from "./limits.ts";
 import { ProviderLimiters, defaultLimits, fauxLimits, limitedStream } from "./limits.ts";
 import { maskKey, providerKeyName, SecretFile } from "../secrets/secrets-file.ts";
@@ -759,11 +759,6 @@ function customModel(providerId: string, baseUrl: string, metadata: ModelMetadat
     contextWindow: metadata.contextWindow ?? 128_000,
     maxTokens: metadata.maxTokens ?? 16_384,
   } as Model<Api>;
-}
-
-/** A readable message for a failed discovery (used by the API error handler). */
-export function discoveryError(error: unknown): FactoryError {
-  return new FactoryError(400, "discovery_failed", errorMessage(error));
 }
 
 /** The agent-side hooks a limiter needs for one Agent. */

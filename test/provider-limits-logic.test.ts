@@ -463,17 +463,30 @@ test("a request aborted while it queued never acquires the slot", async () => {
   next.release();
 });
 
-test("the request window rolls over and reports what is left", () => {
-  const window = new RequestWindow({ requests: 2, windowMs: 50 });
-  const now = 1_000;
-  assert.equal(window.waitMs(now), 0);
-  assert.deepEqual(window.snapshot(now).used, 0);
-  // Reserve two by hand.
-  void window.reserve(new AbortController().signal);
-  void window.reserve(new AbortController().signal);
-  assert.ok(window.snapshot(now).requests === 2);
-  window.setBudget({ requests: 1, windowMs: 50 });
-  assert.equal(window.budget.requests, 1);
+test("the request window counts what it granted, refunds a cancelled reservation and rolls over", async () => {
+  const signal = new AbortController().signal;
+  const window = new RequestWindow({ requests: 2, windowMs: 80 });
+  assert.equal(window.waitMs(), 0, "an empty window is open");
+  const first = await window.reserve(signal);
+  const second = await window.reserve(signal);
+  assert.equal(window.snapshot().used, 2);
+  const wait = window.waitMs();
+  assert.ok(wait > 0 && wait <= 80, `a third request would wait for the next window (${wait} ms)`);
+
+  // A reservation whose request never went out is given back.
+  second();
+  assert.equal(window.snapshot().used, 1);
+  const startedAt = Date.now();
+  await window.reserve(signal);
+  assert.ok(Date.now() - startedAt < 40, "the refunded request left room in the window");
+  assert.equal(window.snapshot().used, 2);
+
+  // The window is spent again: the next request waits for it to roll over.
+  await window.reserve(signal);
+  assert.ok(Date.now() - startedAt >= 70, "the rolled-over window had to be waited for");
+  assert.equal(window.snapshot().used, 1, "the new window counts from the first request in it");
+  void first;
+  assert.equal(window.budget.windowMs, 80);
 });
 
 test("the semaphore releases only once per slot and grants waiting requests in order", async () => {

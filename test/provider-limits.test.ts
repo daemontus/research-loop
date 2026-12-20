@@ -449,26 +449,39 @@ test("a slot is released after a success, after a failed request and after an ab
   const okDone = await waitForStatus(daemon, ok, ["completed", "failed"]);
   assert.equal(okDone.status, "completed", okDone.error ?? "");
 
-  // 2. After a failed request (the script runs out, a fatal faux error).
-  writeScript(dir, "faux-script.json", { agents: { worker: [], reviewer: [ACCEPT] } });
-  const failing = await launch(daemon, "a Session whose request fails");
+  // 2. After a failed request: a 429 that the retry policy does not retry
+  // (maxRetries is 0 above), so the request fails and must give its slot back.
+  writeScript(dir, "faux-script.json", {
+    agents: {
+      worker: [{ stopReason: "error", errorMessage: "HTTP 429 Too Many Requests" }],
+      reviewer: [ACCEPT],
+    },
+  });
+  const failing = await launch(daemon, "a Session whose request is throttled and fails");
   const failed = await waitForStatus(daemon, failing, ["completed", "failed"]);
   assert.equal(failed.status, "failed");
-  assert.match(failed.error ?? "", /No more faux responses queued/);
+  assert.match(failed.error ?? "", /429 Too Many Requests/);
 
-  // 3. After an aborted Session, one that was aborted in the middle of a request.
+  // 3. After a request that fails with a fatal error (the script runs out).
+  writeScript(dir, "faux-script.json", { agents: { worker: [], reviewer: [ACCEPT] } });
+  const exhausted = await launch(daemon, "a Session whose script runs out");
+  const exhaustedDone = await waitForStatus(daemon, exhausted, ["completed", "failed"]);
+  assert.equal(exhaustedDone.status, "failed");
+  assert.match(exhaustedDone.error ?? "", /No more faux responses queued/);
+
+  // 4. After an aborted Session, one that was aborted in the middle of a request.
   writeScript(dir, "faux-script.json", {
     agents: { worker: [slowSubmit(3000)], reviewer: [ACCEPT] },
   });
   const aborted = await launch(daemon, "a Session the Operator aborts");
   await waitFor("the aborted Session's request to be in flight", async () =>
-    readTrace(trace).filter((line) => line.kind === "request").length >= 4 ? true : null,
+    readTrace(trace).filter((line) => line.kind === "request").length >= 5 ? true : null,
   );
   const abortResponse = await postJson(`${daemon.url}/api/sessions/${aborted}/abort`, daemon.token, {});
   assert.equal(abortResponse.status, 200, JSON.stringify(abortResponse.body));
   assert.equal(sessionOf(abortResponse.body).status, "aborted");
 
-  // 4. The slot is free: a later Session runs and completes, with the limit
+  // 5. The slot is free: a later Session runs and completes, with the limit
   // still at one request at a time.
   writeScript(dir, "faux-script.json", {
     agents: { worker: [{ toolCalls: [{ name: "submit_result", arguments: { summary: "done", report: "ok" } }] }], reviewer: [ACCEPT] },
