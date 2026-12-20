@@ -1843,8 +1843,10 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     files moved aside, ticket 13's daemon code still in place — **241 tests,
     291 s** (`duration_ms`; real 4m54, `user` 1m21, `sys` 24 s) at load
     1.2–3.0. With them: **259 tests, 467 s** (real 7m49, `user` 1m29, `sys`
-    26 s) at load 2.9–3.5, and 334 s on an earlier run at load 1.2. The 18 new
-    tests alone (their four files, concurrency 2) are 56 s wall, 14 s of which
+    26 s) at load 2.9–3.5, 334 s on an earlier run at load 1.2, and 312 s
+    (real 5m14, `user` 1m28, `sys` 25 s) on the final run that started at load
+    1.3 (and climbed to 4.8). The 18 new tests alone (their four files,
+    concurrency 2) are 56 s wall, 14 s of which
     is the global setup every run pays anyway; 6 of them are unit-fast and the
     slowest single test is ~7 s under load. So the added CPU is about **8 s**
     of `user` time (+10 %); the wall time is dominated by host load (7 users
