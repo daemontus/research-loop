@@ -43,6 +43,7 @@ import {
   type Session,
 } from "../src/schema.ts";
 import {
+  getBytes,
   getJson,
   postJson,
   putJson,
@@ -53,6 +54,7 @@ import {
   type DaemonHandle,
 } from "./helpers/daemon.ts";
 import { containerId, containerMountsOf, containersWithLabel, podman } from "./helpers/podman.ts";
+import { flattenedTree, reviewerNotesDir } from "./helpers/sandbox.ts";
 import {
   isErrorResult,
   readTrace,
@@ -843,4 +845,189 @@ test("a Container is up during a review round and the worker waits idle beside i
   const finished = await waitForStatus(daemon, sessionId, ["completed", "failed"]);
   assert.equal(finished.status, "completed", `the Session failed: ${finished.error ?? ""}`);
   assert.deepEqual(await containersWithLabel(`pat-a-mat.session=${sessionId}`), []);
+});
+
+test("a human message to the reviewer at awaiting_final_approval runs a turn in a throw-away view and fresh Notes, and leaves nothing behind", async (t) => {
+  const dir = tempDir(t, "pat-a-mat-reviewer-human-");
+  const scriptFile = writeScript(dir, "faux-script.json", {
+    agents: {
+      worker: [
+        { text: "Writing.", toolCalls: [{ name: "write_file", arguments: { path: "a.txt", content: "from the worker\n" } }] },
+        {
+          text: "Submitting.",
+          toolCalls: [{ name: "submit_result", arguments: { summary: "wrote a.txt", report: "Wrote a.txt in /sandbox." } }],
+        },
+      ],
+      reviewer: [
+        { text: "Reading.", toolCalls: [{ name: "read_file", arguments: { path: "a.txt" } }] },
+        { text: "Accepting.", toolCalls: [{ name: "accept_result", arguments: { feedback: "fine" } }] },
+        // The human turn at awaiting_final_approval: a write and a bash call.
+        {
+          text: "Looking at the files.",
+          toolCalls: [
+            { name: "write_file", arguments: { path: "probe.txt", content: "written in the reviewer's view\n" } },
+            {
+              name: "bash",
+              arguments: { command: "echo in-view > probe2.txt; echo reviewer-ok; ls -1 /sandbox; ls -1 /notes" },
+            },
+          ],
+        },
+        { text: "Done looking." },
+      ],
+    },
+  });
+  const daemon = await startDaemonProcess({ env: { PAT_A_MAT_FAUX_SCRIPT: scriptFile } });
+  t.after(() => daemon.stop());
+  // A long grace first, so the reviewer's Container stays up while it is checked.
+  await setGrace(daemon, 60);
+  const sessionId = await launch(daemon);
+  await waitForStatus(daemon, sessionId, ["awaiting_final_approval"]);
+  assert.deepEqual(await containersWithLabel(`pat-a-mat.session=${sessionId}`), []);
+  // The reviewer's Notes were deleted when it accepted the result.
+  assert.equal(fs.existsSync(reviewerNotesDir(daemon.home, sessionId)), false);
+
+  const message = await sendHumanMessage(daemon, sessionId, "reviewer", "Have another look and note what you see.");
+  await waitForEntry(daemon, sessionId, "reviewer", "the reviewer's answer to the human message", (entry) =>
+    entry.role === "assistant" && textOf(entry) === "Done looking.",
+  );
+
+  // Both tool calls ran: the Container started (a fresh Notes directory and a
+  // throw-away Sandbox view) and nothing failed to start.
+  const entries = await transcriptOf(daemon, sessionId, "reviewer");
+  const human = entries.find((entry) => entry.humanMessageId === message.id);
+  assert.ok(human !== undefined, "the human message is in the reviewer's transcript");
+  assert.equal(human.source, "operator");
+  assert.equal(human.purpose, "human");
+  const write = toolResults(entries, "write_file").at(-1);
+  assert.ok(write !== undefined, "the write_file tool result is in the transcript");
+  assert.equal(isErrorResult(write), false, `the reviewer's write succeeded: ${textOf(write)}`);
+  assert.match(textOf(write), /wrote probe\.txt \(31 bytes\)/);
+  const bash = toolResults(entries, "bash").at(-1);
+  assert.ok(bash !== undefined);
+  assert.equal(isErrorResult(bash), false, `the reviewer's bash call succeeded: ${textOf(bash)}`);
+  assert.match(textOf(bash), /reviewer-ok/);
+  assert.match(textOf(bash), /a\.txt/, "the throw-away view shows the Sandbox stack (the worker's a.txt)");
+  assert.match(textOf(bash), /probe\.txt/, "and what the reviewer wrote in it");
+  assert.doesNotMatch(textOf(bash) + textOf(write), /could not start the Container/);
+
+  // The Session is still waiting for Final approval, and the reviewer's
+  // Container is up; shortening the grace stops it again.
+  assert.equal((await sessionOfId(daemon, sessionId)).status, "awaiting_final_approval");
+  assert.equal(await containerStateOf(daemon, sessionId, "reviewer"), "running");
+  await setGrace(daemon, 0.3);
+  await waitForNoContainers(sessionId, "the idle reviewer's Container to be stopped after the grace");
+  const afterStop = await sessionOfId(daemon, sessionId);
+  assert.equal(afterStop.status, "awaiting_final_approval");
+  assert.equal(await containerStateOf(daemon, sessionId, "reviewer"), "stopped");
+  // The turn's Notes went with its throw-away view.
+  assert.equal(fs.existsSync(reviewerNotesDir(daemon.home, sessionId)), false, "no Notes left after the turn");
+
+  // What the reviewer wrote is in no Sandbox: the export holds the worker's
+  // a.txt and neither of the reviewer's files.
+  const exported = await getBytes(`${daemon.url}/api/sessions/${sessionId}/export`, daemon.token);
+  assert.equal(exported.status, 200);
+  const tar = exported.body.toString("latin1");
+  assert.ok(tar.includes("a.txt"), "the export holds the worker's file");
+  assert.equal(tar.includes("probe.txt"), false, "the reviewer's throw-away write is not in the Sandbox");
+  assert.equal(tar.includes("probe2.txt"), false);
+
+  // Final approval completes it; the flattened Sandbox has no trace either, and
+  // nothing is left running.
+  const approved = await postJson(`${daemon.url}/api/sessions/${sessionId}/final-approval`, daemon.token, {});
+  assert.equal(approved.status, 200, JSON.stringify(approved.body));
+  assert.equal(sessionOf(approved.body).status, "completed");
+  const tree = flattenedTree(daemon.home, sessionId);
+  assert.equal(fs.existsSync(path.join(tree, "a.txt")), true);
+  assert.equal(fs.existsSync(path.join(tree, "probe.txt")), false);
+  assert.equal(fs.existsSync(path.join(tree, "probe2.txt")), false);
+  assert.deepEqual(await containersWithLabel(`pat-a-mat.session=${sessionId}`), []);
+  assert.equal(fs.existsSync(reviewerNotesDir(daemon.home, sessionId)), false);
+});
+
+test("a human message sent while the worker works is delivered at the next turn boundary, once, before any nudge, and is not counted as one", async (t) => {
+  const dir = tempDir(t, "pat-a-mat-mid-phase-");
+  const trace = path.join(dir, "trace.jsonl");
+  const scriptFile = writeScript(dir, "faux-script.json", {
+    agents: {
+      worker: [
+        // Turn 1: the opening task message is answered with text only, slowly
+        // enough that the Operator's message arrives while the turn runs.
+        { text: "Thinking about the task.", delayMs: 2_500 },
+        // Turn 2: the human message, delivered at the turn boundary.
+        { text: "Answering the Operator." },
+        // Turns 3-5: the three nudges the phase allows; the last hands over.
+        { text: "Still thinking." },
+        { text: "Really thinking." },
+        {
+          text: "Submitting.",
+          toolCalls: [{ name: "submit_result", arguments: { summary: "done", report: "Done in /sandbox." } }],
+        },
+      ],
+      reviewer: [
+        { text: "Looking.", toolCalls: [{ name: "list_dir", arguments: { path: "." } }] },
+        { text: "Accepting.", toolCalls: [{ name: "accept_result", arguments: { feedback: "fine" } }] },
+      ],
+    },
+  });
+  const daemon = await startDaemonProcess({ env: { PAT_A_MAT_FAUX_SCRIPT: scriptFile, PAT_A_MAT_FAUX_TRACE: trace } });
+  t.after(() => daemon.stop());
+
+  const sessionId = await launch(daemon, { autoApproveFinal: true });
+  await waitFor("the worker's first model request", async () => (readTrace(trace).length >= 1 ? true : null));
+  const inPhase = await sessionOfId(daemon, sessionId);
+  assert.equal(inPhase.status, "worker_working", "the message is sent while the worker is in its phase");
+  const message = await sendHumanMessage(daemon, sessionId, "worker", "Also keep the answer short.");
+
+  const finished = await waitForStatus(daemon, sessionId, ["completed", "failed"]);
+  assert.equal(finished.status, "completed", `the Session failed: ${finished.error ?? ""}`);
+  assert.equal(readTrace(trace).length, 7, "the worker's five requests and the reviewer's two");
+
+  const entries = await transcriptOf(daemon, sessionId, "worker");
+  const humans = entries.filter((entry) => entry.humanMessageId === message.id);
+  assert.equal(humans.length, 1, "the human message is recorded exactly once");
+  const human = humans[0] as (typeof entries)[number];
+  assert.equal(human.source, "operator");
+  assert.equal(human.purpose, "human");
+  assert.equal(human.role, "user");
+  assert.match(textOf(human), /Also keep the answer short\./);
+  const delivery = human.seq;
+
+  // The turns, in order: the opening message's turn, the human message, the
+  // turn that answers it, then the three nudges (the last one hands over).
+  const assistants = entries.filter((entry) => entry.role === "assistant");
+  assert.deepEqual(
+    assistants.map((entry) => textOf(entry)),
+    ["Thinking about the task.", "Answering the Operator.", "Still thinking.", "Really thinking.", "Submitting."],
+  );
+  const opening = assistants[0] as (typeof entries)[number];
+  const answer = assistants[1] as (typeof entries)[number];
+  assert.ok(delivery > opening.seq, "the human message comes after the opening task turn");
+  assert.ok(delivery < answer.seq, "and before the worker's next turn");
+  const nudges = entries.filter((entry) => entry.purpose === "nudge");
+  assert.equal(nudges.length, 3, "three nudges: the human turn is not counted as one, and MAX_NUDGES is untouched");
+  assert.ok(delivery < (nudges[0] as (typeof entries)[number]).seq, "the human message comes before any nudge");
+  assert.deepEqual(
+    entries.filter((entry) => entry.role === "user").map((entry) => entry.purpose),
+    ["task", "human", "nudge", "nudge", "nudge"],
+    "the user messages of the worker's phase, in order",
+  );
+  const listed = await getJson(`${daemon.url}/api/sessions/${sessionId}/agents/worker/messages`, daemon.token);
+  assert.notEqual((listed.body as { messages: HumanMessage[] }).messages[0]?.deliveredAt, null);
+
+  // A terminal aborted Session takes no message either: 409 invalid_state.
+  const abortedId = await launch(daemon, { autoApproveFinal: true });
+  await waitForStatus(daemon, abortedId, ["worker_working"]);
+  const aborted = await postJson(`${daemon.url}/api/sessions/${abortedId}/abort`, daemon.token, {});
+  assert.equal(aborted.status, 200, JSON.stringify(aborted.body));
+  assert.equal(sessionOf(aborted.body).status, "aborted");
+  const refused = await postJson(
+    `${daemon.url}/api/sessions/${abortedId}/agents/worker/messages`,
+    daemon.token,
+    { text: "too late" },
+  );
+  assert.equal(refused.status, 409);
+  const error = (refused.body as ApiError).error;
+  assert.equal(error.code, "invalid_state");
+  assert.match(error.message, /aborted/);
+  assert.deepEqual(await containersWithLabel(`pat-a-mat.session=${abortedId}`), []);
 });

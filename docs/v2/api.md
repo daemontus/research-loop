@@ -605,6 +605,16 @@ When it is delivered:
 - A message that arrives as the Session ends may stay pending forever: a
   terminal Session delivers nothing more, and `deliveredAt` stays `null`.
 
+What the Agent sees during that turn: the **worker** gets its own Overlay, as
+it has all Session, so everything it wrote is there; a **reviewer** gets a
+throw-away view over the current Sandbox stack — its writes vanish with the
+turn, as in a review round — and a **fresh, empty Notes** directory at
+`/notes` that is deleted with the turn (the reviewer's Notes were deleted when
+it accepted the result; the turn's Container re-opens them so it can start).
+Its `/scratch` is its own and persists, and a Container starts lazily on the
+turn's first tool call, from the Agent's spec, so it runs for the turn and is
+stopped again after the idle grace period.
+
 The message reaches the Agent as a Factory message with `source: operator`,
 `purpose: human` and the text
 

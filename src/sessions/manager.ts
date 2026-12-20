@@ -137,6 +137,14 @@ import {
 
 /** How many turns in a row may end without a control tool before a phase fails. */
 export const MAX_NUDGES = 3;
+/**
+ * The name of the reviewer's persistent Notes directory in the Sandbox store.
+ * It is opened when the Session's Agents are opened and deleted when the
+ * reviewer accepts the result (ticket 06); a reviewer Container binds that
+ * host path, so a turn that starts one after the acceptance opens the Notes
+ * again for the length of the turn (ticket 12, `#humanTurnView`).
+ */
+const REVIEWER_NOTES = "reviewer";
 /** How many times the reviewer may send the result back before the Session fails. */
 export const MAX_REVIEW_ROUNDS = 25;
 /** Most entries one transcript page returns (re-exported from the transcript pager). */
@@ -1235,7 +1243,7 @@ export class Factory {
       ? openSandbox({ root }, { log: this.#log, derivedPaths })
       : createSandbox({ root, source: { kind: "empty" } }, { log: this.#log, derivedPaths });
     running.store = sandbox;
-    const notesName = "reviewer";
+    const notesName = REVIEWER_NOTES;
     // The Session's Cache path overlays: every Agent gets its own view over
     // the shared caches, and none of them survives this run.
     const caches = new SessionCaches({
@@ -2071,11 +2079,16 @@ export class Factory {
 
   /**
    * The Sandbox view an Agent sees during a human-message turn (ticket 12).
+   *
    * The worker's is its own Overlay, as it has been all Session, so everything
    * it wrote is there. The reviewer's last Review view was discarded with its
    * review round: it gets a throw-away Overlay over the current Sandbox stack,
    * discarded with the turn (whatever it writes there vanishes, as in a review
-   * round). Returns what to release when the turn is over.
+   * round). The reviewer also binds its **Notes** at `/notes`, and those were
+   * deleted when the reviewer accepted the result: a Container cannot start
+   * with a bind mount whose host directory is gone, so the Notes are opened
+   * again for the turn — empty — and deleted again with it. Returns what to
+   * release when the turn is over.
    */
   async #humanTurnView(
     running: RunningSession,
@@ -2088,6 +2101,7 @@ export class Factory {
       ensureCacheMountPoints(agent.container.spec.sandbox.host, environment.cachePaths);
       return null;
     }
+    sandbox.openNotes(REVIEWER_NOTES);
     const overlay = sandbox.openOverlay({ label: "operator message" });
     await agent.container.remove();
     this.#pointSandboxAt(agent, overlay.view, environment);
@@ -2097,6 +2111,13 @@ export class Factory {
           await agent.container.remove();
         } finally {
           sandbox.discardOverlay(overlay);
+          try {
+            sandbox.deleteNotes(REVIEWER_NOTES);
+          } catch (error) {
+            this.#log(
+              `session ${running.id}: could not delete the reviewer's Notes after a human-message turn: ${errorMessage(error)}`,
+            );
+          }
         }
       },
     };

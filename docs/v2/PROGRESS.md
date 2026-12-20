@@ -1640,6 +1640,18 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     `awaiting_final_approval` (between phases) and in `#phase`'s turn boundary;
     if a generic workflow waits elsewhere (e.g. between Plan rounds) extend
     `#awaitFinalApproval`'s loop or call `#runHumanTurn` from the new wait.
+  - **Notes mount constraint (for 16, 18, 20, 21, R1 and any later ticket that
+    starts a reviewer Container after acceptance):** a reviewer `ContainerSpec`
+    binds `<store>/notes/reviewer` at `/notes` for the whole run, but the Notes
+    directory is deleted when the reviewer accepts (`sandbox.deleteNotes`). A
+    Container restarted after that cannot start (`statfs …/notes/reviewer: no
+    such file or directory`) and every tool call in the turn fails.
+    `#humanTurnView` handles it by `sandbox.openNotes(REVIEWER_NOTES)` before
+    the turn and `deleteNotes` in `release`; anything else that restarts a
+    reviewer Container after acceptance must do the same, or remove the notes
+    mount from the spec for throw-away turns. Assert it with a tool call in the
+    turn (`write_file` + `bash`) — a text-only turn never starts a Container and
+    hides the bug.
   - **Tests:** `test/idle-monitor.test.ts` (unit: one timer, grace read fresh,
     reconfigure, isIdle second look, failing stop, close; settings
     default/validation over the service and the HTTP API; an in-process
@@ -1648,10 +1660,18 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     files intact; abort while stopped; human message pending through a paused
     Session and a crash, delivered once, control tool refused; the in-process
     timer assertions; SIGTERM promptness via `DaemonHandle.exitInfo()`; a review
-    round's Container not stopped), `test/dashboard-lifecycle.test.ts`
-    (Playwright: container badge over the WS, the human message form, the
-    Settings grace field). New helpers: `containerId`, `containerMountsOf` in
-    `test/helpers/podman.ts`, `DaemonHandle.exitInfo()` in
+    round's Container not stopped; **a human message to the reviewer** at
+    `awaiting_final_approval` with `write_file` + `bash` in its turn (throw-away
+    view + fresh Notes, nothing left in the Sandbox or the export, Container
+    running → stopped, completes on Final approval); **a human message sent
+    mid-phase** while `worker_working` — delivered at the next turn boundary
+    after the opening turn, once, before any nudge, with three nudges still
+    allowed (MAX_NUDGES untouched), plus the `409 invalid_state` for an aborted
+    Session), `test/dashboard-lifecycle.test.ts` (Playwright: container badge
+    over the WS, the human message form, the Settings grace field). New
+    helpers: `containerId`, `containerMountsOf`, `getBytes` (already there),
+    `flattenedTree`/`reviewerNotesDir` (already there) in `test/helpers/podman.ts`
+    and `test/helpers/sandbox.ts`, `DaemonHandle.exitInfo()` in
     `test/helpers/daemon.ts`.
   - **Gotchas:**
     - `AgentSummary.container` is **required** in the schema;
@@ -3132,7 +3152,7 @@ $ node --test --test-global-setup=test/global-setup.ts test/idle-monitor.test.ts
   API; an in-process Factory has one idle timer, 600 s by default)
 
 $ node --test --test-global-setup=test/global-setup.ts test/container-lifecycle.test.ts
-  6 tests pass, ~54 s (acceptance path with a 2 s grace: worker writes
+  8 tests pass (acceptance path with a 2 s grace: worker writes
   note.txt, submits; Session awaiting final approval with no Container up;
   human message wakes the worker -> Container up, `container: running`, a
   lingering `sleep 301` runs; after the grace `podman ps -a` shows no Container
@@ -3141,7 +3161,15 @@ $ node --test --test-global-setup=test/global-setup.ts test/container-lifecycle.
   id) with the SAME mounts; read_file returns "first line" and "second line",
   `/scratch/pid` survived, `/tmp/only-in-the-container.txt` is gone; Final
   approval completes and both messages have one transcript entry and
-  `deliveredAt`)
+  `deliveredAt`; a human message to the REVIEWER at awaiting_final_approval
+  whose turn runs write_file + bash: both tool results succeed (no "could not
+  start the Container"), the Container goes running -> stopped, the write is in
+  neither the export nor the flattened Sandbox, the Notes are gone after the
+  turn, and Final approval completes with nothing left; a human message sent
+  while the worker works: one `source: operator` / `purpose: human` entry,
+  delivered after the opening task turn and before the worker's next turn and
+  before the first nudge, with three nudges still allowed and the Session
+  completing; a human message to an ABORTED Session is `409 invalid_state`)
 
 $ node --test --test-global-setup=test/global-setup.ts test/dashboard-lifecycle.test.ts
   1 Playwright test passes (~5 s): the worker's `agent-container-worker` badge
@@ -3152,16 +3180,27 @@ $ node --test --test-global-setup=test/global-setup.ts test/dashboard-lifecycle.
   (the daemon's `GET /api/settings` then reports 1.5)
 ```
 
-**Suite time.** 239 tests (224 from tickets 01–11 plus 15 new: 8 in
-`test/idle-monitor.test.ts`, 6 in `test/container-lifecycle.test.ts`, 1 in
+**Review fix (after the advisor's review of the first submission).** The first
+submission's reviewer human turn was broken whenever its turn used a tool:
+`#run` deletes the reviewer's Notes at acceptance, while the reviewer's
+`ContainerSpec` keeps binding `<store>/notes/reviewer` at `/notes`, so the
+Container could not start (`statfs …/notes/reviewer: no such file or
+directory`) and every tool call failed. `#humanTurnView` now re-opens the
+Notes for the turn (empty) and deletes them with the turn (decision above);
+`test/container-lifecycle.test.ts` gained the regression test (confirmed to
+fail with exactly that error without the fix, and to pass with it), the
+mid-phase delivery test and the `409` for an aborted Session.
+
+**Suite time.** 241 tests (224 from tickets 01–11 plus 17 new: 8 in
+`test/idle-monitor.test.ts`, 8 in `test/container-lifecycle.test.ts`, 1 in
 `test/dashboard-lifecycle.test.ts`) with `--test-concurrency=2`: **266 s** at
-load ~0.2, **523–527 s** at load 24–29 (this host carried other users' load
+load ~0.2, **436–527 s** at load 6–29 (this host carried other users' load
 during ticket 12; T11's 224-test suite measured 212 s at load ~1–2, so the new
-tests add roughly 40–50 s). Two consecutive green full runs were made at load
-24 and 29 (239/239 each); two earlier runs at a load spike of 13–26 failed
-only in pre-existing timing-sensitive tests (`provider-limits.test.ts`'
-45 s `queued` waits and `recovery.test.ts`'s 2.5 s crash window), each of which
-passed when re-run alone.
+tests add roughly 40–60 s). Two consecutive green full runs were made before
+and again after the review fix (241/241 each); runs at a load spike of 13–26
+sometimes failed only in pre-existing timing-sensitive tests
+(`provider-limits.test.ts`' 45 s `queued` waits and `recovery.test.ts`'s 2.5 s
+crash window), each of which passed when re-run alone.
 
 **What was checked by hand** (`bin/pat-a-mat.ts serve` on a temporary
 `PAT_A_MAT_HOME`, `PUT /api/settings {"idleGraceSeconds": 1}`):
@@ -3237,6 +3276,22 @@ podman inspect --format '{{json .Mounts}}' pat-a-mat-<id>-worker -> same Destina
     integrated (no Checkpoint is frozen): it is visible to the worker's
     Container (and survives Container stops) but is discarded when the Session
     completes — the same rule as unsubmitted Overlay work today.
+  - **The reviewer's human turn also re-opens its Notes** (fixed after review;
+    see the defect below). A reviewer `ContainerSpec` binds
+    `<store>/notes/reviewer` at `/notes`, and `#run` deletes the Notes when the
+    reviewer accepts the result — *before* `awaiting_final_approval` — so a
+    Container started for a later reviewer turn could not start at all
+    (`statfs …/notes/reviewer: no such file or directory`, every tool call in
+    the turn failed). `#humanTurnView` now opens the Notes again for the turn
+    (fresh and empty) and deletes them with it, in the same `release` that
+    discards the throw-away Overlay. **Decision:** re-open and delete rather
+    than drop or redirect the mount, because the Notes path is part of the
+    reviewer's Container spec everywhere and a redirect would let the turn
+    write into a directory the reviewer's contract says is gone. The reviewer
+    therefore sees an empty `/notes` during such a turn and nothing it writes
+    there outlives it. Regression test: `test/container-lifecycle.test.ts` →
+    "a human message to the reviewer at awaiting_final_approval runs a turn in
+    a throw-away view and fresh Notes, and leaves nothing behind".
   - **Observability:** `AgentSummary.container` (`running` | `stopped`) is a
     new required field of the Session's Agent summary; `ManagedContainer`
     reports start/removal through `onChange` and the Factory publishes a
