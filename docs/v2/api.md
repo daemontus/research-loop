@@ -6,9 +6,11 @@ origin, the Dashboard. The shapes below are the typebox schemas in
 `src/schema.ts`: the API, the store and the Dashboard all use them, so this
 page and the code cannot drift apart.
 
-Ticket 11 adds the WebSocket and cursor-heavy transcript views and ticket 16
-the CLI that wraps this API. Nothing in this document is a promise about
-those tickets beyond what they already say.
+Ticket 11 added the one WebSocket per client (`/api/events`), the
+subscription-per-view live events and the cursor-paged transcripts the
+Dashboard's three levels load lazily; ticket 16 wraps this API for the CLI.
+Nothing in this document is a promise about later tickets beyond what it
+already says.
 
 Sessions are **durable**: the daemon resumes every unfinished Session when it
 starts again, and pause, resume and abort are part of the API. Read
@@ -64,6 +66,7 @@ Responses also carry `Cache-Control: no-store`.
 | 400 | `invalid_skill` | a local skill folder, or what the `skills` CLI installed, is not a usable skill: no `SKILL.md`, a missing or invalid name or description, a symbolic link or special file, or over the caps (ticket 10) |
 | 401 | `unauthorized` | no valid bearer token |
 | 404 | `not_found` | no such Session, Agent Slot, Secret, Skill or API route |
+| 426 | `upgrade_required` | a plain HTTP request to `/api/events`: the live stream is a WebSocket (ticket 11) |
 | 405 | `method_not_allowed` | the path exists but not for that method |
 | 409 | `invalid_state` | the request is fine but not allowed in the current state (Final approval of a Session that is not waiting for it; pausing, resuming or aborting a Session that is over; deleting the built-in faux Provider; deleting the built-in default Environment or one a running Session uses; exporting a Sandbox that was archived) |
 | 409 | `already_exists` | a Provider or an Environment with that id is already configured, or a Secret with that name is already stored |
@@ -525,12 +528,19 @@ request, so it is allowed on a paused Session.
 
 ### `GET /api/sessions/{id}/agents/{slot}/transcript` — one page of a transcript
 
-Query parameters:
+Query parameters (ticket 11):
 
 | Parameter | Default | Notes |
 | --- | --- | --- |
-| `after` | `0` | the `seq` of the last entry you already have; only later entries come back |
-| `limit` | `200` | page size, 1 to 1000 |
+| `after` | — | the `seq` of the last entry you already have; returns entries **newer** than it (`seq > after`), ascending |
+| `before` | — | returns the page **older** than it: the `limit` entries with `seq < before` closest to `before`, ascending |
+| `limit` | `200` | page size, 1 to **500** (`MAX_TRANSCRIPT_PAGE`); a larger number is clamped to 500, a non-positive or non-numeric one is `400 invalid_request` |
+
+No cursor (or `after=0`) returns the oldest page, so a plain paged walk works
+with `after` alone. `after` and `before` are mutually exclusive: both is
+`400 invalid_request`. A `before` and an `after` on the same pair of pages are
+the two directions of the same cursor scheme — `nextCursor` and `prevCursor`
+below are the values to pass back.
 
 `200` `TranscriptPage`:
 
@@ -538,16 +548,58 @@ Query parameters:
 {
   "agentId": "agt_1a2b3c4d",
   "slot": "worker",
-  "entries": [TranscriptEntry, "..."],
-  "nextCursor": "200",
-  "total": 412
+  "entries": ["…"],
+  "nextCursor": "19801",
+  "prevCursor": "19601",
+  "hasMore": false,
+  "hasOlder": true,
+  "index": 19800,
+  "total": 20000,
+  "lastSeq": 20000
 }
 ```
 
-`nextCursor` is the `after` value for the next page, or `null` when the page
-reached the end of the transcript. `total` is how many entries the Agent's
-transcript holds so far. A whole transcript is never returned at once: a page
-holds at most `limit` entries.
+| Field | Notes |
+| --- | --- |
+| `entries` | at most `limit` (never more than 500) `TranscriptEntry` records, ascending `seq` |
+| `nextCursor` | the `after` value of the next **newer** page: the last returned entry's `seq` when newer entries exist, `null` when this page reaches the newest entry (the old meaning of `nextCursor` is unchanged) |
+| `prevCursor` | the `before` value of the next **older** page: the first returned entry's `seq` when older entries exist, `null` when this page reaches entry 1 |
+| `hasMore` | `true` when newer entries exist after this page (`nextCursor !== null` for a non-empty page) |
+| `hasOlder` | `true` when older entries exist before this page (`prevCursor !== null` for a non-empty page) |
+| `index` | 0-based position of `entries[0]` within the whole transcript; `null` when the page is empty |
+| `total` | how many entries the Agent's transcript holds so far |
+| `lastSeq` | the `seq` of the newest entry in the transcript so far (`0` when empty) |
+
+**Cursors are stable.** A cursor is a `seq` (never a byte offset in the API):
+transcripts are append-only and `seq` is never reused, so paging with a cursor
+across concurrent appends never duplicates or skips an entry. Entries appended
+while a client pages are picked up by the page after the one that reached the
+old end (`after=<last seq>`) or arrive as `transcript.entry` events on the
+WebSocket. A transcript that was truncated (a torn tail repaired, or a file
+replaced) is reported by its new `total`/`lastSeq`.
+
+**A page is never the whole transcript, and nothing else returns one either.**
+The page size is capped at `MAX_TRANSCRIPT_PAGE = 500` however large a `limit`
+asks for, so a 20 000-entry transcript needs ~100 pages. `GET /api/sessions/{id}`
+and `GET /api/sessions` carry the Session record only — no transcript content,
+no entries (the Dashboard's Session page loads no transcript at all). There is
+no endpoint that returns a whole transcript or embeds one in another response.
+
+**The server does not re-read the file for every page.** Each transcript file
+keeps an in-memory **line-offset index** (byte offset and `seq` of every
+complete entry, the complete-line byte count and whether the file ends in a
+torn line), keyed by the file path and validated against its **inode, size and
+mtime** (nanoseconds). The same inode/size/mtime reuses the index; the same
+inode with a **larger size** scans only the bytes appended after the indexed
+prefix; a smaller file (a truncation), a different inode (the file was
+replaced) or the same size with another mtime (rewritten in place) discards
+the index and re-indexes from byte 0. A page then seeks to the offsets of the
+lines it returns and parses only those. For scale: building the index of a
+20 000-entry, 7.7 MB transcript takes ~32 ms and a page request ~1–2 ms; an
+append scans only the appended bytes (`src/transcripts/transcript.ts`,
+`transcriptIndexStats()` reports the counters the tests check). The index
+cache holds at most 128 transcripts (least recently used out). A transcript
+that does not exist yet is an empty page; a torn last line is never an entry.
 
 `TranscriptEntry` is one line of the Agent's append-only JSONL transcript
 (`<data dir>/sessions/<sessionId>/agents/<slot>/transcript.jsonl`):
@@ -560,7 +612,7 @@ holds at most `limit` entries.
 | `sessionId`, `agentId`, `slot` | string | |
 | `role` | `system`, `user`, `assistant`, `toolResult` | the pi-ai message's own role |
 | `source` | `system-prompt`, `factory`, `agent`, `tool` | who produced the message |
-| `purpose` | `task`, `review`, `changes-requested`, `nudge` | present on messages the Factory sent |
+| `purpose` | `task`, `review`, `changes-requested`, `nudge`, `skill-review`, `skill-approved`, `skill-rejected` | present on messages the Factory sent |
 | `message` | object | the pi-ai message object, verbatim |
 
 Everything sent to or received from the `AgentRuntime` is recorded: the system
@@ -570,7 +622,8 @@ prompt (`source: system-prompt`), the messages the Factory injected
 for an illegal control tool are the error tool result of that control tool
 (`isError: true`), so they appear as `toolResult` entries. A model request that
 is refused before it is made (a pause that is then aborted or closed) records
-nothing: there was no turn.
+nothing: there was no turn. **Partial tokens are never written to the JSONL**:
+the assistant message is appended once, at `message_end`, when it is final.
 
 The transcript is the conversation's source of truth: the daemon rebuilds an
 Agent's conversation from it after a restart, and the tool result of a call
@@ -582,7 +635,112 @@ leave a half-written last line; it is ignored (never a 500, never a gap in
 `seq`) and cut off the file the next time the Agent's writer opens it.
 
 `404 not_found` for an unknown Session or Slot; `400 invalid_request` for an
-`after` or `limit` that is not a non-negative integer in range.
+`after`, `before` or `limit` that is not usable (or for `after` with `before`).
+
+## Live events: one WebSocket per client (ticket 11)
+
+The Dashboard opens **one WebSocket per unlocked page** at `/api/events` on
+the daemon's own origin and subscribes **per view**. The server sends an event
+only for the views a connection subscribed to. The REST API remains the source
+of initial loads and of every reconnect: nothing is replayed over the socket.
+
+### Endpoint and authentication
+
+`GET /api/events` with `Connection: Upgrade` and `Upgrade: websocket` is the
+only upgrade path; any other path is refused at the upgrade. A plain HTTP
+request to `/api/events` is `401` without the token (like every `/api/*` route)
+and `426 upgrade_required` with it.
+
+A browser cannot set an `Authorization` header on a WebSocket, and a token in a
+URL ends up in logs and history — so **the upgrade request carries no
+credentials and a `?token=` query parameter is ignored**. The first frame the
+client sends must be:
+
+```json
+{ "type": "auth", "token": "pat_…" }
+```
+
+The server answers `{ "type": "auth.ok" }` and only then accepts `subscribe`
+and `unsubscribe` frames. A connection that sends a bad token, sends anything
+else before `auth`, or sends nothing within **5 s** (`DEFAULT_AUTH_TIMEOUT_MS`)
+gets `{ "type": "error", "code": "unauthorized", "message": "…" }` and is
+closed with WebSocket close code **4401**. The `ws` library (`ws@8`) runs the
+WebSocket server; each frame is a JSON text frame of at most 64 KiB. On daemon
+shutdown every connection is closed with **1001** ("going away"); a client
+that stopped reading is closed with **1008** after 30 s of congestion.
+
+### Client frames
+
+```json
+{ "type": "auth", "token": "pat_…" }
+{ "type": "subscribe", "view": { "kind": "overview" } }
+{ "type": "subscribe", "view": { "kind": "session", "sessionId": "ses_ab12" } }
+{ "type": "subscribe", "view": { "kind": "transcript", "sessionId": "ses_ab12", "slot": "worker" } }
+{ "type": "unsubscribe", "view": { "kind": "transcript", "sessionId": "ses_ab12", "slot": "worker" } }
+```
+
+The view shapes are the `EventView` schema (`src/schema.ts`). Subscribing is
+idempotent and is answered with `{ "type": "subscribed", "view": … }` (so a
+client can wait for the ack before triggering something); unsubscribing is
+answered with `{ "type": "unsubscribed", "view": … }`. A `subscribe` to a
+Session (or Agent Slot) that does not exist is
+`{ "type": "error", "code": "not_found", … }` and adds no subscription; a
+malformed frame is `{ "type": "error", "code": "invalid_request", … }` and,
+once authenticated, does not close the connection.
+
+### Server frames and events
+
+Every frame the server sends is one of (`EventServerMessage` in
+`src/schema.ts`):
+
+```json
+{ "type": "auth.ok" }
+{ "type": "subscribed", "view": … }
+{ "type": "unsubscribed", "view": … }
+{ "type": "event", "seq": 7, "event": { "kind": ". . ." } }
+{ "type": "resync", "lastSeq": 6 }
+{ "type": "error", "code": "…", "message": "…" }
+```
+
+`seq` numbers the **event frames of this connection** from 1, gaplessly; a
+gap, a `resync` frame or a reconnect tells the client to refetch its views over
+REST from the cursors it holds.
+
+The events (`FactoryEvent`):
+
+| `kind` | Shape | Delivered to |
+| --- | --- | --- |
+| `session` | `{ kind: "session", session: Session }` — the Session's whole record (status, `paused`, Agents, error, Secrets **names**, skills) | `overview` (every Session), the matching `session` view, and a `transcript` view of an Agent of that Session |
+| `transcript.entry` | `{ kind: "transcript.entry", sessionId, slot, entry: TranscriptEntry }` — one **finalized** entry was appended | only the `transcript` view of that Session and Slot |
+| `transcript.delta` | `{ kind: "transcript.delta", sessionId, slot, phase, field?, text? }` — **partial tokens** of the assistant message streaming right now | only the `transcript` view of that Session and Slot |
+
+`transcript.delta` phases: `start` (a new assistant message began streaming;
+clear the partial text), `delta` (append `text` to the partial message's
+`field`, `text` or `thinking`), `reset` (the stream ended without a recorded
+entry — a request the pause gate refused; drop the partial text). The final
+assistant message always arrives as a `transcript.entry` event whose message
+holds the whole answer and replaces the partial one; partial tokens are never
+written to the JSONL transcript (see the transcript section). A connection does
+not receive events for a view it is not subscribed to; an `overview`
+subscriber never receives transcript content, and a `transcript` subscriber of
+one Agent never receives another Agent's entries or another Session's events.
+
+### Backpressure, resync and reconnects
+
+Each connection's event frames are queued up to a bound (256 frames or 1 MiB)
+while its socket's outbound buffer is over 1 MiB. When the queue would
+overflow, the server drops the queued events, **drops further events** until
+the socket drains, and then sends `{ "type": "resync", "lastSeq": <last frame
+seq delivered> }`; normal delivery resumes after it. A client that keeps the
+socket congested for 30 s is closed with 1008.
+
+On its side the Dashboard reconnects with backoff (0.4 s doubling to 4 s),
+sends `auth` again and **re-subscribes every view it wants**, and on `auth.ok`
+after a reconnect — or on a `resync` frame or a `seq` gap — refetches what it
+missed: an Agent's transcript from the `seq` of its last loaded entry
+(`after=<seq>`, following `nextCursor` until the end), the Session record, or
+the Session list. Because cursors are `seq` values and transcripts are
+append-only, a reconnect neither duplicates nor loses an entry.
 
 ## Durable conversations and restarts
 
@@ -857,6 +1015,12 @@ retried request leaves nothing behind):
 
 The script is read when a Session launches, so one daemon can serve several
 Sessions with different scripts by rewriting the file in between.
+
+Ticket 11 added an optional top-level `"tokensPerSecond": 25`: the faux
+provider then paces its text, thinking and tool-call argument chunks at that
+rate, so a test (and the Dashboard's live streaming) observes partial tokens
+arriving over time instead of in one burst. It is a test seam; without it
+every chunk is emitted at once, as before.
 
 A Session that is recovered after a restart continues its script rather than
 starting it over: an Agent whose transcript already holds answers skips that
@@ -1252,7 +1416,6 @@ Agents and validated by Role and state, as in ticket 03):
 
 ## Deliberately not here yet
 
-- **WebSocket** events and streaming: the Dashboard polls this API (ticket 11).
 - **Clone credentials** (ticket 30): a `clone` source names a URL and a branch;
   the Git identity that makes a private clone work is ticket 30's, plugged into
   `SourceOptions.credentials` in `src/sandbox/sources.ts`.
@@ -1267,10 +1430,11 @@ Agents and validated by Role and state, as in ticket 03):
   and **per-Slot / per-agent-definition skills** (tickets 18 and 30): the
   library holds a `bundled` source kind already, but nothing installs or
   attaches one yet; a launch's `skills` apply to the whole Session.
-- **Projects, GitHub** and the rest of the Dashboard (tickets 11–17, 30–34).
-  Environments, Secrets (ticket 09), Skills (ticket 10) and Providers are here;
-  their Dashboard pages are `#/environments`, `#/secrets`, `#/skills` and
-  `#/providers`.
+- **Projects, GitHub** and the rest of the Dashboard (tickets 12–17, 30–34).
+  Ticket 11's three levels (`#/`, `#/sessions/{id}`, `#/sessions/{id}/agents/{slot}`)
+  and the configuration pages of Environments, Secrets (ticket 09), Skills
+  (ticket 10) and Providers are here; usage and cost, disk usage and the
+  `needs you` inbox are later tickets.
 - **Per-Slot Environments** (ticket 18): a launch names one Environment and
   every Agent of the Session runs in it.
 - **Pruning Environment images** (ticket 14): a deleted Environment's image

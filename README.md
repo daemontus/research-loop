@@ -84,11 +84,16 @@ $ curl -s -H "Authorization: Bearer $(cat ~/.local/share/pat-a-mat/token)" \
 
 The **Dashboard** at `http://127.0.0.1:8787/` asks for the token once and keeps it in the
 page's `localStorage`; it is sent as an `Authorization: Bearer` header and never appears
-in a URL. It lists the **Sessions**, launches one with a prompt (typed, or loaded from a
-prompt file) and a model, takes the **Final approval** of a Session that is waiting for
-it, shows each **Agent**'s transcript and exports the **Sandbox** as a tar download, and
-has a **Providers** page for Providers, their API keys, their **Provider limits** and
-their models' metadata, plus a **Settings** page for the **Import roots**.
+in a URL (the one WebSocket authenticates with the token in its first frame). The
+Dashboard has three levels: the **factory overview** of every Session (status, rough
+progress, active Agents, and placeholders for cost and disk), the **Session page** (task
+tree, Plans, statuses and reviews — no transcripts), and each Agent's **transcript page**
+(a windowed list loaded in pages by cursor, streaming live). A one-shot Session opens
+straight to its Agent's transcript. Updates arrive over the page's one WebSocket, with a
+subscription per view. It also launches a Session with a prompt (typed, or loaded from a
+prompt file) and a model, takes the **Final approval**, exports the **Sandbox** as a tar
+download, and has **Providers**, **Secrets**, **Environments**, **Skills** and
+**Settings** pages.
 
 The REST API and its schemas are described in [`docs/v2/api.md`](docs/v2/api.md).
 
@@ -166,7 +171,7 @@ bin/pat-a-mat.ts         the pat-a-mat command (serve)
 src/cli.ts               argument parsing, help, serve
 src/schema.ts            shared typebox schemas (health, API errors, Sessions, Agents, transcripts)
 src/version.ts           package name and version
-src/daemon/              the Factory daemon: HTTP API, token auth, SQLite store, static Dashboard
+src/daemon/              the Factory daemon: HTTP API, WebSocket events, token auth, SQLite store, static Dashboard
 src/sessions/            the Session manager, the one-shot Workflow and its control tools
 src/runtime/             the AgentRuntime seam and its pi-agent-core implementation
 src/models/              model strings, the faux Provider and its scripted turns
