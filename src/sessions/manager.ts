@@ -38,6 +38,9 @@ import type { Container, ContainerRuntime, EnvironmentImage } from "../container
 import type { AgentRow, FactoryStore, SessionRow } from "../daemon/store.ts";
 import { conflict, errorMessage, notFound, FactoryError } from "../errors.ts";
 import { resolveModel } from "../models/model.ts";
+import type { AgentHooks } from "../providers/limits.ts";
+import { ProviderService } from "../providers/service.ts";
+import { SecretFile } from "../secrets/secrets-file.ts";
 import { PiAgentRuntime } from "../runtime/pi-agent-runtime.ts";
 import type { AgentConversation, AgentRuntime } from "../runtime/types.ts";
 import {
@@ -163,6 +166,8 @@ export interface FactoryOptions {
   runtime?: AgentRuntime;
   /** The ContainerRuntime; defaults to rootless Podman. */
   containers?: ContainerRuntime;
+  /** The Provider records; defaults to the ones in the store, with `<home>/secrets.json`. */
+  providers?: ProviderService;
   log?: (line: string) => void;
 }
 
@@ -212,11 +217,18 @@ function invalid(message: string): FactoryError {
   return new FactoryError(400, "invalid_request", message);
 }
 
-/** A promise that settles after `ms`, for bounding waits. */
-function delay(ms: number): Promise<void> {
-  return new Promise((resolve) => {
-    setTimeout(resolve, ms);
+/**
+ * Wait for `promise`, but no longer than `ms`. The timer is cleared as soon as
+ * the promise settles, so a bounded wait never keeps the process alive: a
+ * daemon that has stopped its Sessions must be able to exit at once.
+ */
+async function waitAtMost(promise: Promise<void>, ms: number): Promise<void> {
+  let timer: NodeJS.Timeout | undefined;
+  const timeout = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, ms);
   });
+  await Promise.race([promise, timeout]);
+  if (timer !== undefined) clearTimeout(timer);
 }
 
 /** A cursor or limit query parameter: a non-negative integer, or a 400. */
@@ -369,6 +381,7 @@ export class Factory {
   #env: NodeJS.ProcessEnv;
   #runtime: AgentRuntime;
   #containers: ContainerRuntime;
+  #providers: ProviderService;
   #log: (line: string) => void;
   #running = new Map<string, RunningSession>();
   #environment: EnvironmentImage | null = null;
@@ -381,6 +394,18 @@ export class Factory {
     this.#log = options.log ?? (() => {});
     this.#runtime = options.runtime ?? new PiAgentRuntime();
     this.#containers = options.containers ?? new PodmanRuntime({ env: this.#env, log: this.#log });
+    this.#providers =
+      options.providers ??
+      new ProviderService({
+        store: this.#store,
+        secrets: new SecretFile(path.join(this.#home, "secrets.json")),
+        log: this.#log,
+      });
+  }
+
+  /** The Provider records: keys, model metadata and Provider limits. */
+  get providers(): ProviderService {
+    return this.#providers;
   }
 
   /** Every Session, newest first. */
@@ -434,7 +459,7 @@ export class Factory {
     }
 
     for (const { slot } of ONE_SHOT_SLOTS) {
-      resolveModel(request.model, { slot, env: this.#env });
+      resolveModel(request.model, { slot, env: this.#env, providers: this.#providers });
     }
     const image = await this.#ensureEnvironment();
 
@@ -561,7 +586,7 @@ export class Factory {
     running.gate.abort();
     running.approve?.();
     running.active?.abort();
-    await Promise.race([running.done, delay(15_000)]);
+    await waitAtMost(running.done, 15_000);
     const settled = this.#store.getSession(sessionId);
     if (settled !== null && settled.status !== "aborted") {
       // The run did not settle in time; the Session is over all the same.
@@ -602,7 +627,7 @@ export class Factory {
       return this.getSession(sessionId);
     }
     running.approve?.();
-    await Promise.race([running.done, delay(15_000)]);
+    await waitAtMost(running.done, 15_000);
     return this.getSession(sessionId);
   }
 
@@ -621,12 +646,7 @@ export class Factory {
       session.active?.abort();
     }
     if (running.length === 0) return;
-    let timer: NodeJS.Timeout | undefined;
-    const timeout = new Promise<void>((resolve) => {
-      timer = setTimeout(resolve, 15_000);
-    });
-    await Promise.race([Promise.all(running.map((session) => session.done)), timeout]);
-    if (timer !== undefined) clearTimeout(timer);
+    await waitAtMost(Promise.all(running.map((session) => session.done)).then(() => undefined), 15_000);
   }
 
   async #ensureEnvironment(): Promise<EnvironmentImage> {
@@ -761,7 +781,9 @@ export class Factory {
       await this.#removeContainers(running);
       for (const agent of running.agents) {
         const current = this.#store.getAgent(sessionId, agent.slot);
-        if (current?.status === "working") this.#store.setAgentStatus(sessionId, agent.slot, "idle");
+        if (current?.status === "working" || current?.status === "queued") {
+          this.#store.setAgentStatus(sessionId, agent.slot, "idle");
+        }
         agent.transcript.close();
       }
     }
@@ -792,7 +814,9 @@ export class Factory {
       this.#log(`session ${sessionId}: could not remove its Containers: ${errorMessage(error)}`);
     }
     for (const agent of this.#store.listAgents(sessionId)) {
-      if (agent.status === "working") this.#store.setAgentStatus(sessionId, agent.slot, "idle");
+      if (agent.status === "working" || agent.status === "queued") {
+        this.#store.setAgentStatus(sessionId, agent.slot, "idle");
+      }
     }
   }
 
@@ -838,7 +862,13 @@ export class Factory {
     }
     // A resumed Agent continues the scripted turns it has not answered yet.
     const consumed = entries.filter((entry) => entry.role === "assistant").length;
-    const model = resolveModel(modelSpec, { slot, env: this.#env, consumed });
+    const model = resolveModel(modelSpec, {
+      slot,
+      env: this.#env,
+      consumed,
+      providers: this.#providers,
+      agent: this.#agentHooks(running, slot),
+    });
     const control = newControlState();
     const conversationRef: { current: AgentConversation | null } = { current: null };
     const tools: AgentTool[] = [
@@ -859,7 +889,9 @@ export class Factory {
       onMessage: (record) => {
         entries.push(transcript.append(record));
       },
-      // Every model request of the Session passes the pause gate here.
+      // Every model request of the Session passes the pause gate here; the
+      // Provider's limits are taken after it, inside the resolved model's
+      // stream function, and released when the stream settles.
       beforeRequest: async (_context, signal) => {
         await running.gate.pass(signal);
       },
@@ -868,6 +900,30 @@ export class Factory {
     const agent: AgentRun = { slot, role, agentId: agentRow.id, container, transcript, control, conversation, entries };
     running.agents.push(agent);
     return agent;
+  }
+
+  /**
+   * What one Agent tells its Provider's limiter: how to report that the Agent
+   * is `queued` while its request waits for a slot, a budget window or a
+   * backoff, and the pause gate it parks at — so a paused Agent holds no slot
+   * and makes no request.
+   */
+  #agentHooks(running: RunningSession, slot: string): AgentHooks {
+    const sessionId = running.id;
+    return {
+      onWait: (waiting: boolean): void => {
+        if (running.closed || running.aborted) return;
+        const current = this.#store.getAgent(sessionId, slot);
+        if (current === null) return;
+        if (current.status !== "working" && current.status !== "queued") return;
+        const next = waiting ? "queued" : "working";
+        if (current.status !== next) this.#store.setAgentStatus(sessionId, slot, next);
+      },
+      waitWhilePaused: async (signal: AbortSignal): Promise<void> => {
+        await running.gate.pass(signal);
+      },
+      isPaused: (): boolean => running.gate.paused,
+    };
   }
 
   /**
@@ -890,7 +946,9 @@ export class Factory {
       state.activeSlot = null;
       state.legal = [];
       const current = this.#store.getAgent(running.id, agent.slot);
-      if (current?.status === "working") this.#store.setAgentStatus(running.id, agent.slot, "idle");
+      if (current?.status === "working" || current?.status === "queued") {
+        this.#store.setAgentStatus(running.id, agent.slot, "idle");
+      }
       this.#log(
         `session ${running.id}: ${agent.slot} had already called ${inspection.handoff.tool} in round ${round}; ` +
           "continuing from its transcript",
@@ -950,7 +1008,7 @@ export class Factory {
     } finally {
       running.active = null;
       const current = this.#store.getAgent(running.id, agent.slot);
-      if (!running.closed && !running.aborted && current?.status === "working") {
+      if (!running.closed && !running.aborted && (current?.status === "working" || current?.status === "queued")) {
         this.#store.setAgentStatus(running.id, agent.slot, "idle");
       }
     }

@@ -97,10 +97,20 @@ export const TERMINAL_SESSION_STATUSES: readonly SessionStatus[] = ["completed",
 export const AgentRole = Type.Union([Type.Literal("worker"), Type.Literal("reviewer")], { $id: "AgentRole" });
 export type AgentRole = Static<typeof AgentRole>;
 
-/** Whether an Agent is running a turn, idle between turns, done or failed. */
+/**
+ * Whether an Agent is running a turn, waiting for a Provider slot, idle
+ * between turns, done or failed.
+ *
+ * `queued` is the visible wait of ticket 05: the Agent wants to make a model
+ * request but a Provider limit holds it back — the concurrency semaphore of
+ * its Provider (or of the model's override), the Provider's request budget, or
+ * a backoff after a throttle or outage error. An Agent that is `queued` starts
+ * no request and holds no slot.
+ */
 export const AgentStatus = Type.Union(
   [
     Type.Literal("idle"),
+    Type.Literal("queued"),
     Type.Literal("working"),
     Type.Literal("done"),
     Type.Literal("failed"),
@@ -255,3 +265,326 @@ export const TranscriptPage = Type.Object(
   { $id: "TranscriptPage", additionalProperties: false },
 );
 export type TranscriptPage = Static<typeof TranscriptPage>;
+
+// ---------------------------------------------------------------------------
+// Providers, model metadata and Provider limits
+// ---------------------------------------------------------------------------
+
+/**
+ * What kind of Provider a record describes:
+ * - `catalog`: a Provider of pi-ai's model catalog (anthropic, openrouter,
+ *   opencode, ...), configured with an API key;
+ * - `custom`: an OpenAI-compatible endpoint, configured with a base URL, an
+ *   API key and its model ids;
+ * - `faux`: the built-in scripted Provider of tests and demos, which needs no
+ *   key and whose turns come from `PAT_A_MAT_FAUX_SCRIPT`. It is seeded by the
+ *   daemon and cannot be created or deleted through the API.
+ */
+export const ProviderKind = Type.Union(
+  [Type.Literal("catalog"), Type.Literal("custom"), Type.Literal("faux")],
+  { $id: "ProviderKind" },
+);
+export type ProviderKind = Static<typeof ProviderKind>;
+
+/** A Provider id: the part of a model string before the `/`. */
+export const PROVIDER_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
+export const ProviderId = Type.String({
+  pattern: PROVIDER_ID_PATTERN.source,
+  description: "the Provider's id, e.g. `anthropic` or `local-llama`",
+  $id: "ProviderId",
+});
+
+/** A model id inside one Provider: the part of a model string after the `/`. */
+export const ModelId = Type.String({
+  minLength: 1,
+  maxLength: 200,
+  pattern: "^[^\\s/]+$",
+  description: "the model's id, e.g. `claude-fable-5`",
+  $id: "ModelId",
+});
+
+/**
+ * A model's price, in US dollars per million tokens, as pi-ai's catalog
+ * states it. Ticket 13 uses these to estimate what a Session costs.
+ */
+export const ModelPricing = Type.Object(
+  {
+    input: Type.Number({ minimum: 0 }),
+    output: Type.Number({ minimum: 0 }),
+    cacheRead: Type.Number({ minimum: 0 }),
+    cacheWrite: Type.Number({ minimum: 0 }),
+  },
+  { $id: "ModelPricing", additionalProperties: false },
+);
+export type ModelPricing = Static<typeof ModelPricing>;
+
+/** The metadata fields of a model the Operator can pin. */
+export const MODEL_METADATA_FIELDS = ["name", "contextWindow", "maxTokens", "reasoningLevels", "cost"] as const;
+
+/**
+ * What the Operator may change about one model. `null` clears an override and
+ * hands the field back to the discovered value.
+ */
+export const ModelMetadataPatch = Type.Object(
+  {
+    name: Type.Optional(Type.Union([Type.String({ minLength: 1 }), Type.Null()])),
+    contextWindow: Type.Optional(Type.Union([Type.Integer({ minimum: 1 }), Type.Null()])),
+    maxTokens: Type.Optional(Type.Union([Type.Integer({ minimum: 1 }), Type.Null()])),
+    reasoningLevels: Type.Optional(
+      Type.Union([
+        Type.Array(Type.String({ minLength: 1 }), { description: "the reasoning levels the model supports, e.g. `low`" }),
+        Type.Null(),
+      ]),
+    ),
+    cost: Type.Optional(Type.Union([ModelPricing, Type.Null()])),
+  },
+  { $id: "ModelMetadataPatch", additionalProperties: false },
+);
+export type ModelMetadataPatch = Static<typeof ModelMetadataPatch>;
+
+/**
+ * One model of a Provider: its context window, its output cap, its reasoning
+ * levels and its price. Values come from discovery (pi-ai's catalog, or a
+ * custom endpoint's model list) unless the Operator pinned them; `overrides`
+ * names the fields the Operator pinned, so the Dashboard can say which values
+ * are theirs. `null` means the value is unknown.
+ */
+export const ModelMetadata = Type.Object(
+  {
+    id: ModelId,
+    name: Type.Union([Type.String(), Type.Null()]),
+    contextWindow: Type.Union([Type.Integer(), Type.Null()]),
+    maxTokens: Type.Union([Type.Integer(), Type.Null()]),
+    reasoningLevels: Type.Array(Type.String(), {
+      description: "the reasoning levels the model supports; empty when it does not reason",
+    }),
+    cost: Type.Union([ModelPricing, Type.Null()], { description: "price per million tokens, when known" }),
+    overrides: Type.Array(Type.String({ description: "a pinned field name" })),
+  },
+  { $id: "ModelMetadata", additionalProperties: false },
+);
+export type ModelMetadata = Static<typeof ModelMetadata>;
+
+/** A request budget: at most `requests` model requests per `windowMs` window. */
+export const RequestBudget = Type.Object(
+  {
+    requests: Type.Integer({ minimum: 1, description: "how many requests one window allows" }),
+    windowMs: Type.Integer({ minimum: 1, description: "the length of a window, in milliseconds" }),
+  },
+  { $id: "RequestBudget", additionalProperties: false },
+);
+export type RequestBudget = Static<typeof RequestBudget>;
+
+/**
+ * Adaptive backoff on 429 and usage-limit errors: the delay doubles with every
+ * throttle and halves again after a successful request, up to `maxRetries`
+ * retries per request.
+ */
+export const ThrottlePolicy = Type.Object(
+  {
+    baseMs: Type.Integer({ minimum: 0, description: "the delay of the first retry, in milliseconds" }),
+    maxMs: Type.Integer({ minimum: 1, description: "the longest a single backoff may be, in milliseconds" }),
+    maxRetries: Type.Integer({ minimum: 0, description: "how many times one request is retried" }),
+    jitter: Type.Number({ minimum: 0, maximum: 1, description: "+-fraction the delay may vary by (0 = none)" }),
+  },
+  { $id: "ThrottlePolicy", additionalProperties: false },
+);
+export type ThrottlePolicy = Static<typeof ThrottlePolicy>;
+
+/**
+ * v1's outage retry policy, ported: transient provider and transport failures
+ * are retried with exponential backoff until one outage has lasted `budgetMs`.
+ * `budgetMs: 0` switches outage retries off.
+ */
+export const OutageRetryPolicy = Type.Object(
+  {
+    baseMs: Type.Integer({ minimum: 0, description: "the delay of the first retry, in milliseconds" }),
+    maxMs: Type.Integer({ minimum: 1, description: "the longest a single backoff may be, in milliseconds" }),
+    budgetMs: Type.Integer({ minimum: 0, description: "how long one outage is waited out before giving up" }),
+    jitter: Type.Number({ minimum: 0, maximum: 1, description: "+-fraction the delay may vary by (0 = none)" }),
+  },
+  { $id: "OutageRetryPolicy", additionalProperties: false },
+);
+export type OutageRetryPolicy = Static<typeof OutageRetryPolicy>;
+
+/** Provider limits as an Operator overrides them: absent fields keep their value. */
+export const LimitOverrides = Type.Object(
+  {
+    concurrency: Type.Optional(
+      Type.Union([Type.Integer({ minimum: 1 }), Type.Null()], {
+        description: "most requests in flight at once; null = unlimited",
+      }),
+    ),
+    requestBudget: Type.Optional(Type.Union([RequestBudget, Type.Null()], { description: "null = no budget" })),
+    throttle: Type.Optional(ThrottlePolicy),
+    outage: Type.Optional(OutageRetryPolicy),
+  },
+  { $id: "LimitOverrides", additionalProperties: false },
+);
+export type LimitOverrides = Static<typeof LimitOverrides>;
+
+/**
+ * The limits of a Provider: the concurrency semaphore, the request budget per
+ * time window, the adaptive backoff on throttling and v1's outage retry
+ * policy. `perModel` holds optional overrides, keyed by model id: a model's
+ * value wins over the Provider's for that model alone. An empty override
+ * (`{}`) for a model means "no override".
+ */
+export const ProviderLimits = Type.Object(
+  {
+    concurrency: Type.Union([Type.Integer({ minimum: 1 }), Type.Null()], {
+      description: "most requests in flight at once; null = unlimited",
+    }),
+    requestBudget: Type.Union([RequestBudget, Type.Null()], { description: "null = no budget" }),
+    throttle: ThrottlePolicy,
+    outage: OutageRetryPolicy,
+    perModel: Type.Record(Type.String(), LimitOverrides, {
+      description: "overrides per model id; a field set here wins over the Provider's value for that model",
+    }),
+  },
+  { $id: "ProviderLimits", additionalProperties: false },
+);
+export type ProviderLimits = Static<typeof ProviderLimits>;
+
+/** `PUT /api/providers/{id}/limits`: change some limits and keep the rest. */
+export const ProviderLimitsRequest = Type.Object(
+  {
+    concurrency: Type.Optional(Type.Union([Type.Integer({ minimum: 1 }), Type.Null()])),
+    requestBudget: Type.Optional(Type.Union([RequestBudget, Type.Null()])),
+    throttle: Type.Optional(ThrottlePolicy),
+    outage: Type.Optional(OutageRetryPolicy),
+    perModel: Type.Optional(
+      Type.Record(Type.String(), LimitOverrides, {
+        description: "replaces the whole per-model override map; `{}` clears every override",
+      }),
+    ),
+  },
+  { $id: "ProviderLimitsRequest", additionalProperties: false },
+);
+export type ProviderLimitsRequest = Static<typeof ProviderLimitsRequest>;
+
+/**
+ * A configured Provider, as the API reports it. The API key is never part of
+ * it: `hasKey` says whether the secrets file holds one, and `keyMask` is the
+ * masked form (the last four characters of keys of eight characters or more,
+ * `••••` otherwise).
+ */
+export const Provider = Type.Object(
+  {
+    id: ProviderId,
+    name: Type.String(),
+    kind: ProviderKind,
+    /** The endpoint, for a custom Provider; the catalog's own URL for a catalog Provider; null for faux. */
+    baseUrl: Type.Union([Type.String(), Type.Null()]),
+    /** The pi-ai API the Provider's models are called through, e.g. `anthropic-messages`. */
+    api: Type.Union([Type.String(), Type.Null()]),
+    models: Type.Array(ModelMetadata, { description: "every model of the Provider, by model id" }),
+    limits: ProviderLimits,
+    hasKey: Type.Boolean({ description: "true when the secrets file holds an API key for the Provider" }),
+    keyMask: Type.Union([Type.String(), Type.Null()], {
+      description: "the masked form of the key, or null when the Provider has none",
+    }),
+    builtIn: Type.Boolean({ description: "true for the built-in faux Provider, which cannot be deleted" }),
+    createdAt: Type.String({ format: "date-time" }),
+    updatedAt: Type.String({ format: "date-time" }),
+  },
+  { $id: "Provider", additionalProperties: false },
+);
+export type Provider = Static<typeof Provider>;
+
+/** `GET /api/providers`. */
+export const ProviderListResponse = Type.Object(
+  { providers: Type.Array(Provider) },
+  { $id: "ProviderListResponse", additionalProperties: false },
+);
+export type ProviderListResponse = Static<typeof ProviderListResponse>;
+
+/**
+ * `POST /api/providers`: add a Provider.
+ *
+ * A catalog Provider takes the id of a pi-ai catalog Provider
+ * (`GET /api/providers/catalog` lists them) and its API key. A custom
+ * Provider takes an id of the Operator's choosing, a base URL and either the
+ * model ids typed by hand or `discoverModels: true`, which asks the endpoint
+ * for its model list (`GET <baseUrl>/models`).
+ */
+export const CreateProviderRequest = Type.Object(
+  {
+    kind: Type.Union([Type.Literal("catalog"), Type.Literal("custom")]),
+    id: ProviderId,
+    name: Type.Optional(Type.String({ minLength: 1, maxLength: 100 })),
+    baseUrl: Type.Optional(Type.String({ minLength: 1, maxLength: 2000 })),
+    apiKey: Type.Optional(Type.String({ minLength: 1, maxLength: 10000 })),
+    models: Type.Optional(Type.Array(ModelId, { maxItems: 500 })),
+    discoverModels: Type.Optional(Type.Boolean()),
+  },
+  { $id: "CreateProviderRequest", additionalProperties: false },
+);
+export type CreateProviderRequest = Static<typeof CreateProviderRequest>;
+
+/** `PATCH /api/providers/{id}`: rename a Provider or point a custom one somewhere else. */
+export const UpdateProviderRequest = Type.Object(
+  {
+    name: Type.Optional(Type.String({ minLength: 1, maxLength: 100 })),
+    baseUrl: Type.Optional(Type.String({ minLength: 1, maxLength: 2000 })),
+  },
+  { $id: "UpdateProviderRequest", additionalProperties: false },
+);
+export type UpdateProviderRequest = Static<typeof UpdateProviderRequest>;
+
+/**
+ * `PUT /api/providers/{id}/key`: set the API key. The key is written to the
+ * owner-only secrets file and is never returned — the response is the
+ * `Provider`, with `hasKey` and the new `keyMask`.
+ */
+export const SetProviderKeyRequest = Type.Object(
+  { apiKey: Type.String({ minLength: 1, maxLength: 10000 }) },
+  { $id: "SetProviderKeyRequest", additionalProperties: false },
+);
+export type SetProviderKeyRequest = Static<typeof SetProviderKeyRequest>;
+
+/** One Provider the Factory can add from pi-ai's catalog. */
+export const CatalogProviderSummary = Type.Object(
+  {
+    id: Type.String(),
+    name: Type.String(),
+    baseUrl: Type.Union([Type.String(), Type.Null()]),
+    modelCount: Type.Integer({ minimum: 0 }),
+    /** True when the Factory already has a record for this Provider. */
+    configured: Type.Boolean(),
+  },
+  { $id: "CatalogProviderSummary", additionalProperties: false },
+);
+export type CatalogProviderSummary = Static<typeof CatalogProviderSummary>;
+
+/** `GET /api/providers/catalog`: the Providers this build can add from pi-ai's catalog. */
+export const CatalogProviderListResponse = Type.Object(
+  { providers: Type.Array(CatalogProviderSummary) },
+  { $id: "CatalogProviderListResponse", additionalProperties: false },
+);
+export type CatalogProviderListResponse = Static<typeof CatalogProviderListResponse>;
+
+/** One catalog Provider with its models' metadata. */
+export const CatalogProvider = Type.Object(
+  {
+    id: Type.String(),
+    name: Type.String(),
+    baseUrl: Type.Union([Type.String(), Type.Null()]),
+    models: Type.Array(ModelMetadata),
+  },
+  { $id: "CatalogProvider", additionalProperties: false },
+);
+export type CatalogProvider = Static<typeof CatalogProvider>;
+
+/** `POST /api/providers/{id}/discover`: what a custom endpoint's model list gave. */
+export const DiscoverModelsResponse = Type.Object(
+  {
+    provider: Provider,
+    /** The model ids the endpoint returned, in the order it gave them. */
+    discovered: Type.Array(ModelId),
+    /** How many models the Provider has that the endpoint did not mention. */
+    kept: Type.Integer({ minimum: 0, description: "models the Provider already had and the endpoint did not list" }),
+  },
+  { $id: "DiscoverModelsResponse", additionalProperties: false },
+);
+export type DiscoverModelsResponse = Static<typeof DiscoverModelsResponse>;

@@ -2,9 +2,9 @@
  * The Factory's SQLite store.
  *
  * It lives in the data directory (`factory.db`) and holds the Factory's
- * records. This ticket creates the store, its schema version and the
- * configuration records; later tickets add Sessions, Agents, usage and
- * tombstones.
+ * records: configuration records, Sessions and Agents (tickets 03 and 04),
+ * Providers with their limits and model metadata (ticket 05); later tickets
+ * add usage and tombstones.
  *
  * Node's built-in `node:sqlite` is used, so the daemon has no native module to
  * build and no dependency to install for its store.
@@ -17,7 +17,7 @@ import { Value } from "typebox/value";
 import { ConfigRecord } from "../schema.ts";
 
 /** Schema version written by this build. */
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
 
 const MIGRATIONS: string[] = [
   // 1: the configuration records and the Factory's own metadata.
@@ -63,6 +63,32 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE sessions ADD COLUMN paused INTEGER NOT NULL DEFAULT 0;
   `,
+  // 4: Providers, their limits and their models' metadata. A model keeps what
+  // discovery found apart from what the Operator pinned, so clearing an
+  // override hands the field back to the discovered value.
+  `
+  CREATE TABLE providers (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    name TEXT NOT NULL,
+    base_url TEXT,
+    api TEXT,
+    limits TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE provider_models (
+    provider_id TEXT NOT NULL REFERENCES providers(id) ON DELETE CASCADE,
+    model_id TEXT NOT NULL,
+    name TEXT,
+    discovered TEXT NOT NULL,
+    overrides TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (provider_id, model_id)
+  );
+  CREATE INDEX provider_models_provider ON provider_models(provider_id);
+  `,
 ];
 
 /** A Session as stored. */
@@ -89,6 +115,53 @@ export interface AgentRow {
   status: string;
   createdAt: string;
   updatedAt: string;
+}
+
+/** A Provider as stored. `limits` is the JSON text of its Provider limits. */
+export interface ProviderRow {
+  id: string;
+  kind: string;
+  name: string;
+  baseUrl: string | null;
+  api: string | null;
+  limits: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** One model of a Provider as stored: what discovery found and what the Operator pinned. */
+export interface ProviderModelRow {
+  providerId: string;
+  modelId: string;
+  name: string | null;
+  /** JSON of the discovered metadata fields (without the id). */
+  discovered: string;
+  /** JSON of the Operator's pinned fields. */
+  overrides: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** What is needed to record a new Provider. */
+export interface NewProvider {
+  id: string;
+  kind: string;
+  name: string;
+  baseUrl?: string | null;
+  api?: string | null;
+  /** JSON text of the Provider limits. */
+  limits: string;
+}
+
+/** What is needed to record one model of a Provider. */
+export interface NewProviderModel {
+  providerId: string;
+  modelId: string;
+  name?: string | null;
+  /** JSON of the discovered metadata fields. */
+  discovered: string;
+  /** JSON of the Operator's pinned fields. */
+  overrides: string;
 }
 
 /** What is needed to record a new Session. */
@@ -142,6 +215,52 @@ interface RawAgent {
   status: string;
   created_at: string;
   updated_at: string;
+}
+
+interface RawProvider {
+  id: string;
+  kind: string;
+  name: string;
+  base_url: string | null;
+  api: string | null;
+  limits: string;
+  created_at: string;
+  updated_at: string;
+}
+
+interface RawProviderModel {
+  provider_id: string;
+  model_id: string;
+  name: string | null;
+  discovered: string;
+  overrides: string;
+  created_at: string;
+  updated_at: string;
+}
+
+function toProviderRow(row: RawProvider): ProviderRow {
+  return {
+    id: row.id,
+    kind: row.kind,
+    name: row.name,
+    baseUrl: row.base_url,
+    api: row.api,
+    limits: row.limits,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+function toProviderModelRow(row: RawProviderModel): ProviderModelRow {
+  return {
+    providerId: row.provider_id,
+    modelId: row.model_id,
+    name: row.name,
+    discovered: row.discovered,
+    overrides: row.overrides,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
 }
 
 const SESSION_COLUMNS =
@@ -360,6 +479,123 @@ export class FactoryStore {
     this.#db
       .prepare("UPDATE agents SET status = ?, updated_at = ? WHERE session_id = ? AND slot = ?")
       .run(status, new Date().toISOString(), sessionId, slot);
+  }
+
+  // -- Providers ----------------------------------------------------------
+
+  /** Record a new Provider. */
+  createProvider(provider: NewProvider): ProviderRow {
+    const now = new Date().toISOString();
+    this.#db
+      .prepare(
+        `INSERT INTO providers (id, kind, name, base_url, api, limits, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        provider.id,
+        provider.kind,
+        provider.name,
+        provider.baseUrl ?? null,
+        provider.api ?? null,
+        provider.limits,
+        now,
+        now,
+      );
+    const row = this.getProvider(provider.id);
+    if (row === null) throw new Error(`the Provider ${provider.id} was not stored`);
+    return row;
+  }
+
+  /** One Provider, or null when there is none with that id. */
+  getProvider(id: string): ProviderRow | null {
+    const row = this.#db
+      .prepare("SELECT id, kind, name, base_url, api, limits, created_at, updated_at FROM providers WHERE id = ?")
+      .get(id) as unknown as RawProvider | undefined;
+    return row === undefined ? null : toProviderRow(row);
+  }
+
+  /** Every Provider, ordered by id. */
+  listProviders(): ProviderRow[] {
+    const rows = this.#db
+      .prepare("SELECT id, kind, name, base_url, api, limits, created_at, updated_at FROM providers ORDER BY id")
+      .all() as unknown as RawProvider[];
+    return rows.map(toProviderRow);
+  }
+
+  /** Change a Provider's name, base URL, API or limits. Absent fields keep their value. */
+  updateProvider(
+    id: string,
+    patch: { name?: string; baseUrl?: string | null; api?: string | null; limits?: string },
+  ): ProviderRow | null {
+    const current = this.getProvider(id);
+    if (current === null) return null;
+    this.#db
+      .prepare("UPDATE providers SET name = ?, base_url = ?, api = ?, limits = ?, updated_at = ? WHERE id = ?")
+      .run(
+        patch.name ?? current.name,
+        patch.baseUrl === undefined ? current.baseUrl : patch.baseUrl,
+        patch.api === undefined ? current.api : patch.api,
+        patch.limits ?? current.limits,
+        new Date().toISOString(),
+        id,
+      );
+    return this.getProvider(id);
+  }
+
+  /** Delete a Provider and its models. */
+  deleteProvider(id: string): boolean {
+    this.#db.prepare("DELETE FROM provider_models WHERE provider_id = ?").run(id);
+    const result = this.#db.prepare("DELETE FROM providers WHERE id = ?").run(id);
+    return Number(result.changes) > 0;
+  }
+
+  /** Every model of one Provider, by model id. */
+  listProviderModels(providerId: string): ProviderModelRow[] {
+    const rows = this.#db
+      .prepare(
+        `SELECT provider_id, model_id, name, discovered, overrides, created_at, updated_at
+           FROM provider_models WHERE provider_id = ? ORDER BY model_id`,
+      )
+      .all(providerId) as unknown as RawProviderModel[];
+    return rows.map(toProviderModelRow);
+  }
+
+  /** One model of a Provider, or null. */
+  getProviderModel(providerId: string, modelId: string): ProviderModelRow | null {
+    const row = this.#db
+      .prepare(
+        `SELECT provider_id, model_id, name, discovered, overrides, created_at, updated_at
+           FROM provider_models WHERE provider_id = ? AND model_id = ?`,
+      )
+      .get(providerId, modelId) as unknown as RawProviderModel | undefined;
+    return row === undefined ? null : toProviderModelRow(row);
+  }
+
+  /** Record one model of a Provider, replacing what was there. */
+  upsertProviderModel(model: NewProviderModel): ProviderModelRow {
+    const now = new Date().toISOString();
+    this.#db
+      .prepare(
+        `INSERT INTO provider_models (provider_id, model_id, name, discovered, overrides, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(provider_id, model_id) DO UPDATE SET
+           name = excluded.name,
+           discovered = excluded.discovered,
+           overrides = excluded.overrides,
+           updated_at = excluded.updated_at`,
+      )
+      .run(model.providerId, model.modelId, model.name ?? null, model.discovered, model.overrides, now, now);
+    const row = this.getProviderModel(model.providerId, model.modelId);
+    if (row === null) throw new Error(`the model ${model.modelId} of ${model.providerId} was not stored`);
+    return row;
+  }
+
+  /** Drop one model of a Provider. */
+  deleteProviderModel(providerId: string, modelId: string): boolean {
+    const result = this.#db
+      .prepare("DELETE FROM provider_models WHERE provider_id = ? AND model_id = ?")
+      .run(providerId, modelId);
+    return Number(result.changes) > 0;
   }
 
   /** Close the database. Safe to call twice. */

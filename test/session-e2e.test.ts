@@ -535,13 +535,16 @@ test("the REST API rejects invalid requests, unknown ids and wrong methods", asy
     "invalid_request",
   );
 
-  // The model string: no other Provider yet, and the faux Provider needs a script.
+  // The model string: a Provider that is not configured is refused before any
+  // request could be made (ticket 05 replaced "this build has no Providers"),
+  // and the faux Provider needs a script.
   const other = await expectFailure(
     await postJson(`${daemon.url}/api/sessions`, daemon.token, { prompt: "x", model: "anthropic/claude-sonnet" }),
     400,
-    "unsupported_model",
+    "provider_not_configured",
   );
-  assert.match(other.message, /ticket 05/);
+  assert.match(other.message, /anthropic/);
+  assert.match(other.message, /not configured/);
   await expectFailure(
     await postJson(`${daemon.url}/api/sessions`, daemon.token, { prompt: "x", model: "no-slash" }),
     400,

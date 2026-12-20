@@ -44,13 +44,22 @@ export function sessionOf(body: unknown): Session {
 }
 
 /** Poll until the Session reaches one of `statuses`. */
-export async function waitForStatus(daemon: DaemonHandle, sessionId: string, statuses: string[]): Promise<Session> {
-  return await waitFor(`Session ${sessionId} to be ${statuses.join(" or ")}`, async () => {
-    const { status, body } = await getJson(`${daemon.url}/api/sessions/${sessionId}`, daemon.token);
-    if (status !== 200) return null;
-    const session = sessionOf(body);
-    return statuses.includes(session.status) ? session : null;
-  });
+export async function waitForStatus(
+  daemon: DaemonHandle,
+  sessionId: string,
+  statuses: string[],
+  timeoutMs = 60_000,
+): Promise<Session> {
+  return await waitFor(
+    `Session ${sessionId} to be ${statuses.join(" or ")}`,
+    async () => {
+      const { status, body } = await getJson(`${daemon.url}/api/sessions/${sessionId}`, daemon.token);
+      if (status !== 200) return null;
+      const session = sessionOf(body);
+      return statuses.includes(session.status) ? session : null;
+    },
+    { timeoutMs },
+  );
 }
 
 /**
@@ -106,10 +115,14 @@ export function isErrorResult(entry: TranscriptEntry): boolean {
   return (entry.message as { isError?: boolean }).isError === true;
 }
 
-/** One line of the faux request trace. */
+/** One line of the faux request trace: one model request. */
 export interface TraceLine {
+  kind: "request";
+  /** Identifies the request; its end line carries the same id. */
+  id: string;
   at: string;
   slot: string;
+  provider: string;
   model: string;
   request: number;
   messages: Array<{
@@ -123,14 +136,106 @@ export interface TraceLine {
   }>;
 }
 
-/** Every request the faux adapter has seen so far, in order. */
-export function readTrace(file: string): TraceLine[] {
+/** The end of one model request: when its stream settled, and how. */
+export interface TraceEndLine {
+  kind: "end";
+  id: string;
+  at: string;
+  slot: string;
+  provider: string;
+  model: string;
+  request: number;
+  durationMs: number;
+  stopReason: string;
+}
+
+/** Every line of the faux request trace so far: requests and their ends, in order. */
+export function readTraceEvents(file: string): Array<TraceLine | TraceEndLine> {
   if (!fs.existsSync(file)) return [];
   return fs
     .readFileSync(file, "utf8")
     .split("\n")
     .filter((line) => line.trim() !== "")
-    .map((line) => JSON.parse(line) as TraceLine);
+    .map((line) => JSON.parse(line) as TraceLine | TraceEndLine);
+}
+
+/**
+ * Every model request the faux adapter has seen so far, in order. The trace
+ * also holds an `end` line per request (see `readTraceEvents`); those are left
+ * out here, so `readTrace(file).length` is the number of requests made.
+ */
+export function readTrace(file: string): TraceLine[] {
+  return readTraceEvents(file).filter((line): line is TraceLine => line.kind === "request");
+}
+
+/** One request with the span its stream was in flight, when its end line is already there. */
+export interface TraceSpan {
+  id: string;
+  slot: string;
+  model: string;
+  request: number;
+  start: number;
+  /** When the stream settled, or null while it is still open. */
+  end: number | null;
+  stopReason: string | null;
+  durationMs: number | null;
+}
+
+/** Pair every request of the trace with its end line: the spans requests were in flight. */
+export function traceSpans(file: string): TraceSpan[] {
+  const spans = new Map<string, TraceSpan>();
+  const out: TraceSpan[] = [];
+  for (const line of readTraceEvents(file)) {
+    if (line.kind === "request") {
+      const span: TraceSpan = {
+        id: line.id,
+        slot: line.slot,
+        model: line.model,
+        request: line.request,
+        start: Date.parse(line.at),
+        end: null,
+        stopReason: null,
+        durationMs: null,
+      };
+      spans.set(line.id, span);
+      out.push(span);
+      continue;
+    }
+    const span = spans.get(line.id);
+    if (span === undefined) continue;
+    span.end = Date.parse(line.at);
+    span.stopReason = line.stopReason;
+    span.durationMs = line.durationMs;
+  }
+  return out;
+}
+
+/**
+ * The most requests that were ever in flight at the same time, read off the
+ * spans of the trace. A request is in flight from its start line to its end
+ * line; an end line lands a millisecond after the start of a request that
+ * began in the same tick, so the count is the honest high-water mark of
+ * overlapping streams.
+ */
+export function maxInFlight(spans: readonly TraceSpan[]): number {
+  type Point = { at: number; delta: number };
+  const points: Point[] = [];
+  for (const span of spans) {
+    if (span.end === null) continue;
+    points.push({ at: span.start, delta: 1 });
+    points.push({ at: span.end, delta: -1 });
+  }
+  // At the same millisecond an end comes before a start, so a request that
+  // starts in the very millisecond its predecessor's stream settled is not
+  // counted as overlapping it.
+  points.sort((a, b) => (a.at === b.at ? a.delta - b.delta : a.at - b.at));
+  let current = 0;
+  let highest = 0;
+  for (const point of points) {
+    current += point.delta;
+    if (current > highest) highest = current;
+  }
+  return highest;
 }
 
 /** Wait `ms`. */

@@ -16,7 +16,17 @@ import type { AddressInfo } from "node:net";
 import { errorMessage, FactoryError } from "../errors.ts";
 import type { Factory } from "../sessions/manager.ts";
 import { Factory as SessionFactory } from "../sessions/manager.ts";
-import { HealthResponse, LaunchSessionRequest, FinalApprovalRequest, SessionControlRequest } from "../schema.ts";
+import {
+  CreateProviderRequest,
+  FinalApprovalRequest,
+  HealthResponse,
+  LaunchSessionRequest,
+  ProviderLimitsRequest,
+  SessionControlRequest,
+  SetProviderKeyRequest,
+  UpdateProviderRequest,
+  ModelMetadataPatch,
+} from "../schema.ts";
 import { PACKAGE_NAME, VERSION } from "../version.ts";
 import { readJsonBody, sendApiError, sendJson, validateBody } from "./http.ts";
 import { defaultWebRoot, serveStatic } from "./static-files.ts";
@@ -75,6 +85,122 @@ function methodNotAllowed(res: ServerResponse, req: IncomingMessage, pathname: s
   sendApiError(res, 405, "method_not_allowed", `${req.method ?? "?"} is not allowed on ${pathname}`);
 }
 
+/**
+ * The Provider routes: the Operator's Providers, their API keys, their model
+ * metadata and their Provider limits. No response of these routes ever carries
+ * an API key: `Provider` reports `hasKey` and the masked `keyMask` only.
+ */
+async function handleProviders(
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  parts: string[],
+  factory: Factory,
+): Promise<void> {
+  const method = req.method ?? "GET";
+  const pathname = url.pathname;
+  const providers = factory.providers;
+
+  // /api/providers
+  if (parts.length === 2) {
+    if (READ_METHODS.has(method)) {
+      sendJson(res, 200, { providers: providers.list() });
+      return;
+    }
+    if (method === "POST") {
+      const request = validateBody(CreateProviderRequest, await readJsonBody(req));
+      const provider = await providers.create(request);
+      sendJson(res, 201, provider, { Location: `/api/providers/${provider.id}` });
+      return;
+    }
+    return methodNotAllowed(res, req, pathname);
+  }
+
+  const providerId = decodeSegment(parts[2] ?? "");
+
+  // /api/providers/catalog and /api/providers/catalog/{catalogId}
+  if (providerId === "catalog") {
+    if (!READ_METHODS.has(method)) return methodNotAllowed(res, req, pathname);
+    if (parts.length === 3) {
+      sendJson(res, 200, { providers: providers.catalogList() });
+      return;
+    }
+    if (parts.length === 4) {
+      sendJson(res, 200, providers.catalogOne(decodeSegment(parts[3] ?? "")));
+      return;
+    }
+    sendApiError(res, 404, "not_found", `no API route ${method} ${pathname}`);
+    return;
+  }
+
+  // /api/providers/{id}
+  if (parts.length === 3) {
+    if (READ_METHODS.has(method)) {
+      sendJson(res, 200, providers.get(providerId));
+      return;
+    }
+    if (method === "PATCH") {
+      const request = validateBody(UpdateProviderRequest, await readJsonBody(req));
+      sendJson(res, 200, providers.update(providerId, request));
+      return;
+    }
+    if (method === "DELETE") {
+      providers.delete(providerId);
+      res.writeHead(204, { "Cache-Control": "no-store" });
+      res.end();
+      return;
+    }
+    return methodNotAllowed(res, req, pathname);
+  }
+
+  // /api/providers/{id}/key
+  if (parts.length === 4 && parts[3] === "key") {
+    if (method === "PUT") {
+      const request = validateBody(SetProviderKeyRequest, await readJsonBody(req));
+      sendJson(res, 200, providers.setKey(providerId, request.apiKey));
+      return;
+    }
+    if (method === "DELETE") {
+      sendJson(res, 200, providers.deleteKey(providerId));
+      return;
+    }
+    return methodNotAllowed(res, req, pathname);
+  }
+
+  // /api/providers/{id}/limits
+  if (parts.length === 4 && parts[3] === "limits") {
+    if (method !== "PUT") return methodNotAllowed(res, req, pathname);
+    const request = validateBody(ProviderLimitsRequest, await readJsonBody(req));
+    sendJson(res, 200, providers.setLimits(providerId, request));
+    return;
+  }
+
+  // /api/providers/{id}/discover
+  if (parts.length === 4 && parts[3] === "discover") {
+    if (method !== "POST") return methodNotAllowed(res, req, pathname);
+    await readJsonBody(req);
+    sendJson(res, 200, await providers.discover(providerId));
+    return;
+  }
+
+  // /api/providers/{id}/models/{modelId}
+  if (parts.length === 5 && parts[3] === "models") {
+    const modelId = decodeSegment(parts[4] ?? "");
+    if (method === "PUT") {
+      const request = validateBody(ModelMetadataPatch, await readJsonBody(req));
+      sendJson(res, 200, providers.putModel(providerId, modelId, request));
+      return;
+    }
+    if (method === "DELETE") {
+      sendJson(res, 200, providers.deleteModel(providerId, modelId));
+      return;
+    }
+    return methodNotAllowed(res, req, pathname);
+  }
+
+  sendApiError(res, 404, "not_found", `no API route ${method} ${pathname}`);
+}
+
 /** Route one `/api/*` request. Every route here has already passed token auth. */
 async function handleApi(
   req: IncomingMessage,
@@ -98,6 +224,10 @@ async function handleApi(
     };
     sendJson(res, 200, body);
     return;
+  }
+
+  if (parts[1] === "providers") {
+    return await handleProviders(req, res, url, parts, factory);
   }
 
   if (parts[1] === "sessions") {
@@ -184,6 +314,9 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   }
 
   const factory = new SessionFactory({ home: paths.home, store, env, log });
+  // The built-in faux Provider of tests and demos is a real record, so its
+  // limits can be edited like any other Provider's.
+  factory.providers.ensureBuiltinProviders();
 
   // Pick up every Session the last run of the daemon left unfinished. This
   // runs before the port opens, so no request can race the recovery.

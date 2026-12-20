@@ -30,10 +30,25 @@
  *
  * A turn is either a string (a text-only turn) or an object with `text`,
  * `thinking`, `toolCalls` (`name`, optional `arguments` and `id`), and optional
- * `stopReason` and `errorMessage`. A turn with tool calls stops as `toolUse`
- * unless it says otherwise. When a Slot's turns run out, the faux provider
- * answers with an error turn ("No more faux responses queued"), so a script
- * that does not match the Workflow fails the Session with a clear message.
+ * `stopReason`, `errorMessage` and `delayMs`. A turn with tool calls stops as
+ * `toolUse` unless it says otherwise. When a Slot's turns run out, the faux
+ * provider answers with an error turn ("No more faux responses queued"), so a
+ * script that does not match the Workflow fails the Session with a clear
+ * message.
+ *
+ * Ticket 05 added `delayMs` and the pre-loaded error turns, so a test can
+ * script the three things Provider limits have to survive:
+ *
+ * ```json
+ * { "stopReason": "error", "errorMessage": "HTTP 429 Too Many Requests" }
+ * { "stopReason": "error", "errorMessage": "You have reached your usage limit for this 5-hour window" }
+ * { "stopReason": "error", "errorMessage": "503 Service Unavailable" }
+ * { "text": "a slow turn", "delayMs": 800 }
+ * ```
+ *
+ * (`stopReason` and `errorMessage` were already there in ticket 03; `delayMs`
+ * holds the answer back for that many milliseconds, which is how two requests
+ * can be made to overlap.)
  *
  * A resumed Agent (`consumed`) skips the turns its transcript shows it has
  * already answered, so a Session that survives a Factory restart continues the
@@ -45,9 +60,17 @@
  * held back by a pause leaves no line. The line holds the Slot, the request's
  * ordinal and a short summary of the context the model was given.
  */
+import crypto from "node:crypto";
 import fs from "node:fs";
 
-import { fauxAssistantMessage, fauxProvider, fauxText, fauxThinking, fauxToolCall } from "@earendil-works/pi-ai";
+import {
+  createAssistantMessageEventStream,
+  fauxAssistantMessage,
+  fauxProvider,
+  fauxText,
+  fauxThinking,
+  fauxToolCall,
+} from "@earendil-works/pi-ai";
 import type { AssistantMessage, FauxResponseStep, JsonObject } from "@earendil-works/pi-ai";
 
 import { FactoryError } from "../errors.ts";
@@ -76,6 +99,8 @@ export interface FauxTurn {
   toolCalls?: FauxToolCall[];
   stopReason?: string;
   errorMessage?: string;
+  /** Hold the answer back for this many milliseconds (a slow turn). */
+  delayMs?: number;
 }
 
 /** A script of turns, one list per Slot name. */
@@ -99,6 +124,12 @@ function parseTurn(raw: unknown, where: string): FauxTurn {
     if (value === undefined) continue;
     if (typeof value !== "string") throw invalid(`${where}.${key} must be a string`);
     turn[key] = value;
+  }
+  if (record.delayMs !== undefined) {
+    if (typeof record.delayMs !== "number" || !Number.isFinite(record.delayMs) || record.delayMs < 0) {
+      throw invalid(`${where}.delayMs must be a non-negative number`);
+    }
+    turn.delayMs = record.delayMs;
   }
   if (record.toolCalls !== undefined) {
     if (!Array.isArray(record.toolCalls)) throw invalid(`${where}.toolCalls must be an array`);
@@ -174,13 +205,25 @@ export function fauxTurnsToResponses(turns: readonly FauxTurn[]): FauxResponseSt
     for (const call of turn.toolCalls ?? []) {
       content.push(fauxToolCall(call.name, (call.arguments ?? {}) as JsonObject, call.id === undefined ? {} : { id: call.id }));
     }
-    if (content.length === 0) content.push(fauxText(""));
     const stopReason = (turn.stopReason ?? ((turn.toolCalls?.length ?? 0) > 0 ? "toolUse" : "stop")) as
       AssistantMessage["stopReason"];
-    return fauxAssistantMessage(content, {
+    // A failed turn carries no content: a Provider that answers with an error
+    // has said nothing, and a retried request must not look like an answer.
+    if (content.length === 0 && stopReason !== "error" && stopReason !== "aborted") content.push(fauxText(""));
+    const message = fauxAssistantMessage(content, {
       stopReason,
       ...(turn.errorMessage === undefined ? {} : { errorMessage: turn.errorMessage }),
     });
+    const delayMs = turn.delayMs ?? 0;
+    if (delayMs <= 0) return message;
+    // A slow turn: the answer arrives after `delayMs`, so two requests can be
+    // made to overlap.
+    return async () => {
+      await new Promise((resolve) => {
+        setTimeout(resolve, delayMs);
+      });
+      return message;
+    };
   });
 }
 
@@ -198,14 +241,36 @@ export interface FauxTraceMessage {
   stopReason?: string;
 }
 
-/** One line of the faux request trace: one model request. */
+/** The start of one model request: a line of the faux request trace. */
 export interface FauxTraceRecord {
+  kind: "request";
+  /** Identifies the request; its end line carries the same id. */
+  id: string;
   at: string;
   slot: string;
+  provider: string;
   model: string;
   /** The ordinal of this request within the Agent's conversation. */
   request: number;
   messages: FauxTraceMessage[];
+}
+
+/**
+ * The end of one model request: written when the stream settled, so a test can
+ * tell how long a request was in flight and whether two overlapped.
+ */
+export interface FauxTraceEndRecord {
+  kind: "end";
+  id: string;
+  at: string;
+  slot: string;
+  provider: string;
+  model: string;
+  request: number;
+  /** How long the stream was in flight, in milliseconds. */
+  durationMs: number;
+  /** How the response ended: `stop`, `toolUse`, `error`, `aborted`, ... */
+  stopReason: string;
 }
 
 const TRACE_TEXT_LIMIT = 200;
@@ -264,7 +329,7 @@ export function summarizeContext(messages: readonly unknown[]): FauxTraceMessage
   });
 }
 
-function appendTrace(file: string, record: FauxTraceRecord): void {
+function appendTrace(file: string, record: FauxTraceRecord | FauxTraceEndRecord): void {
   try {
     fs.appendFileSync(file, `${JSON.stringify(record)}\n`, { mode: 0o600 });
   } catch (error) {
@@ -313,6 +378,8 @@ export function resolveFauxModel(
   if (model === undefined) throw new Error(`the faux provider did not create model ${options.modelId}`);
   const trace = options.env[FAUX_TRACE_ENV]?.trim();
   let requests = consumed;
+  // One tag per Agent, so two Agents' first requests do not share a trace id.
+  const tag = crypto.randomBytes(3).toString("hex");
   return {
     spec,
     provider: FAUX_PROVIDER,
@@ -320,16 +387,65 @@ export function resolveFauxModel(
     model,
     streamSimple: (requested, context, streamOptions) => {
       requests += 1;
-      if (trace !== undefined && trace !== "") {
+      const request = requests;
+      const id = `${options.slot}:${request}:${tag}`;
+      const tracing = trace !== undefined && trace !== "";
+      if (tracing) {
         appendTrace(trace, {
+          kind: "request",
+          id,
           at: new Date().toISOString(),
           slot: options.slot,
+          provider: FAUX_PROVIDER,
           model: options.modelId,
-          request: requests,
+          request,
           messages: summarizeContext(context.messages),
         });
       }
-      return faux.provider.streamSimple(requested, context, streamOptions);
+      const startedAt = Date.now();
+      const inner = faux.provider.streamSimple(requested, context, streamOptions);
+      if (!tracing) return inner;
+      // The trace's end line is written before the consumer sees the terminal
+      // event, so a test never has to wait for it.
+      const out = createAssistantMessageEventStream();
+      const end = (stopReason: string): void => {
+        appendTrace(trace, {
+          kind: "end",
+          id,
+          at: new Date().toISOString(),
+          slot: options.slot,
+          provider: FAUX_PROVIDER,
+          model: options.modelId,
+          request,
+          durationMs: Date.now() - startedAt,
+          stopReason,
+        });
+      };
+      void (async () => {
+        try {
+          for await (const event of inner) {
+            if (event.type === "done" || event.type === "error") {
+              const terminal = event.type === "done" ? event.message : event.error;
+              end(terminal.stopReason);
+              out.push(event);
+              out.end(terminal);
+              return;
+            }
+            out.push(event);
+          }
+          end("none");
+          out.end();
+        } catch (error) {
+          end("error");
+          const message = fauxAssistantMessage("", {
+            stopReason: "error",
+            errorMessage: error instanceof Error ? error.message : String(error),
+          });
+          out.push({ type: "error", reason: "error", error: message });
+          out.end(message);
+        }
+      })();
+      return out;
     },
   };
 }
