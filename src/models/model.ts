@@ -27,9 +27,6 @@ export function parseModelSpec(spec: string): ModelSpec | null {
   return { provider, modelId };
 }
 
-/** Provider names this build can run. Ticket 05 replaces this list. */
-export const KNOWN_PROVIDERS: readonly string[] = [FAUX_PROVIDER];
-
 /**
  * Resolve the model string one Agent runs on. `slot` matters because a
  * scripted faux model has its own turns per Slot.

@@ -26,6 +26,17 @@ jobs:
             package-lock.json
             v1/package-lock.json
 
+      - name: Install rootless Podman for the end-to-end tests
+        # The tests build the default Environment image and run real Containers,
+        # so the runner needs Podman, a runtime dir and subordinate uid/gid ranges.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends podman fuse-overlayfs
+          sudo usermod --add-subuids 100000-165535 --add-subgids 100000-165535 "$USER"
+          mkdir -p /run/user/$(id -u)
+          echo "XDG_RUNTIME_DIR=/run/user/$(id -u)" >> "$GITHUB_ENV"
+          podman --version
+
       - name: Install pat-a-mat dependencies
         run: npm ci
 

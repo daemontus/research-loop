@@ -17,12 +17,18 @@ import path from "node:path";
 
 import { environmentTag, writeEnvironmentDockerfile } from "../environments/default-environment.ts";
 import { runProcess, type ProcessResult } from "../util/process.ts";
-import type { Container, ContainerRuntime, ContainerSpec, EnvironmentImage, ExecOptions, ExecResult, Mount } from "./types.ts";
+import {
+  SANDBOX_MOUNT,
+  SCRATCH_MOUNT,
+  type Container,
+  type ContainerRuntime,
+  type ContainerSpec,
+  type EnvironmentImage,
+  type ExecOptions,
+  type ExecResult,
+  type Mount,
+} from "./types.ts";
 
-/** Where the Sandbox is mounted inside every Container. */
-export const SANDBOX_MOUNT = "/sandbox";
-/** Where an Agent's own scratch space is mounted inside every Container. */
-export const SCRATCH_MOUNT = "/scratch";
 /** Label marking every Container the Factory creates. */
 export const CONTAINER_LABEL = "pat-a-mat=1";
 
@@ -96,13 +102,13 @@ class PodmanContainer implements Container {
     if (this.#removed) throw new Error(`the Container ${this.name} was already removed`);
     fs.mkdirSync(this.#spec.sandbox.host, { recursive: true });
     fs.mkdirSync(this.#spec.scratch.host, { recursive: true });
-    // A leftover Container with this name (a crash, a killed test) would make
-    // `podman run` fail; drop it first. Nothing is running for this Session yet.
-    await this.#podman(["rm", "-f", "-t", "0", this.name]);
 
     const args = [
       "run",
       "-d",
+      // A leftover Container with this name (a crash, a killed test) would make
+      // `podman run` fail; --replace drops it. Nothing runs for this Session yet.
+      "--replace",
       "--name",
       this.name,
       "--label",

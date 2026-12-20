@@ -200,7 +200,6 @@ export class Factory {
    * page (a `seq`, default 0) and `limit` the page size.
    */
   transcript(sessionId: string, slot: string, query: { after?: string; limit?: string } = {}): TranscriptPage {
-    this.#store.getSession(sessionId);
     if (this.#store.getSession(sessionId) === null) throw notFound(`no Session ${sessionId}`);
     const agent = this.#store.getAgent(sessionId, slot);
     if (agent === null) {

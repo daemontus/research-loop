@@ -14,8 +14,7 @@
 import { Type } from "typebox";
 
 import type { AgentRole, SessionStatus } from "../schema.ts";
-import type { Handoff } from "./control-tools.ts";
-import type { ControlToolSpec } from "./control-tools.ts";
+import type { ControlToolSpec, Handoff } from "./control-tools.ts";
 
 /** The one-shot Workflow's name. */
 export const ONE_SHOT_WORKFLOW = "one-shot";

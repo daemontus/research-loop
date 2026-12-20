@@ -14,8 +14,8 @@
 - Add the first end-to-end test at seam 1 (API + real Podman + pi-ai faux provider).
 
 **Acceptance criteria**
-- [ ] An end-to-end test launches a one-shot Session with scripted faux turns covering: worker uses tools in the Container, submits, the reviewer requests changes, the worker fixes and resubmits, the reviewer accepts, Final approval is given, and the Session completes.
-- [ ] API keys never appear in the Container's environment (tested).
-- [ ] The dashboard can launch the faux Session and show its transcript.
-- [ ] The REST API and its schemas are documented briefly in `docs/v2/api.md`.
+- [x] An end-to-end test launches a one-shot Session with scripted faux turns covering: worker uses tools in the Container, submits, the reviewer requests changes, the worker fixes and resubmits, the reviewer accepts, Final approval is given, and the Session completes.
+- [x] API keys never appear in the Container's environment (tested).
+- [x] The dashboard can launch the faux Session and show its transcript.
+- [x] The REST API and its schemas are documented briefly in `docs/v2/api.md`.
 

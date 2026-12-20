@@ -32,7 +32,8 @@ repository root.
 - **Node.js 22.18 or newer** (developed and tested on Node 26). The daemon is strict
   TypeScript that Node runs directly by stripping types — there is no build step and no
   bundler for it.
-- **rootless Podman** for **Sandboxes** (later tickets).
+- **rootless Podman** for the **Container** each **Agent**'s tools run in (the end-to-end tests
+  build one small Debian **Environment** image and start real Containers).
 
 ## Install
 
@@ -83,7 +84,29 @@ $ curl -s -H "Authorization: Bearer $(cat ~/.local/share/pat-a-mat/token)" \
 
 The **Dashboard** at `http://127.0.0.1:8787/` asks for the token once and keeps it in the
 page's `localStorage`; it is sent as an `Authorization: Bearer` header and never appears
-in a URL. The page shows "Factory" and the daemon version.
+in a URL. It lists the **Sessions**, launches one with a prompt and a model, takes the
+**Final approval** of a Session that is waiting for it, and shows each **Agent**'s
+transcript.
+
+The REST API and its schemas are described in [`docs/v2/api.md`](docs/v2/api.md).
+
+### Launching a Session
+
+```bash
+TOKEN=$(cat ~/.local/share/pat-a-mat/token)
+
+# A Session needs a model. This build runs only the faux Provider, whose turns are
+# scripted in a JSON file: no API key is read and no real LLM is called.
+echo '{"agents":{"worker":["Done."],"reviewer":[]}}' > /tmp/turns.json   # see docs/v2/api.md
+PAT_A_MAT_FAUX_SCRIPT=/tmp/turns.json pat-a-mat serve &
+
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"prompt":"Write notes.txt","model":"faux/m1","autoApproveFinal":true}' \
+  http://127.0.0.1:8787/api/sessions
+```
+
+The daemon builds its default **Environment** image (a small Debian image with bash and
+coreutils) in `<data dir>/environments/default` on the first launch and reuses it.
 
 ## Test
 
@@ -96,7 +119,10 @@ cd v1 && npm install && npm test    # frozen v1: 229 tests
 
 `npm test` at the root runs Node's own test runner over the TypeScript tests. The
 end-to-end tests start a real `pat-a-mat serve` on a free port with a temporary data
-directory and use pi-ai's faux provider — no network, no API keys.
+directory, run real rootless Podman **Containers**, and use pi-ai's faux provider — no
+real LLM, no API keys. The run's global setup (`test/global-setup.ts`) builds the
+default **Environment** image once and its teardown removes what the test run created, so
+Podman is left as it was found.
 
 The Dashboard browser test needs Playwright's Chromium once:
 
@@ -117,13 +143,21 @@ npm run dev:web          # Vite dev server for the Dashboard, proxying /api to p
 ```
 bin/pat-a-mat.ts         the pat-a-mat command (serve)
 src/cli.ts               argument parsing, help, serve
-src/schema.ts            shared typebox schemas (health, API errors, configuration records)
+src/schema.ts            shared typebox schemas (health, API errors, Sessions, Agents, transcripts)
 src/version.ts           package name and version
 src/daemon/              the Factory daemon: HTTP API, token auth, SQLite store, static Dashboard
+src/sessions/            the Session manager, the one-shot Workflow and its control tools
+src/runtime/             the AgentRuntime seam and its pi-agent-core implementation
+src/models/              model strings, the faux Provider and its scripted turns
+src/container/           the ContainerRuntime seam and its rootless Podman implementation
+src/environments/        the default Environment image definition
+src/tools/               the generic tools (bash, read_file, list_dir, grep, write_file, edit_file, read_image)
+src/transcripts/         append-only JSONL transcripts per Agent
+src/util/                small shared helpers (child processes)
 web/                     the Dashboard (React + Vite), built to dist/web
 test/                    node --test suites over TypeScript
 scripts/v2/              v2 tooling (the ticket 01 Overlay prototype)
-docs/                    specification, ADRs, protocol, tickets, progress log
+docs/                    specification, ADRs, the API reference, protocol, tickets, progress log
 v1/                      frozen previous implementation
 ```
 

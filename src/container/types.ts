@@ -11,6 +11,11 @@
  * values listed in the start command.
  */
 
+/** Where the Sandbox is mounted inside every Container. */
+export const SANDBOX_MOUNT = "/sandbox";
+/** Where an Agent's own scratch space is mounted inside every Container. */
+export const SCRATCH_MOUNT = "/scratch";
+
 /** A path inside the Container and the host directory mounted there. */
 export interface Mount {
   /** The path inside the Container, e.g. `/sandbox`. */

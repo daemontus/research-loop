@@ -1,10 +1,10 @@
 /**
  * Test helpers for the real rootless Podman the end-to-end tests use:
- * snapshots, labelled-container cleanup and image bookkeeping.
+ * baselines, labelled-container cleanup and image bookkeeping.
  *
  * The rule these helpers keep: a test run removes only what the run created.
- * Everything is snapshotted before the run (see `test/global-setup.ts`) and
- * only what appeared afterwards is removed.
+ * Everything Podman has is recorded before the run (see `test/global-setup.ts`)
+ * and only what appeared afterwards is removed.
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -25,16 +25,16 @@ export async function podman(args: string[], options: { timeoutMs?: number } = {
   });
 }
 
-/** What Podman had before (or after) a test run. */
-export interface PodmanSnapshot {
+/** What Podman had before (or after) a test run: images and container names. */
+export interface PodmanBaseline {
   /** `repository:tag` lines from `podman images`. */
   images: string[];
   /** Container names. */
   containers: string[];
 }
 
-/** Snapshot the images and containers Podman knows about. */
-export async function snapshotPodman(): Promise<PodmanSnapshot> {
+/** Record the images and containers Podman knows about. */
+export async function podmanBaseline(): Promise<PodmanBaseline> {
   const images = await podman(["images", "--format", "{{.Repository}}:{{.Tag}}"]);
   const containers = await podman(["ps", "-a", "--format", "{{.Names}}"]);
   const lines = (result: ProcessResult): string[] =>
@@ -79,36 +79,36 @@ export async function removeImages(references: readonly string[]): Promise<strin
   return stuck;
 }
 
-/** The file holding the snapshot taken before the run. */
-export const SNAPSHOT_FILE = path.join(os.tmpdir(), "pat-a-mat-test-podman-snapshot.json");
+/** The file holding the baseline recorded before the run. */
+export const BASELINE_FILE = path.join(os.tmpdir(), "pat-a-mat-test-podman-baseline.json");
 
-/** Write the before-run snapshot. */
-export function writeSnapshot(snapshot: PodmanSnapshot): void {
-  fs.writeFileSync(SNAPSHOT_FILE, JSON.stringify(snapshot), { mode: 0o600 });
+/** Write the baseline recorded before the run. */
+export function writeBaseline(baseline: PodmanBaseline): void {
+  fs.writeFileSync(BASELINE_FILE, JSON.stringify(baseline), { mode: 0o600 });
 }
 
-/** Read the before-run snapshot, or null when no setup wrote one. */
-export function readSnapshot(): PodmanSnapshot | null {
+/** Read the baseline recorded before the run, or null when no setup wrote one. */
+export function readBaseline(): PodmanBaseline | null {
   try {
-    return JSON.parse(fs.readFileSync(SNAPSHOT_FILE, "utf8")) as PodmanSnapshot;
+    return JSON.parse(fs.readFileSync(BASELINE_FILE, "utf8")) as PodmanBaseline;
   } catch {
     return null;
   }
 }
 
-/** Delete the snapshot file. */
-export function clearSnapshot(): void {
-  fs.rmSync(SNAPSHOT_FILE, { force: true });
+/** Delete the baseline file. */
+export function clearBaseline(): void {
+  fs.rmSync(BASELINE_FILE, { force: true });
 }
 
 /**
  * Remove everything the run created: containers carrying the Factory's label,
  * and images that were not in `before`. Returns what could not be removed.
  */
-export async function removeWhatTheRunCreated(before: PodmanSnapshot): Promise<{ containers: string[]; images: string[] }> {
+export async function removeWhatTheRunCreated(before: PodmanBaseline): Promise<{ containers: string[]; images: string[] }> {
   const labelled = await containersWithLabel("pat-a-mat=1");
   const stuckContainers = await removeContainers(labelled);
-  const after = await snapshotPodman();
+  const after = await podmanBaseline();
   const created = after.images.filter((image) => !before.images.includes(image));
   const stuckImages = await removeImages(created);
   return { containers: stuckContainers, images: stuckImages };

@@ -1,7 +1,7 @@
 /**
  * The test run's global setup and teardown (`node --test --test-global-setup`).
  *
- * Before any test file starts, it snapshots what Podman already has and makes
+ * Before any test file starts, it records what Podman already has and makes
  * sure the default Environment image exists, so the parallel test files share
  * one image instead of racing to build it.
  *
@@ -14,15 +14,21 @@ import os from "node:os";
 import path from "node:path";
 
 import { PodmanRuntime } from "../src/container/podman.ts";
-import { clearSnapshot, readSnapshot, removeWhatTheRunCreated, snapshotPodman, writeSnapshot } from "./helpers/podman.ts";
+import {
+  clearBaseline,
+  podmanBaseline,
+  readBaseline,
+  removeWhatTheRunCreated,
+  writeBaseline,
+} from "./helpers/podman.ts";
 import { containersWithLabel } from "./helpers/podman.ts";
 
 let setupHome: string | null = null;
 
 /** Run once before the test files. */
 export async function globalSetup(): Promise<void> {
-  const before = await snapshotPodman();
-  writeSnapshot(before);
+  const before = await podmanBaseline();
+  writeBaseline(before);
   // The Environment image is built once here, serially; a test file run on its
   // own (without this setup) lets the daemon build it instead.
   setupHome = fs.mkdtempSync(path.join(os.tmpdir(), "pat-a-mat-env-setup-"));
@@ -35,12 +41,12 @@ export async function globalTeardown(): Promise<void> {
     fs.rmSync(setupHome, { recursive: true, force: true });
     setupHome = null;
   }
-  const before = readSnapshot();
-  clearSnapshot();
+  const before = readBaseline();
+  clearBaseline();
   if (before === null) return;
   const stuck = await removeWhatTheRunCreated(before);
   const containers = await containersWithLabel("pat-a-mat=1");
-  const after = await snapshotPodman();
+  const after = await podmanBaseline();
   const created = after.images.filter((image) => !before.images.includes(image));
   const leftovers = [
     ...containers.map((name) => `container ${name}`),

@@ -10,12 +10,12 @@
 import path from "node:path";
 import { posix } from "node:path";
 
-import type { ContainerView } from "../container/types.ts";
+import { SANDBOX_MOUNT, SCRATCH_MOUNT, type ContainerView } from "../container/types.ts";
 
 /** The Sandbox mount point inside every Container. */
-export const SANDBOX_DIR = "/sandbox";
+export const SANDBOX_DIR = SANDBOX_MOUNT;
 /** The scratch mount point inside every Container. */
-export const SCRATCH_DIR = "/scratch";
+export const SCRATCH_DIR = SCRATCH_MOUNT;
 
 /** A path resolved to both the Container view and the host directory behind it. */
 export interface AgentPath {
@@ -61,10 +61,4 @@ export function resolveAgentPath(view: ContainerView, input: string | undefined,
   const hostRoot = root === SANDBOX_DIR ? view.sandbox : view.scratch;
   const host = relative === "" ? path.resolve(hostRoot) : path.resolve(hostRoot, ...relative.split("/"));
   return { container: containerPath, host, root, relative };
-}
-
-/** The display form of a path: what the Agent wrote, or the resolved Container path. */
-export function displayPath(input: string | undefined, resolved: AgentPath): string {
-  const raw = String(input ?? "").trim();
-  return raw === "" ? resolved.container : raw;
 }

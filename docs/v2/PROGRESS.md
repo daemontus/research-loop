@@ -6,7 +6,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
 
 - [x] 01: Prototype overlay stacking and Checkpoints in rootless Podman  (`01-prototype-overlay-stacking-and-checkpoints-in.md`)
 - [x] 02: Freeze v1 and scaffold pat-a-mat  (`02-freeze-v1-and-scaffold-pat-a-mat.md`)
-- [ ] 03: Tracer bullet: a one-shot Session end to end  (`03-tracer-bullet-a-one-shot-session-end-to-end.md`)
+- [x] 03: Tracer bullet: a one-shot Session end to end  (`03-tracer-bullet-a-one-shot-session-end-to-end.md`)
 - [ ] 04: Durable conversations, plus pause, resume and abort  (`04-durable-conversations-plus-pause-resume-and-abort.md`)
 - [ ] 05: Providers and Provider limits  (`05-providers-and-provider-limits.md`)
 - [ ] 06: Layered Sandbox store  (`06-layered-sandbox-store.md`)
@@ -221,6 +221,269 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     `npm run typecheck`, `npm test`, then `cd v1 && npm ci && npm test`. It cannot
     run here; its YAML parses.
 
+- **03 (read before 04, 05, 06, 08, 11, 12, 16, 18, 19; the API is in
+  `docs/v2/api.md`, the reference implementation of every seam is in `src/`):**
+  The thinnest complete path runs: `POST /api/sessions` launches a one-shot
+  Session (worker + reviewer), both Agents run on the host through
+  `AgentRuntime`, their tools execute in one rootless Podman Container per
+  Agent, transcripts are append-only JSONL, and Final approval comes from the
+  API or the `autoApproveFinal` launch flag. `npm test` = 48 tests in ~12 s
+  (four seam-1 end-to-end tests, a browser-driven Dashboard test, and the unit
+  suites); `cd v1 && npm test` still 229.
+  - **Where things live.** `src/runtime/` (the `AgentRuntime` seam and
+    `PiAgentRuntime`), `src/models/` (model strings + the faux Provider),
+    `src/container/` (the `ContainerRuntime` seam + `PodmanRuntime`),
+    `src/environments/default-environment.ts`, `src/tools/` (the seven generic
+    tools, `paths.ts`, `grep.ts`, `json-args.ts`, `output.ts`),
+    `src/transcripts/transcript.ts`, `src/sessions/` (`manager.ts` = the
+    Factory's Session manager, `one-shot.ts` = the Workflow, its prompts and
+    its control tools, `control-tools.ts` = the shared binder and validation),
+    `src/daemon/` (server, HTTP helpers, store, token), `web/src/views/` (the
+    three Dashboard pages). Store schema version is now **2** (`sessions`,
+    `agents` tables added to `MIGRATIONS` in `src/daemon/store.ts`).
+  - **Data layout under `PAT_A_MAT_HOME`:**
+    `environments/default/Dockerfile` (written on first launch; an existing
+    file is kept as the Operator left it),
+    `sessions/<sessionId>/sandbox/` (the plain-directory Sandbox of this
+    ticket — ticket 06 replaces it), `sessions/<sessionId>/agents/<slot>/scratch/`
+    (mounted at `/scratch`), `sessions/<sessionId>/agents/<slot>/transcript.jsonl`.
+    Ids: `ses_<12 hex>`, `agt_<8 hex>`. Containers are named
+    `pat-a-mat-<sessionId>-<slot>` and labelled `pat-a-mat=1`,
+    `pat-a-mat.session=<sessionId>`, `pat-a-mat.slot=<slot>` (use
+    `podman ps -a --filter label=pat-a-mat=1` to find leftovers).
+  - **The transcript format** (`TranscriptEntry` in `src/schema.ts`, paged by
+    `readTranscript`): one JSON object per line, `{seq, id, at, sessionId,
+    agentId, slot, role, source, purpose?, message}`. `seq` is gapless from 1
+    per Agent; `id` is a UUID; `message` is the pi-ai message object verbatim.
+    `source`/`role`: `system-prompt`/`system` (always entry 1, the pi initial
+    system message including the tool declarations), `factory`/`user` (what the
+    Factory injected, with `purpose` `task` | `review` | `changes-requested` |
+    `nudge`), `agent`/`assistant` (turns with their tool calls), `tool`/
+    `toolResult` (results, `isError` flags). **Correction prompts are the error
+    tool result of the illegal control tool** (`toolResult` with `isError:
+    true` and a text starting `Correction:`), not a user message, so a
+    transcript holds every message the runtime saw and nothing else — T04 can
+    hydrate by replaying `message` in `seq` order, and T26 has the whole
+    conversation. `TranscriptWriter` opens in append mode and resumes `seq`
+    from the last line of an existing file, so rehydration can append.
+    Nothing that is *not* a message goes in (no state-change notes): Session
+    status lives in SQLite, and the daemon log (`log(...)`) has the narrative
+    ("session X: worker called submit_result"), which T04's tests may find
+    useful.
+  - **The faux script seam (test-only, reused by 04–06, 19, 20):**
+    `PAT_A_MAT_FAUX_SCRIPT` names a JSON file
+    `{"agents": {"<slot>": [turn, ...]}}`; a turn is a string (text only) or
+    `{text?, thinking?, toolCalls?: [{name, arguments?, id?}], stopReason?,
+    errorMessage?}`. Each Agent gets **its own faux provider handle** and its
+    own Slot's list, consumed FIFO, one request each, across every phase of
+    the Session (so worker turns 1..n span all rounds). A turn with tool calls
+    stops as `toolUse`. When a Slot's list runs out the faux provider answers
+    with an error turn `No more faux responses queued`, which fails the Session
+    with that message (a useful assertion). The file is read **at launch**
+    (`resolveModel` per Slot in `Factory.launch`), so one daemon can serve
+    several Sessions with different scripts by rewriting the file in between
+    (the failure test does exactly that). Two Sessions launched from the same
+    file both start from the beginning of each list. For 04: the fault to
+    inject is a turn whose tool calls never come — write a script that stops
+    the worker mid-phase and kill the daemon. For counting requests (04 pause,
+    05 limits) use the `beforeRequest` hook or the daemon log.
+  - **The `AgentRuntime` seam** (`src/runtime/types.ts`): `open({slot,
+    systemPrompt, model, tools, history?, onMessage, beforeRequest?,
+    toolExecution?})` → `{send(text, {purpose}) → {reason: "stopped" | "error"
+    | "aborted", turns, error?}, abort(), toolCallsInCurrentTurn()}`.
+    `PiAgentRuntime` wraps pi-agent-core's `Agent`: `streamFn` hosts
+    `beforeRequest({slot, requestIndex})` before every model request (the
+    pause gate of 04 and the Provider slots of 05 go there); `finishTurn` ends
+    a run after `DEFAULT_MAX_REQUESTS_PER_RUN` (50) requests so a runaway loop
+    cannot spin; `message_end` events are the source of the transcript; a run
+    ends when the model stops, on an error/aborted assistant message, or when a
+    tool result carries `terminate: true` (which is how a legal control tool
+    ends the turn with no further request). `history` replays messages (T04);
+    when it is given, the leading system message is taken from the history and
+    not re-recorded. Tool execution is **sequential** in this ticket (T23 turns
+    on parallel).
+  - **Control tools and the state machine:** `src/sessions/control-tools.ts`
+    exports `ControlState {status, activeSlot, legal, handoff}`,
+    `ControlToolSpec {name, label, description, roles, parameters, accepted}`
+    and `bindControlTools(specs, {slot, state, toolCallsInCurrentTurn,
+    onIllegal})`. A legal call records the handoff and returns
+    `terminate: true`; an **illegal** one (already handed over this turn, not
+    your turn, wrong Role, not in `state.legal`, or called beside other tools)
+    returns `isError: true` with `Correction: … Nothing changed … Legal
+    control tools for you now: …` and changes no state, so the Agent may retry
+    in the same run. Both Agents of the Workflow get **all** of its control
+    tools (so a wrong-Role call yields a correction rather than pi's "Tool not
+    found"), validated by Role and state — that is what makes a role-illegal
+    control tool testable. T18's generic engine can reuse the binder as is.
+    One-shot states are the Session statuses: `worker_working` →
+    `reviewer_reviewing` → `awaiting_final_approval` → `completed`, or
+    `failed`. Safety caps: `MAX_NUDGES = 3` (a phase fails after 4 turns with
+    no control tool), `MAX_REVIEW_ROUNDS = 25`. A turn that ends with no
+    control tool gets a user message with `purpose: "nudge"`.
+  - **Model strings** are `<provider>/<model>`; `resolveModel(spec, {slot,
+    env})` in `src/models/model.ts` resolves `faux/<anything>` (T03) and
+    refuses every other Provider with `400 unsupported_model` (message says
+    ticket 05). The model is resolved per Slot at launch, so the launch
+    request fails with a 400 rather than leaving a dead Session.
+  - **Containers:** `ContainerRuntime {ensureEnvironment(home),
+    create(spec)}` → `Container {name, mounts, view{sandbox, scratch},
+    ensureStarted(), exec(argv, {stdin, cwd, timeoutMs, maxOutputBytes,
+    signal}) → {exitCode, stdout, stderr, timedOut, truncated, aborted,
+    spawnError}, remove()}`. `PodmanRuntime` starts **lazily** on the Agent's
+    first tool call (`podman run -d --name … --workdir /sandbox -v
+    sandbox:/sandbox:ro|rw -v scratch:/scratch:rw --env HOME=/scratch --env
+    TERM=dumb <image> sleep infinity`) and removes the Container with `podman
+    rm -f -t 0` when the Session ends — a Session reported `completed` has its
+    Containers already gone (the `POST final-approval` response waits for the
+    run to settle, so tests need no sleep). `Container.exec` is one
+    `podman exec -i [-w cwd] <name> <argv…>` per call (~0.17 s here). Every
+    podman call passes `--log-level=error` (this host has no systemd user
+    session, so podman prints four cgroupfs warnings per command otherwise).
+    `PAT_A_MAT_PODMAN` overrides the binary. The environment inside a Container
+    is only `HOME=/scratch` and `TERM=dumb` (plus what podman itself adds: PATH,
+    HOSTNAME, `container=podman`): no host variable is ever passed, and the
+    end-to-end test asserts the sentinel `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`
+    and `PAT_A_MAT_TOKEN` set on the daemon are absent from `env` and
+    `/proc/1/environ` inside the Container and from both transcripts.
+    **Gotcha:** `podman build` fails rootless on this host ("did not get
+    container create message from subprocess: EOF") — `--isolation=chroot`
+    works; the default Environment image is
+    `localhost/pat-a-mat/env-default:<sha256(Dockerfile)[0..12]>`.
+  - **Tools** (`makeGenericTools({container, log})`, all one exec per call,
+    paths confined to `/sandbox` and `/scratch` by `resolveAgentPath`; relative
+    paths are relative to `/sandbox`):
+    `bash({command, cwd?, timeoutMs?})` runs `bash -lc` in the remembered cwd
+    (starts `/sandbox`; only the `cwd` parameter moves it, a `cd` inside a
+    command does not persist — stateless shell, persistent shell is Out of
+    Scope); `read_file({path, offset?, limit?})` probes with `stat -c` then
+    `cat`s and formats numbered lines like v1 (8 MiB cap, v1 had 50 MiB);
+    `list_dir` runs `ls -1 -A -p` and sorts; `grep` parses `rg --json` from
+    inside the Container when `rg` is on the Container's PATH (checked once per
+    Container) and otherwise runs v1's walker in the daemon over the mount host
+    directories (reads only; symlinks skipped; `glob`, `ignoreCase`,
+    `fixedStrings`, `maxResults` up to 500, `path:line:text`, the "showing the
+    first N" note); `write_file` runs `mkdir -p && cat > path` with the content
+    on stdin; `edit_file` reads, applies v1's rules (unique unless
+    `replaceAll`, v1's "closest match" explanations) and writes back; `grep`'s
+    `path` display echoes what the Agent wrote. `read_image` probes size, caps
+    at 5 MiB and `base64`s the file out, returning a text block and an
+    `{type: "image"}` block. `src/tools/json-args.ts` is v1's malformed-JSON
+    argument recovery, attached to every tool by `defineTool`; `submit_result`
+    takes `artifacts: string[]` and the e2e test proves a stringified array is
+    repaired end to end. `src/tools/output.ts` holds `truncateMiddle`,
+    `MAX_TOOL_OUTPUT = 40000` and the line-range formatter. A tool that throws
+    becomes an error tool result with its message (pi's behaviour).
+  - **REST API** (`docs/v2/api.md`): `GET /api/health`; `POST /api/sessions`
+    (`LaunchSessionRequest {prompt, model, workflow?, autoApproveFinal?}` →
+    201 `Session`); `GET /api/sessions` → `{sessions}`; `GET
+    /api/sessions/{id}`; `POST /api/sessions/{id}/final-approval` (`{note?}` →
+    the completed `Session`, 409 `invalid_state` unless it was awaiting
+    approval); `GET /api/sessions/{id}/agents/{slot}/transcript?after=&limit=`
+    → `TranscriptPage {agentId, slot, entries, nextCursor, total}` (default
+    limit 200, max 1000; `nextCursor === null` at the end). Errors are always
+    the `ApiError` body with the table of codes in `api.md` (`FactoryError` in
+    `src/errors.ts` carries status + code; server.ts also maps it).
+  - **Dashboard** (`web/src/`): `App.tsx` keeps the token panel of ticket 02
+    (the same labels and the `daemon-version` test id — the ticket 02 browser
+    test still passes unchanged); routes live in the URL fragment (`#/`,
+    `#/sessions/<id>`, `#/sessions/<id>/agents/<slot>`); `views/SessionsView`
+    lists Sessions (2 s polling) and launches with a prompt and a model only;
+    `views/SessionView` shows the status badge, Agents and the "Give Final
+    approval" button while awaiting; `views/TranscriptView` streams entries by
+    cursor (1.5 s polling) and renders system prompt (collapsed), Factory
+    messages, Agent text, tool calls and tool results. Test ids:
+    `launch-prompt`, `launch-model`, `session`, `session-status`,
+    `give-final-approval`, `agent-link-<slot>`, `transcript`,
+    `transcript-entry`, `daemon-version`.
+  - **Tests and cleanup:** `npm test` = `pretest` (vite build) then `node
+    --test --test-global-setup=test/global-setup.ts test/*.test.ts`. The
+    global setup records `podman images`/`ps -a` into
+    `$TMPDIR/pat-a-mat-test-podman-baseline.json` and builds the default
+    Environment image **once** for the whole run; the global teardown removes
+    labelled containers and any image that was not there before, and throws
+    (failing the run) if anything is left. `test/helpers/podman.ts` has
+    `podmanBaseline`, `containersWithLabel`, `removeContainers`, `removeImages`,
+    `removeWhatTheRunCreated`; `test/helpers/daemon.ts` now also exports
+    `postJson`, `sendMethod`, `waitFor`; `test/helpers/png.ts` builds a 1×1 PNG
+    for `read_image`. `PAT_A_MAT_TEST_HOME_ROOT` still moves test data dirs.
+    A test file run on its own (without the global setup) lets the daemon
+    build the image (it takes a build lock in `$TMPDIR`), and leaves the image
+    behind — use `npm test`.
+  - **For 04:** the runner does not resume a Session after a restart yet:
+    `Factory` keeps live state in memory (`#running`), and `close()` marks runs
+    `closed`, aborts the active conversation and leaves the stored status as it
+    was. To resume: read the Session + Agents from SQLite, replay each Agent's
+    transcript into `history` (skip `system-prompt` duplicates; `TranscriptWriter`
+    continues the `seq`), reopen Containers for the Agents that need them
+    (scratch and sandbox paths are deterministic from the ids), re-bind the
+    control tools with a fresh `ControlState` and continue the phase the status
+    names. A tool call that was in flight when the daemon died shows up as the
+    last entry being an `assistant` message whose `toolCall` ids have no
+    matching `toolResult` — inject an interrupted result for each (that is what
+    pi expects before `continue()`). Pause: wait in `beforeRequest` (it is
+    awaited before every request and receives the abort signal); resume:
+    release it; abort: `conversation.abort()` ends the run with
+    `reason: "aborted"`, and a new stored status `aborted` has to be added to
+    `SessionStatus` (and to the Dashboard's badge styles). Note the
+    `giveFinalApproval` path already waits for the run to settle (bounded 15 s).
+  - **For 05:** add Providers in `resolveModel` (it takes `{slot, env}`; the
+    per-Slot resolution at launch is where a Provider's model list is
+    checked), and put the semaphore/window budget in `beforeRequest` (it gets
+    `{slot, requestIndex}` and the abort signal; the stream settles after it
+    returns, so a "release when the stream settles" hook needs a `finally`
+    around `options.model.streamSimple(...)` in `PiAgentRuntime`'s `streamFn`).
+    An Agent waiting for a slot should surface as a new Agent status
+    (`queued`); `AgentStatus` in `src/schema.ts`. 429 backoff and the outage
+    retry policy belong around `send()` in `#phase` or inside the runtime.
+  - **For 06:** `#openAgent` builds each Container's mounts from
+    `sandboxDir` (`/sandbox`, `readOnly` for the reviewer) and
+    `agents/<slot>/scratch` (`/scratch`). Swapping in the Sandbox store means
+    giving the worker an Overlay view directory mounted rw and the reviewer a
+    fresh review view mounted ro plus persistent Notes (mounted at `/scratch`
+    or a third mount — add it to `ContainerSpec`/`Container`). **Constraint:**
+    the daemon-side `grep` walker reads the *host* directory behind a mount,
+    so the view mounted at `/sandbox` must be a directory the daemon can read
+    as the same content (a fuse-overlayfs VIEW dir or a plain dir). If the
+    kernel-in-Container overlay fallback of ticket 01 is used, host reads see
+    the lower directory, not the view — bind-mount a static `rg` (ticket 08)
+    so grep runs inside the Container before choosing that mechanism, or give
+    `grep` a container-only path. `submit_result` creates the Checkpoint and
+    `accept_result` integrates; the one-shot runner's phases are the places to
+    hook (handoff params are already there: `submit_result`'s summary/report/
+    artifacts, `request_result_changes`' feedback/required).
+  - **For 08:** the default Environment Dockerfile is
+    `src/environments/default-environment.ts` (`DEFAULT_ENVIRONMENT_DOCKERFILE`,
+    tagged `localhost/pat-a-mat/env-default:<hash>`); writing a bind-mounted
+    static `rg` into a Container activates grep's in-Container ripgrep path
+    automatically (`hasRipgrep` runs `command -v rg` once per Container). The
+    Environment description is a constant waiting to go into the system
+    prompts. Ticket 08 should also decide whether an edited Dockerfile on disk
+    or the bundled one wins (today the file on disk wins once written).
+  - **For 11:** the Dashboard polls and uses fragment routes — replace both.
+    Transcript paging is already `readTranscript(file, {after, limit})` with
+    `nextCursor`; a page currently re-reads and parses the whole file, which is
+    fine for hundreds of entries and not for 20k (ticket 11's synthetic
+    Session will want an index or tail reads). The WebSocket should subscribe
+    per view; `Factory` is the natural event source (`#setStatus`,
+    `#phase`, `transcript.append`). `Session.status` values are the Workflow's
+    state names, shown with `_` turned into spaces (`web/src/format.ts`).
+  - **For 12:** `Container` has `ensureStarted()` (lazy start) but no `stop()`
+    or restart; add them and have the idle driver watch Agent status plus
+    `running.active`. Container names are deterministic per Session+Slot.
+  - **For 13:** assistant messages in the transcript carry pi-ai `usage`
+    (`input`, `output`, `cacheRead`, `cacheWrite`, `totalTokens`, `cost`) —
+    nothing sums them yet.
+  - **For 16:** the CLI wraps exactly the endpoints in `docs/v2/api.md`.
+  - **For 18/19:** `one-shot.ts` holds the Workflow's Slots, control tool
+    specs, states and prompts (`WORKER_SYSTEM_PROMPT`,
+    `REVIEWER_SYSTEM_PROMPT`, `workerTaskMessage`,
+    `changesRequestedMessage`, `reviewerTaskMessage`, `nudgeMessage`); the
+    generic engine should take those over and one-shot become a declaration on
+    it. `bindControlTools` already validates by Role and state; `#phase` is the
+    nudge/request loop an engine can generalise (it takes the legal control
+    tools and the message + purpose). Agent definitions replace the two system
+    prompt constants.
+
 ## Decisions for human review
 
 - **01:** Verdict **viable with changes** (see `docs/v2/prototypes/01-overlay.md`).
@@ -301,5 +564,146 @@ $ curl -s http://127.0.0.1:8791/ | head -3
 The same three checks (401 without the token, 200 with it and the version from
 package.json, Dashboard shell with "Factory" and the version in Chromium) are
 asserted by `npm test`: 21 tests pass.
+
+- **03:** the tracer bullet. Decisions and simplifications worth a human look:
+  - **`autoApproveFinal` defaults to `false`**: after the reviewer accepts, a
+    Session waits for the Operator's Final approval unless the launch request
+    sets the flag. SPEC.md says the final-approval gate is "a launch toggle, on
+    by default"; this reads "on by default" as *the gate* being on, which also
+    matches the ticket's "waits for Final approval, which can be auto-approved
+    by a launch flag". The Dashboard launch form has a prompt and a model
+    field only (no checkbox), so a Session launched there always waits — the
+    browser test gives the approval with the button.
+  - **Only the faux Provider resolves.** `faux/<anything>` works (turns come
+    from `PAT_A_MAT_FAUX_SCRIPT`); any other `<provider>/<model>` is a `400
+    unsupported_model` whose message says Providers arrive with ticket 05. The
+    model string format (`provider/model`) is therefore fixed here.
+  - **The faux script is a test-only seam**: a JSON file keyed by Slot name,
+    read at launch, one FIFO list per Agent. It is documented in
+    `docs/v2/api.md` and in the notes above so 04–06, 19 and 20 reuse it. A
+    Slot may be reused by several Agents in later Workflows (two subagent
+    workers), which will need instance-scoped keys — deliberately not invented
+    now.
+  - **grep is a hybrid.** Inside the Container it runs the ported `rg --json`
+    back end when `rg` is on the Container's PATH; the default Environment has
+    no ripgrep (installing one would need network at build time and would be
+    replaced by ticket 08's bind-mounted static binary), so today v1's walker
+    runs **in the daemon over the host directories mounted into the Container**
+    — the same files, reads only, symlinks skipped, paths confined to the two
+    mounts. This is the one tool whose search loop is not a `podman exec`
+    today; the ripgrep path takes over as soon as an `rg` is bind-mounted into
+    the Container (ticket 08). Consequence for ticket 06: a Sandbox Overlay
+    mounted at `/sandbox` must be a host-readable directory view (fuse view or
+    plain dir), not a mount that exists only inside the Container.
+  - **`bash` remembered cwd** is driven by an optional `cwd` parameter: a call
+    that passes `cwd` moves the remembered directory for later `bash` calls. A
+    `cd` inside a command does not persist (a stateless login shell per call;
+    a persistent shell is Out of Scope), and `pwd` defaults to the remembered
+    directory, starting at `/sandbox`. File tools always resolve relative paths
+    against `/sandbox`, not the remembered cwd.
+  - **`read_file` caps at 8 MiB** (v1 read up to 50 MiB) so a huge file cannot
+    blow the daemon's memory; it says so and points at `bash`. Binary
+    detection, line numbering, per-line truncation, the output budget and the
+    `[lines A-B of N; continue with offset=…]` note are v1's.
+  - **`read_image`** is v1's behaviour with no simplification beyond no
+    resizing: extension decides the MIME type (`.png`, `.jpg`, `.jpeg`,
+    `.gif`, `.webp`), 5 MiB cap, and the result is a text block plus an
+    `{type: "image", mimeType, data}` block. The faux Provider never looks at
+    the image; the e2e test checks the base64 survives the Container.
+  - **Control tools are offered to both Agents of the Workflow and validated
+    by Role and state**, rather than filtered per Role. That is deliberate: a
+    wrong-Role call then yields the correction prompt the ticket asks for
+    (`accept_result belongs to the reviewer Role; you are the worker`), not
+    pi's bare "Tool accept_result not found". The correction is an error tool
+    result (`isError: true`), the only state that changes is none, and the
+    Agent may retry in the same run. A control tool called beside another tool
+    is rejected the same way ("a control tool must be the only tool call in
+    its turn") — the model then retries it alone (tested both ways).
+  - **Containers start lazily** on an Agent's first tool call rather than at
+    Agent start, and are removed when the Session ends; a Session the API
+    reports `completed` has its Containers already removed. An Agent whose
+    work never calls a tool therefore needs no Container at all (which keeps
+    the failure-path tests Podman-free and gives ticket 12's idle-restart work
+    the `ensureStarted()` seam it needs). No idle stop yet (ticket 12).
+  - **The default Environment** is `debian:stable-slim` plus a label and a
+    marker file, tagged by the hash of the Dockerfile content, with the
+    Dockerfile written to `<data dir>/environments/default/Dockerfile`. It is
+    built with `--isolation=chroot`: a plain rootless `podman build` fails on
+    this host (`did not get container create message from subprocess: EOF`,
+    no systemd user session). The first launch of a daemon's life waits for
+    the build (a couple of seconds); later launches reuse it.
+  - **Container environment**: `HOME=/scratch` and `TERM=dumb` only (podman
+    adds PATH, HOSTNAME and `container=podman`). No host variable is passed,
+    ever — no Provider keys, no Factory token; no Secrets exist yet (ticket
+    09). Tested with sentinel `OPENAI_API_KEY`, `ANTHROPIC_API_KEY` and
+    `PAT_A_MAT_TOKEN` set on the daemon.
+  - **Safety caps:** 3 nudges per phase (a 4th turn with no control tool fails
+    the phase), 25 review rounds, and 50 model requests per `send()` in the
+    runtime. All are constants with names, easy for later tickets to revisit.
+  - **Dashboard routes live in the URL fragment** (`#/sessions/<id>`) and the
+    pages poll (2 s / 1.5 s) — ticket 11 replaces both with real routes and
+    the WebSocket. The token handling of ticket 02 is unchanged and the ticket
+    02 browser test passes untouched.
+  - **Test-run bookkeeping:** `npm test` now passes
+    `--test-global-setup=test/global-setup.ts`; the setup records what Podman already has,
+    builds the Environment image once, and the teardown removes only what the
+    run created (labelled Containers, images that were not there before) and
+    fails the run if anything is left. The ticket 02 daemon test that used
+    `/api/sessions` as its example of an unknown route now checks
+    `/api/unknown-route`, because `/api/sessions` is a real route; its intent
+    (every `/api/*` path needs the token, unknown ones are 404 with it) is
+    unchanged and now covers three routes. `.github/workflows/ci.yml` gained a
+    rootless Podman install step; **it cannot be run here**, so that step is
+    unverified (YAML parses).
+  - **`v1/` was not touched** in this ticket; `cd v1 && npm test` was re-run
+    and still passes 229 tests.
+
+### 03 acceptance demo
+
+Everything the ticket asks for is verified by `npm test` (48 tests, ~12 s); the
+browser-driven Dashboard test stands in for a manual check. The path by hand:
+
+```
+$ echo '{"agents":{"worker":[{"toolCalls":[{"name":"write_file","arguments":{"path":"notes.txt","content":"hello world\n"}}]},
+  {"toolCalls":[{"name":"submit_result","arguments":{"summary":"wrote notes.txt","report":"..."}}]}]},
+  "reviewer":[{"toolCalls":[{"name":"read_file","arguments":{"path":"notes.txt"}}]},
+  {"toolCalls":[{"name":"accept_result","arguments":{"feedback":"good"}}]}]}}' > /tmp/turns.json
+$ PAT_A_MAT_HOME=/tmp/demo-home PAT_A_MAT_FAUX_SCRIPT=/tmp/turns.json node bin/pat-a-mat.ts serve --port 8791
+...
+built the default Environment image localhost/pat-a-mat/env-default:<hash>
+...
+session ses_…: launched (one-shot, model faux/m1)
+container pat-a-mat-ses_…-worker started (localhost/pat-a-mat/env-default:<hash>)
+session ses_…: worker called submit_result
+container pat-a-mat-ses_…-reviewer started (localhost/pat-a-mat/env-default:<hash>)
+session ses_…: reviewer called accept_result
+session ses_…: awaiting Final approval
+$ curl -s -H "Authorization: Bearer $(cat $PAT_A_MAT_HOME/token)" http://127.0.0.1:8791/api/sessions
+{"sessions":[{"id":"ses_…","status":"awaiting_final_approval", …}]}
+$ curl -s -X POST -H "Authorization: Bearer $(cat $PAT_A_MAT_HOME/token)" -H 'Content-Type: application/json' \
+    -d '{}' http://127.0.0.1:8791/api/sessions/ses_…/final-approval
+{"id":"ses_…","status":"completed", …, "agents":[{"slot":"worker","status":"done", …},{"slot":"reviewer","status":"done", …}]}
+$ cat /tmp/demo-home/sessions/ses_…/sandbox/notes.txt
+hello world
+$ head -c 400 /tmp/demo-home/sessions/ses_…/agents/worker/transcript.jsonl
+{"seq":1,"id":"…","at":"…","sessionId":"ses_…","agentId":"agt_…","slot":"worker","role":"system","source":"system-prompt","message":{…}}
+```
+
+What `npm test` covers on top of that: the illegal-control-tool correction
+(worker calls `accept_result`), the nudge (a reviewer turn with no control
+tool), the read-only Sandbox for the reviewer plus its writable `/scratch`,
+the stringified `artifacts` array repaired by the ported JSON-argument
+recovery, all seven generic tools including `read_image`, the
+`autoApproveFinal` flag, the nudge cap and the exhausted-script failure, every
+API rejection path (invalid JSON, invalid body, unknown/unsupported model,
+missing faux script, unknown ids, wrong methods, 409 on approving a Session
+that is not waiting), and that the sentinel `OPENAI_API_KEY`,
+`ANTHROPIC_API_KEY` and `PAT_A_MAT_TOKEN` never appear in a Container's
+`env`, in `/proc/1/environ` or in either transcript. The browser test launches
+a Session from the launch form, clicks "Give Final approval" and reads the
+worker's transcript. After a run, `podman images` and `podman ps -a` show only
+what was there before (`test/global-setup.ts` removes the Environment image and
+the pulled base image if the run created them, and fails the run if anything is
+left).
 
 ## Milestone summaries
