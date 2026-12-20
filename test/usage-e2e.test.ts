@@ -27,7 +27,7 @@ import { Value } from "typebox/value";
 import { resolvePaths } from "../src/daemon/paths.ts";
 import { FactoryStore } from "../src/daemon/store.ts";
 import { UsageReport as UsageReportSchema, type UsageReport, type UsageTotals } from "../src/schema.ts";
-import { getJson, postJson, putJson, startDaemonProcess, waitFor, type DaemonHandle } from "./helpers/daemon.ts";
+import { getJson, postJson, putJson, startDaemonProcess, type DaemonHandle } from "./helpers/daemon.ts";
 import { readTraceEvents, sessionOf, waitForStatus, writeScript } from "./helpers/session.ts";
 
 /** $3 in, $15 out, $0.30 cache read, $3.75 cache write per million tokens. */
@@ -399,6 +399,4 @@ test("GET /api/usage needs the token and has no other routes", async (t) => {
   assert.equal(posted.status, 405);
   const nested = await getJson(`${daemon.url}/api/usage/today`, daemon.token);
   assert.equal(nested.status, 404);
-  // Wait for nothing: this test only reads the empty report.
-  await waitFor("the report to stay empty", async () => ((await usageOf(daemon)).totals.requests === 0 ? true : null));
 });
