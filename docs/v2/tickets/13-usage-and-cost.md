@@ -8,6 +8,6 @@
 - Show them on the overview, the session page and a usage page.
 
 **Acceptance criteria**
-- [ ] Test: faux requests with known usage give correct per-Agent, per-Session, per-Provider and per-day totals and costs.
-- [ ] A price edit affects later estimates only.
+- [x] Test: faux requests with known usage give correct per-Agent, per-Session, per-Provider and per-day totals and costs.
+- [x] A price edit affects later estimates only.
 

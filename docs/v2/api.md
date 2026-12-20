@@ -8,7 +8,8 @@ page and the code cannot drift apart.
 
 Ticket 11 added the one WebSocket per client (`/api/events`), the
 subscription-per-view live events and the cursor-paged transcripts the
-Dashboard's three levels load lazily; ticket 16 wraps this API for the CLI.
+Dashboard's three levels load lazily; ticket 13 added usage records, the
+estimated cost and `GET /api/usage`; ticket 16 wraps this API for the CLI.
 Nothing in this document is a promise about later tickets beyond what it
 already says.
 
@@ -487,7 +488,9 @@ is configured.
 
 `200` `{ "sessions": [Session, ...] }`, newest first. `Session.secrets` lists
 the names of the Secrets granted at launch (ticket 09) — names only, never a
-value.
+value. `Session.usage` and each `AgentSummary.usage` are that Session's and
+that Agent's usage totals and estimated cost (ticket 13, see "Usage and cost"
+below).
 
 ### `GET /api/sessions/{id}`
 
@@ -898,9 +901,14 @@ The events (`FactoryEvent`):
 
 | `kind` | Shape | Delivered to |
 | --- | --- | --- |
-| `session` | `{ kind: "session", session: Session }` — the Session's whole record (status, `paused`, Agents — each with its `status` and its `container` state (ticket 12) — error, Secrets **names**, skills) | `overview` (every Session), the matching `session` view, and a `transcript` view of an Agent of that Session |
+| `session` | `{ kind: "session", session: Session }` — the Session's whole record (status, `paused`, Agents — each with its `status`, its `container` state (ticket 12) and its `usage` (ticket 13) — error, Secrets **names**, skills, and the Session's `usage`) | `overview` (every Session), the matching `session` view, and a `transcript` view of an Agent of that Session |
 | `transcript.entry` | `{ kind: "transcript.entry", sessionId, slot, entry: TranscriptEntry }` — one **finalized** entry was appended | only the `transcript` view of that Session and Slot |
 | `transcript.delta` | `{ kind: "transcript.delta", sessionId, slot, phase, field?, text? }` — **partial tokens** of the assistant message streaming right now | only the `transcript` view of that Session and Slot |
+
+A `session` event is also published when a usage record is added (ticket 13):
+the Session's `usage` totals changed, so the overview and the Session page
+update their cost mid-Session, and the Usage page — which subscribes to the
+`overview` view — fetches `/api/usage` again instead of polling.
 
 `transcript.delta` phases: `start` (a new assistant message began streaming;
 clear the partial text), `delta` (append `text` to the partial message's
@@ -1214,6 +1222,23 @@ retried request leaves nothing behind):
 The script is read when a Session launches, so one daemon can serve several
 Sessions with different scripts by rewriting the file in between.
 
+Ticket 13 added `usage` to a turn, so a test can script the token counts the
+response reports — the usage records and cost estimates are checked against
+these numbers:
+
+```json
+{ "text": "Done.", "usage": { "input": 1200, "output": 300, "cacheRead": 800, "cacheWrite": 100 } }
+```
+
+`input` and `output` default to 0 and `cacheRead` and `cacheWrite` may be left
+out; at least one of the four must be named, and every one is a whole,
+non-negative number of tokens. Without `usage` the faux Provider reports the
+usage pi-ai estimates from the prompt and the answer (non-zero, but not a
+number a test should pin a total on). A turn that ends as an error or aborted
+and scripts no `usage` reports **no** tokens at all — like a Provider that
+failed before serving anything — so the failed attempt of a retried request
+leaves no usage record and only the retry that answers is counted.
+
 Ticket 11 added an optional top-level `"tokensPerSecond": 25`: the faux
 provider then paces its text, thinking and tool-call argument chunks at that
 rate, so a test (and the Dashboard's live streaming) observes partial tokens
@@ -1252,6 +1277,175 @@ conversation. Ticket 05 added `kind`, `id`, `provider` and the end line; a
 reader that only wants requests skips `kind: "end"`. It is a test seam, not a
 feature of the Factory; a trace path that cannot be written fails the request
 loudly.
+
+## Usage and cost (ticket 13)
+
+Every model request a Session finalizes reports what it used — input tokens,
+output tokens, cache-read tokens and cache-write tokens — and the Factory
+records those counts with an estimate of what they cost. The totals are rolled
+up per Agent, Session, Provider and UTC day, and the Dashboard shows them on
+the overview, the Session page and the usage page (`#/usage`).
+
+### What one record is
+
+One usage record per **finalized model response that reports tokens**:
+
+- the counts are the `usage` of the pi-ai assistant message the response
+  became (`input`, `output`, `cacheRead`, `cacheWrite`);
+- **a request whose response reports no tokens in any category records
+  nothing**: a failed attempt that never reached the model's answer (a 429, a
+  connection error) reports no usage, so it leaves no row, while the retry that
+  answers does. A Provider that reports usage for a failed or partial stream is
+  recorded as it reports it;
+- a request the pause gate refused never became a message and records nothing;
+- a **retried** request is two attempts: the failed one records nothing, the
+  successful one records one row.
+
+Each row keeps, for good:
+
+| Field | Meaning |
+| --- | --- |
+| token counts | `input`, `output`, `cacheRead`, `cacheWrite` |
+| prices applied | `{ input, output, cacheRead, cacheWrite }` in USD per million tokens — the rates actually applied (see below) |
+| estimated cost | `costMicros`, an exact integer in **micro-USD** (one millionth of a US dollar); `null` when the model had no price |
+| when | `at`, the ISO timestamp of the finalized response, and its UTC day `YYYY-MM-DD` |
+| where | the Session id, the Agent id and its Slot, the Provider id and the model id |
+
+The rows live in their own SQLite table (`usage_records`, schema version 9)
+with **no foreign key to `sessions`**: a Session's record can be deleted
+(ticket 14) and its usage history stays, rolling up under the Session id it was
+made in.
+
+### The estimate
+
+Prices are US dollars per **million** tokens — the `cost` of a model's
+metadata, which is the catalog's price unless the Operator pinned another
+(`PUT /api/providers/{id}/models/{model}` with `{ "cost": { … } }`, or the
+price fields on the Providers page). With prices in dollars per million
+tokens, the cost in micro-USD is exactly the sum of each token count times its
+price:
+
+```
+costMicros = input × input_price + output × output_price
+           + cacheRead × cacheRead_price + cacheWrite × cacheWrite_price
+```
+
+The arithmetic is exact: the prices are read as the decimals they are written
+as and summed as integer fractions, and the result is rounded **half away from
+zero** to a whole micro-USD. `1_000_000` micro-USD is one dollar. Nothing is a
+floating-point sum, so a rollup — a sum of stored integers — never drifts.
+
+- **A cache price that is 0 is charged at the input price.** A zero cache rate
+  in a catalog means "this Provider publishes none", not "cache tokens are
+  free", so `cacheRead` and `cacheWrite` fall back to the model's input price
+  when their own rate is 0 (pi-ai's own cost calculation falls back the same
+  way for cache writes). The rates actually applied are stored with the row, so
+  a row always explains its own cost.
+- **A free model** — a price record whose four rates are 0 — is priced, and
+  its requests cost 0.
+- **A model with no price is unpriced.** `ModelMetadata.cost` is `null` for a
+  model the Operator never priced that the catalog knows nothing about (a
+  custom endpoint's models, or the faux Provider's models until the Operator
+  prices one). Its requests are recorded with their tokens and `costMicros`
+  `null`; every rollup counts them in `requests` and in `unpricedRequests` and
+  adds no cost. Nothing is guessed.
+- pi-ai's own `usage.cost` (the Provider's estimate, or what a Provider
+  reported it billed) is **not** used: the estimate here always comes from the
+  price stored with the model.
+- Anthropic's 1-hour cache writes (`usage.cacheWrite1h`) are charged at the
+  cache-write rate like any other cache write.
+
+**A price edit affects later estimates only.** A row keeps the prices and the
+cost it was recorded with; editing a model's price does not rewrite the
+history, and the totals are sums of the stored rows. Only requests made after
+the edit use the new price.
+
+### Rollups and `GET /api/usage`
+
+`GET /api/usage` returns the whole usage report (`UsageReport` in
+`src/schema.ts`), built from the usage records alone:
+
+```json
+{
+  "totals": { "requests": 3, "unpricedRequests": 0,
+              "tokens": { "input": 3500, "output": 800, "cacheRead": 400, "cacheWrite": 40, "total": 4740 },
+              "costMicros": 22770 },
+  "byDay": [ { "day": "2026-08-12", "requests": 3, "unpricedRequests": 0, "tokens": { … }, "costMicros": 22770 } ],
+  "byProvider": [ { "providerId": "faux", "requests": 3, "unpricedRequests": 0, "tokens": { … }, "costMicros": 22770 } ],
+  "bySession": [ { "sessionId": "ses_…", "requests": 3, "unpricedRequests": 0, "tokens": { … }, "costMicros": 22770 } ],
+  "byAgent": [ { "sessionId": "ses_…", "agentId": "agt_…", "slot": "worker",
+                 "requests": 2, "unpricedRequests": 0, "tokens": { … }, "costMicros": 19770 } ]
+}
+```
+
+- `tokens.total` is `input + output + cacheRead + cacheWrite`; the token counts
+  are integers.
+- `costMicros` is the sum of the stored costs of the group's **priced**
+  requests; `unpricedRequests` says how many requests in the group had no
+  price. When `unpricedRequests` is 0 the cost is the whole story; when it is
+  not, `costMicros` covers `requests - unpricedRequests` requests and the
+  Dashboard labels it (`$0.00525 (2 unpriced requests not included)`, or a
+  plain `—` labelled `unpriced` when nothing in the row was priced). A group
+  with no requests is all zeros.
+- **Days are UTC days**: a record's day is the calendar day of its timestamp in
+  UTC, so the boundary is 00:00:00Z. `byDay` is ordered newest day first;
+  `byProvider`, `bySession` and `byAgent` are ordered by Provider id, Session
+  id and (Session id, Slot) so paging through a report is stable.
+- `GET /api/usage` needs the bearer token like every route; it takes no query
+  parameters, and `/api/usage/{anything}` is `404 not_found`.
+
+The same totals are on the Session record: `Session.usage` is the Session's
+own rollup and each `AgentSummary.usage` is one Agent's (both `UsageTotals`,
+the same shape as `totals` above, all zeros for a Session that has made no
+request). They are part of every `session` WebSocket event, so a Session page
+or the overview shows a cost that moves as requests complete.
+
+### Where the record is written
+
+The hook is the Agent's `onMessage` in `src/sessions/manager.ts`: every
+assistant message an Agent's conversation records is one model request, and its
+pi-ai `usage` is the record. The row is keyed by the transcript entry that
+message became:
+
+```
+request_key = "transcript:<transcript entry id>"
+```
+
+The key is the record's idempotence: a recovered Agent replays its transcript
+from `history` and does **not** record those messages again, and an insert that
+somehow repeated a key changes nothing (`ON CONFLICT DO NOTHING`). So a crash
+and restart — however it lands — never counts the same request twice. A crash
+between the transcript append and the usage insert can lose at most that one
+row; the opposite (counting it twice) cannot happen.
+
+A model call the Factory makes outside an Agent's transcript — compaction
+(tickets 26–29) — records its usage the same way through
+`Factory.recordUsage`, with a key of its own (`aux:<id>`).
+
+### The Dashboard
+
+- **Overview** (`#/`): each Session row shows its estimated cost
+  (`data-testid="session-cost"`) and token count (`session-tokens`), with
+  `session-cost-note` saying `unpriced` or how many requests are not included;
+  the Sessions panel sums the Sessions it lists (`sessions-total-cost`,
+  `sessions-total-tokens`).
+- **Session page** (`#/sessions/{id}`): the Session's total
+  (`session-usage-cost`, `session-usage-tokens`, `session-usage-breakdown`) and
+  one row per Agent (`agent-usage[data-slot]`, `agent-usage-cost`,
+  `agent-usage-tokens`).
+- **Usage page** (`#/usage`, nav `nav-usage`): overall totals
+  (`usage-total-cost`, `usage-total-requests`, `usage-total-tokens`), then a
+  table per UTC day (`usage-day`), Provider (`usage-provider`), Session
+  (`usage-session`) and Agent (`usage-agent`), each row showing requests,
+  tokens and estimated cost. The page loads the report over REST and fetches it
+  again when a `session` event arrives on its `overview` subscription (coalesced
+  to at most one fetch per 150 ms) and after a reconnect; there is no polling
+  interval.
+- **Providers page**: a model's price (four USD-per-million-token fields) sits
+  in its metadata editor (`model-price-input`, `model-price-output`,
+  `model-price-cache-read`, `model-price-cache-write`) and the model row shows
+  the price it currently has (`model-price`). Empty price fields mean the model
+  has no price of its own: it follows the catalog's, or is unpriced.
 
 ## Secrets (ticket 09)
 
@@ -1622,8 +1816,18 @@ Agents and validated by Role and state, as in ticket 03):
   unchanged by ticket 07.
 - **Pruning uploads and exports** (ticket 14): an unused upload and every
   `exports/export-NNNN.tar` a download wrote stay until then.
-- **Usage and cost** (ticket 13): the transcript holds every request's usage
-  and the Providers hold their prices; nothing sums them yet.
+- **A Provider-reported billed cost**: the estimate is the Factory's own, from
+  the model's price (see "Usage and cost"); pi-ai's `usage.cost` is not used.
+- **Anthropic's 1-hour cache-write rate**: cache writes are charged at the
+  cache-write rate, not at the 2x input rate Anthropic charges for 1-hour
+  retention.
+- **Adding a model through the Providers page**: a Provider's models come from
+  the catalog or from a custom endpoint's discovery; `PUT
+  /api/providers/{id}/models/{model}` adds one, and the page edits the metadata
+  and the price of the models a Provider has. (The faux Provider's `m1` is
+  priced that way, which is how the demos and tests give it a price.)
+- **A per-request usage history endpoint**: `GET /api/usage` serves rollups;
+  the rows themselves are in the store's `usage_records` table.
 - **Bundled skills** (`source.kind: "bundled"`, ticket 30's `github` skill)
   and **per-Slot / per-agent-definition skills** (tickets 18 and 30): the
   library holds a `bundled` source kind already, but nothing installs or
@@ -1631,8 +1835,8 @@ Agents and validated by Role and state, as in ticket 03):
 - **Projects, GitHub** and the rest of the Dashboard (tickets 12–17, 30–34).
   Ticket 11's three levels (`#/`, `#/sessions/{id}`, `#/sessions/{id}/agents/{slot}`)
   and the configuration pages of Environments, Secrets (ticket 09), Skills
-  (ticket 10) and Providers are here; usage and cost, disk usage and the
-  `needs you` inbox are later tickets.
+  (ticket 10), Providers and usage and cost (ticket 13) are here; disk usage,
+  retention and the `needs you` inbox are later tickets.
 - **Per-Slot Environments** (ticket 18): a launch names one Environment and
   every Agent of the Session runs in it.
 - **Pruning Environment images** (ticket 14): a deleted Environment's image

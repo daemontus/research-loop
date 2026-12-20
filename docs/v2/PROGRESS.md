@@ -16,7 +16,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
 - [x] 10: Skill library  (`10-skill-library.md`)
 - [x] 11: Three-level lazy dashboard  (`11-three-level-lazy-dashboard.md`)
 - [x] 12: Container lifecycle  (`12-container-lifecycle.md`)
-- [ ] 13: Usage and cost  (`13-usage-and-cost.md`)
+- [x] 13: Usage and cost  (`13-usage-and-cost.md`)
 - [ ] 14: Disk and retention  (`14-disk-and-retention.md`)
 - [ ] 15: Notifications  (`15-notifications.md`)
 - [ ] 16: CLI  (`16-cli.md`)
@@ -1704,6 +1704,179 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
       return`), so a test may close it inside the test body and again in
       `t.after`.
 
+- **13 (read before 14, 15, 16, 22, 26–29, R1; the API is in `docs/v2/api.md` →
+  "Usage and cost (ticket 13)"):**
+
+  - **Where the code is.** `src/usage/cost.ts` (`MICROS_PER_USD`,
+    `TokenCounts`, `NO_TOKENS`, `tokenTotal`, `tokenCountsOf`,
+    `usageTokensOf`, `emptyUsageTotals`, `effectiveRates`,
+    `estimateCostMicros`, `utcDayOf`, `addToUsageTotals`),
+    `Factory.recordUsage`/`Factory.usageReport`/`Factory.#recordAssistantUsage`
+    and `#sessionOf`/`#agentsOf` in `src/sessions/manager.ts`,
+    `ProviderService.modelPrice(providerId, modelId)` in
+    `src/providers/service.ts`, `src/models/faux.ts` (`FauxUsage`,
+    `applyScriptedUsage`, the wrapped `streamSimple`), `src/schema.ts`
+    (`UsageTokens`, `UsageTotals`, `UsageDayTotal`, `UsageProviderTotal`,
+    `UsageSessionTotal`, `UsageAgentTotal`, `UsageReport`, and the new required
+    `Session.usage` / `AgentSummary.usage`), store migration 9 (`usage_records`,
+    `SCHEMA_VERSION` 9: `recordUsage`, `getUsageRecord`, `listUsageRecords`,
+    `usageTotals`, `usageTotalsForSession`, `usageTotalsByAgentInSession`,
+    `usageTotalsByDay`, `usageTotalsByProvider`, `usageTotalsBySession`,
+    `usageTotalsByAgent`, `usageReport`), `GET /api/usage` in
+    `src/daemon/server.ts`, web: `web/src/cost.ts` (formatting, no imports so it
+    is unit-testable), `web/src/api.ts` (`UsageTotals`, `UsageReport`,
+    `fetchUsage`), `web/src/views/UsageView.tsx`, the usage section of
+    `SessionView.tsx`, the cost cells of `SessionsView.tsx`, the price fields of
+    `ProvidersView.tsx`, `App.tsx` (`#/usage`, `nav-usage`), `styles.css`.
+  - **The record.** One row per **finalized model response that reports
+    tokens** — the hook is the Agent's `onMessage` in `#openAgent`
+    (`#recordAssistantUsage`): every assistant message the conversation records
+    is one model request, and its pi-ai `usage` gives the counts. A response
+    with all four counts 0 records nothing; a request the pause gate refused
+    became no message and records nothing; a retried request's failed attempt
+    records nothing (no usage) and the retry that answers records one row. The
+    table has **no foreign key to `sessions`**, so the history outlives the
+    Session record (ticket 14): the Session id is a plain column that may name
+    a deleted Session.
+  - **Idempotence (tested).** `request_key = "transcript:<transcript entry
+    id>"`, the primary key, inserted with `ON CONFLICT DO NOTHING`. A recovered
+    Agent replays its transcript from `history` and never records those
+    messages again, and a repeated key would change nothing anyway. Two tests
+    in `test/usage-recovery.test.ts` crash the daemon with SIGKILL:
+    (1) during a tool call, after the assistant message (and its row) is on
+    disk — 3 requests stay 3 rows, cost 385 micro-USD; (2) while a model request
+    is in flight (`delayMs`) — the recovered Session makes that request again
+    and only the attempt that answered is counted (2 rows). A crash between the
+    transcript append and the usage insert can lose at most that one row.
+  - **For 26–29 (compaction and auxiliary model calls):** call
+    `Factory.recordUsage({ requestKey: "aux:<id>", sessionId, agentId, slot,
+    providerId, modelId, tokens })` — it takes the model's price **now**, keeps
+    the snapshot and publishes the Session. It returns `null` for an all-zero
+    usage and `{ recorded: false }` for a key already recorded, so a compaction
+    replayed after a restart must use a **stable** key (the transcript entry or
+    its own durable record id), not a random one, or it will count twice. The
+    hook for a transcript-borne request is `#recordAssistantUsage`; a
+    companion conversation (a compaction model) that goes through
+    `AgentRuntime.open` would need its `onMessage` to call it too — the one in
+    `#openAgent` is tied to an Agent's own transcript.
+  - **For 22 (token budget):** a Session's token totals are
+    `Session.usage.tokens` (`input`, `output`, `cacheRead`, `cacheWrite`,
+    `total`) and per Agent `AgentSummary.usage.tokens`;
+    `store.usageTotalsForSession(sessionId)` is the same number without going
+    through the API, and `store.usageTotalsByAgentInSession(sessionId)` gives
+    one Agent's. `Factory.recordUsage` returns the row it wrote, so a budget
+    check can read the running total right after a request. Count **tokens**
+    from `usage.tokens.total` (it includes the cache categories), and note that
+    a request's row is written when its response is final — a Session that is
+    paused between turns has already counted everything it spent.
+  - **For 14 (disk and retention):** `usage_records` is **usage** (tokens and
+    cost), not disk. Deleting a Session row today fails if any *other* table
+    references it (`agents`, `human_messages` have `ON DELETE CASCADE`), and
+    `usage_records` has no reference at all, so a tombstone plus the usage
+    history is what `GET /api/usage` serves afterwards: `bySession` and
+    `byAgent` keep the deleted Session's id, `GET /api/sessions` no longer
+    lists it. `Factory.listSessions` sums only the listed Sessions, so the
+    overview's total is "the Sessions shown" while `/api/usage` is everything —
+    ticket 14 may want the overview to read `/api/usage` once a Session can be
+    deleted. A **purge** must delete the Session's `usage_records` too
+    (`DELETE FROM usage_records WHERE session_id = ?`) or the history stays
+    (that is a decision for 14; the table has an index on `session_id`).
+  - **For 15 (notifications):** a `session` event already carries the cost, and
+    the Factory publishes one after every usage record, so a notification that
+    wants "cost so far" needs no new event. A new `FactoryEvent` kind is still
+    the right shape for a notification of its own.
+  - **For 16 (CLI):** `GET /api/usage` returns the whole report (no query
+    parameters, `404` on a sub-path); print `costMicros / 1_000_000` as USD and
+    say "unpriced" when `unpricedRequests > 0`. `Session.usage` and
+    `AgentSummary.usage` come with every Session. A model's price is set with
+    `PUT /api/providers/{id}/models/{model}` `{ "cost": { input, output,
+    cacheRead, cacheWrite } }` (`null` clears the pin) — for the faux Provider
+    that PUT is also what creates the model row, which is how a demo prices
+    `faux/m1`.
+  - **For R1 / later Dashboard work:** the overview total is the sum of the
+    listed Sessions' `usage` (no extra request); the Usage page refetches
+    `/api/usage` on `session` events (coalesced, 150 ms) and after a reconnect,
+    with no polling. `listSessions` runs three small indexed queries per
+    Session (agents, usage totals, per-Agent usage); if a Factory ever holds
+    thousands of Sessions that is where to cache, and `usage_records` has
+    indexes on `session_id`, `agent_id`, `provider_id` and `day`. The
+    `usageReport()` SQL is a `GROUP BY` over the whole table (fine for hundreds
+    of thousands of rows; a day index exists if a date filter is ever needed).
+  - **Tests:** `test/usage-cost.test.ts` (unit: the formula per token category,
+    exact decimal arithmetic and half-away-from-zero rounding, scientific
+    notation prices, the cache-price fallback, a free model, `tokenCountsOf`,
+    the UTC day, `addToUsageTotals`, the store's rollups over **two Provider
+    ids with different prices plus an unpriced one** and a request either side
+    of midnight UTC, duplicate keys, a usage row surviving its Session's
+    deletion with `foreign_keys = ON`, the faux `usage` validation, and the
+    Dashboard's cost labels), `test/usage-e2e.test.ts` (e2e, real daemon and a
+    real one-shot Session on the faux Provider, `write_file` in a real
+    Container: exact per-Agent/per-Session/per-Provider/per-day totals and
+    costs, one row per request with its price snapshot, the price-edit test
+    (unpriced → priced → doubled, old rows and totals unchanged), the retry
+    test (the 429 attempt leaves no row, the retry does; the trace shows three
+    attempts), and the `/api/usage` auth/405/404 cases),
+    `test/usage-recovery.test.ts` (the two crash cases above),
+    `test/dashboard-usage.test.ts` (Playwright: unpriced overview row and
+    Session page and Usage page, then a priced Session updates the open Usage
+    page over the WebSocket, the Session page's per-Agent costs, the price
+    editor on the Providers page, and the recorded totals unchanged after it).
+  - **Coverage boundary (be honest):** **the per-Provider rollup with two
+    different Provider ids is covered at unit level only** (`usage-cost.test.ts`
+    records rows for `anthropic`, `local-llama` and `unpriced-endpoint` through
+    the store). Over HTTP there is exactly **one** Provider that streams in
+    this suite — the faux Provider — so the e2e and browser tests can only show
+    `byProvider` with a single `faux` entry. The per-day rollup *is* exercised
+    end to end, with one day (today, UTC); the day **boundary** is unit-tested.
+  - **Fixture changes (nothing weakened):**
+    - `test/events-hub.test.ts`: the synthetic `Session` gained `usage` and both
+      synthetic Agents gained `usage` (a `NO_USAGE` constant), because
+      `Session.usage` and `AgentSummary.usage` are required fields.
+    - `test/dashboard-lazy.test.ts`: the two placeholder assertions
+      (`session-cost` is `—`, the row says "not tracked yet") became
+      `session-cost` is `—`, `session-cost-note` is `unpriced` and
+      `session-tokens` matches `^[\d,]+ tokens$` — the placeholder is gone, and
+      the assertion now pins the unpriced state (the faux model has no price in
+      that test) instead of the old placeholder text.
+  - **Timings (measured on this host, `--test-concurrency=2`):** the suite
+    without ticket 13's 18 tests: **241 tests, 291 s** (`duration_ms`, real
+    4m54, `user` 1m21, `sys` 24 s) at load 1.2–3.0. With them: **259 tests,
+    467 s** (real 7m49, `user` 1m29, `sys` 26 s) at load 2.9–3.5; and a run at
+    load 1.2 was 334 s. The 18 new tests alone are 56 s wall at concurrency 2
+    (14 s of that the global setup every run pays), 6 of them unit-fast and the
+    slowest ~7 s. So the added CPU is about **8 s** (`user` time); the wall
+    time is dominated by host load (7 users were active).
+  - **Gotchas:**
+    - `turns[request - 1]` in `resolveFauxModel` is the turn a request consumes:
+      `requests` is initialised to `consumed` for a resumed Agent, so the index
+      is **not** `consumed + request - 1` (that bug made a recovered Agent's
+      second turn report pi-ai's estimated usage instead of the scripted one;
+      the recovery test caught it).
+    - `Type.Intersect([Type.Object({ day }), UsageTotals])` does **not** work in
+      TypeBox 1.x when the members set `additionalProperties: false`: each
+      member then refuses the other's field and `Value.Check` returns false.
+      The rollup types therefore repeat the shared fields
+      (`USAGE_TOTAL_FIELDS`), never `Intersect`.
+    - `Session.usage`/`AgentSummary.usage` are **required** (all zeros for a
+      Session that made no request), not optional.
+    - The e2e tests read the daemon's `factory.db` from the test process
+      (`new FactoryStore(resolvePaths(daemon.home).database)`) to check the rows
+      themselves; that is fine with WAL while the daemon runs, and it closes
+      the store again.
+    - A Session whose scripted turns only call control tools never starts a
+      Container, so its requests are recorded in ~0.7 s; the `write_file` turn
+      is what makes the first e2e test real (it starts a Container).
+    - The trailing `await waitFor("the report to stay empty", …)` in
+      `usage-e2e`'s API-shape test is pointless and was dropped; the empty
+      report is asserted directly.
+    - `web/src/cost.ts` deliberately imports nothing (the shapes are declared
+      structurally), so `test/usage-cost.test.ts` can import it: importing
+      `web/src/format.ts` from a root test would pull `api.ts` (which uses
+      `window.localStorage`) into a tsconfig without the DOM lib.
+  - **No ADR changed:** usage and cost are the SPEC's story 103 and its
+    "Storage" decision ("SQLite holds state: sessions, agents, configuration
+    records, usage, tombstones"); nothing in `docs/adr/` is contradicted.
+
 ## Decisions for human review
 
 - **01:** Verdict **viable with changes** (see `docs/v2/prototypes/01-overlay.md`).
@@ -3310,5 +3483,89 @@ podman inspect --format '{{json .Mounts}}' pat-a-mat-<id>-worker -> same Destina
   - **No ADR changed:** the Container lifecycle is the SPEC's process model
     ("Idle containers are stopped", stories 83–84); nothing in `docs/adr/` is
     contradicted, so no ADR was added.
+
+- **13 (usage and cost) — every choice a later ticket or the human may want to
+  revisit:**
+  - **The formula.** Prices are the model metadata's `cost`, in USD per million
+    tokens. `costMicros = input × input_price + output × output_price +
+    cacheRead × cacheRead_price + cacheWrite × cacheWrite_price` — because a
+    micro-USD is one millionth of a dollar, multiplying by 1e6 cancels the
+    per-million division, so the product of tokens and price **is** the cost in
+    micro-USD.
+  - **Units and rounding.** Costs are stored and served as **integers in
+    micro-USD** (`costMicros`; `1_000_000` = one dollar). The arithmetic is
+    exact: each price is read as the decimal it is written as (via its own
+    decimal string), summed as `BigInt` fractions, and rounded once to the
+    nearest whole micro-USD, **halves away from zero**. A rollup is a sum of
+    stored integers, so totals never drift, and the Dashboard divides by 1e6
+    only to print.
+  - **Cache price fallback.** A cache rate of **0** is charged at the model's
+    **input** price for those tokens (a 0 in a catalog means "not published",
+    not "free"; pi-ai's own cost calculation falls back the same way for cache
+    writes). The rates actually applied are stored with the row, so a row
+    explains its own cost. A price record with all four rates 0 is a free model:
+    priced, cost 0.
+  - **Unpriced models.** `ModelMetadata.cost: null` means unpriced: the request
+    is recorded with its tokens and `costMicros: null`, counted in `requests`
+    and in `unpricedRequests`, and adds no cost. Nothing is guessed. Concretely:
+    `Session.usage = { requests: 2, unpricedRequests: 2, tokens: {…1310},
+    costMicros: 0 }`; the overview's `session-cost` reads `—` and
+    `session-cost-note` reads `unpriced`; the Session page shows `—` with
+    `(unpriced)`; the Usage page's `usage-total-cost` reads `—` with an
+    `(unpriced)` note; a mixed group reads `$0.00525 (2 unpriced requests not
+    included)`. Tested at the store level, the API level and in the browser
+    (`test/dashboard-usage.test.ts` runs an unpriced Session before pricing the
+    model).
+  - **pi-ai's `usage.cost` is not used.** The estimate is always the Factory's,
+    from the model's price; a Provider-reported billed cost is not read (a
+    possible later refinement) and Anthropic's 1-hour cache-write rate
+    (`usage.cacheWrite1h`) is ignored (all cache writes go at the cache-write
+    rate).
+  - **What counts as a billable request.** One row per finalized assistant
+    message that reports **at least one token** in any of the four categories.
+    A failed attempt that reports no usage (a 429, a transport error) records
+    nothing; a retry that answers records its own row; a Provider that reports
+    usage for a failed or partial stream is recorded as reported; a request the
+    pause gate refused records nothing. The faux Provider's error and aborted
+    turns now report **zero** usage unless the script sets `usage` on them, so
+    the rule is testable (`test/usage-e2e.test.ts` retry test).
+  - **Row keying and idempotence.** `request_key = "transcript:<transcript
+    entry id>"` is the primary key (`ON CONFLICT DO NOTHING`); a replayed
+    transcript never re-records (recovery replays from `history`, which does
+    not call `onMessage`) and a repeated key is a no-op. Two crash tests.
+    Auxiliary calls (ticket 26+) choose their own stable key (`aux:<id>`).
+  - **UTC day.** A record's `day` is the UTC calendar day of its timestamp
+    (00:00:00Z boundary), stored in the row so rollups need no time-zone maths.
+  - **Timestamps.** A row's `at` is the transcript entry's `at` — when the
+    daemon appended the finalized response — not the moment the request went
+    out.
+  - **Usage survives Session deletion.** `usage_records` has no foreign key to
+    `sessions`; the Session id is a plain column. Asserted with a delete under
+    `PRAGMA foreign_keys = ON`. Ticket 14's tombstones and purge build on this.
+  - **Schema version.** `SCHEMA_VERSION` is **9** (migration 9 creates
+    `usage_records` and four indexes: `session_id`, `agent_id`, `provider_id`,
+    `day`).
+  - **Where the price comes from at record time.**
+    `ProviderService.modelPrice(providerId, modelId)` — the effective metadata
+    `cost` (Operator override wins over the discovered catalog price), or
+    `null` when the model row is missing or has no cost. The faux Provider's
+    models have no row until the Operator/API adds one, so `faux/m1` is
+    unpriced until then (that is what makes the unpriced path the default in
+    tests).
+  - **Adding a price editor to the Providers page** (beyond the letter of the
+    ticket, so "prices the Operator enters" is reachable in the Dashboard): the
+    model metadata editor gained four price fields and the model row shows the
+    price it has; only a changed price is sent, so the existing metadata tests
+    (which pin `contextWindow` only) keep their `overrides` assertions. The
+    page still has **no** "add model" form — adding a model stays a `PUT
+    /api/providers/{id}/models/{model}` (ticket 05's API, ticket 16's CLI).
+  - **Overview total.** The overview sums the Sessions it lists (their
+    `usage`), so it needs no extra request; it is labelled as the cost of those
+    Sessions. `/api/usage` is the whole history. Ticket 14 may want the
+    overview to read the report once Sessions can be deleted.
+  - **Per-day ordering.** `byDay` newest day first; `byProvider`, `bySession`,
+    `byAgent` ordered by id (Session id, Slot) so a report is stable.
+  - **No new ADR.** Story 103 and the "Storage" decision already say SQLite
+    holds usage; no decision in `docs/adr/` changed.
 
 ## Milestone summaries
