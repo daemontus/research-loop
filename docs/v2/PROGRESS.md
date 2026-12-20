@@ -943,11 +943,12 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
   "GET /api/sessions/{id}/export", "GET/PUT /api/settings"; the store side is
   in `docs/v2/sandbox-store.md` → "Sources"):**
   The four Sandbox sources, the Import roots setting, the upload endpoint and
-  the export download are implemented. `npm test` = **153 tests in ~50–55 s**
-  (11 new store-level tests in `test/sandbox-sources.test.ts` — no Podman,
-  ~0.5 s; 4 API tests in `test/sandbox-sources-api.test.ts` with real rootless
-  Podman, ~16 s; 1 Playwright test in `test/dashboard-sources.test.ts`, ~4 s);
-  `cd v1 && npm test` = 229.
+  the export download are implemented. `npm test` = **153 tests in ~55–90 s**
+  depending on host load (11 new store-level tests in
+  `test/sandbox-sources.test.ts` — no Podman, ~0.6 s; 4 API tests in
+  `test/sandbox-sources-api.test.ts` with real rootless Podman, ~16 s; 1
+  Playwright test in `test/dashboard-sources.test.ts`, ~4 s); `cd v1 && npm
+  test` = 229.
   - **Where the code is:** `src/sandbox/sources.ts`
     (`applySandboxSource(source, tree, { importRoots, log, credentials })`,
     `validateImportRoots`, `validateCloneUrl`, `validateCloneBranch`);
@@ -1739,7 +1740,10 @@ URLs — no network, no GitHub):
 ℹ pass 153
 ℹ fail 0
 
-real  0m54.5s, 1m2.8s, 57.2s   (three full runs incl. the vite build)
+real  0m53.8s, 1m2.8s, 1m29.7s   (full runs incl. the vite build; the host
+                 was shared with other work, load average 6 → 24. A fresh
+                 `git clone` + `npm ci` + `npm test` at load 24 took 3m9s,
+                 most of it the first Environment image pull and build.)
 ```
 
 (`cd v1 && npm test`: 229 pass. After every run: `podman ps -a` and
