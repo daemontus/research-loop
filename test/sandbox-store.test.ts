@@ -34,7 +34,7 @@ import type { Container, ContainerSpec } from "../src/container/types.ts";
 import { fuseMechanism, listMounts, unmountView } from "../src/sandbox/fuse.ts";
 import { layerTreePath, createSandbox, openSandbox, type SandboxStore } from "../src/sandbox/store.ts";
 import { SandboxError, type Checkpoint, type Overlay, type ReviewView } from "../src/sandbox/types.ts";
-import { listXattrs, readXattr, resetXattrBackend, xattrAvailable } from "../src/sandbox/xattr.ts";
+import { listXattrs, readXattr, resetXattrHelper, xattrAvailable } from "../src/sandbox/xattr.ts";
 import { resolveAgentPath } from "../src/tools/paths.ts";
 import { fuseMountsUnder } from "./helpers/sandbox.ts";
 
@@ -964,11 +964,11 @@ test("without an xattr helper a Checkpoint of new directories still freezes, and
 
   const previous = process.env.PAT_A_MAT_XATTR_HELPER;
   process.env.PAT_A_MAT_XATTR_HELPER = "none";
-  resetXattrBackend();
+  resetXattrHelper();
   t.after(() => {
     if (previous === undefined) delete process.env.PAT_A_MAT_XATTR_HELPER;
     else process.env.PAT_A_MAT_XATTR_HELPER = previous;
-    resetXattrBackend();
+    resetXattrHelper();
   });
 
   // A new directory hides no lower content, so it needs no xattr: it freezes

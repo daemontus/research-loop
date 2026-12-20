@@ -894,6 +894,13 @@ export class Factory {
           } catch (error) {
             this.#log(`session ${sessionId}: could not discard the worker Overlay: ${errorMessage(error)}`);
           }
+          // A failed or aborted Session was never accepted: its reviewer's
+          // Notes must not pile up until the next daemon start sweeps them.
+          try {
+            sandbox.deleteNotes(notesName);
+          } catch (error) {
+            this.#log(`session ${sessionId}: could not delete its Notes: ${errorMessage(error)}`);
+          }
           try {
             sandbox.close();
           } catch (error) {

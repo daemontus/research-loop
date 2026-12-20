@@ -25,7 +25,7 @@ export interface XattrOp {
   value: string | null;
 }
 
-interface Backend {
+interface XattrHelper {
   name: string;
   apply(ops: readonly XattrOp[]): void;
   get(path: string, name: string): string | null;
@@ -42,7 +42,7 @@ function run(command: string, args: string[], input?: string): { ok: boolean; st
   return { ok: result.status === 0, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
 }
 
-function setfattrBackend(): Backend | null {
+function setfattrHelper(): XattrHelper | null {
   if (!run("setfattr", ["--version"]).ok) return null;
   return {
     name: "setfattr",
@@ -104,7 +104,7 @@ except OSError:
     pass
 `;
 
-function pythonBackend(): Backend | null {
+function pythonHelper(): XattrHelper | null {
   if (!run("python3", ["--version"]).ok) return null;
   return {
     name: "python3",
@@ -130,41 +130,41 @@ function pythonBackend(): Backend | null {
   };
 }
 
-let cached: { backend: Backend | null; probed: boolean } = { backend: null, probed: false };
+let cached: { helper: XattrHelper | null; probed: boolean } = { helper: null, probed: false };
 
 /**
  * The xattr helper of this host, or null. The choice is made once per process
  * and can be forced with `PAT_A_MAT_XATTR_HELPER` (`setfattr`, `python3` or
  * `none`; tests use it to exercise the no-helper path).
  */
-export function xattrBackend(): Backend | null {
-  if (cached.probed) return cached.backend;
+export function xattrHelper(): XattrHelper | null {
+  if (cached.probed) return cached.helper;
   cached.probed = true;
   const forced = process.env.PAT_A_MAT_XATTR_HELPER?.trim();
   if (forced === "none") {
-    cached.backend = null;
+    cached.helper = null;
     return null;
   }
   if (forced === "setfattr") {
-    cached.backend = setfattrBackend();
-    return cached.backend;
+    cached.helper = setfattrHelper();
+    return cached.helper;
   }
   if (forced === "python3") {
-    cached.backend = pythonBackend();
-    return cached.backend;
+    cached.helper = pythonHelper();
+    return cached.helper;
   }
-  cached.backend = setfattrBackend() ?? pythonBackend();
-  return cached.backend;
+  cached.helper = setfattrHelper() ?? pythonHelper();
+  return cached.helper;
 }
 
 /** Forget the cached helper choice (tests that change `PAT_A_MAT_XATTR_HELPER`). */
-export function resetXattrBackend(): void {
-  cached = { backend: null, probed: false };
+export function resetXattrHelper(): void {
+  cached = { helper: null, probed: false };
 }
 
 /** True when a helper is available to write a kernel opaque xattr. */
 export function xattrAvailable(): boolean {
-  return xattrBackend() !== null;
+  return xattrHelper() !== null;
 }
 
 /**
@@ -173,8 +173,8 @@ export function xattrAvailable(): boolean {
  */
 export function applyXattrOps(ops: readonly XattrOp[], layerId: string): void {
   if (ops.length === 0) return;
-  const backend = xattrBackend();
-  if (backend === null) {
+  const helper = xattrHelper();
+  if (helper === null) {
     const sample = ops
       .slice(0, 3)
       .map((op) => op.path)
@@ -187,15 +187,15 @@ export function applyXattrOps(ops: readonly XattrOp[], layerId: string): void {
         "environment where Checkpoints do not hide existing lower content.",
     );
   }
-  backend.apply(ops);
+  helper.apply(ops);
 }
 
 /** Read one xattr through the host helper, or null (for tests and diagnostics). */
 export function readXattr(path: string, name: string): string | null {
-  return xattrBackend()?.get(path, name) ?? null;
+  return xattrHelper()?.get(path, name) ?? null;
 }
 
 /** List the xattr names of a path through the host helper (empty when none). */
 export function listXattrs(path: string): string[] {
-  return xattrBackend()?.list(path) ?? [];
+  return xattrHelper()?.list(path) ?? [];
 }

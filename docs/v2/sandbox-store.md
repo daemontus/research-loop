@@ -128,7 +128,10 @@ kernel-format opaque markers, and nothing else:
 - **Immutable by discipline, not by file modes.** Layer files keep normal modes
   (0644/0755). Each Layer records a manifest hash (paths, types, modes and
   file content hashes); `verifyLayer(id)` recomputes it and
-  `verifyLayers()` checks every Layer. Nothing in the store writes to a Layer
+  `verifyLayers()` checks every Layer. The manifest does not cover extended
+  attributes (Node has no xattr API), so `verifyLayer` cannot detect a changed
+  opaque marker on its own; `store.json`'s `opaqueDirs` records what the tree
+  should hide and is the cross-check for that. Nothing in the store writes to a Layer
   after it is recorded: `integrate` only appends a Layer id to the stack, a
   Review view writes to its own upper, and `flatten` creates a new Layer.
 - **No xattr helper?** Node has no xattr API, so canonical opaque markers are
@@ -190,7 +193,9 @@ the Checkpoint is untouched.
 
 `notes` names the persistent Notes directory (`<root>/notes/<name>/`): created
 by `openNotes(name)`, returned on every round's Review view, and deleted by
-`deleteNotes(name)` when the reviewed subagent is accepted. Notes live outside
+`deleteNotes(name)` when the reviewed subagent is accepted. A failed or
+aborted Session deletes its Notes too (it was never accepted) and discards its
+Overlay; only a graceful daemon shutdown keeps them for the resumed run. Notes live outside
 every Layer and outside the views, so the worker's Overlay (and Container)
 never contains them, and after acceptance they are gone from disk.
 
@@ -216,7 +221,10 @@ sees, for both an Overlay view and a Review view.
 stack, copies the combined content into a new clean Layer (no whiteout nodes,
 no `.wh.` names, no overlay xattrs — a combined view has none and finding one is
 an error), records it, replaces the stack with it, and drops the Layers it
-replaced. Its cost is proportional to the final tree. Total usage falls when
+replaced. Its cost is proportional to the final tree, and **while it runs the
+disk holds both the replaced Layers and the new merged Layer** (up to about
+twice the final tree) before the old Layers are dropped — ticket 14's disk
+guard must account for that peak. Total usage falls when
 Layers overwrote content (the measured demo: 150 000 bytes across replaced
 Layers flattened to 50 032 bytes).
 

@@ -409,6 +409,11 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     A test file run on its own (without the global setup) lets the daemon
     build the image (it takes a build lock in `$TMPDIR`), and leaves the image
     behind — use `npm test`.
+  - **Superseded by 06:** the 03 statements that the reviewer's Sandbox is
+    read-only and that the Sandbox is a plain directory no longer hold. Since
+    06 the worker works in an Overlay, the reviewer gets a fresh Review view
+    whose writes are discarded (plus `/notes`), and the Session completes on
+    one flattened Layer (`docs/v2/sandbox-store.md`).
   - **For 04:** the runner does not resume a Session after a restart yet:
     `Factory` keeps live state in memory (`#running`), and `close()` marks runs
     `closed`, aborts the active conversation and leaves the stored status as it
@@ -912,8 +917,17 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     - **11/15/R1:** no API or Dashboard change in 06; the Session Sandbox path
       is unchanged (`sessions/<id>/sandbox`, now a store directory). For R1:
       the crash tests use fixed settles in places; the new crash test polls
-      `waitFor` on the view file and mounts. Full suite wall time ~44–49 s
-      (no regression; was ~50–60 s quiet for 116 tests).
+      `waitFor` on the view file and mounts. Full suite wall time ~43–49 s
+      (no regression; was ~50–60 s quiet for 116 tests). One isolated run of
+      `test/recovery.test.ts` alone took >5 min once on the advisor's host
+      before completing in 23 s (the global setup's first-run image pull);
+      the full suite was consistently ~43 s.
+    - **For 14 (disk guard):** `flatten()` transiently holds both the replaced
+      Layers and the new merged Layer (up to ~2× the final tree) before
+      dropping the old ones; account for that peak. A failed/aborted Session
+      now deletes its Notes and discards its Overlay in the run's `finally`;
+      `verifyLayer` cannot see a changed opaque xattr (the manifest covers
+      path/type/mode/content only; `store.json`'s `opaqueDirs` is the record).
   - **Test helpers added:** `test/helpers/sandbox.ts` (`sandboxRoot`,
     `workerOverlayView`, `reviewerNotesDir`, `sandboxStack`, `flattenedTree`,
     `readFlattenedFile`, `flattenedHas`, `fuseMountsUnder`). The T03/T04 tests
@@ -1283,6 +1297,12 @@ asserted by `npm test`: 21 tests pass.
 
 ### 03 acceptance demo
 
+> **Superseded by 06 where it mentions a read-only Sandbox:** since 06 the
+> reviewer gets a fresh Review view whose writes are discarded (plus persistent
+> `/notes`), not a read-only mount, and the Sandbox is a layered store that
+> completes on one flattened Layer. See the 06 notes and
+> `docs/v2/sandbox-store.md`.
+
 Everything the ticket asks for is verified by `npm test` (48 tests, ~12 s); the
 browser-driven Dashboard test stands in for a manual check. The path by hand:
 
@@ -1314,7 +1334,7 @@ $ head -c 400 /tmp/demo-home/sessions/ses_…/agents/worker/transcript.jsonl
 
 What `npm test` covers on top of that: the illegal-control-tool correction
 (worker calls `accept_result`), the nudge (a reviewer turn with no control
-tool), the read-only Sandbox for the reviewer plus its writable `/scratch`,
+tool), the reviewer's Sandbox view (read-only in 03; since 06 a discarded Review view) plus its writable `/scratch`,
 the stringified `artifacts` array repaired by the ported JSON-argument
 recovery, all seven generic tools including `read_image`, the
 `autoApproveFinal` flag, the nudge cap and the exhausted-script failure, every
