@@ -1335,11 +1335,20 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     `SourceOptions.credentials` (`env`, `config`) in `src/sandbox/sources.ts`.
     Inside a Container, the credential helper of ticket 30 gets the value from
     the same per-exec `env`.
-  - **R1 note:** `test/provider-limits.test.ts`'s two 500 ms-window tests
-    ("concurrency limit of 1 … reports queued", "pausing a Session frees its
-    slot") flaked at load ~5 during this ticket (45 s timeouts) and passed at
-    load ~3; they are the fixed-window tests T05's notes already flagged.
-    `test/secrets-e2e.test.ts` is the new slow file (~18 s).
+  - **Fixed the pre-existing races in ticket 05's test file.** Four tests of
+    `test/provider-limits.test.ts` use a slow faux turn as the window in which a
+    second Session must overlap, queue or be aborted (`slowSubmit(500)`,
+    `(400)`, `(700)`, `(1200)`). Full runs of this ticket failed three of them
+    at one point or another: on a loaded host a launch (HTTP + Session row +
+    Sandbox create + first request) can take most of a second, so the holder's
+    turn ends before the other Session ever reaches the limiter (measured on an
+    idle host: ~200 ms of the 700 ms window used). Those four turns are now
+    1500 / 1200 / 1500 / 2000 ms, each with a comment saying why. **No
+    assertion changed** (the span check still only needs 400 ms, the ordering
+    checks compare timestamps) — only the window the test gives itself. The
+    hardening T05's notes asked R1 for, done here because a 50 %-flaky
+    `npm test` would hide a real regression. `test/secrets-e2e.test.ts` is the
+    new slow file (~18 s).
 
 ## Decisions for human review
 
@@ -2463,10 +2472,11 @@ $ daemon log: "Secrets granted: OPENALEX_KEY" and no value; "secret OPENALEX_KEY
 $ podman ps -a: empty after the Session completed
 ```
 
-`npm test`: **180 tests, 180 pass**, 148 s (`node --test`, concurrency 2, real
-rootless Podman, faux Provider only; the run includes the ~18 s of
-`test/secrets-e2e.test.ts`; the wall clock was 2m31 including the vite build
-and the global setup's image builds, on a host at load ~3). `cd v1 && npm test`:
+`npm test`: **180 tests, 180 pass**, 148–156 s at load ~3 and 319 s at load
+~5 (`node --test`, concurrency 2, real rootless Podman, faux Provider only;
+the run includes the ~18 s of `test/secrets-e2e.test.ts`; the wall clock was
+2m31–2m38 at load ~3 including the vite build and the global setup's image
+builds, 5m22 at load ~5). `cd v1 && npm test`:
 229 pass. After the run `podman ps -a` and `podman images` were empty and no
 `/tmp/pat-a-mat-*` directory was left.
 
@@ -2512,7 +2522,8 @@ What the new tests cover, against the acceptance criteria of `09-secrets.md`:
   granted (and `launch-secrets-empty` with no warning when none can); a Session
   launched with the grant lists it on its page; the page content never holds a
   value.
-- **The 166 tests of tickets 01–08 pass unchanged**, and `cd v1 && npm test` is
-  still 229.
+- **The 166 tests of tickets 01–08 pass**, and `cd v1 && npm test` is still
+  229. One existing file changed: `test/provider-limits.test.ts`'s fixed
+  slow-turn windows (see the notes above) — no assertion was touched.
 
 ## Milestone summaries

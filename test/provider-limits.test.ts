@@ -114,7 +114,11 @@ test("with a concurrency limit of 1, two Sessions never overlap and the waiting 
   const dir = tempDir(t, "pat-a-mat-limits-");
   const trace = path.join(dir, "trace.jsonl");
   const scriptFile = writeScript(dir, "faux-script.json", {
-    agents: { worker: [slowSubmit(500)], reviewer: [ACCEPT] },
+    // The slow turn is the window in which the second Session must queue: it
+    // is generous (ticket 09) because a loaded host can take most of a second
+    // to launch a Session and reach its first request. No assertion depends on
+    // the exact value (the span check below only needs 400 ms or more).
+    agents: { worker: [slowSubmit(1500)], reviewer: [ACCEPT] },
   });
   const daemon = await startDaemonProcess({
     env: { PAT_A_MAT_FAUX_SCRIPT: scriptFile, PAT_A_MAT_FAUX_TRACE: trace },
@@ -162,7 +166,10 @@ test("a per-model concurrency override beats the Provider's own limit", async (t
   const dir = tempDir(t, "pat-a-mat-limits-");
   const trace = path.join(dir, "trace.jsonl");
   const scriptFile = writeScript(dir, "faux-script.json", {
-    agents: { worker: [slowSubmit(400), slowSubmit(400)], reviewer: [ACCEPT, ACCEPT] },
+    // 1200 ms per slow turn (ticket 09): the two Sessions are launched one
+    // after the other, and a loaded host can take most of a second to get the
+    // second one to its first request. No assertion depends on the exact value.
+    agents: { worker: [slowSubmit(1200), slowSubmit(1200)], reviewer: [ACCEPT, ACCEPT] },
   });
   const daemon = await startDaemonProcess({
     env: { PAT_A_MAT_FAUX_SCRIPT: scriptFile, PAT_A_MAT_FAUX_TRACE: trace },
@@ -377,7 +384,9 @@ test("pausing a Session frees its slot for another Session, and a paused Agent h
   const dir = tempDir(t, "pat-a-mat-limits-");
   const trace = path.join(dir, "trace.jsonl");
   const scriptFile = writeScript(dir, "faux-script.json", {
-    agents: { worker: [slowSubmit(700)], reviewer: [ACCEPT] },
+    // See above: the slow turn is the window the second Session queues in, and
+    // a loaded host can spend most of a second getting it to its first request.
+    agents: { worker: [slowSubmit(1500)], reviewer: [ACCEPT] },
   });
   const daemon = await startDaemonProcess({
     env: { PAT_A_MAT_FAUX_SCRIPT: scriptFile, PAT_A_MAT_FAUX_TRACE: trace },
@@ -504,7 +513,9 @@ test("a Session aborted while it queues for a slot ends at once and holds nothin
   const dir = tempDir(t, "pat-a-mat-limits-");
   const trace = path.join(dir, "trace.jsonl");
   const scriptFile = writeScript(dir, "faux-script.json", {
-    agents: { worker: [slowSubmit(1200), slowSubmit(200)], reviewer: [ACCEPT, ACCEPT] },
+    // A generous turn: the Session launched while it runs has to reach its
+    // first request and report `queued` inside it (ticket 09).
+    agents: { worker: [slowSubmit(2000), slowSubmit(200)], reviewer: [ACCEPT, ACCEPT] },
   });
   const daemon = await startDaemonProcess({
     env: { PAT_A_MAT_FAUX_SCRIPT: scriptFile, PAT_A_MAT_FAUX_TRACE: trace },
