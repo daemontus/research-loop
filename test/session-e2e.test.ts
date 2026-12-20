@@ -3,11 +3,14 @@
  * scripted faux turns. Nothing here is mocked except the LLM.
  *
  * The main test walks a one-shot Session through the whole path: the worker
- * works in its Container, an illegal control tool gets a correction, the
- * reviewer inspects the Sandbox read-only, its turn that ends without a
- * control tool is nudged, it asks for changes, the worker fixes and resubmits,
- * the reviewer accepts, the Operator gives Final approval, and the Session
- * completes. It also proves that no API key reaches a Container.
+ * works in its Overlay in its Container, an illegal control tool gets a
+ * correction, the reviewer inspects a fresh Review view of the worker's
+ * Checkpoint (its writes there are discarded, its Notes persist across rounds),
+ * its turn that ends without a control tool is nudged, it asks for changes,
+ * the worker fixes and resubmits, the reviewer accepts, the Operator gives
+ * Final approval, and the Session completes with a flattened Sandbox. It also
+ * proves that no API key reaches a Container and that the worker cannot reach
+ * the reviewer's Notes.
  */
 import assert from "node:assert/strict";
 import fs from "node:fs";
@@ -26,6 +29,13 @@ import {
 import { getJson, postJson, sendMethod, startDaemonProcess, waitFor, type DaemonHandle } from "./helpers/daemon.ts";
 import { tinyPng } from "./helpers/png.ts";
 import { containersWithLabel } from "./helpers/podman.ts";
+import {
+  flattenedHas,
+  readFlattenedFile,
+  reviewerNotesDir,
+  sandboxStack,
+  fuseMountsUnder,
+} from "./helpers/sandbox.ts";
 
 /** Sentinel credentials the daemon is started with; none may reach a Container. */
 const SENTINELS: Record<string, string> = {
@@ -166,11 +176,14 @@ test("a one-shot Session runs end to end: tools in Containers, corrections, a nu
         },
       ],
     },
-    // 6: the reviewer asked for changes; fix the notes
+    // 6: the reviewer asked for changes; fix the notes. The worker cannot
+    // reach the reviewer's Notes, and the notes.txt it edits is still its own
+    // "hello" (the reviewer's tampering in its Review view was discarded).
     {
       toolCalls: [
         { name: "edit_file", arguments: { path: "notes.txt", oldString: "hello", newString: "hello world" } },
         { name: "read_file", arguments: { path: "notes.txt" } },
+        { name: "read_file", arguments: { path: "/notes/session-notes.txt" } },
       ],
     },
     // 7: resubmit
@@ -197,11 +210,16 @@ test("a one-shot Session runs end to end: tools in Containers, corrections, a nu
         { name: "grep", arguments: { pattern: "hello", path: "." } },
       ],
     },
-    // the Sandbox is read-only for a reviewer; its own /scratch is writable
+    // The reviewer works in a fresh Review view: writes there succeed inside
+    // the view (and vanish with it), its Notes persist across rounds and its
+    // own /scratch is writable.
     {
       toolCalls: [
-        { name: "write_file", arguments: { path: "sneaky.txt", content: "I should not be able to write this\n" } },
+        { name: "write_file", arguments: { path: "sneaky.txt", content: "written in the Review view, discarded with it\n" } },
+        { name: "write_file", arguments: { path: "notes.txt", content: "reviewer tampered with notes\n" } },
+        { name: "read_file", arguments: { path: "notes.txt" } },
         { name: "bash", arguments: { command: "touch /sandbox/sneaky2; echo \"exit=$?\"" } },
+        { name: "bash", arguments: { command: "echo 'round one note' > /notes/check.txt && cat /notes/check.txt" } },
         { name: "bash", arguments: { command: "echo reviewer note > /scratch/review.txt && cat /scratch/review.txt" } },
       ],
     },
@@ -219,10 +237,12 @@ test("a one-shot Session runs end to end: tools in Containers, corrections, a nu
         },
       ],
     },
-    // round 2: a control tool beside another call is not allowed
+    // round 2: the fresh Review view shows the worker's fix and the Notes
+    // kept from round 1; a control tool beside other calls is not allowed
     {
       toolCalls: [
         { name: "read_file", arguments: { path: "notes.txt" } },
+        { name: "read_file", arguments: { path: "/notes/check.txt" } },
         { name: "accept_result", arguments: { feedback: "good", verification: ["read notes.txt"] } },
       ],
     },
@@ -303,6 +323,9 @@ test("a one-shot Session runs end to end: tools in Containers, corrections, a nu
   assert.ok(reads.includes("2\tline two\n3\tline three\n[lines 2-3 of 4; continue with offset=4]"), JSON.stringify(reads));
   assert.ok(reads.includes("1\thello"), "read_file numbers the lines of notes.txt");
   assert.ok(reads.includes("1\thello world"));
+  const notesAttempt = toolResults(worker, "read_file").at(-1) as TranscriptEntry;
+  assert.equal(isErrorResult(notesAttempt), true, "the worker cannot reach the reviewer's Notes");
+  assert.match(textOf(notesAttempt), /path escapes the Container view: \/notes\/session-notes\.txt/);
   assert.equal(textOf(toolResults(worker, "list_dir")[0] as TranscriptEntry), "docs/\nnotes.txt");
   assert.equal(
     textOf(toolResults(worker, "grep")[0] as TranscriptEntry),
@@ -349,24 +372,33 @@ test("a one-shot Session runs end to end: tools in Containers, corrections, a nu
   assert.match(textOf(nudge), /You ended your turn without calling a control tool/);
   assert.match(textOf(nudge), /Call exactly one control tool now: accept_result or request_result_changes/);
 
-  // The Sandbox is read-only for the reviewer, its own scratch is not.
+  // The reviewer works in a fresh Review view: its writes succeed inside that
+  // view and are discarded with it; its Notes persist across rounds; its own
+  // scratch is writable.
   const sneaky = toolResults(reviewer, "write_file")[0] as TranscriptEntry;
-  assert.equal(isErrorResult(sneaky), true, "a reviewer cannot write to the Sandbox");
-  assert.match(textOf(sneaky), /Read-only file system/);
-  const reviewerBash = toolResults(reviewer, "bash").map((entry) => textOf(entry).trim());
-  assert.ok(
-    reviewerBash.some((text) => /exit=[^0]/.test(text) || /Read-only file system/.test(text)),
-    `touch in the read-only Sandbox fails: ${JSON.stringify(reviewerBash)}`,
+  assert.equal(isErrorResult(sneaky), false, "a reviewer can write inside its Review view");
+  assert.match(textOf(sneaky), /wrote sneaky\.txt \(\d+ bytes\)/);
+  const reviewerReads = toolResults(reviewer, "read_file").map((entry) => textOf(entry));
+  assert.equal(reviewerReads[0], "1\thello", "round 1 sees the submitted notes.txt");
+  assert.equal(reviewerReads[1], "1\treviewer tampered with notes", "the reviewer's write is visible in its own view");
+  assert.equal(
+    reviewerReads[2],
+    "1\thello world",
+    "round 2's fresh Review view shows the worker's fix, not round 1's tampering",
   );
+  assert.equal(reviewerReads[3], "1\tround one note", "the reviewer's Notes persisted from round 1 to round 2");
+  const reviewerBash = toolResults(reviewer, "bash").map((entry) => textOf(entry).trim());
+  assert.ok(reviewerBash.includes("exit=0"), `touch in the Review view succeeds there: ${JSON.stringify(reviewerBash)}`);
+  assert.ok(reviewerBash.includes("round one note"), "the reviewer wrote to and read from its Notes");
   assert.ok(reviewerBash.includes("reviewer note"), "the reviewer's own /scratch is writable");
 
-  // A control tool beside another tool call gets a correction; alone, it works.
+  // A control tool beside other tool calls gets a correction; alone, it works.
   const accepts = toolResults(reviewer, "accept_result");
-  assert.equal(accepts.length, 2, "the accept_result beside read_file, then the standalone one");
+  assert.equal(accepts.length, 2, "the accept_result beside other tools, then the standalone one");
   assert.equal(isErrorResult(accepts[0] as TranscriptEntry), true);
   assert.match(
     textOf(accepts[0] as TranscriptEntry),
-    /Correction: a control tool must be the only tool call in its turn, and this turn calls 2 tools\./,
+    /Correction: a control tool must be the only tool call in its turn, and this turn calls 3 tools\./,
   );
   assert.match(textOf(accepts[0] as TranscriptEntry), /Nothing changed/);
   assert.equal(isErrorResult(accepts[1] as TranscriptEntry), false);
@@ -383,12 +415,26 @@ test("a one-shot Session runs end to end: tools in Containers, corrections, a nu
     assert.ok(!environment.includes(value), `the value of ${key} is not in the Container's environment`);
   }
 
-  // ---- the Sandbox on disk ------------------------------------------------
-  const sandbox = path.join(daemon.home, "sessions", session.id, "sandbox");
-  assert.equal(fs.readFileSync(path.join(sandbox, "notes.txt"), "utf8"), "hello world\n");
-  assert.equal(fs.readFileSync(path.join(sandbox, "docs", "plan.md"), "utf8"), "line one\nline two\nline three\nline four\n");
-  assert.equal(fs.existsSync(path.join(sandbox, "sneaky.txt")), false, "the reviewer's write never landed");
-  assert.equal(fs.existsSync(path.join(sandbox, "sneaky2")), false);
+  // ---- the Sandbox on disk: one flattened Layer the Session's Sandbox holds --
+  // The worker's work is in the flattened Sandbox, flattened and with no full
+  // copies; the reviewer's writes to its Review view never landed and its
+  // Notes are gone after acceptance.
+  const stack = sandboxStack(daemon.home, session.id);
+  assert.equal(stack.length, 1, `the completed Sandbox is one flattened Layer (got ${JSON.stringify(stack)})`);
+  assert.equal(readFlattenedFile(daemon.home, session.id, "notes.txt"), "hello world\n");
+  assert.equal(
+    readFlattenedFile(daemon.home, session.id, "docs/plan.md"),
+    "line one\nline two\nline three\nline four\n",
+  );
+  assert.equal(flattenedHas(daemon.home, session.id, "sneaky.txt"), false, "the reviewer's write never landed");
+  assert.equal(flattenedHas(daemon.home, session.id, "sneaky2"), false);
+  assert.equal(flattenedHas(daemon.home, session.id, "notes"), false, "the Notes are not part of the Sandbox");
+  assert.equal(
+    fs.existsSync(reviewerNotesDir(daemon.home, session.id)),
+    false,
+    "the reviewer's Notes were deleted when the worker was accepted",
+  );
+  assert.deepEqual(fuseMountsUnder(daemon.home), [], "no view mount is left after the Session completed");
   assert.equal(
     fs.readFileSync(path.join(daemon.home, "sessions", session.id, "agents", "reviewer", "scratch", "review.txt"), "utf8"),
     "reviewer note\n",

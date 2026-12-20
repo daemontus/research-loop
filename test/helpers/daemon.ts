@@ -12,6 +12,8 @@ import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { unmountViewsUnder } from "../../src/sandbox/fuse.ts";
+
 /** Repository root: `test/helpers/daemon.ts` is two levels down. */
 export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
 
@@ -130,9 +132,22 @@ export async function startDaemonProcess(
     stop: async () => {
       child.kill("SIGTERM");
       await waitForExit(child, 5_000);
-      if (ownsHome) fs.rmSync(home, { recursive: true, force: true });
+      if (ownsHome) removeTestHome(home);
     },
   };
+}
+
+/**
+ * Remove a test data directory safely: any view mount a crashed daemon left
+ * under it is unmounted first (a mounted directory cannot be removed).
+ */
+export function removeTestHome(home: string): void {
+  try {
+    unmountViewsUnder(home);
+  } catch {
+    // best effort; the global teardown sweeps leftovers again
+  }
+  fs.rmSync(home, { recursive: true, force: true });
 }
 
 /** What one API call returned. */

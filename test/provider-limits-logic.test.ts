@@ -520,6 +520,45 @@ test("the semaphore releases only once per slot and grants waiting requests in o
   assert.equal(semaphore.inFlight, 0);
 });
 
+test("raising the concurrency limit grants every waiting request it now allows", async () => {
+  const semaphore = new Semaphore(1);
+  const signal = new AbortController().signal;
+  const held = await semaphore.acquire(signal);
+  const order: number[] = [];
+  const waiters = [1, 2, 3].map((index) =>
+    semaphore.acquire(signal).then((slot) => {
+      order.push(index);
+      return slot;
+    }),
+  );
+  await sleep(10);
+  assert.equal(semaphore.waiting, 3);
+  semaphore.setLimit(4);
+  const slots = await Promise.all(waiters);
+  assert.deepEqual(order, [1, 2, 3], "all three waiting requests went through at once, in order");
+  assert.equal(semaphore.inFlight, 4, "the held slot plus the three newly granted ones");
+  for (const slot of slots) slot.release();
+  held.release();
+  assert.equal(semaphore.inFlight, 0);
+
+  // A raise that frees one more slot grants one more waiter, in order.
+  semaphore.setLimit(1);
+  const one = await semaphore.acquire(signal);
+  const extra = semaphore.acquire(signal);
+  const third = semaphore.acquire(signal);
+  await sleep(10);
+  assert.equal(semaphore.waiting, 2);
+  semaphore.setLimit(2);
+  const extraSlot = await extra;
+  assert.equal(semaphore.inFlight, 2);
+  assert.equal(semaphore.waiting, 1, "the second waiter still waits for a slot");
+  extraSlot.release();
+  one.release();
+  const thirdSlot = await third;
+  thirdSlot.release();
+  assert.equal(semaphore.inFlight, 0);
+});
+
 test("limiters are shared per Provider and follow a limits change", async () => {
   const registry = new ProviderLimiters();
   const limits = { ...defaultLimits(), concurrency: 1 };

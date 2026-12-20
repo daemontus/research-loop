@@ -14,6 +14,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { PodmanRuntime } from "../src/container/podman.ts";
+import { listMounts, unmountView } from "../src/sandbox/fuse.ts";
 import {
   clearBaseline,
   podmanBaseline,
@@ -25,8 +26,62 @@ import { containersWithLabel } from "./helpers/podman.ts";
 
 let setupHome: string | null = null;
 
+/**
+ * Sweep any fuse-overlayfs mount and temporary directory this suite left
+ * under the system temp folder (a test that failed between a crash and its
+ * restart can leave a mounted view behind, and a mount cannot be removed).
+ */
+function sweepStraySandboxTemps(): void {
+  const tmp = path.resolve(os.tmpdir());
+  for (const mount of listMounts()) {
+    if (!mount.fstype.startsWith("fuse")) continue;
+    if (!mount.mountPoint.startsWith(`${tmp}${path.sep}`)) continue;
+    if (!mount.mountPoint.includes("pat-a-mat-")) continue;
+    try {
+      unmountView(mount.mountPoint);
+    } catch {
+      // reported below if the directory stays behind
+    }
+  }
+  // Kill fuse-overlayfs processes that still serve one of those view paths.
+  let entries: string[] = [];
+  try {
+    entries = fs.readdirSync("/proc");
+  } catch {
+    entries = [];
+  }
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry)) continue;
+    let cmdline = "";
+    try {
+      cmdline = fs
+        .readFileSync(`/proc/${entry}/cmdline`, "utf8")
+        .split("\0")
+        .filter((part) => part !== "")
+        .join(" ");
+    } catch {
+      continue;
+    }
+    if (!cmdline.includes("fuse-overlayfs") || !cmdline.includes("pat-a-mat-")) continue;
+    try {
+      process.kill(Number(entry), "SIGTERM");
+    } catch {
+      // already gone
+    }
+  }
+  try {
+    for (const name of fs.readdirSync(tmp)) {
+      if (!name.startsWith("pat-a-mat-")) continue;
+      fs.rmSync(path.join(tmp, name), { recursive: true, force: true });
+    }
+  } catch {
+    // best effort
+  }
+}
+
 /** Run once before the test files. */
 export async function globalSetup(): Promise<void> {
+  sweepStraySandboxTemps();
   const before = await podmanBaseline();
   writeBaseline(before);
   // The Environment image is built once here, serially; a test file run on its
@@ -54,7 +109,12 @@ export async function globalTeardown(): Promise<void> {
     ...stuck.containers.map((name) => `container ${name} (could not be removed)`),
     ...stuck.images.map((image) => `image ${image} (could not be removed)`),
   ];
+  sweepStraySandboxTemps();
+  const strayMounts = listMounts()
+    .filter((mount) => mount.fstype.startsWith("fuse") && mount.mountPoint.includes("pat-a-mat-"))
+    .map((mount) => `view mount ${mount.mountPoint}`);
+  for (const stray of strayMounts) leftovers.push(stray);
   if (leftovers.length > 0) {
-    throw new Error(`the test run left things behind in Podman: ${leftovers.join(", ")}`);
+    throw new Error(`the test run left things behind: ${leftovers.join(", ")}`);
   }
 }

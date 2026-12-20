@@ -16,8 +16,9 @@ import { test } from "node:test";
 import { Value } from "typebox/value";
 
 import { ApiError } from "../src/schema.ts";
-import { getJson, postJson, sendMethod, startDaemonProcess, waitFor, type DaemonHandle } from "./helpers/daemon.ts";
+import { getJson, postJson, removeTestHome, sendMethod, startDaemonProcess, waitFor, type DaemonHandle } from "./helpers/daemon.ts";
 import { containersWithLabel } from "./helpers/podman.ts";
+import { workerOverlayView } from "./helpers/sandbox.ts";
 import {
   readTrace,
   sessionOf,
@@ -55,7 +56,7 @@ function daemonStarter(
   let current: DaemonHandle | null = null;
   t.after(async () => {
     await current?.stop();
-    fs.rmSync(home, { recursive: true, force: true });
+    removeTestHome(home);
   });
   return async () => {
     current = await startDaemonProcess({ home, env });
@@ -179,8 +180,7 @@ test("abort ends a running Session: no more requests, Containers gone, resume an
   const daemon = await daemonStarter(home, { PAT_A_MAT_FAUX_SCRIPT: scriptFile, PAT_A_MAT_FAUX_TRACE: trace }, t)();
 
   const sessionId = await launch(daemon, {});
-  const sandbox = path.join(home, "sessions", sessionId, "sandbox");
-  await waitForFile(path.join(sandbox, "at-sleep"));
+  await waitForFile(path.join(workerOverlayView(home, sessionId), "at-sleep"));
   assert.notDeepEqual(await containersWithLabel(`pat-a-mat.session=${sessionId}`), [], "a Container is running");
   const requestsBeforeAbort = readTrace(trace).length;
 

@@ -9,14 +9,22 @@
  * is not trusted — the model is told the call was interrupted, once.
  */
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
-import { getJson, postJson, startDaemonProcess, waitFor, type DaemonHandle } from "./helpers/daemon.ts";
+import { getJson, postJson, removeTestHome, startDaemonProcess, waitFor, type DaemonHandle } from "./helpers/daemon.ts";
 import { containersWithLabel } from "./helpers/podman.ts";
+import {
+  flattenedHas,
+  fuseMountsUnder,
+  readFlattenedFile,
+  sandboxRoot,
+  sandboxStack,
+  workerOverlayView,
+} from "./helpers/sandbox.ts";
 import {
   isErrorResult,
   readTrace,
@@ -65,7 +73,7 @@ function daemonStarter(
   let current: DaemonHandle | null = null;
   t.after(async () => {
     await current?.stop();
-    fs.rmSync(home, { recursive: true, force: true });
+    removeTestHome(home);
   });
   return async () => {
     current = await startDaemonProcess({ home, env });
@@ -203,7 +211,8 @@ test("a paused Session stays paused across a crash and completes with no repeate
   );
   assert.equal(toolResults(reviewer, "read_file").length, 1);
   assert.equal(toolResults(reviewer, "accept_result").length, 1);
-  assert.equal(fs.readFileSync(path.join(home, "sessions", session.id, "sandbox", "notes.txt"), "utf8"), "hello again\n");
+  // The completed Session's Sandbox is one flattened Layer holding the worker's work.
+  assert.equal(readFlattenedFile(home, session.id, "notes.txt"), "hello again\n");
 
   // One model request per turn: nothing was asked twice.
   const lines = readTrace(trace);
@@ -263,8 +272,9 @@ test("a tool call that was in flight during a crash is reported to the model as 
   const session = sessionOf(launched.body);
 
   // The tool call is running inside the Container: its first command landed.
-  const sandbox = path.join(home, "sessions", session.id, "sandbox");
-  await waitForFile("the tool call to start inside the Container", path.join(sandbox, "at-sleep"));
+  // The worker's Container sees its Overlay view at /sandbox; the file it
+  // writes there lands in the Overlay's view on the host.
+  await waitForFile("the tool call to start inside the Container", path.join(workerOverlayView(home, session.id), "at-sleep"));
   assert.notDeepEqual(
     await containersWithLabel(`pat-a-mat.session=${session.id}`),
     [],
@@ -473,3 +483,148 @@ function interruptIndex(entries: Awaited<ReturnType<typeof transcriptOf>>): numb
 async function fetchSession(daemon: DaemonHandle, id: string): Promise<{ status: number; body: unknown }> {
   return await getJson(`${daemon.url}/api/sessions/${id}`, daemon.token);
 }
+
+test("a crash with Overlay and Review views mounted leaves no stale mount: the next start unmounts them and the Sandbox resumes", async (t) => {
+  const dir = tempDir(t, "pat-a-mat-recovery-mounts-");
+  const home = homeDir();
+  const trace = path.join(dir, "trace.jsonl");
+  const scriptFile = writeScript(dir, "faux-script.json", {
+    agents: {
+      worker: [
+        {
+          text: "Writing notes.txt.",
+          toolCalls: [{ name: "write_file", arguments: { path: "notes.txt", content: "hello world\n" } }],
+        },
+        {
+          text: "Submitting.",
+          toolCalls: [
+            {
+              name: "submit_result",
+              arguments: { summary: "wrote notes.txt", report: "Wrote notes.txt in /sandbox.", artifacts: ["notes.txt"] },
+            },
+          ],
+        },
+      ],
+      reviewer: [
+        {
+          toolCalls: [
+            {
+              name: "bash",
+              arguments: {
+                command:
+                  "echo 'crash notes' > /notes/check.txt; touch /sandbox/reviewer-ran; echo started; sleep 47",
+              },
+            },
+          ],
+        },
+        {
+          toolCalls: [
+            { name: "accept_result", arguments: { feedback: "notes.txt is right", verification: ["read notes.txt"] } },
+          ],
+        },
+      ],
+    },
+  });
+  const env = { PAT_A_MAT_FAUX_SCRIPT: scriptFile, PAT_A_MAT_FAUX_TRACE: trace };
+  const start = daemonStarter(home, env, t);
+  let daemon = await start();
+
+  const launched = await postJson(`${daemon.url}/api/sessions`, daemon.token, {
+    prompt: "Write notes.txt with a greeting.",
+    model: "faux/m1",
+    autoApproveFinal: true,
+  });
+  assert.equal(launched.status, 201, JSON.stringify(launched.body));
+  const session = sessionOf(launched.body);
+  const root = sandboxRoot(home, session.id);
+
+  // Wait until the reviewer's tool call is running in a Review view: by then
+  // the worker's Overlay view and the round's Review view are both mounted.
+  await waitFor(
+    "the reviewer's Review view write to land",
+    async () => {
+      try {
+        const names = fs.readdirSync(path.join(root, "views"));
+        for (const name of names) {
+          if (fs.existsSync(path.join(root, "views", name, "view", "reviewer-ran"))) return true;
+        }
+      } catch {
+        return null;
+      }
+      return null;
+    },
+    { timeoutMs: 60_000, intervalMs: 50 },
+  );
+  const mountsBefore = fuseMountsUnder(home);
+  assert.ok(
+    mountsBefore.some((point) => point.includes(path.join("overlays", "worker", "view"))),
+    `the worker's Overlay view is mounted: ${JSON.stringify(mountsBefore)}`,
+  );
+  assert.ok(
+    mountsBefore.some((point) => point.includes(`${path.sep}views${path.sep}`)),
+    `the Review view is mounted: ${JSON.stringify(mountsBefore)}`,
+  );
+  const reviewViewsBefore = fs.readdirSync(path.join(root, "views"));
+  assert.equal(reviewViewsBefore.length, 1, "one Review view is open for the round");
+
+  // Kill the Factory while both views are mounted. The FUSE mounts stay up
+  // because their fuse-overlayfs processes are no longer its children.
+  await daemon.crash();
+  const mountedWhileDead = fuseMountsUnder(home);
+  assert.ok(mountedWhileDead.length >= 2, `the crash left the views mounted: ${JSON.stringify(mountedWhileDead)}`);
+  const mountOutput = spawnSync("mount", [], { encoding: "utf8" });
+  if (mountOutput.status === 0) {
+    assert.ok(
+      mountOutput.stdout.includes(path.join(root, "overlays", "worker", "view")),
+      "`mount` shows the orphaned Overlay mount while the daemon is dead",
+    );
+  }
+
+  // A fresh daemon on the same data directory unmounts every orphan before it
+  // listens and resumes the Session from its Checkpoint and transcript.
+  daemon = await start();
+  const oldViewDir = path.join(root, "views", reviewViewsBefore[0] as string);
+  await waitFor(
+    "the orphaned Review view directory to be cleaned up",
+    async () => (!fs.existsSync(oldViewDir) ? true : null),
+    { timeoutMs: 30_000, intervalMs: 50 },
+  );
+  assert.equal(
+    fuseMountsUnder(home).some((point) => point.startsWith(oldViewDir)),
+    false,
+    "the orphaned Review view mount was unmounted",
+  );
+
+  const finished = await waitForStatus(daemon, session.id, ["completed", "failed"]);
+  assert.equal(finished.status, "completed", `the Session failed: ${finished.error ?? ""}`);
+
+  // The reviewer's in-flight bash call was reported as interrupted and it
+  // accepted the worker's result after the restart.
+  const reviewer = await transcriptOf(daemon, session.id, "reviewer");
+  assert.equal(toolResults(reviewer, "bash").length, 1);
+  const interruptedBash = toolResults(reviewer, "bash")[0];
+  assert.ok(interruptedBash !== undefined);
+  assert.match(textOf(interruptedBash), /^Interrupted:/);
+  assert.equal(toolResults(reviewer, "accept_result").length, 1);
+  assert.equal(processRunning("slee[p] 47"), false, "the interrupted command is gone");
+
+  // The resumed Session completed on the worker's Checkpoint: the Sandbox is
+  // one flattened Layer with the worker's work, not the reviewer's discarded
+  // view writes, and the reviewer's Notes are deleted on acceptance.
+  assert.deepEqual(sandboxStack(home, session.id).length, 1);
+  assert.equal(readFlattenedFile(home, session.id, "notes.txt"), "hello world\n");
+  assert.equal(flattenedHas(home, session.id, "reviewer-ran"), false, "the Review view's write was discarded");
+  assert.equal(fs.existsSync(path.join(root, "notes", "reviewer")), false, "the Notes were deleted on acceptance");
+  assert.equal(fs.existsSync(path.join(root, "views")), false, "no Review view directory is left after flatten");
+  assert.equal(fs.existsSync(path.join(root, "overlays")), false, "no Overlay directory is left after flatten");
+  assert.deepEqual(fuseMountsUnder(home), [], "no FUSE mount is left after the Session completed");
+  const finalMountOutput = spawnSync("mount", [], { encoding: "utf8" });
+  if (finalMountOutput.status === 0) {
+    assert.equal(
+      finalMountOutput.stdout.includes(path.join(home, "sessions")),
+      false,
+      "`mount` shows no view under the data directory",
+    );
+  }
+  assert.deepEqual(await containersWithLabel(`pat-a-mat.session=${session.id}`), []);
+});
