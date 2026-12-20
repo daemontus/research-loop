@@ -1,6 +1,8 @@
 /**
  * The Factory's Session manager: launch a Session, run its Workflow, report
- * its state and its Agents' transcripts, take the Operator's Final approval.
+ * its state and its Agents' transcripts, pause, resume and abort it, take the
+ * Operator's Final approval — and pick every unfinished Session up again after
+ * the Factory restarts.
  *
  * A Session runs in the background of the daemon: `launch` validates
  * everything it can (the model string, the fare of the Environment image),
@@ -8,6 +10,16 @@
  * drives the Agents through their `AgentRuntime` conversations, keeping the
  * store and the agents' statuses up to date, and removes the Containers when
  * it is done.
+ *
+ * **Durability.** An Agent's transcript (append-only JSONL, one stream per
+ * Agent) is the conversation's source of truth: the messages, the Factory
+ * messages with their purpose, the tool calls and their results. The store
+ * holds the launch parameters (prompt, model, auto-approval, Workflow) and the
+ * Session's status and `paused` flag. On a restart the manager reopens each
+ * Agent of every unfinished Session, replays its transcript into the runtime,
+ * records a tool result saying "interrupted" for any tool call that was in
+ * flight when the Factory died, and continues the phase the status names —
+ * nothing is re-sent and no turn is repeated.
  *
  * The Workflow of this ticket is one-shot (see `one-shot.ts`); the shape here
  * — one phase per Agent turn, a control handoff that moves the state machine
@@ -19,6 +31,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import type { AgentTool } from "@earendil-works/pi-agent-core";
+import type { AssistantMessage, Message, ToolResultMessage } from "@earendil-works/pi-ai";
 
 import { PodmanRuntime } from "../container/podman.ts";
 import type { Container, ContainerRuntime, EnvironmentImage } from "../container/types.ts";
@@ -26,21 +39,24 @@ import type { AgentRow, FactoryStore, SessionRow } from "../daemon/store.ts";
 import { conflict, errorMessage, notFound, FactoryError } from "../errors.ts";
 import { resolveModel } from "../models/model.ts";
 import { PiAgentRuntime } from "../runtime/pi-agent-runtime.ts";
-import type { AgentConversation, AgentRuntime, ResolvedModel } from "../runtime/types.ts";
-import type {
-  AgentRole,
-  AgentStatus,
-  AgentSummary,
-  LaunchSessionRequest,
-  Session,
-  SessionStatus,
-  TranscriptPage,
-  TranscriptPurpose,
-  WorkflowName,
+import type { AgentConversation, AgentRuntime } from "../runtime/types.ts";
+import {
+  TERMINAL_SESSION_STATUSES,
+  type AgentRole,
+  type AgentStatus,
+  type AgentSummary,
+  type LaunchSessionRequest,
+  type Session,
+  type SessionStatus,
+  type TranscriptEntry,
+  type TranscriptPage,
+  type TranscriptPurpose,
+  type WorkflowName,
 } from "../schema.ts";
 import { TranscriptWriter, readTranscript, transcriptPath } from "../transcripts/transcript.ts";
 import { makeGenericTools } from "../tools/generic.ts";
 import { bindControlTools, newControlState, type ControlState, type Handoff } from "./control-tools.ts";
+import { SessionGate } from "./gate.ts";
 import {
   ACCEPT_RESULT,
   ONE_SHOT_CONTROL_TOOLS,
@@ -65,8 +81,20 @@ export const MAX_TRANSCRIPT_PAGE = 1000;
 /** Entries one transcript page returns when the request does not say. */
 export const DEFAULT_TRANSCRIPT_PAGE = 200;
 
+/**
+ * What the model is told about a tool call that was in flight when the Factory
+ * stopped. It is recorded as an error tool result, once, and then replayed
+ * with the rest of the conversation.
+ */
+export const INTERRUPTED_TOOL_RESULT =
+  "Interrupted: the pat-a-mat Factory stopped (a crash or a restart) while this tool call was in flight, " +
+  "so its result is unknown. The call never reported back; check whatever state it may have left behind " +
+  "before relying on it or running it again.";
+
 /** Thrown inside a run when the daemon is shutting down. */
 class SessionClosed extends Error {}
+/** Thrown inside a run when the Operator aborted the Session. */
+class SessionAborted extends Error {}
 
 /** One Agent of a running Session. */
 interface AgentRun {
@@ -77,6 +105,8 @@ interface AgentRun {
   transcript: TranscriptWriter;
   control: ControlState;
   conversation: AgentConversation;
+  /** Every entry of this Agent's transcript, in order: the conversation's source of truth. */
+  entries: TranscriptEntry[];
 }
 
 /** A Session the daemon is running now. */
@@ -84,12 +114,42 @@ interface RunningSession {
   id: string;
   /** Set when the Factory is shutting down: the run stops without failing the Session. */
   closed: boolean;
+  /** Set when the Operator aborted the Session: the run ends in `aborted`. */
+  aborted: boolean;
+  /** Holds back new model requests while the Session is paused. */
+  gate: SessionGate;
   /** Resolved when the Operator gives Final approval. */
   approve: (() => void) | null;
   /** The conversation whose turn is running, for an abort on shutdown. */
   active: AgentConversation | null;
   agents: AgentRun[];
   done: Promise<void>;
+}
+
+/** What one phase of the Workflow is. */
+interface PhaseSpec {
+  /** The Agent whose turn it is. */
+  agent: AgentRun;
+  /** The Session status the phase runs in (also the Workflow's state name). */
+  status: SessionStatus;
+  /** The control tools the Agent may call in this phase. */
+  legal: readonly string[];
+  /** The purpose of the Factory message that opens a round of this phase. */
+  purpose: TranscriptPurpose;
+  /** Which round of the phase this is, 1-based: the handoff that ends it. */
+  round: number;
+  /** The message that opens the phase, built from what came before it. */
+  opening: () => string;
+}
+
+/** What an Agent's transcript shows about a phase. */
+interface PhaseInspection {
+  /** The handoff the phase produced before the restart, if it ran already. */
+  handoff: Handoff | null;
+  /** What the phase does next. */
+  next: "send" | "continue" | "nudge";
+  /** Nudges already delivered in this phase. */
+  nudges: number;
 }
 
 /** Options for the Factory's Session manager. */
@@ -114,6 +174,11 @@ function newAgentId(): string {
   return `agt_${crypto.randomBytes(4).toString("hex")}`;
 }
 
+/** True when a Session is over: it never runs again. */
+export function isTerminalStatus(status: string): boolean {
+  return (TERMINAL_SESSION_STATUSES as readonly string[]).includes(status);
+}
+
 function toAgentSummary(row: AgentRow): AgentSummary {
   return {
     id: row.id,
@@ -135,6 +200,7 @@ function toSession(row: SessionRow, agents: AgentSummary[]): Session {
     model: row.model,
     autoApproveFinal: row.autoApproveFinal,
     status: row.status as SessionStatus,
+    paused: row.paused,
     error: row.error,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
@@ -160,6 +226,140 @@ function integerParam(name: string, raw: string | undefined, fallback: number, m
   const value = Number.parseInt(raw.trim(), 10);
   if (value < min || value > max) throw invalid(`${name} must be between ${min} and ${max} (got ${value})`);
   return value;
+}
+
+/** A tool call of the conversation that has no tool result yet. */
+interface OpenToolCall {
+  id: string;
+  name: string;
+}
+
+/**
+ * The tool calls in a conversation that no tool result answers: what was in
+ * flight when the Factory stopped. Order is the order of the calls.
+ */
+export function openToolCalls(messages: readonly Message[]): OpenToolCall[] {
+  const answered = new Set<string>();
+  for (const message of messages) {
+    if (message.role === "toolResult") answered.add(message.toolCallId);
+  }
+  const open: OpenToolCall[] = [];
+  for (const message of messages) {
+    if (message.role !== "assistant") continue;
+    for (const block of message.content) {
+      if (block.type === "toolCall" && !answered.has(block.id)) open.push({ id: block.id, name: block.name });
+    }
+  }
+  return open;
+}
+
+/** The tool result the Factory records for a call a crash interrupted. */
+export function interruptedToolResult(call: OpenToolCall): ToolResultMessage {
+  return {
+    role: "toolResult",
+    toolCallId: call.id,
+    toolName: call.name,
+    content: [{ type: "text", text: INTERRUPTED_TOOL_RESULT }],
+    isError: true,
+    timestamp: Date.now(),
+  };
+}
+
+/**
+ * An assistant turn the model never finished: a failed or aborted request
+ * carries no text and no tool calls, so it is no turn of the conversation.
+ */
+function isFailedTurn(message: Message): boolean {
+  if (message.role !== "assistant") return false;
+  const assistant = message as AssistantMessage;
+  if (assistant.stopReason !== "error" && assistant.stopReason !== "aborted") return false;
+  return assistant.content.every((block) => block.type === "text" && block.text === "");
+}
+
+/** The last entry of a phase that is an actual message (failed requests are skipped). */
+function effectiveTail(entries: readonly TranscriptEntry[]): TranscriptEntry | undefined {
+  for (let index = entries.length - 1; index >= 0; index -= 1) {
+    const entry = entries[index] as TranscriptEntry;
+    if (isFailedTurn(entry.message as Message)) continue;
+    return entry;
+  }
+  return undefined;
+}
+
+/** The tool call of an earlier assistant turn that a tool result answers. */
+function toolCallOf(
+  entries: readonly TranscriptEntry[],
+  before: number,
+  toolCallId: string,
+): { name: string; args: Record<string, unknown> } | null {
+  for (let index = before - 1; index >= 0; index -= 1) {
+    const message = (entries[index] as TranscriptEntry).message as Message;
+    if (message.role !== "assistant") continue;
+    for (const block of message.content) {
+      if (block.type === "toolCall" && block.id === toolCallId) {
+        return { name: block.name, args: block.arguments as Record<string, unknown> };
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Read a phase out of an Agent's transcript: has it already handed over (the
+ * `round`-th handoff of its legal control tools)? Has its opening message been
+ * delivered? And what is the next thing the loop does?
+ *
+ * The transcript is the only state this needs, which is what makes a restart
+ * idempotent: running it twice on the same transcript gives the same answer.
+ */
+export function inspectPhase(
+  entries: readonly TranscriptEntry[],
+  spec: { slot: string; legal: readonly string[]; purpose: TranscriptPurpose; round: number },
+): PhaseInspection {
+  const handoffs: number[] = [];
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry = entries[index] as TranscriptEntry;
+    if (entry.role !== "toolResult") continue;
+    const message = entry.message as ToolResultMessage;
+    if (message.isError === true || !spec.legal.includes(message.toolName)) continue;
+    handoffs.push(index);
+  }
+  if (handoffs.length >= spec.round) {
+    const index = handoffs[spec.round - 1] as number;
+    const entry = entries[index] as TranscriptEntry;
+    const message = entry.message as ToolResultMessage;
+    const call = toolCallOf(entries, index, message.toolCallId);
+    if (call === null) {
+      throw new Error(`the ${spec.slot} transcript holds a ${message.toolName} result without its tool call`);
+    }
+    return {
+      handoff: { tool: message.toolName, params: call.args, at: entry.at },
+      next: "continue",
+      nudges: 0,
+    };
+  }
+  // The phase's activity is what the Agent did since its last handoff: the
+  // opening message, the turns it answered and the nudges it was given.
+  const start = handoffs.length === 0 ? 0 : (handoffs[handoffs.length - 1] as number) + 1;
+  const phase = entries.slice(start);
+  let delivered = false;
+  let nudges = 0;
+  for (const entry of phase) {
+    if (entry.role !== "user" || entry.source !== "factory") continue;
+    if (entry.purpose === spec.purpose) delivered = true;
+    else if (entry.purpose === "nudge") nudges += 1;
+  }
+  if (!delivered) return { handoff: null, next: "send", nudges: 0 };
+  const tail = effectiveTail(phase);
+  if (tail === undefined || tail.role === "user") return { handoff: null, next: "continue", nudges };
+  if (tail.role === "assistant") {
+    const hasToolCalls = (tail.message as AssistantMessage).content.some((block) => block.type === "toolCall");
+    // A tool call whose result the crash swallowed was answered with an
+    // interrupted result when the Agent was reopened, so a turn with tool
+    // calls cannot be the tail here; `continue` is the safe answer anyway.
+    return { handoff: null, next: hasToolCalls ? "continue" : "nudge", nudges };
+  }
+  return { handoff: null, next: "continue", nudges };
 }
 
 /** The Factory: everything the daemon does with Sessions. */
@@ -190,9 +390,14 @@ export class Factory {
 
   /** One Session. Throws a 404 `FactoryError` when there is no such Session. */
   getSession(id: string): Session {
+    const row = this.#requireSession(id);
+    return toSession(row, this.#store.listAgents(id).map(toAgentSummary));
+  }
+
+  #requireSession(id: string): SessionRow {
     const row = this.#store.getSession(id);
     if (row === null) throw notFound(`no Session ${id}`);
-    return toSession(row, this.#store.listAgents(id).map(toAgentSummary));
+    return row;
   }
 
   /**
@@ -228,9 +433,8 @@ export class Factory {
       throw invalid(`this build runs only the ${ONE_SHOT_WORKFLOW} Workflow (got ${JSON.stringify(workflow)})`);
     }
 
-    const models = new Map<string, ResolvedModel>();
     for (const { slot } of ONE_SHOT_SLOTS) {
-      models.set(slot, resolveModel(request.model, { slot, env: this.#env }));
+      resolveModel(request.model, { slot, env: this.#env });
     }
     const image = await this.#ensureEnvironment();
 
@@ -252,21 +456,132 @@ export class Factory {
       `session ${sessionId}: launched (${workflow}, model ${request.model}` +
         `${autoApproveFinal ? ", final approval auto-approved" : ""})`,
     );
-    this.#startRun(sessionId, models, image);
+    this.#startRun(sessionId, new SessionGate(false), image);
+    return this.getSession(sessionId);
+  }
+
+  /**
+   * Resume every Session that is not in a terminal state, once, when the
+   * Factory starts: a crash or a restart must not lose a conversation. Each
+   * Session continues from its transcripts in the phase its status names;
+   * a Session that was paused stays paused (its gate holds every new model
+   * request) until the Operator resumes it.
+   *
+   * Recovery is idempotent: nothing is resumed twice (a Session with a live
+   * run is left alone), a finished Session is skipped, and a Session whose
+   * transcript already holds the handoff of its phase does not repeat it.
+   */
+  async recover(): Promise<void> {
+    const unfinished = this.#store.listSessions().filter((row) => !isTerminalStatus(row.status)).reverse();
+    if (unfinished.length === 0) return;
+    let image: EnvironmentImage;
+    try {
+      image = await this.#ensureEnvironment();
+    } catch (error) {
+      // Nothing to run in without the Environment image; the Sessions keep
+      // their state for the next start rather than failing here.
+      this.#log(`factory: ${unfinished.length} Session(s) could not be resumed: ${errorMessage(error)}`);
+      return;
+    }
+    for (const row of unfinished) {
+      if (this.#running.has(row.id)) continue;
+      this.#log(
+        `session ${row.id}: resuming (${row.status}${row.paused ? ", paused" : ""}) after the Factory restarted`,
+      );
+      try {
+        // A Container from before the crash may still be running, with the
+        // tool call that was in flight still alive inside it. It is not
+        // trusted: the call is reported as interrupted and the Container is
+        // replaced on the next tool call.
+        await this.#containers.removeSessionContainers(row.id);
+      } catch (error) {
+        this.#log(`session ${row.id}: could not clean up its Containers: ${errorMessage(error)}`);
+      }
+      this.#startRun(row.id, new SessionGate(row.paused), image);
+    }
+  }
+
+  /**
+   * Pause a Session: no Agent of it starts a new model request until it is
+   * resumed. A request already in flight is allowed to finish. Pausing is
+   * idempotent and durable — a paused Session stays paused across a restart.
+   */
+  async pause(sessionId: string): Promise<Session> {
+    const row = this.#requireSession(sessionId);
+    if (isTerminalStatus(row.status)) {
+      throw conflict("invalid_state", `the Session ${sessionId} is ${row.status}, so it cannot be paused`);
+    }
+    if (row.paused) return this.getSession(sessionId);
+    this.#store.setSessionPaused(sessionId, true);
+    this.#running.get(sessionId)?.gate.pause();
+    this.#log(`session ${sessionId}: paused by the Operator`);
+    return this.getSession(sessionId);
+  }
+
+  /**
+   * Resume a paused Session: its Agents carry on exactly where they stopped.
+   * Resuming a Session that is not paused changes nothing. A terminal Session
+   * cannot be resumed.
+   */
+  async resume(sessionId: string): Promise<Session> {
+    const row = this.#requireSession(sessionId);
+    if (isTerminalStatus(row.status)) {
+      throw conflict("invalid_state", `the Session ${sessionId} is ${row.status}, so it cannot be resumed`);
+    }
+    if (!row.paused) return this.getSession(sessionId);
+    this.#store.setSessionPaused(sessionId, false);
+    this.#running.get(sessionId)?.gate.resume();
+    this.#log(`session ${sessionId}: resumed by the Operator`);
+    return this.getSession(sessionId);
+  }
+
+  /**
+   * Abort a Session: it ends in the terminal `aborted` status, its Containers
+   * are removed, and nothing of it makes another model request. Aborting a
+   * Session that is paused releases the pause first. Aborting an already
+   * aborted Session changes nothing; a `completed` or `failed` Session cannot
+   * be aborted.
+   */
+  async abort(sessionId: string): Promise<Session> {
+    const row = this.#requireSession(sessionId);
+    if (isTerminalStatus(row.status)) {
+      if (row.status === "aborted") return this.getSession(sessionId);
+      throw conflict("invalid_state", `the Session ${sessionId} is ${row.status}, so it cannot be aborted`);
+    }
+    this.#log(`session ${sessionId}: aborted by the Operator`);
+    this.#store.setSessionPaused(sessionId, false);
+    const running = this.#running.get(sessionId);
+    if (running === undefined) {
+      // No run in this process: end the Session here.
+      await this.#discardRun(sessionId);
+      this.#store.setSessionStatus(sessionId, "aborted", null);
+      return this.getSession(sessionId);
+    }
+    running.aborted = true;
+    running.gate.abort();
+    running.approve?.();
+    running.active?.abort();
+    await Promise.race([running.done, delay(15_000)]);
+    const settled = this.#store.getSession(sessionId);
+    if (settled !== null && settled.status !== "aborted") {
+      // The run did not settle in time; the Session is over all the same.
+      this.#log(`session ${sessionId}: its run did not stop in time; ending it anyway`);
+      this.#store.setSessionStatus(sessionId, "aborted", null);
+    }
     return this.getSession(sessionId);
   }
 
   /**
    * Give Final approval to a Session that is waiting for it. A Session that is
-   * not waiting for approval cannot be approved: that is a 409.
+   * not waiting for approval cannot be approved: that is a 409 (an aborted,
+   * completed or failed Session included).
    *
    * The run finishes first — it removes the Containers and marks the Session
    * completed — and only then does the response report the final state, so a
    * Session the API calls `completed` has nothing left running.
    */
   async giveFinalApproval(sessionId: string, note?: string): Promise<Session> {
-    const row = this.#store.getSession(sessionId);
-    if (row === null) throw notFound(`no Session ${sessionId}`);
+    const row = this.#requireSession(sessionId);
     if (row.status !== "awaiting_final_approval") {
       throw conflict(
         "invalid_state",
@@ -279,7 +594,7 @@ export class Factory {
     );
     const running = this.#running.get(sessionId);
     if (running === undefined) {
-      // No live run to wake (ticket 04 resumes Sessions after a restart).
+      // No live run to wake (the daemon recovered it before it could wait).
       this.#store.setSessionStatus(sessionId, "completed", null);
       for (const agent of this.#store.listAgents(sessionId)) {
         this.#store.setAgentStatus(sessionId, agent.slot, "done");
@@ -293,14 +608,15 @@ export class Factory {
 
   /**
    * Stop every running Session and remove its Containers. Called when the
-   * daemon shuts down; the Sessions keep the status they had, so ticket 04 can
-   * pick them up again.
+   * daemon shuts down; the Sessions keep the status they had (and stay paused
+   * if they were), so the next start resumes them.
    */
   async close(): Promise<void> {
     this.#closed = true;
     const running = [...this.#running.values()];
     for (const session of running) {
       session.closed = true;
+      session.gate.close();
       session.approve?.();
       session.active?.abort();
     }
@@ -327,27 +643,36 @@ export class Factory {
     return this.#environment;
   }
 
-  #startRun(sessionId: string, models: Map<string, ResolvedModel>, image: EnvironmentImage): void {
+  /** Start the run of one Session. Never two runs for one Session. */
+  #startRun(sessionId: string, gate: SessionGate, image: EnvironmentImage): void {
+    if (this.#running.has(sessionId)) return;
     const running: RunningSession = {
       id: sessionId,
       closed: false,
+      aborted: false,
+      gate,
       approve: null,
       active: null,
       agents: [],
       done: Promise.resolve(),
     };
     this.#running.set(sessionId, running);
-    running.done = this.#run(running, models, image)
+    running.done = this.#run(running, image)
       .catch((error: unknown) => {
         // `#run` reports its own failures; this is the last line of defence.
-        this.#fail(running, errorMessage(error));
+        if (error instanceof SessionAborted || running.aborted) {
+          this.#store.setSessionPaused(sessionId, false);
+          this.#setStatus(running, "aborted");
+        } else if (!(error instanceof SessionClosed) && !running.closed) {
+          this.#fail(running, errorMessage(error));
+        }
       })
       .finally(() => {
         this.#running.delete(sessionId);
       });
   }
 
-  async #run(running: RunningSession, models: Map<string, ResolvedModel>, image: EnvironmentImage): Promise<void> {
+  async #run(running: RunningSession, image: EnvironmentImage): Promise<void> {
     const sessionId = running.id;
     const row = this.#store.getSession(sessionId);
     if (row === null) throw new Error(`the Session ${sessionId} disappeared from the store`);
@@ -355,49 +680,49 @@ export class Factory {
     fs.mkdirSync(sandboxDir, { recursive: true, mode: 0o700 });
 
     try {
+      this.#checkStopped(running);
       const agents = new Map<string, AgentRun>();
       for (const { slot, role } of ONE_SHOT_SLOTS) {
         const agentRow = this.#store.getAgent(sessionId, slot);
-        const model = models.get(slot);
-        if (agentRow === null || model === undefined) throw new Error(`the Slot ${slot} has no Agent`);
-        agents.set(slot, this.#openAgent(running, agentRow, model, image, sandboxDir, role));
+        if (agentRow === null) throw new Error(`the Slot ${slot} has no Agent`);
+        agents.set(slot, this.#openAgent(running, agentRow, row.model, image, sandboxDir, role));
       }
       const worker = agents.get("worker");
       const reviewer = agents.get("reviewer");
       if (worker === undefined || reviewer === undefined) throw new Error("the one-shot Workflow needs both Slots");
 
       // The worker's first round.
-      let submission = await this.#phase(
-        running,
-        worker,
-        "worker_working",
-        [SUBMIT_RESULT],
-        workerTaskMessage(row.prompt),
-        "task",
-      );
       let round = 1;
+      let submission = await this.#phase(running, {
+        agent: worker,
+        status: "worker_working",
+        legal: [SUBMIT_RESULT],
+        purpose: "task",
+        round: 1,
+        opening: () => workerTaskMessage(row.prompt),
+      });
       for (;;) {
-        const verdict = await this.#phase(
-          running,
-          reviewer,
-          "reviewer_reviewing",
-          [ACCEPT_RESULT, REQUEST_RESULT_CHANGES],
-          reviewerTaskMessage(row.prompt, submission, round),
-          "review",
-        );
+        const verdict = await this.#phase(running, {
+          agent: reviewer,
+          status: "reviewer_reviewing",
+          legal: [ACCEPT_RESULT, REQUEST_RESULT_CHANGES],
+          purpose: "review",
+          round,
+          opening: () => reviewerTaskMessage(row.prompt, submission, round),
+        });
         if (verdict.tool === ACCEPT_RESULT) break;
         round += 1;
         if (round > MAX_REVIEW_ROUNDS) {
           throw new Error(`the reviewer asked for changes ${MAX_REVIEW_ROUNDS} times; the Session is giving up`);
         }
-        submission = await this.#phase(
-          running,
-          worker,
-          "worker_working",
-          [SUBMIT_RESULT],
-          changesRequestedMessage(verdict),
-          "changes-requested",
-        );
+        submission = await this.#phase(running, {
+          agent: worker,
+          status: "worker_working",
+          legal: [SUBMIT_RESULT],
+          purpose: "changes-requested",
+          round,
+          opening: () => changesRequestedMessage(verdict),
+        });
       }
 
       // The reviewer accepted. Final approval is either the launch flag's
@@ -410,10 +735,11 @@ export class Factory {
             running.approve = null;
             resolve();
           };
-          if (running.closed) running.approve();
+          if (running.closed || running.aborted) running.approve();
         });
-        if (running.closed) throw new SessionClosed();
+        running.approve = null;
       }
+      this.#checkStopped(running);
       // A completed Session has nothing left running: the Containers go first,
       // then the status.
       await this.#removeContainers(running);
@@ -423,7 +749,10 @@ export class Factory {
         `session ${sessionId}: completed${row.autoApproveFinal ? " (Final approval auto-approved by the launch flag)" : ""}`,
       );
     } catch (error) {
-      if (error instanceof SessionClosed || running.closed) {
+      if (error instanceof SessionAborted || running.aborted) {
+        this.#store.setSessionPaused(sessionId, false);
+        this.#setStatus(running, "aborted");
+      } else if (error instanceof SessionClosed || running.closed) {
         this.#log(`session ${sessionId}: stopped because the Factory is shutting down`);
       } else {
         this.#fail(running, errorMessage(error));
@@ -438,6 +767,12 @@ export class Factory {
     }
   }
 
+  /** Throw when the run must stop instead of doing more work. */
+  #checkStopped(running: RunningSession): void {
+    if (running.aborted) throw new SessionAborted();
+    if (running.closed) throw new SessionClosed();
+  }
+
   /** Remove every Container of a run. Safe to call twice. */
   async #removeContainers(running: RunningSession): Promise<void> {
     for (const agent of running.agents) {
@@ -449,10 +784,22 @@ export class Factory {
     }
   }
 
+  /** Remove what a Session left running, without a live run to do it. */
+  async #discardRun(sessionId: string): Promise<void> {
+    try {
+      await this.#containers.removeSessionContainers(sessionId);
+    } catch (error) {
+      this.#log(`session ${sessionId}: could not remove its Containers: ${errorMessage(error)}`);
+    }
+    for (const agent of this.#store.listAgents(sessionId)) {
+      if (agent.status === "working") this.#store.setAgentStatus(sessionId, agent.slot, "idle");
+    }
+  }
+
   #openAgent(
     running: RunningSession,
     agentRow: AgentRow,
-    model: ResolvedModel,
+    modelSpec: string,
     image: EnvironmentImage,
     sandboxDir: string,
     role: AgentRole,
@@ -474,6 +821,24 @@ export class Factory {
       agentId: agentRow.id,
       slot,
     });
+    if (transcript.repairedTornTail) {
+      this.#log(`session ${sessionId}: the ${slot} transcript ended in a half-written line; it was dropped`);
+    }
+    // The transcript is the conversation: replay it, and answer the tool calls
+    // a crash interrupted so the model hears about them.
+    const entries: TranscriptEntry[] = [...transcript.existing];
+    const history: Message[] = entries.map((entry) => entry.message as Message);
+    for (const call of openToolCalls(history)) {
+      const message = interruptedToolResult(call);
+      entries.push(transcript.append({ source: "tool", message }));
+      history.push(message);
+      this.#log(
+        `session ${sessionId}: the ${slot} tool call ${call.name} was in flight when the Factory stopped; it is reported as interrupted`,
+      );
+    }
+    // A resumed Agent continues the scripted turns it has not answered yet.
+    const consumed = entries.filter((entry) => entry.role === "assistant").length;
+    const model = resolveModel(modelSpec, { slot, env: this.#env, consumed });
     const control = newControlState();
     const conversationRef: { current: AgentConversation | null } = { current: null };
     const tools: AgentTool[] = [
@@ -490,46 +855,79 @@ export class Factory {
       systemPrompt: role === "worker" ? WORKER_SYSTEM_PROMPT : REVIEWER_SYSTEM_PROMPT,
       model,
       tools,
+      ...(history.length === 0 ? {} : { history }),
       onMessage: (record) => {
-        transcript.append(record);
+        entries.push(transcript.append(record));
+      },
+      // Every model request of the Session passes the pause gate here.
+      beforeRequest: async (_context, signal) => {
+        await running.gate.pass(signal);
       },
     });
     conversationRef.current = conversation;
-    const agent: AgentRun = { slot, role, agentId: agentRow.id, container, transcript, control, conversation };
+    const agent: AgentRun = { slot, role, agentId: agentRow.id, container, transcript, control, conversation, entries };
     running.agents.push(agent);
     return agent;
   }
 
   /**
-   * Run one phase of an Agent: hand it a message, run until it calls a legal
-   * control tool, and nudge it when a turn ends without one. Returns the
-   * accepted handoff.
+   * Run one phase of an Agent: hand it the round's message, run until it calls
+   * a legal control tool, and nudge it when a turn ends without one. Returns
+   * the accepted handoff — or, when the Factory restarted into the middle of
+   * this phase, the handoff its transcript already holds.
    */
-  async #phase(
-    running: RunningSession,
-    agent: AgentRun,
-    status: SessionStatus,
-    legal: string[],
-    message: string,
-    purpose: TranscriptPurpose,
-  ): Promise<Handoff> {
+  async #phase(running: RunningSession, spec: PhaseSpec): Promise<Handoff> {
+    const { agent, status, legal, purpose, round } = spec;
+    this.#checkStopped(running);
     const state = agent.control;
     state.status = status;
     state.activeSlot = agent.slot;
     state.legal = [...legal];
     state.handoff = null;
+
+    const inspection = inspectPhase(agent.entries, { slot: agent.slot, legal, purpose, round });
+    if (inspection.handoff !== null) {
+      state.activeSlot = null;
+      state.legal = [];
+      const current = this.#store.getAgent(running.id, agent.slot);
+      if (current?.status === "working") this.#store.setAgentStatus(running.id, agent.slot, "idle");
+      this.#log(
+        `session ${running.id}: ${agent.slot} had already called ${inspection.handoff.tool} in round ${round}; ` +
+          "continuing from its transcript",
+      );
+      return inspection.handoff;
+    }
+
+    // What the loop does first: the opening message, a nudge, or continuing
+    // the conversation the transcript already holds.
+    let step: { kind: "send"; text: string; purpose: TranscriptPurpose } | { kind: "continue" };
+    let nudges = inspection.nudges;
+    if (inspection.next === "continue") {
+      step = { kind: "continue" };
+    } else if (inspection.next === "nudge") {
+      if (nudges >= MAX_NUDGES) {
+        throw new Error(
+          `${agent.slot} ended ${nudges + 1} turns without calling a control tool (legal control tools: ${legal.join(", ")})`,
+        );
+      }
+      this.#log(`session ${running.id}: nudging ${agent.slot} (its turn ended without a control tool)`);
+      step = { kind: "send", text: nudgeMessage(status, legal), purpose: "nudge" };
+    } else {
+      step = { kind: "send", text: spec.opening(), purpose };
+    }
+
     this.#setStatus(running, status);
     this.#store.setAgentStatus(running.id, agent.slot, "working");
     running.active = agent.conversation;
 
-    let text = message;
-    let currentPurpose = purpose;
-    let nudges = 0;
     let recorded: Handoff | null = null;
     try {
       for (;;) {
-        const outcome = await agent.conversation.send(text, { purpose: currentPurpose });
-        if (running.closed) throw new SessionClosed();
+        const outcome =
+          step.kind === "continue"
+            ? await agent.conversation.continue()
+            : await agent.conversation.send(step.text, { purpose: step.purpose });
+        this.#checkStopped(running);
         if (outcome.reason === "error") {
           throw new Error(`${agent.slot}: the model request failed: ${outcome.error ?? "unknown error"}`);
         }
@@ -547,13 +945,12 @@ export class Factory {
           );
         }
         this.#log(`session ${running.id}: nudging ${agent.slot} (its turn ended without a control tool)`);
-        text = nudgeMessage(status, legal);
-        currentPurpose = "nudge";
+        step = { kind: "send", text: nudgeMessage(status, legal), purpose: "nudge" };
       }
     } finally {
       running.active = null;
       const current = this.#store.getAgent(running.id, agent.slot);
-      if (!running.closed && current?.status === "working") {
+      if (!running.closed && !running.aborted && current?.status === "working") {
         this.#store.setAgentStatus(running.id, agent.slot, "idle");
       }
     }
@@ -567,12 +964,13 @@ export class Factory {
     return recorded as Handoff;
   }
 
-  #setStatus(running: RunningSession, status: SessionStatus): void {
-    this.#store.setSessionStatus(running.id, status, null);
+  #setStatus(running: RunningSession, status: SessionStatus, error: string | null = null): void {
+    this.#store.setSessionStatus(running.id, status, error);
+    if (isTerminalStatus(status)) this.#store.setSessionPaused(running.id, false);
   }
 
   #fail(running: RunningSession, message: string): void {
-    this.#store.setSessionStatus(running.id, "failed", message);
+    this.#setStatus(running, "failed", message);
     this.#log(`session ${running.id}: failed: ${message}`);
   }
 }

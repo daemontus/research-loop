@@ -3,8 +3,11 @@
  *
  * It owns the SQLite store in the data directory, token auth on every API
  * request, a localhost bind by default, the static Dashboard, and the REST
- * API that launches Sessions, reports them and takes the Operator's Final
- * approval (see `docs/v2/api.md`).
+ * API that launches Sessions, reports them, pauses, resumes and aborts them
+ * and takes the Operator's Final approval (see `docs/v2/api.md`).
+ *
+ * On start it resumes every Session the previous run of the daemon left
+ * unfinished (`Factory.recover`), before it listens for requests.
  */
 import http from "node:http";
 import type { IncomingMessage, ServerResponse } from "node:http";
@@ -13,7 +16,7 @@ import type { AddressInfo } from "node:net";
 import { errorMessage, FactoryError } from "../errors.ts";
 import type { Factory } from "../sessions/manager.ts";
 import { Factory as SessionFactory } from "../sessions/manager.ts";
-import { HealthResponse, LaunchSessionRequest, FinalApprovalRequest } from "../schema.ts";
+import { HealthResponse, LaunchSessionRequest, FinalApprovalRequest, SessionControlRequest } from "../schema.ts";
 import { PACKAGE_NAME, VERSION } from "../version.ts";
 import { readJsonBody, sendApiError, sendJson, validateBody } from "./http.ts";
 import { defaultWebRoot, serveStatic } from "./static-files.ts";
@@ -130,6 +133,21 @@ async function handleApi(
       return;
     }
 
+    // /api/sessions/{id}/pause, /resume, /abort
+    if (parts.length === 4 && (parts[3] === "pause" || parts[3] === "resume" || parts[3] === "abort")) {
+      if (method !== "POST") return methodNotAllowed(res, req, pathname);
+      validateBody(SessionControlRequest, await readJsonBody(req));
+      const action = parts[3];
+      const session =
+        action === "pause"
+          ? await factory.pause(sessionId)
+          : action === "resume"
+            ? await factory.resume(sessionId)
+            : await factory.abort(sessionId);
+      sendJson(res, 200, session);
+      return;
+    }
+
     // /api/sessions/{id}/agents/{slot}/transcript
     if (parts.length === 6 && parts[3] === "agents" && parts[5] === "transcript") {
       if (!READ_METHODS.has(method)) return methodNotAllowed(res, req, pathname);
@@ -166,6 +184,10 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   }
 
   const factory = new SessionFactory({ home: paths.home, store, env, log });
+
+  // Pick up every Session the last run of the daemon left unfinished. This
+  // runs before the port opens, so no request can race the recovery.
+  await factory.recover();
 
   const server = http.createServer((req, res) => {
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);

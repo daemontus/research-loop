@@ -70,7 +70,12 @@ export type WorkflowName = Static<typeof WorkflowName>;
 /**
  * A Session's status. For a one-shot Session it is also the Workflow's state:
  * the worker is working, the reviewer is reviewing, the Session waits for the
- * Operator's Final approval, or it has completed or failed.
+ * Operator's Final approval, or it has ended — completed, failed or `aborted`
+ * (the Operator stopped it).
+ *
+ * `completed`, `failed` and `aborted` are terminal: a Session in one of them
+ * never runs again. Pausing is not a status but the `paused` flag of a
+ * Session, so a paused Session still says which phase it is paused in.
  */
 export const SessionStatus = Type.Union(
   [
@@ -79,10 +84,14 @@ export const SessionStatus = Type.Union(
     Type.Literal("awaiting_final_approval"),
     Type.Literal("completed"),
     Type.Literal("failed"),
+    Type.Literal("aborted"),
   ],
   { $id: "SessionStatus" },
 );
 export type SessionStatus = Static<typeof SessionStatus>;
+
+/** The statuses a Session never leaves: it is over. */
+export const TERMINAL_SESSION_STATUSES: readonly SessionStatus[] = ["completed", "failed", "aborted"];
 
 /** A Slot's Role: the kind of part an Agent plays. */
 export const AgentRole = Type.Union([Type.Literal("worker"), Type.Literal("reviewer")], { $id: "AgentRole" });
@@ -126,6 +135,9 @@ export const Session = Type.Object(
     model: Type.String({ description: "the model string every Agent of the Session runs on" }),
     autoApproveFinal: Type.Boolean({ description: "true when the launch flag skips waiting for Final approval" }),
     status: SessionStatus,
+    paused: Type.Boolean({
+      description: "true while the Session is paused: no Agent of it makes a new model request until it is resumed",
+    }),
     error: Type.Union([Type.String(), Type.Null()], { description: "why the Session failed, when it did" }),
     createdAt: Type.String({ format: "date-time" }),
     updatedAt: Type.String({ format: "date-time" }),
@@ -162,6 +174,16 @@ export const FinalApprovalRequest = Type.Object(
   { $id: "FinalApprovalRequest", additionalProperties: false },
 );
 export type FinalApprovalRequest = Static<typeof FinalApprovalRequest>;
+
+/**
+ * `POST /api/sessions/{id}/pause`, `/resume` and `/abort`: pause a Session,
+ * resume it, or abort it. They take no fields; an empty body is fine.
+ */
+export const SessionControlRequest = Type.Object(
+  {},
+  { $id: "SessionControlRequest", additionalProperties: false },
+);
+export type SessionControlRequest = Static<typeof SessionControlRequest>;
 
 // ---------------------------------------------------------------------------
 // Transcripts

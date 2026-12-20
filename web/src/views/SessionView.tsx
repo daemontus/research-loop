@@ -1,7 +1,14 @@
 import { useCallback, useEffect, useState, type JSX } from "react";
 
-import { fetchSession, giveFinalApproval, type Session } from "../api.ts";
-import { statusLabel, timeLabel } from "../format.ts";
+import {
+  abortSession,
+  fetchSession,
+  giveFinalApproval,
+  pauseSession,
+  resumeSession,
+  type Session,
+} from "../api.ts";
+import { isTerminalStatus, statusLabel, timeLabel } from "../format.ts";
 
 const POLL_MS = 2000;
 
@@ -14,7 +21,10 @@ interface Props {
   onBack: () => void;
 }
 
-/** One Session: what was asked, its status, its Agents, and the Final approval button. */
+/**
+ * One Session: what was asked, its status, its Agents, and its controls — pause,
+ * resume, abort, and Final approval while the Session waits for it.
+ */
 export function SessionView({ token, sessionId, onOpenTranscript, onBack }: Props): JSX.Element {
   const [session, setSession] = useState<Session | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -47,16 +57,21 @@ export function SessionView({ token, sessionId, onOpenTranscript, onBack }: Prop
     };
   }, [refresh]);
 
-  const approve = useCallback(() => {
-    setBusy(true);
-    giveFinalApproval(token, sessionId)
-      .then((result) => {
-        setSession(result);
-        setError(null);
-      })
-      .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)))
-      .finally(() => setBusy(false));
-  }, [sessionId, token]);
+  const apply = useCallback(
+    (action: (token: string, id: string) => Promise<Session>) => {
+      setBusy(true);
+      action(token, sessionId)
+        .then((result) => {
+          setSession(result);
+          setError(null);
+        })
+        .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)))
+        .finally(() => setBusy(false));
+    },
+    [sessionId, token],
+  );
+
+  const approve = useCallback(() => apply(giveFinalApproval), [apply]);
 
   return (
     <div className="stack">
@@ -79,7 +94,12 @@ export function SessionView({ token, sessionId, onOpenTranscript, onBack }: Prop
               <dd>
                 <span className={`badge status-${session.status}`} data-testid="session-status">
                   {statusLabel(session.status)}
-                </span>
+                </span>{" "}
+                {session.paused ? (
+                  <span className="badge status-paused" data-testid="session-paused">
+                    paused
+                  </span>
+                ) : null}
               </dd>
               <dt>Session</dt>
               <dd>{session.id}</dd>
@@ -97,13 +117,44 @@ export function SessionView({ token, sessionId, onOpenTranscript, onBack }: Prop
                 {session.error}
               </p>
             ) : null}
-            {session.status === "awaiting_final_approval" ? (
-              <p>
+            <div className="session-actions">
+              {!isTerminalStatus(session.status) && !session.paused ? (
+                <button
+                  type="button"
+                  data-testid="pause-session"
+                  disabled={busy}
+                  onClick={() => apply(pauseSession)}
+                >
+                  Pause
+                </button>
+              ) : null}
+              {!isTerminalStatus(session.status) && session.paused ? (
+                <button
+                  type="button"
+                  data-testid="resume-session"
+                  disabled={busy}
+                  onClick={() => apply(resumeSession)}
+                >
+                  Resume
+                </button>
+              ) : null}
+              {!isTerminalStatus(session.status) ? (
+                <button
+                  type="button"
+                  className="danger"
+                  data-testid="abort-session"
+                  disabled={busy}
+                  onClick={() => apply(abortSession)}
+                >
+                  Abort
+                </button>
+              ) : null}
+              {session.status === "awaiting_final_approval" ? (
                 <button type="button" data-testid="give-final-approval" disabled={busy} onClick={approve}>
                   Give Final approval
                 </button>
-              </p>
-            ) : null}
+              ) : null}
+            </div>
 
             <h3>Agents</h3>
             <ul className="agent-list">

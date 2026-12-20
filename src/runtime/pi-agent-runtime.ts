@@ -6,6 +6,9 @@
  * tools, the subscription that reports every message to the transcript, the
  * `streamFn` that hosts the before-request gate, and a cap on how many model
  * requests a single run may make.
+ *
+ * A conversation can be reopened from its transcript (`history`) and continued
+ * (`continue()`), which is how a Session survives a Factory restart.
  */
 import { Agent } from "@earendil-works/pi-agent-core";
 import type { AgentEvent } from "@earendil-works/pi-agent-core";
@@ -47,6 +50,12 @@ class PiAgentConversation implements AgentConversation {
   #toolCallsInCurrentTurn = 0;
   /** The label of the factory message sent next, until its `message_end` arrives. */
   #pendingPurpose: SendOptions["purpose"] | null = null;
+  /**
+   * True when the before-request gate refused a request (the Session was
+   * paused and then aborted or closed). pi ends such a run with an assistant
+   * message that carries nothing; it is no turn and is not recorded.
+   */
+  #refused = false;
 
   constructor(options: OpenConversationOptions, maxRequestsPerRun: number) {
     this.slot = options.slot;
@@ -65,10 +74,17 @@ class PiAgentConversation implements AgentConversation {
       streamFn: async (model, context, streamOptions) => {
         // The gate: a pause waits here, a Provider slot is taken here.
         this.#requests += 1;
-        await options.beforeRequest?.(
-          { slot: options.slot, requestIndex: this.#requests },
-          streamOptions?.signal ?? new AbortController().signal,
-        );
+        try {
+          await options.beforeRequest?.(
+            { slot: options.slot, requestIndex: this.#requests },
+            streamOptions?.signal ?? new AbortController().signal,
+          );
+        } catch (error) {
+          // No request was made: the stream function is not called, so no
+          // response is consumed and no turn is recorded.
+          this.#refused = true;
+          throw error;
+        }
         return options.model.streamSimple(model, context, streamOptions);
       },
       finishTurn: () => {
@@ -112,6 +128,14 @@ class PiAgentConversation implements AgentConversation {
       return;
     }
     if (message.role === "assistant") {
+      if (this.#refused && (message.stopReason === "error" || message.stopReason === "aborted")) {
+        // The gate refused the request, so the model never answered: pi's
+        // failure message is not a turn of the conversation and is not
+        // recorded (nor replayed after a restart).
+        this.#refused = false;
+        this.#pendingPurpose = null;
+        return;
+      }
       this.#toolCallsInCurrentTurn = message.content.filter((block) => block.type === "toolCall").length;
       this.#record({ source: "agent", message });
       return;
@@ -127,6 +151,7 @@ class PiAgentConversation implements AgentConversation {
       timestamp: Date.now(),
     };
     this.#requests = 0;
+    this.#refused = false;
     this.#pendingPurpose = options.purpose;
     try {
       await this.#agent.prompt(message);
@@ -139,6 +164,27 @@ class PiAgentConversation implements AgentConversation {
       };
     }
     this.#pendingPurpose = null;
+    return this.#outcome();
+  }
+
+  async continue(): Promise<RunOutcome> {
+    this.#requests = 0;
+    this.#refused = false;
+    this.#pendingPurpose = null;
+    try {
+      await this.#agent.continue();
+    } catch (error) {
+      return {
+        reason: "error",
+        turns: this.#requests,
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+    return this.#outcome();
+  }
+
+  /** How the run that just ended left the last assistant message. */
+  #outcome(): RunOutcome {
     const last = lastAssistant(this.#agent.state.messages);
     if (last?.stopReason === "error") {
       return { reason: "error", turns: this.#requests, error: errorText(last) };

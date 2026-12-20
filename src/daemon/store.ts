@@ -17,7 +17,7 @@ import { Value } from "typebox/value";
 import { ConfigRecord } from "../schema.ts";
 
 /** Schema version written by this build. */
-export const SCHEMA_VERSION = 2;
+export const SCHEMA_VERSION = 3;
 
 const MIGRATIONS: string[] = [
   // 1: the configuration records and the Factory's own metadata.
@@ -58,6 +58,11 @@ const MIGRATIONS: string[] = [
   );
   CREATE INDEX agents_session ON agents(session_id);
   `,
+  // 3: pausing a Session is durable, so a Session paused before a restart
+  // stays paused after it.
+  `
+  ALTER TABLE sessions ADD COLUMN paused INTEGER NOT NULL DEFAULT 0;
+  `,
 ];
 
 /** A Session as stored. */
@@ -68,6 +73,7 @@ export interface SessionRow {
   model: string;
   autoApproveFinal: boolean;
   status: string;
+  paused: boolean;
   error: string | null;
   createdAt: string;
   updatedAt: string;
@@ -93,6 +99,8 @@ export interface NewSession {
   model: string;
   autoApproveFinal: boolean;
   status: string;
+  /** A Session starts unpaused unless it says otherwise. */
+  paused?: boolean;
 }
 
 /** What is needed to record a new Agent. */
@@ -119,6 +127,7 @@ interface RawSession {
   model: string;
   auto_approve_final: number;
   status: string;
+  paused: number;
   error: string | null;
   created_at: string;
   updated_at: string;
@@ -136,7 +145,7 @@ interface RawAgent {
 }
 
 const SESSION_COLUMNS =
-  "SELECT id, workflow, prompt, model, auto_approve_final, status, error, created_at, updated_at";
+  "SELECT id, workflow, prompt, model, auto_approve_final, status, paused, error, created_at, updated_at";
 const AGENT_COLUMNS = "SELECT id, session_id, slot, role, model, status, created_at, updated_at";
 
 function toSessionRow(row: RawSession): SessionRow {
@@ -147,6 +156,7 @@ function toSessionRow(row: RawSession): SessionRow {
     model: row.model,
     autoApproveFinal: row.auto_approve_final === 1,
     status: row.status,
+    paused: row.paused === 1,
     error: row.error,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -265,10 +275,21 @@ export class FactoryStore {
     const now = new Date().toISOString();
     this.#db
       .prepare(
-        `INSERT INTO sessions (id, workflow, prompt, model, auto_approve_final, status, error, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+        `INSERT INTO sessions
+           (id, workflow, prompt, model, auto_approve_final, status, paused, error, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
       )
-      .run(session.id, session.workflow, session.prompt, session.model, session.autoApproveFinal ? 1 : 0, session.status, now, now);
+      .run(
+        session.id,
+        session.workflow,
+        session.prompt,
+        session.model,
+        session.autoApproveFinal ? 1 : 0,
+        session.status,
+        session.paused === true ? 1 : 0,
+        now,
+        now,
+      );
     const row = this.getSession(session.id);
     if (row === null) throw new Error(`the Session ${session.id} was not stored`);
     return row;
@@ -293,6 +314,13 @@ export class FactoryStore {
     this.#db
       .prepare("UPDATE sessions SET status = ?, error = ?, updated_at = ? WHERE id = ?")
       .run(status, error, new Date().toISOString(), id);
+  }
+
+  /** Pause or resume a Session. The flag is durable: it survives a restart. */
+  setSessionPaused(id: string, paused: boolean): void {
+    this.#db
+      .prepare("UPDATE sessions SET paused = ?, updated_at = ? WHERE id = ?")
+      .run(paused ? 1 : 0, new Date().toISOString(), id);
   }
 
   // -- Agents -------------------------------------------------------------

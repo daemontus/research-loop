@@ -101,6 +101,14 @@ export interface AgentConversation {
    * until the Agent stops (no more tool calls) or the run is aborted.
    */
   send(text: string, options: SendOptions): Promise<RunOutcome>;
+  /**
+   * Continue the conversation from the transcript it already holds, without
+   * adding a message: the run picks up where it stopped — after a Factory
+   * restart (ticket 04) or after a tool call that was reported as interrupted.
+   * The last message of the conversation must be a Factory message or a tool
+   * result (the message the model has not answered yet).
+   */
+  continue(): Promise<RunOutcome>;
   /** Abort the run in progress, if any. */
   abort(): void;
   /** How many tool calls the assistant message being executed holds. */

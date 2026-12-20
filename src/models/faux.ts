@@ -34,6 +34,16 @@
  * unless it says otherwise. When a Slot's turns run out, the faux provider
  * answers with an error turn ("No more faux responses queued"), so a script
  * that does not match the Workflow fails the Session with a clear message.
+ *
+ * A resumed Agent (`consumed`) skips the turns its transcript shows it has
+ * already answered, so a Session that survives a Factory restart continues the
+ * script and never repeats a turn.
+ *
+ * For tests that need to know which requests reached the model, the optional
+ * `PAT_A_MAT_FAUX_TRACE` names a file the adapter appends one JSON line to per
+ * model request, after the pause gate of the `AgentRuntime`: a request that is
+ * held back by a pause leaves no line. The line holds the Slot, the request's
+ * ordinal and a short summary of the context the model was given.
  */
 import fs from "node:fs";
 
@@ -45,6 +55,9 @@ import type { ResolvedModel } from "../runtime/types.ts";
 
 /** Name of the environment variable that holds the path of the turn script. */
 export const FAUX_SCRIPT_ENV = "PAT_A_MAT_FAUX_SCRIPT";
+
+/** Name of the environment variable that names the optional request trace file. */
+export const FAUX_TRACE_ENV = "PAT_A_MAT_FAUX_TRACE";
 
 /** The provider name of the faux provider. */
 export const FAUX_PROVIDER = "faux";
@@ -171,13 +184,108 @@ export function fauxTurnsToResponses(turns: readonly FauxTurn[]): FauxResponseSt
   });
 }
 
+/** One message of a request, as the faux request trace records it. */
+export interface FauxTraceMessage {
+  role: string;
+  /** The message's text (or a tool result's output), cut to 200 characters. */
+  text?: string;
+  /** The tool calls of an assistant turn. */
+  toolCalls?: Array<{ id: string; name: string }>;
+  /** Which tool call a tool result answers. */
+  toolCallId?: string;
+  toolName?: string;
+  isError?: boolean;
+  stopReason?: string;
+}
+
+/** One line of the faux request trace: one model request. */
+export interface FauxTraceRecord {
+  at: string;
+  slot: string;
+  model: string;
+  /** The ordinal of this request within the Agent's conversation. */
+  request: number;
+  messages: FauxTraceMessage[];
+}
+
+const TRACE_TEXT_LIMIT = 200;
+
+function traceText(content: unknown): string {
+  if (typeof content === "string") return content;
+  if (!Array.isArray(content)) return "";
+  const parts: string[] = [];
+  for (const block of content as Array<{ type?: unknown; text?: unknown }>) {
+    if (block.type === "text" && typeof block.text === "string") parts.push(block.text);
+    else if (block.type === "image") parts.push("[image]");
+  }
+  return parts.join("\n");
+}
+
+/** A short, JSON-friendly summary of the messages one request carried. */
+export function summarizeContext(messages: readonly unknown[]): FauxTraceMessage[] {
+  return messages.map((raw) => {
+    const message = (typeof raw === "object" && raw !== null ? raw : {}) as {
+      role?: unknown;
+      content?: unknown;
+      stopReason?: unknown;
+      toolCallId?: unknown;
+      toolName?: unknown;
+      isError?: unknown;
+    };
+    const role = typeof message.role === "string" ? message.role : "unknown";
+    if (role === "system") return { role };
+    const text = traceText(message.content).slice(0, TRACE_TEXT_LIMIT);
+    if (role === "assistant") {
+      const toolCalls: Array<{ id: string; name: string }> = [];
+      if (Array.isArray(message.content)) {
+        for (const block of message.content as Array<{ type?: unknown; id?: unknown; name?: unknown }>) {
+          if (block.type === "toolCall" && typeof block.id === "string" && typeof block.name === "string") {
+            toolCalls.push({ id: block.id, name: block.name });
+          }
+        }
+      }
+      return {
+        role,
+        ...(text === "" ? {} : { text }),
+        ...(toolCalls.length === 0 ? {} : { toolCalls }),
+        ...(typeof message.stopReason === "string" ? { stopReason: message.stopReason } : {}),
+      };
+    }
+    if (role === "toolResult") {
+      return {
+        role,
+        text,
+        ...(typeof message.toolCallId === "string" ? { toolCallId: message.toolCallId } : {}),
+        ...(typeof message.toolName === "string" ? { toolName: message.toolName } : {}),
+        isError: message.isError === true,
+      };
+    }
+    return { role, text };
+  });
+}
+
+function appendTrace(file: string, record: FauxTraceRecord): void {
+  try {
+    fs.appendFileSync(file, `${JSON.stringify(record)}\n`, { mode: 0o600 });
+  } catch (error) {
+    // A trace that cannot be written must fail loudly: a test that counts
+    // requests would otherwise pass on an empty file.
+    throw new Error(
+      `could not append to the faux request trace ${file}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
 /**
  * Resolve a `faux/<id>` model string for one Slot: its own faux provider, its
  * own list of scripted turns, consumed in order by that Agent's requests.
+ * `consumed` turns are skipped — that many responses the Agent's transcript
+ * already holds — so a Session continued after a restart picks up the script
+ * where it stopped.
  */
 export function resolveFauxModel(
   spec: string,
-  options: { slot: string; modelId: string; env: NodeJS.ProcessEnv },
+  options: { slot: string; modelId: string; env: NodeJS.ProcessEnv; consumed?: number },
 ): ResolvedModel {
   const file = options.env[FAUX_SCRIPT_ENV];
   if (file === undefined || file.trim() === "") {
@@ -197,16 +305,31 @@ export function resolveFauxModel(
       `the faux script ${file} has no turns for Slot "${options.slot}" (it has: ${known})`,
     );
   }
+  const consumed = Math.max(0, Math.floor(options.consumed ?? 0));
+  const remaining = turns.slice(Math.min(consumed, turns.length));
   const faux = fauxProvider({ provider: FAUX_PROVIDER, models: [{ id: options.modelId }] });
-  faux.setResponses(fauxTurnsToResponses(turns));
+  faux.setResponses(fauxTurnsToResponses(remaining));
   const model = faux.getModel(options.modelId);
   if (model === undefined) throw new Error(`the faux provider did not create model ${options.modelId}`);
+  const trace = options.env[FAUX_TRACE_ENV]?.trim();
+  let requests = consumed;
   return {
     spec,
     provider: FAUX_PROVIDER,
     modelId: options.modelId,
     model,
-    streamSimple: (requested, context, streamOptions) =>
-      faux.provider.streamSimple(requested, context, streamOptions),
+    streamSimple: (requested, context, streamOptions) => {
+      requests += 1;
+      if (trace !== undefined && trace !== "") {
+        appendTrace(trace, {
+          at: new Date().toISOString(),
+          slot: options.slot,
+          model: options.modelId,
+          request: requests,
+          messages: summarizeContext(context.messages),
+        });
+      }
+      return faux.provider.streamSimple(requested, context, streamOptions);
+    },
   };
 }

@@ -26,7 +26,8 @@ export type SessionStatus =
   | "reviewer_reviewing"
   | "awaiting_final_approval"
   | "completed"
-  | "failed";
+  | "failed"
+  | "aborted";
 
 export interface AgentSummary {
   id: string;
@@ -46,6 +47,8 @@ export interface Session {
   model: string;
   autoApproveFinal: boolean;
   status: SessionStatus;
+  /** True while the Session is paused: no new model requests until it is resumed. */
+  paused: boolean;
   error: string | null;
   createdAt: string;
   updatedAt: string;
@@ -138,6 +141,34 @@ export async function launchSession(
   return await request<Session>(token, "/api/sessions", {
     method: "POST",
     body: JSON.stringify(request_),
+    ...(signal === undefined ? {} : { signal }),
+  });
+}
+
+/** `POST /api/sessions/{id}/pause`: stop new model requests for the Session. */
+export async function pauseSession(token: string, id: string, signal?: AbortSignal): Promise<Session> {
+  return await sessionControl(token, id, "pause", signal);
+}
+
+/** `POST /api/sessions/{id}/resume`: let a paused Session carry on. */
+export async function resumeSession(token: string, id: string, signal?: AbortSignal): Promise<Session> {
+  return await sessionControl(token, id, "resume", signal);
+}
+
+/** `POST /api/sessions/{id}/abort`: end the Session in the terminal `aborted` status. */
+export async function abortSession(token: string, id: string, signal?: AbortSignal): Promise<Session> {
+  return await sessionControl(token, id, "abort", signal);
+}
+
+async function sessionControl(
+  token: string,
+  id: string,
+  action: "pause" | "resume" | "abort",
+  signal?: AbortSignal,
+): Promise<Session> {
+  return await request<Session>(token, `/api/sessions/${encodeURIComponent(id)}/${action}`, {
+    method: "POST",
+    body: JSON.stringify({}),
     ...(signal === undefined ? {} : { signal }),
   });
 }

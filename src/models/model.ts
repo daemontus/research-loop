@@ -29,9 +29,14 @@ export function parseModelSpec(spec: string): ModelSpec | null {
 
 /**
  * Resolve the model string one Agent runs on. `slot` matters because a
- * scripted faux model has its own turns per Slot.
+ * scripted faux model has its own turns per Slot. `consumed` is how many
+ * responses this Agent's transcript already holds: a resumed Agent skips them
+ * so the faux script continues where the conversation stopped.
  */
-export function resolveModel(spec: string, options: { slot: string; env: NodeJS.ProcessEnv }): ResolvedModel {
+export function resolveModel(
+  spec: string,
+  options: { slot: string; env: NodeJS.ProcessEnv; consumed?: number },
+): ResolvedModel {
   const parsed = parseModelSpec(spec);
   if (parsed === null) {
     throw new FactoryError(
@@ -41,7 +46,12 @@ export function resolveModel(spec: string, options: { slot: string; env: NodeJS.
     );
   }
   if (parsed.provider === FAUX_PROVIDER) {
-    return resolveFauxModel(spec.trim(), { slot: options.slot, modelId: parsed.modelId, env: options.env });
+    return resolveFauxModel(spec.trim(), {
+      slot: options.slot,
+      modelId: parsed.modelId,
+      env: options.env,
+      ...(options.consumed === undefined ? {} : { consumed: options.consumed }),
+    });
   }
   throw new FactoryError(
     400,

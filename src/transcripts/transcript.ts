@@ -3,13 +3,19 @@
  *
  * Every message that is sent to or received from an Agent's `AgentRuntime` is
  * appended, in order, as one JSON object on its own line. Lines are never
- * rewritten: the file is the durable record that ticket 04 rehydrates an
- * Agent's conversation from and that compaction (ticket 26) reads.
+ * rewritten: the file is the durable record that an Agent's conversation is
+ * rehydrated from after a Factory restart and that compaction (ticket 26)
+ * reads.
  *
  * The record shape is the `TranscriptEntry` schema in `src/schema.ts`. `seq`
  * makes order and dedupe trivial (it is gapless per Agent and starts at 1),
  * `id` is a stable random identifier and `message` is the pi-ai message object
  * exactly as the `AgentRuntime` saw it.
+ *
+ * A crash can interrupt an append in the middle of a line. A transcript is
+ * therefore read as *complete* newline-terminated entries: whatever follows
+ * the last complete line (a half-written entry) is ignored, and the writer cuts
+ * it off before appending, so the next entry starts on a fresh line.
  */
 import crypto from "node:crypto";
 import fs from "node:fs";
@@ -43,42 +49,85 @@ export function transcriptPath(home: string, sessionId: string, slot: string): s
   return path.join(home, "sessions", sessionId, "agents", slot, "transcript.jsonl");
 }
 
-function parseLine(line: string): TranscriptEntry | null {
-  if (line.trim() === "") return null;
-  const parsed: unknown = JSON.parse(line);
-  if (typeof parsed !== "object" || parsed === null) {
-    throw new Error("a transcript line is not a JSON object");
+/** What reading a transcript file found. */
+export interface TranscriptScan {
+  /** Every complete entry, in file order. */
+  entries: TranscriptEntry[];
+  /** Bytes of the file that hold complete, newline-terminated entries. */
+  validBytes: number;
+  /** True when the file ends in a half-written line (a crash mid-append). */
+  torn: boolean;
+}
+
+/** Parse one transcript line, or null when it is not a transcript entry. */
+function parseEntry(line: string): TranscriptEntry | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(line);
+  } catch {
+    return null;
   }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return null;
+  const seq = (parsed as { seq?: unknown }).seq;
+  if (typeof seq !== "number" || !Number.isInteger(seq) || seq < 1) return null;
   return parsed as TranscriptEntry;
+}
+
+/**
+ * Read a whole transcript file: every complete entry in order, plus how many
+ * bytes of the file are complete lines. A trailing half-written line (what a
+ * crash mid-append leaves behind) is reported as `torn` and left out.
+ */
+export function scanTranscript(file: string): TranscriptScan {
+  let raw: Buffer;
+  try {
+    raw = fs.readFileSync(file);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return { entries: [], validBytes: 0, torn: false };
+    throw error;
+  }
+  const entries: TranscriptEntry[] = [];
+  let validBytes = 0;
+  let start = 0;
+  let torn = false;
+  for (let index = 0; index < raw.length; index += 1) {
+    if (raw[index] !== 0x0a) continue; // "\n"
+    const text = raw.subarray(start, index).toString("utf8").trim();
+    if (text !== "") {
+      const entry = parseEntry(text);
+      if (entry === null) {
+        torn = true;
+        break;
+      }
+      entries.push(entry);
+    }
+    start = index + 1;
+    validBytes = start;
+  }
+  if (!torn && start < raw.length && raw.subarray(start).toString("utf8").trim() !== "") torn = true;
+  return { entries, validBytes, torn };
 }
 
 /** The sequence number of the last entry in a transcript file (0 when it has none). */
 export function lastSeq(file: string): number {
-  let raw: string;
-  try {
-    raw = fs.readFileSync(file, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return 0;
-    throw error;
-  }
-  const lines = raw.split("\n");
-  for (let index = lines.length - 1; index >= 0; index -= 1) {
-    const line = lines[index] ?? "";
-    if (line.trim() === "") continue;
-    const entry = parseLine(line);
-    return entry === null ? 0 : entry.seq;
-  }
-  return 0;
+  const { entries } = scanTranscript(file);
+  const last = entries[entries.length - 1];
+  return last === undefined ? 0 : last.seq;
 }
 
 /**
  * Appends one JSONL record per message to an Agent's transcript. It opens the
  * file for appending and never rewrites it, so a daemon that stops at any
- * point leaves a valid transcript behind.
+ * point leaves a valid transcript behind. A half-written last line (a crash
+ * mid-append) is cut off first, so the next entry starts on a fresh line.
  */
 export class TranscriptWriter {
   readonly file: string;
   readonly meta: TranscriptMeta;
+  /** The entries the file held when it was opened, before any new append. */
+  readonly existing: TranscriptEntry[];
+  /** True when opening the file cut off a half-written last line. */
+  readonly repairedTornTail: boolean;
   #fd: number;
   #seq: number;
   #closed = false;
@@ -87,7 +136,12 @@ export class TranscriptWriter {
     this.file = path.resolve(file);
     this.meta = meta;
     fs.mkdirSync(path.dirname(this.file), { recursive: true, mode: 0o700 });
-    this.#seq = lastSeq(this.file);
+    const scan = scanTranscript(this.file);
+    this.existing = scan.entries;
+    this.repairedTornTail = scan.torn;
+    const last = scan.entries[scan.entries.length - 1];
+    this.#seq = last === undefined ? 0 : last.seq;
+    if (scan.torn) fs.truncateSync(this.file, scan.validBytes);
     this.#fd = fs.openSync(this.file, "a", 0o600);
   }
 
@@ -137,21 +191,7 @@ export function readTranscript(
   const limit = Math.max(1, Math.min(1000, Math.floor(options.limit ?? 200)));
   const after = Number.isFinite(options.after) ? Math.max(0, Math.floor(options.after ?? 0)) : 0;
 
-  let raw: string;
-  try {
-    raw = fs.readFileSync(file, "utf8");
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return { agentId: options.agentId ?? "", slot: options.slot ?? "", entries: [], nextCursor: null, total: 0 };
-    }
-    throw error;
-  }
-
-  const all: TranscriptEntry[] = [];
-  for (const line of raw.split("\n")) {
-    const entry = parseLine(line);
-    if (entry !== null) all.push(entry);
-  }
+  const { entries: all } = scanTranscript(file);
   const total = all.length === 0 ? 0 : (all[all.length - 1] as TranscriptEntry).seq;
   const remaining = all.filter((entry) => entry.seq > after);
   const entries = remaining.slice(0, limit);

@@ -109,4 +109,12 @@ export interface ContainerRuntime {
   ensureEnvironment(home: string): Promise<EnvironmentImage>;
   /** Create the handle for one Agent's Container. Nothing runs until `ensureStarted`. */
   create(spec: ContainerSpec): Container;
+  /**
+   * Remove every Container left behind for one Session — what a crash or a
+   * kill leaves running, whose exec'd processes are still alive inside it. It
+   * finds them by their `pat-a-mat.session` label, so it works without a
+   * handle for each Slot, and it is safe (and cheap) when there is none.
+   * Returns the names it removed.
+   */
+  removeSessionContainers(sessionId: string): Promise<string[]>;
 }

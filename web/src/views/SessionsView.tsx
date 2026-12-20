@@ -128,6 +128,11 @@ export function SessionsView({ token, onOpen }: Props): JSX.Element {
                 <span className={`badge status-${session.status}`} data-testid="session-status">
                   {statusLabel(session.status)}
                 </span>
+                {session.paused ? (
+                  <span className="badge status-paused" data-testid="session-paused">
+                    paused
+                  </span>
+                ) : null}
                 <span className="muted">
                   {session.id} · {session.model} · {timeLabel(session.createdAt)}
                 </span>

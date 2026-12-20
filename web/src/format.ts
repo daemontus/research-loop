@@ -8,6 +8,11 @@ export function statusLabel(status: string): string {
   return status.replace(/_/g, " ");
 }
 
+/** The statuses a Session never leaves: it is over. */
+export function isTerminalStatus(status: string): boolean {
+  return status === "completed" || status === "failed" || status === "aborted";
+}
+
 /** A short local time for an ISO timestamp. */
 export function timeLabel(iso: string): string {
   const date = new Date(iso);

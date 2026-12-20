@@ -270,4 +270,31 @@ export class PodmanRuntime implements ContainerRuntime {
   create(spec: ContainerSpec): Container {
     return new PodmanContainer(spec, this.#binary, this.#log);
   }
+
+  async removeSessionContainers(sessionId: string): Promise<string[]> {
+    const listed = await this.#podman([
+      "ps",
+      "-a",
+      "--filter",
+      `label=pat-a-mat.session=${sessionId}`,
+      "--format",
+      "{{.Names}}",
+    ]);
+    if (listed.code !== 0) {
+      throw new Error(`could not list the Containers of ${sessionId}: ${describeFailure(listed)}`);
+    }
+    const names = listed.stdout
+      .toString("utf8")
+      .split("\n")
+      .map((line) => line.trim())
+      .filter((line) => line !== "");
+    if (names.length === 0) return [];
+    // `-t 0`: kill at once, the way a stale Container of a dead Session should go.
+    const removed = await this.#podman(["rm", "-f", "-t", "0", ...names], { timeoutMs: 60_000 });
+    if (removed.code !== 0) {
+      throw new Error(`could not remove the Containers of ${sessionId}: ${describeFailure(removed)}`);
+    }
+    for (const name of names) this.#log(`removed the leftover container ${name}`);
+    return names;
+  }
 }

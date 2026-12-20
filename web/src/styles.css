@@ -186,6 +186,22 @@ textarea,
   background: color-mix(in srgb, #b58900 25%, transparent);
 }
 
+.badge.status-aborted {
+  background: color-mix(in srgb, var(--error) 12%, transparent);
+  text-decoration: line-through;
+}
+
+.badge.status-paused {
+  background: color-mix(in srgb, #6c71c4 22%, transparent);
+}
+
+.session-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  align-items: center;
+}
+
 .session-list,
 .agent-list {
   list-style: none;
