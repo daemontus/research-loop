@@ -1751,7 +1751,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
   - **For 26–29 (compaction and auxiliary model calls):** call
     `Factory.recordUsage({ requestKey: "aux:<id>", sessionId, agentId, slot,
     providerId, modelId, tokens })` — it takes the model's price **now**, keeps
-    the snapshot and publishes the Session. It returns `null` for an all-zero
+    the rates applied and publishes the Session. It returns `null` for an all-zero
     usage and `{ recorded: false }` for a key already recorded, so a compaction
     replayed after a restart must use a **stable** key (the transcript entry or
     its own durable record id), not a random one, or it will count twice. The
@@ -1812,7 +1812,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     Dashboard's cost labels), `test/usage-e2e.test.ts` (e2e, real daemon and a
     real one-shot Session on the faux Provider, `write_file` in a real
     Container: exact per-Agent/per-Session/per-Provider/per-day totals and
-    costs, one row per request with its price snapshot, the price-edit test
+    costs, one row per request with its rates applied, the price-edit test
     (unpriced → priced → doubled, old rows and totals unchanged), the retry
     test (the 429 attempt leaves no row, the retry does; the trace shows three
     attempts), and the `/api/usage` auth/405/404 cases),
@@ -1838,14 +1838,17 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
       `session-tokens` matches `^[\d,]+ tokens$` — the placeholder is gone, and
       the assertion now pins the unpriced state (the faux model has no price in
       that test) instead of the old placeholder text.
-  - **Timings (measured on this host, `--test-concurrency=2`):** the suite
-    without ticket 13's 18 tests: **241 tests, 291 s** (`duration_ms`, real
-    4m54, `user` 1m21, `sys` 24 s) at load 1.2–3.0. With them: **259 tests,
-    467 s** (real 7m49, `user` 1m29, `sys` 26 s) at load 2.9–3.5; and a run at
-    load 1.2 was 334 s. The 18 new tests alone are 56 s wall at concurrency 2
-    (14 s of that the global setup every run pays), 6 of them unit-fast and the
-    slowest ~7 s. So the added CPU is about **8 s** (`user` time); the wall
-    time is dominated by host load (7 users were active).
+  - **Timings (measured on this host, `--test-concurrency=2`, load averages
+    from `uptime`):** the suite without ticket 13's 18 tests — the four new test
+    files moved aside, ticket 13's daemon code still in place — **241 tests,
+    291 s** (`duration_ms`; real 4m54, `user` 1m21, `sys` 24 s) at load
+    1.2–3.0. With them: **259 tests, 467 s** (real 7m49, `user` 1m29, `sys`
+    26 s) at load 2.9–3.5, and 334 s on an earlier run at load 1.2. The 18 new
+    tests alone (their four files, concurrency 2) are 56 s wall, 14 s of which
+    is the global setup every run pays anyway; 6 of them are unit-fast and the
+    slowest single test is ~7 s under load. So the added CPU is about **8 s**
+    of `user` time (+10 %); the wall time is dominated by host load (7 users
+    were active and the load average moved from 1.2 to 3.5 during the runs).
   - **Gotchas:**
     - `turns[request - 1]` in `resolveFauxModel` is the turn a request consumes:
       `requests` is initialised to `consumed` for a resumed Agent, so the index

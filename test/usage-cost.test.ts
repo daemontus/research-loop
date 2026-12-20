@@ -161,7 +161,7 @@ test("addToUsageTotals sums requests, counts unpriced ones and adds the stored c
   assert.equal(two.costMicros, 6000);
 });
 
-test("the store records usage, keeps the price snapshot and rolls totals up per Agent, Session, Provider and day", (t) => {
+test("the store records usage, keeps the rates applied and rolls totals up per Agent, Session, Provider and day", (t) => {
   const store = tempStore(t);
   assert.equal(store.schemaVersion(), SCHEMA_VERSION);
   assert.equal(SCHEMA_VERSION, 9, "the usage records are migration 9");
