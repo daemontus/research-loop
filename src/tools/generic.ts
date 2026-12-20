@@ -1,0 +1,504 @@
+/**
+ * The generic tools every Agent gets: `bash`, `read_file`, `list_dir`,
+ * `grep`, `write_file`, `edit_file` and `read_image`.
+ *
+ * Every tool call executes inside the Agent's Container, in one `podman exec`
+ * (`bash` runs a fresh login shell in a remembered working directory; the
+ * file tools run `cat`/`ls`/`mkdir` there). Paths are confined to the
+ * Container view: `/sandbox` (read-only for a reviewer, enforced by the
+ * Container's mount) and the Agent's own `/scratch`.
+ */
+import path from "node:path";
+import { Type } from "typebox";
+
+import type { Container } from "../container/types.ts";
+import {
+  DEFAULT_GREP_RESULTS,
+  MAX_GREP_RESULTS,
+  formatMatches,
+  matchLimit,
+  parseRipgrepJson,
+  ripgrepArgs,
+  walkGrep,
+  type GrepRequest,
+} from "./grep.ts";
+import { DEFAULT_READ_LINES, MAX_TOOL_OUTPUT, formatLineRange, truncateMiddle } from "./output.ts";
+import { resolveAgentPath, type AgentPath } from "./paths.ts";
+import { defineTool, textResult, type ToolResultBody } from "./tool.ts";
+import type { AgentTool } from "@earendil-works/pi-agent-core";
+
+/** Most bytes `read_file` will pull out of a Container. */
+export const MAX_READ_BYTES = 8 * 1024 * 1024;
+/** Largest image `read_image` will load. */
+export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+/** How long `bash` runs when the Agent does not say. */
+export const DEFAULT_BASH_TIMEOUT_MS = 120_000;
+/** Largest image `read_image` accepts, by extension. */
+export const IMAGE_MIME: Record<string, string> = {
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".webp": "image/webp",
+};
+
+/** The path probes the tools need from inside the Container. */
+interface Probe {
+  exists: boolean;
+  isDirectory: boolean;
+  isFile: boolean;
+  size: number;
+}
+
+/**
+ * Ask the Container what a path is: exists, directory, file, size. This is a
+ * `stat` inside the Container, so what an Agent sees is what its Container
+ * sees (a read-only mount still reports its files).
+ */
+async function probe(container: Container, containerPath: string, signal?: AbortSignal): Promise<Probe> {
+  const script = [
+    'if [ ! -e "$1" ]; then exit 2; fi',
+    'if [ -d "$1" ]; then kind=d; elif [ -f "$1" ]; then kind=f; else kind=o; fi',
+    'echo "$kind $(wc -c < "$1" 2>/dev/null || echo 0)"',
+  ].join("; ");
+  const result = await container.exec(["bash", "-c", script, "pat-a-mat", containerPath], {
+    ...(signal === undefined ? {} : { signal }),
+  });
+  if (result.exitCode === 0) {
+    const [kind, size] = result.stdout.toString("utf8").trim().split(/\s+/);
+    const dir = kind === "d";
+    const file = kind === "f";
+    return { exists: true, isDirectory: dir, isFile: file, size: Number.parseInt(size ?? "0", 10) || 0 };
+  }
+  if (result.exitCode === 2) return { exists: false, isDirectory: false, isFile: false, size: 0 };
+  throw new Error(`could not inspect ${containerPath}: ${failureText(result)}`);
+}
+
+/** A short description of a failed exec, without podman's own warnings. */
+function failureText(result: { exitCode: number | null; stderr: string; timedOut: boolean; spawnError: string | null }): string {
+  if (result.spawnError !== null) return result.spawnError;
+  if (result.timedOut) return "the command timed out";
+  const stderr = result.stderr
+    .split("\n")
+    .filter((line) => line.trim() !== "" && !line.includes("level=warning"))
+    .join("\n")
+    .trim();
+  return stderr === "" ? `exit code ${String(result.exitCode)}` : stderr;
+}
+
+/** Run `mkdir -p $(dirname path) && cat > path` inside the Container. */
+async function writeInContainer(
+  container: Container,
+  containerPath: string,
+  content: string,
+  signal?: AbortSignal,
+): Promise<void> {
+  const sandbox = "pat-a-mat";
+  const script = 'mkdir -p -- "$(dirname -- "$1")" && cat > "$1"';
+  const result = await container.exec(["bash", "-c", script, sandbox, containerPath], {
+    stdin: content,
+    ...(signal === undefined ? {} : { signal }),
+  });
+  if (result.exitCode !== 0) throw new Error(failureText(result));
+}
+
+/** Read a file's bytes out of the Container. */
+async function readInContainer(
+  container: Container,
+  containerPath: string,
+  maxBytes: number,
+  signal?: AbortSignal,
+): Promise<Buffer> {
+  const result = await container.exec(["cat", "--", containerPath], {
+    maxOutputBytes: maxBytes,
+    ...(signal === undefined ? {} : { signal }),
+  });
+  if (result.exitCode !== 0) throw new Error(failureText(result));
+  return result.stdout;
+}
+
+/** 1-based line numbers at which each occurrence of `needle` starts. */
+function occurrenceLines(content: string, needle: string): number[] {
+  const lines: number[] = [];
+  let line = 1;
+  let scanned = 0;
+  for (let index = content.indexOf(needle); index !== -1; index = content.indexOf(needle, index + needle.length)) {
+    for (let position = scanned; position < index; position += 1) {
+      if (content.charCodeAt(position) === 10) line += 1;
+    }
+    scanned = index;
+    lines.push(line);
+  }
+  return lines;
+}
+
+function lineList(lines: number[], max = 10): string {
+  const shown = lines.slice(0, max).join(", ");
+  return lines.length > max ? `${shown}, ... (${lines.length} in total)` : shown;
+}
+
+/**
+ * Why `oldString` did not match, with where to look: a match that differs
+ * only in whitespace or indentation, else the lines holding its first line.
+ */
+function explainNoMatch(content: string, oldString: string, display: string): string {
+  const normalize = (value: string): string => value.trim().replace(/\s+/g, " ");
+  const fileLines = content.split("\n").map(normalize);
+  const want = oldString.split("\n").map(normalize);
+  while (want.length > 0 && want[0] === "") want.shift();
+  while (want.length > 0 && want[want.length - 1] === "") want.pop();
+  const hint =
+    "Re-read that part with read_file (offset/limit) and copy the text exactly, without the line-number prefix.";
+  if (want.length === 0) return `oldString not found in ${display} (it is only whitespace)`;
+  const fuzzy: number[] = [];
+  for (let index = 0; index + want.length <= fileLines.length; index += 1) {
+    if (want.every((line, offset) => fileLines[index + offset] === line)) fuzzy.push(index + 1);
+  }
+  if (fuzzy.length > 0) {
+    const span = (start: number): string => (want.length > 1 ? `${start}-${start + want.length - 1}` : String(start));
+    return (
+      `oldString not found exactly in ${display}, but it matches line${want.length > 1 ? "s" : ""} ` +
+      `${fuzzy.slice(0, 5).map(span).join(", ")} if whitespace/indentation is ignored. ${hint}`
+    );
+  }
+  const first = want[0] ?? "";
+  const hits = fileLines.map((line, index) => (line !== "" && line.includes(first) ? index + 1 : 0)).filter((n) => n > 0);
+  if (hits.length > 0) {
+    return (
+      `oldString not found in ${display}. Its first line (${JSON.stringify(first.slice(0, 80))}) ` +
+      `appears at line${hits.length > 1 ? "s" : ""} ${lineList(hits)}; a later line differs. ${hint}`
+    );
+  }
+  return `oldString not found in ${display}, and its first line appears nowhere in the file. ${hint}`;
+}
+
+/** Options for building the generic tools of one Agent. */
+export interface GenericToolsOptions {
+  container: Container;
+  /** Whether the model can read images (default true). */
+  supportsImage?: boolean;
+  /** Where the tools report what they did. */
+  log?: (line: string) => void;
+}
+
+/**
+ * Build the generic tools for one Agent. The remembered working directory and
+ * the `rg` probe belong to this Agent's Container, so they live here.
+ */
+export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
+  const { container } = options;
+  const log = options.log ?? (() => {});
+  const supportsImage = options.supportsImage ?? true;
+  const view = { sandbox: container.view.sandbox, scratch: container.view.scratch };
+  let cwd = "/sandbox";
+  let ripgrep: boolean | null = null;
+
+  const resolve = (input: string | undefined): AgentPath => resolveAgentPath(view, input);
+
+  /** Is ripgrep on the Container's PATH? Checked once per Container. */
+  const hasRipgrep = async (signal?: AbortSignal): Promise<boolean> => {
+    if (ripgrep !== null) return ripgrep;
+    const result = await container.exec(["bash", "-c", "command -v rg >/dev/null 2>&1"], {
+      ...(signal === undefined ? {} : { signal }),
+    });
+    ripgrep = result.exitCode === 0;
+    if (ripgrep) log(`grep: ripgrep is available in ${container.name}`);
+    return ripgrep;
+  };
+
+  const tools: AgentTool[] = [];
+
+  tools.push(
+    defineTool({
+      name: "bash",
+      label: "Bash",
+      description:
+        "Run a shell command in the Container. It is a fresh login shell each time, in the working " +
+        "directory remembered from the last call that set `cwd` (it starts at /sandbox and stays where " +
+        "you last put it, so `cd` inside a command does not persist). Use it for installing tools, " +
+        "building, running tests, git, downloading files and inspecting output. Output is capped.",
+      parameters: Type.Object({
+        command: Type.String({ description: "The shell command to run." }),
+        cwd: Type.Optional(
+          Type.String({
+            description: "Working directory for this call, inside /sandbox or /scratch; also remembered for later bash calls.",
+          }),
+        ),
+        timeoutMs: Type.Optional(
+          Type.Number({ description: `Optional timeout in milliseconds (default ${DEFAULT_BASH_TIMEOUT_MS}).` }),
+        ),
+      }),
+      execute: async (params, context): Promise<ToolResultBody> => {
+        if (params.cwd !== undefined && params.cwd.trim() !== "") cwd = resolve(params.cwd).container;
+        const timeoutMs = Math.max(1, Math.floor(params.timeoutMs ?? DEFAULT_BASH_TIMEOUT_MS));
+        const result = await container.exec(["bash", "-lc", params.command], {
+          cwd,
+          timeoutMs,
+          ...(context.signal === undefined ? {} : { signal: context.signal }),
+        });
+        const stdout = result.stdout.toString("utf8");
+        const combined = [stdout, result.stderr].filter((part) => part !== "").join("\n");
+        const body = truncateMiddle(combined);
+        if (result.aborted) return textResult(truncateMiddle(["command aborted", body].filter(Boolean).join("\n")));
+        if (result.exitCode === 0 && !result.timedOut && !result.truncated) return textResult(body || "(no output)");
+        const header = result.timedOut
+          ? `command timed out after ${timeoutMs}ms`
+          : result.truncated
+            ? "command produced too much output and was stopped"
+            : `command failed: ${failureText(result)}`;
+        return textResult(truncateMiddle([header, body].filter(Boolean).join("\n")));
+      },
+    }),
+  );
+
+  tools.push(
+    defineTool({
+      name: "list_dir",
+      label: "List Directory",
+      description:
+        "List files and directories in /sandbox or /scratch. Relative paths are relative to /sandbox. " +
+        "Trailing '/' marks directories.",
+      parameters: Type.Object({
+        path: Type.Optional(Type.String({ description: "Directory to list (default: /sandbox)." })),
+      }),
+      execute: async (params, context) => {
+        const resolved = resolve(params.path);
+        const display = params.path ?? resolved.container;
+        const info = await probe(container, resolved.container, context.signal);
+        if (!info.exists) throw new Error(`no such directory: ${display}`);
+        if (!info.isDirectory) throw new Error(`not a directory: ${display}`);
+        const result = await container.exec(["ls", "-1", "-A", "-p", "--", resolved.container], {
+          ...(context.signal === undefined ? {} : { signal: context.signal }),
+        });
+        if (result.exitCode !== 0) throw new Error(`could not list ${display}: ${failureText(result)}`);
+        const names = result.stdout
+          .toString("utf8")
+          .split("\n")
+          .filter((line) => line !== "")
+          .sort();
+        return textResult(names.join("\n"));
+      },
+    }),
+  );
+
+  tools.push(
+    defineTool({
+      name: "read_file",
+      label: "Read File",
+      description:
+        "Read a text file from /sandbox or /scratch, or a range of its lines. Lines are numbered " +
+        `(\`<line>\\t<text>\`). Reads up to ${DEFAULT_READ_LINES} lines from \`offset\` (default: line 1); when ` +
+        "the output stops early it ends with a [lines A-B of N; continue with offset=...] note. Use grep " +
+        "to find the lines you need, then read just that range.",
+      parameters: Type.Object({
+        path: Type.String({ description: "Path to read; relative paths are relative to /sandbox." }),
+        offset: Type.Optional(Type.Number({ description: "1-based line to start reading from (default 1)." })),
+        limit: Type.Optional(
+          Type.Number({ description: `Maximum number of lines to read (default ${DEFAULT_READ_LINES}).` }),
+        ),
+      }),
+      execute: async (params, context) => {
+        const resolved = resolve(params.path);
+        const display = params.path;
+        const info = await probe(container, resolved.container, context.signal);
+        if (!info.exists) throw new Error(`no such file: ${display}`);
+        if (!info.isFile) throw new Error(`not a file: ${display}`);
+        if (info.size > MAX_READ_BYTES) {
+          return textResult(
+            `[file too large to read (${info.size} bytes, max ${MAX_READ_BYTES}); use bash (head/tail/sed -n) to inspect it]`,
+          );
+        }
+        if (info.size === 0) return textResult("(empty file)");
+        const bytes = await readInContainer(container, resolved.container, MAX_READ_BYTES + 1024, context.signal);
+        if (bytes.subarray(0, 8192).includes(0)) {
+          return textResult(`[binary file (${bytes.length} bytes); use bash (file, xxd, strings, ...) to inspect it]`);
+        }
+        const formatted = formatLineRange(display, bytes.toString("utf8"), {
+          ...(params.offset === undefined ? {} : { offset: params.offset }),
+          ...(params.limit === undefined ? {} : { limit: params.limit }),
+          maxChars: MAX_TOOL_OUTPUT,
+        });
+        return textResult(formatted.text);
+      },
+    }),
+  );
+
+  tools.push(
+    defineTool({
+      name: "grep",
+      label: "Grep",
+      description:
+        "Search file contents with a regular expression and list matches as `path:line:text`. " +
+        "Searches a directory recursively (skipping .gitignored and hidden files) or a single file, " +
+        "under /sandbox or /scratch. Use it to locate code, then read_file with offset/limit around " +
+        "the match.",
+      parameters: Type.Object({
+        pattern: Type.String({ description: "Regular expression to search for." }),
+        path: Type.Optional(
+          Type.String({ description: "File or directory to search (default: /sandbox)." }),
+        ),
+        glob: Type.Optional(
+          Type.String({ description: 'Only search files matching this glob, e.g. "*.rs" or "*.{ts,tsx}".' }),
+        ),
+        ignoreCase: Type.Optional(Type.Boolean({ description: "Case-insensitive search." })),
+        fixedStrings: Type.Optional(
+          Type.Boolean({ description: "Treat the pattern as a literal string, not a regex." }),
+        ),
+        maxResults: Type.Optional(
+          Type.Number({
+            description: `Maximum matches to return (default ${DEFAULT_GREP_RESULTS}, max ${MAX_GREP_RESULTS}).`,
+          }),
+        ),
+      }),
+      execute: async (params, context) => {
+        const resolved = resolve(params.path);
+        const display = params.path ?? resolved.container;
+        if (params.pattern === "") throw new Error("pattern is required");
+        const info = await probe(container, resolved.container, context.signal);
+        if (!info.exists) throw new Error(`no such file or directory: ${display}`);
+        const limit = matchLimit(params.maxResults);
+        const request: GrepRequest = {
+          pattern: params.pattern,
+          ...(params.glob === undefined ? {} : { glob: params.glob }),
+          ...(params.ignoreCase === undefined ? {} : { ignoreCase: params.ignoreCase }),
+          ...(params.fixedStrings === undefined ? {} : { fixedStrings: params.fixedStrings }),
+          maxResults: params.maxResults,
+        };
+        let outcome;
+        if (await hasRipgrep(context.signal)) {
+          const result = await container.exec(["rg", ...ripgrepArgs(request, resolved.container)], {
+            ...(context.signal === undefined ? {} : { signal: context.signal }),
+          });
+          if (result.exitCode === 2 && result.stdout.length === 0) {
+            const detail = result.stderr.trim().split("\n")[0] ?? "invalid pattern or path";
+            throw new Error(`grep failed: ${detail}`);
+          }
+          const matches = parseRipgrepJson(result.stdout.toString("utf8"), resolved.container);
+          outcome = { matches: matches.slice(0, limit), more: matches.length > limit };
+        } else {
+          outcome = walkGrep(resolved.host, request, limit);
+        }
+        return textResult(formatMatches(display, info.isDirectory, outcome, limit, params.pattern));
+      },
+    }),
+  );
+
+  tools.push(
+    defineTool({
+      name: "write_file",
+      label: "Write File",
+      description:
+        "Write text content to a file in /sandbox or /scratch, creating parent directories as needed. " +
+        "Use this for new files; prefer edit_file to change existing files.",
+      parameters: Type.Object({
+        path: Type.String({ description: "Path to write; relative paths are relative to /sandbox." }),
+        content: Type.String({ description: "The full text content to write." }),
+      }),
+      execute: async (params, context) => {
+        const resolved = resolve(params.path);
+        try {
+          await writeInContainer(container, resolved.container, params.content, context.signal);
+        } catch (error) {
+          throw new Error(`could not write ${params.path}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        return textResult(`wrote ${params.path} (${Buffer.byteLength(params.content, "utf8")} bytes)`);
+      },
+    }),
+  );
+
+  tools.push(
+    defineTool({
+      name: "edit_file",
+      label: "Edit File",
+      description:
+        "Replace an exact string in a file in /sandbox or /scratch. Use for surgical edits instead of " +
+        "rewriting the whole file. `oldString` must match the file exactly (including indentation) and " +
+        "be unique unless replaceAll is set; copy it from read_file output without the line-number " +
+        "prefix. On failure the error says where the closest match is.",
+      parameters: Type.Object({
+        path: Type.String({ description: "Path to edit; relative paths are relative to /sandbox." }),
+        oldString: Type.String({ description: "Exact text to replace." }),
+        newString: Type.String({ description: "Replacement text." }),
+        replaceAll: Type.Optional(Type.Boolean({ description: "Replace every occurrence (default false)." })),
+      }),
+      execute: async (params, context) => {
+        const resolved = resolve(params.path);
+        const display = params.path;
+        const info = await probe(container, resolved.container, context.signal);
+        if (!info.exists) throw new Error(`no such file: ${display}`);
+        if (!info.isFile) throw new Error(`not a file: ${display}`);
+        if (params.oldString === "") throw new Error("oldString must not be empty (use write_file to create a file)");
+        if (info.size > MAX_READ_BYTES) throw new Error(`not a file: ${display} (too large to edit; use bash)`);
+        const content = (await readInContainer(container, resolved.container, MAX_READ_BYTES + 1024, context.signal)).toString(
+          "utf8",
+        );
+        const at = occurrenceLines(content, params.oldString);
+        if (at.length === 0) throw new Error(explainNoMatch(content, params.oldString, display));
+        if (at.length > 1 && params.replaceAll !== true) {
+          throw new Error(
+            `oldString appears ${at.length} times in ${display} (at lines ${lineList(at)}); include more ` +
+              "surrounding lines to make it unique, or set replaceAll",
+          );
+        }
+        const updated =
+          params.replaceAll === true
+            ? content.split(params.oldString).join(params.newString)
+            : content.replace(params.oldString, () => params.newString);
+        try {
+          await writeInContainer(container, resolved.container, updated, context.signal);
+        } catch (error) {
+          throw new Error(`could not write ${display}: ${error instanceof Error ? error.message : String(error)}`);
+        }
+        const where = at.length === 1 ? `at line ${at[0]}` : `at lines ${lineList(at)}`;
+        return textResult(`edited ${display} (${at.length} replacement${at.length === 1 ? "" : "s"} ${where})`);
+      },
+    }),
+  );
+
+  if (supportsImage) {
+    tools.push(
+      defineTool({
+        name: "read_image",
+        label: "Read Image",
+        description:
+          "Load a PNG/JPEG/GIF/WebP image from /sandbox or /scratch so you can look at it " +
+          "(diagrams, plots, screenshots). The image is returned as an image block to the model.",
+        parameters: Type.Object({
+          path: Type.String({ description: "Path of the image; relative paths are relative to /sandbox." }),
+        }),
+        execute: async (params, context) => {
+          const resolved = resolve(params.path);
+          const display = params.path;
+          const info = await probe(container, resolved.container, context.signal);
+          if (!info.exists) throw new Error(`no such file: ${display}`);
+          if (!info.isFile) throw new Error(`not a file: ${display}`);
+          const extension = path.posix.extname(resolved.container).toLowerCase();
+          const mimeType = IMAGE_MIME[extension];
+          if (mimeType === undefined) {
+            throw new Error(
+              `unsupported image type ${extension === "" ? "(none)" : extension}; use .png, .jpg, .jpeg, .gif, or .webp`,
+            );
+          }
+          if (info.size > MAX_IMAGE_BYTES) {
+            throw new Error(`image too large (${info.size} bytes; max ${MAX_IMAGE_BYTES})`);
+          }
+          const result = await container.exec(["base64", "-w0", "--", resolved.container], {
+            maxOutputBytes: MAX_IMAGE_BYTES * 2,
+            ...(context.signal === undefined ? {} : { signal: context.signal }),
+          });
+          if (result.exitCode !== 0) throw new Error(`could not read ${display}: ${failureText(result)}`);
+          const data = result.stdout.toString("utf8").replace(/\s+/g, "");
+          return {
+            content: [
+              { type: "text", text: `Image ${display} (${info.size} bytes, ${mimeType})` },
+              { type: "image", mimeType, data },
+            ],
+            details: {},
+          };
+        },
+      }),
+    );
+  }
+
+  return tools;
+}
