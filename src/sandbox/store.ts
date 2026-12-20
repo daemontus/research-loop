@@ -1,0 +1,1242 @@
+/**
+ * The layered Sandbox store (ADR-0003, adjusted by ticket 01's findings).
+ *
+ * Layout under the store root (default `<home>/sessions/<sessionId>/sandbox`):
+ *
+ *   store.json                 the store's metadata, replaced atomically
+ *   layers/<Layer>/tree/       one immutable Layer per directory (canonical
+ *                              kernel overlayfs format: whiteout nodes and
+ *                              `user.overlay.opaque` markers, no helper names)
+ *   overlays/<Overlay>/upper/  an Overlay's persistent upper directory
+ *   overlays/<Overlay>/work/   its fuse-overlayfs work directory
+ *   overlays/<Overlay>/view/   its fuse-overlayfs mount point (bound at /sandbox)
+ *   views/<View>/view/         a Review view's mounted view (bound at /sandbox)
+ *   notes/<name>/              a reviewer's persistent Notes
+ *   exports/                   tar archives written by `export`
+ *   tmp/                       scratch for freezing, flattening and export
+ *
+ * `store.json` is the only metadata file: Layer records (change lists,
+ * opaque directories, manifest hash, sizes), the stack, Overlay records and
+ * the Notes list. It is written through a temp file + fsync + rename, and a
+ * crash between creating a Layer and recording it is repaired by opening the
+ * store (unreferenced Layers are removed; an Overlay whose reset was pending
+ * is reset from its Checkpoint). Review views are never recorded: a fresh
+ * view is created for each review round and its writes are discarded.
+ *
+ * Nothing here copies a whole Sandbox to make a Checkpoint: `checkpoint`
+ * copies only the Overlay's delta, and `flatten` (a safe point with no views
+ * mounted) is the one operation that writes the combined tree — and then
+ * drops the Layers it replaced.
+ */
+import crypto from "node:crypto";
+import fs from "node:fs";
+import path from "node:path";
+import { spawnSync } from "node:child_process";
+
+import { errorMessage } from "../errors.ts";
+import {
+  copyDeltaTree,
+  copyMergedView,
+  detectChanges,
+  manifestOf,
+  measureDir,
+  pathsOverlap,
+  type LayerInfo,
+  type LowerLayer,
+} from "./format.ts";
+import { emptyDir, isMounted, listMounts, mountView, removeTree, unmountView } from "./fuse.ts";
+import { writeTarFile } from "./tar.ts";
+import {
+  SandboxError,
+  type ArchiveResult,
+  type Checkpoint,
+  type ExportResult,
+  type FlattenResult,
+  type GitHazardReport,
+  type GitRepoHazards,
+  type IntegrationResult,
+  type LayerUsage,
+  type LayerVerification,
+  type OpenOverlayOptions,
+  type Overlay,
+  type ReviewView,
+  type SandboxSource,
+  type SandboxUsage,
+} from "./types.ts";
+
+/** Kernel overlayfs supports at most 500 lower Layers (`OVL_MAX_STACK`). */
+export const MAX_STACK_LAYERS = 500;
+
+/** The metadata of one Layer as `store.json` holds it. */
+interface LayerRecord extends LayerInfo {
+  /** For a Checkpoint: the Overlay that was frozen. */
+  origin?: string;
+}
+
+/** The metadata of one Overlay as `store.json` holds it. */
+interface OverlayRecord {
+  id: string;
+  label: string;
+  stack: string[];
+  checkpoints: string[];
+  /** Idempotency keys of Checkpoints (e.g. `submit:2`), so a recovery never freezes twice. */
+  keys: Record<string, string>;
+  /** True between recording a Checkpoint and finishing the Overlay's reset. */
+  resetPending: boolean;
+  createdAt: string;
+}
+
+interface ArchivedRecord {
+  archivedAt: string;
+  layersRemoved: string[];
+  bytesFreed: number;
+  kept: string[];
+}
+
+interface State {
+  version: 1;
+  nextLayer: number;
+  nextOverlay: number;
+  nextView: number;
+  nextExport: number;
+  stack: string[];
+  layers: Record<string, LayerRecord>;
+  overlays: Record<string, OverlayRecord>;
+  notes: Record<string, { createdAt: string }>;
+  archived: ArchivedRecord | null;
+}
+
+/** The store root of one Session's Sandbox under the daemon's data directory. */
+export function sandboxStoreRoot(home: string, sessionId: string): string {
+  return path.join(home, "sessions", sessionId, "sandbox");
+}
+
+/** Where one Layer's tree lives. */
+export function layerTreePath(root: string, layerId: string): string {
+  return path.join(root, "layers", layerId, "tree");
+}
+
+/** Where one Overlay's fuse-overlayfs view is mounted. */
+export function overlayViewPath(root: string, overlayId: string): string {
+  return path.join(root, "overlays", overlayId, "view");
+}
+
+/** Where one Overlay's persistent upper directory lives. */
+export function overlayUpperPath(root: string, overlayId: string): string {
+  return path.join(root, "overlays", overlayId, "upper");
+}
+
+/** The `store.json` of one Sandbox store. */
+export function storeFilePath(root: string): string {
+  return path.join(root, "store.json");
+}
+
+const OVERLAY_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+const NOTES_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
+
+function now(): string {
+  return new Date().toISOString();
+}
+
+function asLayerInfo(record: LayerRecord): LayerInfo {
+  return {
+    id: record.id,
+    kind: record.kind,
+    label: record.label,
+    createdAt: record.createdAt,
+    base: [...record.base],
+    changes: record.changes.map((change) => ({ ...change })),
+    opaqueDirs: [...record.opaqueDirs],
+    manifestHash: record.manifestHash,
+    bytes: record.bytes,
+    diskBytes: record.diskBytes,
+    entries: record.entries,
+  };
+}
+
+function asCheckpoint(record: LayerRecord): Checkpoint {
+  return { ...asLayerInfo(record), kind: "checkpoint", origin: record.origin ?? "" };
+}
+
+/** A handle on one Overlay; its fields read the store's live metadata. */
+export class OverlayHandle implements Overlay {
+  #id: string;
+  #record: () => OverlayRecord;
+  #root: string;
+
+  constructor(id: string, record: () => OverlayRecord, root: string) {
+    this.#id = id;
+    this.#record = record;
+    this.#root = root;
+  }
+
+  get id(): string {
+    return this.#id;
+  }
+
+  get label(): string {
+    return this.#record().label;
+  }
+
+  get stack(): readonly string[] {
+    return [...this.#record().stack];
+  }
+
+  get view(): string {
+    return overlayViewPath(this.#root, this.#id);
+  }
+
+  get upper(): string {
+    return overlayUpperPath(this.#root, this.#id);
+  }
+
+  get work(): string {
+    return path.join(this.#root, "overlays", this.#id, "work");
+  }
+
+  get checkpoints(): readonly string[] {
+    return [...this.#record().checkpoints];
+  }
+}
+
+export interface CreateSandboxOptions {
+  root: string;
+  source?: SandboxSource;
+}
+
+export interface OpenSandboxOptions {
+  root: string;
+}
+
+export interface CheckpointOptions {
+  label?: string;
+  /** Idempotency key: the same key returns the same Checkpoint. */
+  key?: string;
+}
+
+export interface ReviewViewOptions {
+  /** Notes directory name (e.g. `reviewer`), persisted across rounds. */
+  notes?: string;
+}
+
+export interface IntegrateOptions {
+  /**
+   * Paths to leave out of the Conflict check: Cache paths and files matched
+   * by `.gitignore` (tickets 08 and 21 pass a predicate; one-shot passes
+   * none). Exclusion never applies to integration itself, only to Conflict
+   * detection.
+   */
+  exclude?: (path: string) => boolean;
+}
+
+export interface SandboxStoreOptions {
+  log?: (line: string) => void;
+}
+
+/** Open the store at an existing Sandbox root. */
+export function openSandbox(options: OpenSandboxOptions, storeOptions: SandboxStoreOptions = {}): SandboxStore {
+  return SandboxStore.open(options.root, storeOptions);
+}
+
+/** Create a new Sandbox store. Only the `empty` source exists in this ticket. */
+export function createSandbox(
+  options: CreateSandboxOptions,
+  storeOptions: SandboxStoreOptions = {},
+): SandboxStore {
+  return SandboxStore.create(options.root, options.source ?? { kind: "empty" }, storeOptions);
+}
+
+/** The Sandbox store behind its interface. */
+export class SandboxStore {
+  readonly root: string;
+  #state: State;
+  #log: (line: string) => void;
+  #openOverlays = new Map<string, OverlayHandle>();
+  #views = new Map<string, ReviewView>();
+  #closed = false;
+
+  private constructor(root: string, state: State, options: SandboxStoreOptions) {
+    this.root = root;
+    this.#state = state;
+    this.#log = options.log ?? (() => {});
+  }
+
+  /** Create a Sandbox. `empty` seeds one empty base Layer; ticket 07 adds the other sources. */
+  static create(root: string, source: SandboxSource, options: SandboxStoreOptions = {}): SandboxStore {
+    const resolved = path.resolve(root);
+    if (fs.existsSync(storeFilePath(resolved))) {
+      throw new SandboxError("already_exists", `a Sandbox store already exists at ${resolved}`);
+    }
+    if (source.kind !== "empty") {
+      throw new SandboxError(
+        "unsupported_source",
+        `the ${source.kind} Sandbox source is implemented by ticket 07; this build creates empty Sandboxes only`,
+      );
+    }
+    fs.mkdirSync(resolved, { recursive: true, mode: 0o700 });
+    const baseId = "L0001";
+    const tree = layerTreePath(resolved, baseId);
+    fs.mkdirSync(tree, { recursive: true, mode: 0o700 });
+    const manifest = manifestOf(tree);
+    const base: LayerRecord = {
+      id: baseId,
+      kind: "base",
+      label: "base",
+      createdAt: now(),
+      base: [],
+      changes: [],
+      opaqueDirs: [],
+      manifestHash: manifest.hash,
+      bytes: manifest.bytes,
+      diskBytes: manifest.diskBytes,
+      entries: manifest.entries,
+    };
+    const state: State = {
+      version: 1,
+      nextLayer: 2,
+      nextOverlay: 1,
+      nextView: 1,
+      nextExport: 1,
+      stack: [baseId],
+      layers: { [baseId]: base },
+      overlays: {},
+      notes: {},
+      archived: null,
+    };
+    const store = new SandboxStore(resolved, state, options);
+    store.#persist();
+    return store;
+  }
+
+  /** Open an existing Sandbox store; unreferenced leftovers of a crash are removed. */
+  static open(root: string, options: SandboxStoreOptions = {}): SandboxStore {
+    const resolved = path.resolve(root);
+    let raw: string;
+    try {
+      raw = fs.readFileSync(storeFilePath(resolved), "utf8");
+    } catch (error) {
+      throw new SandboxError("not_found", `no Sandbox store at ${resolved}: ${errorMessage(error)}`);
+    }
+    let parsed: State;
+    try {
+      parsed = JSON.parse(raw) as State;
+    } catch (error) {
+      throw new SandboxError("io_error", `the Sandbox store at ${resolved} is corrupt: ${errorMessage(error)}`);
+    }
+    if (parsed.version !== 1 || !Array.isArray(parsed.stack) || typeof parsed.layers !== "object") {
+      throw new SandboxError("io_error", `the Sandbox store at ${resolved} has an unknown shape or version`);
+    }
+    // Defaults for fields a later ticket may add.
+    parsed.notes ??= {};
+    parsed.overlays ??= {};
+    parsed.archived ??= null;
+    parsed.nextLayer ??= Object.keys(parsed.layers).length + 1;
+    parsed.nextOverlay ??= 1;
+    parsed.nextView ??= 1;
+    parsed.nextExport ??= 1;
+    const store = new SandboxStore(resolved, parsed, options);
+    store.#collectGarbage();
+    return store;
+  }
+
+  // -------------------------------------------------------------------------
+  // Layers and the stack
+  // -------------------------------------------------------------------------
+
+  /** The Layer ids of the Sandbox stack, bottom -> top. */
+  stack(): string[] {
+    return [...this.#state.stack];
+  }
+
+  /** One Layer's metadata, or null when there is no such Layer. */
+  getLayer(id: string): LayerInfo | null {
+    const record = this.#state.layers[id];
+    return record === undefined ? null : asLayerInfo(record);
+  }
+
+  /** One Checkpoint's metadata. */
+  checkpointInfo(id: string): Checkpoint {
+    const record = this.#recordOf(id);
+    return asCheckpoint(record);
+  }
+
+  #recordOf(id: string): LayerRecord {
+    const record = this.#state.layers[id];
+    if (record === undefined) throw new SandboxError("not_found", `no such Layer in this Sandbox: ${id}`);
+    return record;
+  }
+
+  #assertOpen(): void {
+    if (this.#closed) throw new SandboxError("invalid_argument", "the Sandbox store was closed");
+  }
+
+  #persist(): void {
+    const file = storeFilePath(this.root);
+    const tmp = `${file}.tmp-${crypto.randomBytes(4).toString("hex")}`;
+    const data = JSON.stringify(this.#state, null, 2);
+    const fd = fs.openSync(tmp, "w", 0o600);
+    try {
+      fs.writeSync(fd, data);
+      fs.fsyncSync(fd);
+    } finally {
+      fs.closeSync(fd);
+    }
+    fs.renameSync(tmp, file);
+  }
+
+  /**
+   * Remove Layer directories that `store.json` does not record: a crash
+   * between writing a frozen Layer's directory and recording it leaves one.
+   * Recorded Layers stay, whether they are in the stack or a Checkpoint
+   * waiting to be integrated (Checkpoints outlive the Overlay that made them).
+   */
+  #collectGarbage(): void {
+    const layersDir = path.join(this.root, "layers");
+    let dirs: string[] = [];
+    try {
+      dirs = fs.readdirSync(layersDir);
+    } catch {
+      return;
+    }
+    for (const id of dirs) {
+      if (this.#state.layers[id] !== undefined) continue;
+      removeTree(path.join(layersDir, id));
+      this.#log(`sandbox ${this.root}: removed unreferenced Layer ${id} left by a crash`);
+    }
+  }
+
+  #layerTrees(ids: readonly string[]): string[] {
+    if (ids.length > MAX_STACK_LAYERS) {
+      throw new SandboxError(
+        "invalid_argument",
+        `a view cannot stack ${ids.length} Layers: kernel overlayfs is capped at ${MAX_STACK_LAYERS} ` +
+          "(OVL_MAX_STACK). Flatten at a safe point before approaching the limit",
+      );
+    }
+    return ids.map((id) => {
+      this.#recordOf(id);
+      const tree = layerTreePath(this.root, id);
+      if (!fs.existsSync(tree)) {
+        throw new SandboxError("io_error", `Layer ${id} is recorded but its tree is missing (${tree})`);
+      }
+      return tree;
+    });
+  }
+
+  #lowersOf(ids: readonly string[]): LowerLayer[] {
+    return ids.map((id) => {
+      const record = this.#recordOf(id);
+      return {
+        id,
+        tree: layerTreePath(this.root, id),
+        opaqueDirs: new Set(record.opaqueDirs),
+      };
+    });
+  }
+
+  // -------------------------------------------------------------------------
+  // Overlays
+  // -------------------------------------------------------------------------
+
+  /**
+   * Open an Overlay: a private writable view over the current stack (or over
+   * `base`). With `id`, an Overlay recorded earlier is resumed: its persistent
+   * upper directory and recorded stack come back, which is how a restarted
+   * Factory continues a worker where it stopped.
+   */
+  openOverlay(options: string | OpenOverlayOptions = {}): Overlay {
+    this.#assertOpen();
+    const spec: OpenOverlayOptions = typeof options === "string" ? { id: options } : options;
+    const existingHandle = spec.id === undefined ? undefined : this.#openOverlays.get(spec.id);
+    if (existingHandle !== undefined) return existingHandle;
+
+    let id = spec.id;
+    if (id === undefined) {
+      do {
+        id = `ov${this.#state.nextOverlay}`;
+        this.#state.nextOverlay += 1;
+      } while (this.#state.overlays[id] !== undefined);
+    } else if (!OVERLAY_NAME.test(id)) {
+      throw new SandboxError("invalid_argument", `invalid Overlay id: ${JSON.stringify(id)}`);
+    }
+
+    const view = overlayViewPath(this.root, id);
+    const upper = overlayUpperPath(this.root, id);
+    const work = path.join(this.root, "overlays", id, "work");
+    let record = this.#state.overlays[id];
+
+    if (record === undefined) {
+      const stack = spec.base === undefined ? [...this.#state.stack] : [...spec.base];
+      const trees = this.#layerTrees(stack);
+      mountView(trees, upper, work, view);
+      record = {
+        id,
+        label: spec.label ?? id,
+        stack,
+        checkpoints: [],
+        keys: {},
+        resetPending: false,
+        createdAt: now(),
+      };
+      this.#state.overlays[id] = record;
+      this.#persist();
+    } else if (record.resetPending) {
+      // A Checkpoint was recorded but the Overlay's reset did not finish.
+      this.#resetOverlay(record);
+    } else {
+      // Mount fresh from the recorded stack; the upper directory keeps the work.
+      mountView(this.#layerTrees(record.stack), upper, work, view);
+    }
+
+    const handle = new OverlayHandle(id, () => {
+      const current = this.#state.overlays[id];
+      if (current === undefined) throw new SandboxError("not_found", `the Overlay ${id} was discarded`);
+      return current;
+    }, this.root);
+    this.#openOverlays.set(id, handle);
+    return handle;
+  }
+
+  #resetOverlay(record: OverlayRecord): void {
+    const view = overlayViewPath(this.root, record.id);
+    const upper = overlayUpperPath(this.root, record.id);
+    const work = path.join(this.root, "overlays", record.id, "work");
+    unmountView(view);
+    emptyDir(upper);
+    emptyDir(work);
+    mountView(this.#layerTrees(record.stack), upper, work, view);
+    record.resetPending = false;
+    this.#persist();
+  }
+
+  // -------------------------------------------------------------------------
+  // Checkpoints
+  // -------------------------------------------------------------------------
+
+  /**
+   * Freeze an Overlay's delta into a Checkpoint: an immutable delta Layer in
+   * canonical kernel format, with a manifest hash. The Overlay is then reset
+   * to an empty upper over its own Checkpoint, so the worker keeps its work
+   * and the next Checkpoint holds only what changed after this one.
+   *
+   * The caller must make sure no Container uses the Overlay's view (it is
+   * unmounted and remounted here). With `key`, calling again with the same
+   * key returns the same Checkpoint instead of freezing twice (recovery).
+   */
+  checkpoint(overlay: Overlay | string, options: CheckpointOptions = {}): Checkpoint {
+    this.#assertOpen();
+    const overlayId = typeof overlay === "string" ? overlay : overlay.id;
+    const record = this.#state.overlays[overlayId];
+    if (record === undefined) throw new SandboxError("not_found", `no such Overlay: ${overlayId}`);
+    const key = options.key;
+    if (key !== undefined) {
+      const existing = record.keys[key];
+      if (existing !== undefined) {
+        this.#recordOf(existing);
+        return asCheckpoint(this.#recordOf(existing));
+      }
+    }
+    if (!this.#openOverlays.has(overlayId)) {
+      // Make sure the view belongs to this store process and the stack is mounted.
+      this.openOverlay({ id: overlayId });
+    }
+
+    const upper = overlayUpperPath(this.root, overlayId);
+    const lowers = this.#lowersOf(record.stack);
+    const changes = detectChanges(upper, lowers);
+
+    const layerId = `L${String(this.#state.nextLayer).padStart(4, "0")}`;
+    const tmpDir = path.join(this.root, "tmp", `freeze-${layerId}-${crypto.randomBytes(4).toString("hex")}`);
+    const tmpTree = path.join(tmpDir, "tree");
+    let copied: { entries: number; opaqueDirs: string[] };
+    try {
+      copied = copyDeltaTree(upper, tmpTree, lowers, layerId);
+      const manifest = manifestOf(tmpTree);
+      const layerDir = path.join(this.root, "layers", layerId);
+      if (fs.existsSync(layerDir)) removeTree(layerDir);
+      fs.mkdirSync(layerDir, { recursive: true, mode: 0o700 });
+      fs.renameSync(tmpTree, layerTreePath(this.root, layerId));
+      const recordLayer: LayerRecord = {
+        id: layerId,
+        kind: "checkpoint",
+        label: options.label ?? `checkpoint ${layerId}`,
+        createdAt: now(),
+        base: [...record.stack],
+        changes,
+        opaqueDirs: copied.opaqueDirs,
+        manifestHash: manifest.hash,
+        bytes: manifest.bytes,
+        diskBytes: manifest.diskBytes,
+        entries: manifest.entries,
+        origin: overlayId,
+      };
+      this.#state.layers[layerId] = recordLayer;
+      this.#state.nextLayer += 1;
+      record.stack = [...record.stack, layerId];
+      record.checkpoints = [...record.checkpoints, layerId];
+      if (key !== undefined) record.keys[key] = layerId;
+      record.resetPending = true;
+      this.#persist();
+    } finally {
+      removeTree(tmpDir);
+    }
+
+    // Reset the Overlay over its own Checkpoint: a fresh, empty upper directory.
+    this.#resetOverlay(record);
+    this.#log(
+      `sandbox ${this.root}: froze Overlay ${overlayId} into Checkpoint ${layerId} ` +
+        `(${copied.entries} entries, ${changes.length} changed paths); the Overlay was reset over it`,
+    );
+    return asCheckpoint(this.#recordOf(layerId));
+  }
+
+  /**
+   * Fast-forward Integration: append a Checkpoint as the new top Layer when
+   * none of its changed paths (including deletions and opaque directories)
+   * overlaps a path changed by a Layer added above its base. Otherwise
+   * nothing is applied and the conflicting paths come back.
+   *
+   * Idempotent: integrating a Checkpoint that is already in the stack is
+   * `applied` and changes nothing. No content is ever combined.
+   */
+  integrate(checkpoint: Checkpoint | string, options: IntegrateOptions = {}): IntegrationResult {
+    this.#assertOpen();
+    const cpId = typeof checkpoint === "string" ? checkpoint : checkpoint.id;
+    const record = this.#recordOf(cpId);
+    if (record.kind !== "checkpoint") {
+      throw new SandboxError("invalid_argument", `only a Checkpoint can be integrated (${cpId} is a ${record.kind} Layer)`);
+    }
+    if (this.#state.stack.includes(cpId)) {
+      return { status: "applied", layer: asLayerInfo(record) };
+    }
+    const exclude = options.exclude ?? (() => false);
+    const base = record.base;
+    const stack = this.#state.stack;
+    const isPrefix = base.length <= stack.length && base.every((id, index) => stack[index] === id);
+    if (!isPrefix) {
+      // The stack was replaced (flattened) or reordered since the Checkpoint's base.
+      const paths = record.changes
+        .map((change) => change.path)
+        .filter((p) => !exclude(p))
+        .sort();
+      return { status: "conflict", checkpointId: cpId, paths };
+    }
+
+    const aboveChanges = stack
+      .slice(base.length)
+      .flatMap((id) => this.#recordOf(id).changes)
+      .filter((change) => !exclude(change.path));
+    const conflicts = new Set<string>();
+    for (const change of record.changes) {
+      if (exclude(change.path)) continue;
+      for (const other of aboveChanges) {
+        if (pathsOverlap(change.path, other.path)) {
+          conflicts.add(change.path);
+          conflicts.add(other.path);
+        }
+      }
+    }
+    if (conflicts.size > 0) {
+      return { status: "conflict", checkpointId: cpId, paths: [...conflicts].sort() };
+    }
+    this.#state.stack.push(cpId);
+    this.#persist();
+    this.#log(`sandbox ${this.root}: integrated Checkpoint ${cpId} as the new top Layer`);
+    return { status: "applied", layer: asLayerInfo(record) };
+  }
+
+  // -------------------------------------------------------------------------
+  // Review views and Notes
+  // -------------------------------------------------------------------------
+
+  /**
+   * Mount a fresh Review view on a Checkpoint: a new fuse-overlayfs view with
+   * a throw-away upper directory over the Checkpoint's stack. Its writes are
+   * visible only inside the view and are discarded with it; the Checkpoint is
+   * untouched. The persistent Notes directory survives rounds.
+   */
+  openReviewView(checkpoint: Checkpoint | string, options: ReviewViewOptions = {}): ReviewView {
+    this.#assertOpen();
+    const cpId = typeof checkpoint === "string" ? checkpoint : checkpoint.id;
+    const record = this.#recordOf(cpId);
+    const stack = [...record.base, cpId];
+    const trees = this.#layerTrees(stack);
+    const viewId = `V${String(this.#state.nextView).padStart(4, "0")}`;
+    this.#state.nextView += 1;
+    const base = path.join(this.root, "views", viewId);
+    const upper = path.join(base, "upper");
+    const work = path.join(base, "work");
+    const view = path.join(base, "view");
+    let notes: string | null = null;
+    try {
+      if (options.notes !== undefined) notes = this.openNotes(options.notes);
+      mountView(trees, upper, work, view);
+    } catch (error) {
+      removeTree(base);
+      throw error;
+    }
+    this.#persist();
+    const info: ReviewView = { id: viewId, checkpointId: cpId, view, upper, work, stack, notes };
+    this.#views.set(viewId, info);
+    return info;
+  }
+
+  /** Discard a Review view: unmount it and delete its upper, work and view directories. */
+  discardView(view: ReviewView | string): void {
+    const viewId = typeof view === "string" ? view : view.id;
+    const known = this.#views.get(viewId);
+    const dir = path.join(this.root, "views", viewId);
+    const mountedAt = known?.view ?? path.join(dir, "view");
+    if (!known && !fs.existsSync(dir) && !isMounted(mountedAt)) return;
+    unmountView(mountedAt);
+    removeTree(dir);
+    this.#views.delete(viewId);
+  }
+
+  /** Create (or reuse) a Notes directory under the store: persistent reviewer scratch. */
+  openNotes(name: string): string {
+    this.#assertOpen();
+    if (!NOTES_NAME.test(name)) {
+      throw new SandboxError("invalid_argument", `invalid Notes name: ${JSON.stringify(name)}`);
+    }
+    const dir = path.join(this.root, "notes", name);
+    fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+    if (this.#state.notes[name] === undefined) {
+      this.#state.notes[name] = { createdAt: now() };
+      this.#persist();
+    }
+    return dir;
+  }
+
+  /** Host path of a Notes directory if it exists. */
+  notesPath(name: string): string | null {
+    if (!NOTES_NAME.test(name)) return null;
+    const dir = path.join(this.root, "notes", name);
+    return fs.existsSync(dir) ? dir : null;
+  }
+
+  /** Delete a reviewer's Notes: called when the subagent it reviews is accepted. */
+  deleteNotes(name: string): boolean {
+    this.#assertOpen();
+    if (!NOTES_NAME.test(name)) {
+      throw new SandboxError("invalid_argument", `invalid Notes name: ${JSON.stringify(name)}`);
+    }
+    const dir = path.join(this.root, "notes", name);
+    const existed = fs.existsSync(dir);
+    if (existed) removeTree(dir);
+    if (this.#state.notes[name] !== undefined) {
+      delete this.#state.notes[name];
+      this.#persist();
+    }
+    return existed;
+  }
+
+  // -------------------------------------------------------------------------
+  // Flatten
+  // -------------------------------------------------------------------------
+
+  /**
+   * Flatten the stack into one clean Layer: only at a safe point with no
+   * Overlay, Review view or other view mounted. The combined content is
+   * written once into a new Layer with no whiteout nodes, no helper names and
+   * no overlay metadata; the Layers it replaces are dropped.
+   */
+  flatten(): FlattenResult {
+    this.#assertOpen();
+    if (this.#state.stack.length === 0) {
+      throw new SandboxError("invalid_argument", "the Sandbox has no Layers to flatten (it was archived)");
+    }
+    const openViews = [...this.#views.keys()];
+    const openOverlays = [...this.#openOverlays.keys()];
+    if (openViews.length > 0 || openOverlays.length > 0) {
+      throw new SandboxError(
+        "views_mounted",
+        `flatten needs a safe point: close every Overlay and Review view first ` +
+          `(open Overlays: [${openOverlays.join(", ")}], open views: [${openViews.join(", ")}])`,
+      );
+    }
+    const mounts = listMounts().filter((mount) => {
+      const resolved = path.resolve(this.root);
+      const point = mount.mountPoint;
+      return point === resolved || point.startsWith(`${resolved}${path.sep}`);
+    });
+    if (mounts.length > 0) {
+      throw new SandboxError(
+        "views_mounted",
+        `flatten needs a safe point with no view mounted, but these mounts are still up: ` +
+          mounts.map((mount) => mount.mountPoint).join(", "),
+      );
+    }
+
+    const trees = this.#layerTrees(this.#state.stack);
+    const tmpDir = path.join(this.root, "tmp", `flatten-${crypto.randomBytes(4).toString("hex")}`);
+    const tmpTree = path.join(tmpDir, "tree");
+    const view = path.join(tmpDir, "view");
+    let copied: { entries: number };
+    try {
+      mountView(trees, path.join(tmpDir, "upper"), path.join(tmpDir, "work"), view);
+      try {
+        copied = copyMergedView(view, tmpTree);
+      } finally {
+        unmountView(view);
+      }
+    } catch (error) {
+      removeTree(tmpDir);
+      throw error;
+    }
+
+    const newId = `L${String(this.#state.nextLayer).padStart(4, "0")}`;
+    try {
+      const manifest = manifestOf(tmpTree);
+      const changes = detectChanges(tmpTree, []);
+      const layerDir = path.join(this.root, "layers", newId);
+      if (fs.existsSync(layerDir)) removeTree(layerDir);
+      fs.mkdirSync(layerDir, { recursive: true, mode: 0o700 });
+      fs.renameSync(tmpTree, layerTreePath(this.root, newId));
+      const removedLayers = Object.keys(this.#state.layers).filter((id) => id !== newId);
+      const record: LayerRecord = {
+        id: newId,
+        kind: "flattened",
+        label: "flattened",
+        createdAt: now(),
+        base: [],
+        changes,
+        opaqueDirs: [],
+        manifestHash: manifest.hash,
+        bytes: manifest.bytes,
+        diskBytes: manifest.diskBytes,
+        entries: manifest.entries,
+      };
+      this.#state.layers = { [newId]: record };
+      this.#state.stack = [newId];
+      this.#state.overlays = {};
+      this.#state.nextLayer += 1;
+      this.#persist();
+      // The replaced Layers are gone from the stack, so their directories go too.
+      for (const id of removedLayers) removeTree(path.join(this.root, "layers", id));
+      removeTree(path.join(this.root, "overlays"));
+      removeTree(path.join(this.root, "views"));
+      this.#log(
+        `sandbox ${this.root}: flattened ${removedLayers.length + 1} Layers into ${newId} ` +
+          `(${copied.entries} entries, ${manifest.bytes} bytes)`,
+      );
+      return { layer: asLayerInfo(record), removedLayers };
+    } finally {
+      removeTree(tmpDir);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Usage and integrity
+  // -------------------------------------------------------------------------
+
+  /** Per-Layer and total sizes of the store, measured on disk right now. */
+  usage(): SandboxUsage {
+    const layers: LayerUsage[] = [];
+    const layersDir = path.join(this.root, "layers");
+    let layerDirs: string[] = [];
+    try {
+      layerDirs = fs.readdirSync(layersDir).sort();
+    } catch {
+      layerDirs = [];
+    }
+    for (const id of layerDirs) {
+      const record = this.#state.layers[id];
+      const measured = measureDir(layerTreePath(this.root, id));
+      layers.push({
+        id,
+        kind: record?.kind ?? "base",
+        inStack: this.#state.stack.includes(id),
+        bytes: measured.bytes,
+        diskBytes: measured.diskBytes,
+        entries: measured.entries,
+      });
+    }
+    let stackBytes = 0;
+    let stackDiskBytes = 0;
+    let checkpointBytes = 0;
+    let checkpointDiskBytes = 0;
+    for (const layer of layers) {
+      if (layer.inStack) {
+        stackBytes += layer.bytes;
+        stackDiskBytes += layer.diskBytes;
+      } else {
+        checkpointBytes += layer.bytes;
+        checkpointDiskBytes += layer.diskBytes;
+      }
+    }
+
+    const measureOverlays = (dir: string): { bytes: number; diskBytes: number } => {
+      let bytes = 0;
+      let diskBytes = 0;
+      let names: string[] = [];
+      try {
+        names = fs.readdirSync(dir);
+      } catch {
+        return { bytes: 0, diskBytes: 0 };
+      }
+      // Never walk a mounted view directory: measure the upper and work dirs only.
+      for (const name of names) {
+        for (const part of ["upper", "work"]) {
+          const measured = measureDir(path.join(dir, name, part));
+          bytes += measured.bytes;
+          diskBytes += measured.diskBytes;
+        }
+      }
+      return { bytes, diskBytes };
+    };
+    const overlayDirs = measureOverlays(path.join(this.root, "overlays"));
+    const viewBytes = measureReviewViews(this.root);
+    const notes = measureDir(path.join(this.root, "notes"));
+    const exports = measureDir(path.join(this.root, "exports"));
+
+    return {
+      layers,
+      stackBytes,
+      stackDiskBytes,
+      checkpointBytes,
+      checkpointDiskBytes,
+      overlayBytes: overlayDirs.bytes,
+      overlayDiskBytes: overlayDirs.diskBytes,
+      viewBytes: viewBytes.bytes,
+      viewDiskBytes: viewBytes.diskBytes,
+      notesBytes: notes.bytes,
+      notesDiskBytes: notes.diskBytes,
+      exportsBytes: exports.bytes,
+      exportsDiskBytes: exports.diskBytes,
+      totalBytes:
+        stackBytes +
+        checkpointBytes +
+        overlayDirs.bytes +
+        viewBytes.bytes +
+        notes.bytes +
+        exports.bytes,
+      totalDiskBytes:
+        stackDiskBytes +
+        checkpointDiskBytes +
+        overlayDirs.diskBytes +
+        viewBytes.diskBytes +
+        notes.diskBytes +
+        exports.diskBytes,
+    };
+  }
+
+  /** Recompute a Layer's manifest and compare it with the recorded hash. */
+  verifyLayer(id: string): LayerVerification {
+    const record = this.#state.layers[id];
+    if (record === undefined) throw new SandboxError("not_found", `no such Layer in this Sandbox: ${id}`);
+    const tree = layerTreePath(this.root, id);
+    if (!fs.existsSync(tree)) return { id, ok: false, expected: record.manifestHash, actual: null };
+    const actual = manifestOf(tree).hash;
+    return { id, ok: actual === record.manifestHash, expected: record.manifestHash, actual };
+  }
+
+  /** Verify every recorded Layer's manifest. */
+  verifyLayers(): LayerVerification[] {
+    return Object.keys(this.#state.layers).map((id) => this.verifyLayer(id));
+  }
+
+  // -------------------------------------------------------------------------
+  // Export
+  // -------------------------------------------------------------------------
+
+  /**
+   * Export the current Sandbox stack as a deterministic tar archive under
+   * `<root>/exports/`. The combined content is mounted read-write in a
+   * throw-away view (nothing is written to it), archived with fixed mtimes and
+   * ownership, and the view is discarded. Ticket 07 adds importing it back,
+   * the HTTP download and the other sources.
+   */
+  export(): ExportResult {
+    this.#assertOpen();
+    if (this.#state.stack.length === 0) {
+      throw new SandboxError("invalid_argument", "the Sandbox has no Layers to export (it was archived)");
+    }
+    const trees = this.#layerTrees(this.#state.stack);
+    const tmpDir = path.join(this.root, "tmp", `export-${crypto.randomBytes(4).toString("hex")}`);
+    const view = path.join(tmpDir, "view");
+    const fileName = `export-${String(this.#state.nextExport).padStart(4, "0")}.tar`;
+    this.#state.nextExport += 1;
+    this.#persist();
+    const file = path.join(this.root, "exports", fileName);
+    try {
+      mountView(trees, path.join(tmpDir, "upper"), path.join(tmpDir, "work"), view);
+      let written: { bytes: number; sha256: string; entries: number };
+      try {
+        written = writeTarFile(view, file);
+      } finally {
+        unmountView(view);
+      }
+      return {
+        format: "tar",
+        file,
+        relative: path.relative(this.root, file),
+        bytes: written.bytes,
+        sha256: written.sha256,
+        entries: written.entries,
+      };
+    } finally {
+      removeTree(tmpDir);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Git hazards
+  // -------------------------------------------------------------------------
+
+  /**
+   * Scan every git repository in the current Sandbox for hazards: uncommitted
+   * changes, commits not pushed to any remote, local-only branches and
+   * stashes. Runs host `git` against a throw-away view, so anything git writes
+   * (its index) is discarded with the view.
+   */
+  scanGitHazards(): GitHazardReport {
+    this.#assertOpen();
+    if (this.#state.stack.length === 0) return { repos: [], hasHazards: false };
+    const trees = this.#layerTrees(this.#state.stack);
+    const tmpDir = path.join(this.root, "tmp", `hazards-${crypto.randomBytes(4).toString("hex")}`);
+    const view = path.join(tmpDir, "view");
+    try {
+      mountView(trees, path.join(tmpDir, "upper"), path.join(tmpDir, "work"), view);
+      try {
+        const repos = findRepos(view).map((rel) => scanRepo(view, rel));
+        return { repos, hasHazards: repos.some((repo) => repo.hasHazards) };
+      } finally {
+        unmountView(view);
+      }
+    } finally {
+      removeTree(tmpDir);
+    }
+  }
+
+  // -------------------------------------------------------------------------
+  // Archive
+  // -------------------------------------------------------------------------
+
+  /**
+   * Archive this Sandbox: remove every Layer, Overlay, view, Notes directory
+   * and temporary file, and keep a small record of what was removed. The
+   * Session's transcripts, Plans, reports and statistics live outside the
+   * Sandbox store and are untouched. Ticket 14 adds the retention actions
+   * (delete, purge, caches, scratch, the hazard warning) around this.
+   */
+  archive(): ArchiveResult {
+    this.#assertOpen();
+    const previous = this.#state.archived;
+    if (previous !== null && this.#state.stack.length === 0) {
+      return { ...previous, alreadyArchived: true };
+    }
+    const before = this.usage();
+    // Views and Overlays cannot outlive the Layers they are mounted on.
+    for (const viewId of [...this.#views.keys()]) this.discardView(viewId);
+    for (const overlayId of Object.keys(this.#state.overlays)) {
+      const view = overlayViewPath(this.root, overlayId);
+      try {
+        unmountView(view);
+      } catch {
+        // the directory removal below still cleans up what it can
+      }
+      this.#openOverlays.delete(overlayId);
+      removeTree(path.join(this.root, "overlays", overlayId));
+    }
+    const layersRemoved = Object.keys(this.#state.layers).sort();
+    removeTree(path.join(this.root, "layers"));
+    removeTree(path.join(this.root, "overlays"));
+    removeTree(path.join(this.root, "views"));
+    removeTree(path.join(this.root, "notes"));
+    removeTree(path.join(this.root, "tmp"));
+    this.#state.stack = [];
+    this.#state.layers = {};
+    this.#state.overlays = {};
+    this.#state.notes = {};
+    const after = this.usage();
+    const record: ArchivedRecord = {
+      archivedAt: now(),
+      layersRemoved,
+      bytesFreed: Math.max(0, before.totalBytes - after.totalBytes),
+      kept: ["transcripts", "metadata", "plans", "reports", "statistics"],
+    };
+    this.#state.archived = record;
+    this.#persist();
+    return { ...record, alreadyArchived: false };
+  }
+
+  // -------------------------------------------------------------------------
+  // Lifecycle
+  // -------------------------------------------------------------------------
+
+  /**
+   * Discard an Overlay: unmount its view, delete its upper and work
+   * directories and forget it. The Checkpoints it froze stay: they are
+   * independent immutable Layers from the moment they exist (one may still be
+   * integrated later; `flatten` and `archive` drop them with the rest).
+   */
+  discardOverlay(overlay: Overlay | string): void {
+    const overlayId = typeof overlay === "string" ? overlay : overlay.id;
+    try {
+      unmountView(overlayViewPath(this.root, overlayId));
+    } catch (error) {
+      this.#log(`sandbox ${this.root}: could not unmount the view of Overlay ${overlayId}: ${errorMessage(error)}`);
+    }
+    removeTree(path.join(this.root, "overlays", overlayId));
+    this.#openOverlays.delete(overlayId);
+    if (this.#state.overlays[overlayId] !== undefined) {
+      delete this.#state.overlays[overlayId];
+      this.#persist();
+    }
+  }
+
+  /**
+   * Unmount every view this handle has open, keeping Overlay upper
+   * directories and their records so a restarted Factory can resume them.
+   * Review views are throw-away and are deleted.
+   */
+  close(): void {
+    if (this.#closed) return;
+    this.#closed = true;
+    for (const [viewId, view] of [...this.#views.entries()]) {
+      try {
+        unmountView(view.view);
+      } catch (error) {
+        this.#log(`sandbox ${this.root}: could not unmount view ${viewId}: ${errorMessage(error)}`);
+      }
+      removeTree(path.join(this.root, "views", viewId));
+    }
+    this.#views.clear();
+    for (const overlayId of [...this.#openOverlays.keys()]) {
+      try {
+        unmountView(overlayViewPath(this.root, overlayId));
+      } catch (error) {
+        this.#log(`sandbox ${this.root}: could not unmount Overlay ${overlayId}: ${errorMessage(error)}`);
+      }
+    }
+    this.#openOverlays.clear();
+  }
+
+  /** Ids of Overlays currently open in this handle. */
+  openOverlays(): string[] {
+    return [...this.#openOverlays.keys()];
+  }
+
+  /** Ids of Review views currently open in this handle. */
+  openViews(): string[] {
+    return [...this.#views.keys()];
+  }
+}
+
+/** Review views' upper and work directories, never their mounted view. */
+function measureReviewViews(root: string): { bytes: number; diskBytes: number } {
+  let bytes = 0;
+  let diskBytes = 0;
+  const viewsDir = path.join(root, "views");
+  let names: string[] = [];
+  try {
+    names = fs.readdirSync(viewsDir);
+  } catch {
+    return { bytes: 0, diskBytes: 0 };
+  }
+  for (const name of names) {
+    for (const part of ["upper", "work"]) {
+      const measured = measureDir(path.join(viewsDir, name, part));
+      bytes += measured.bytes;
+      diskBytes += measured.diskBytes;
+    }
+  }
+  return { bytes, diskBytes };
+}
+
+/** Every directory in a view that holds a `.git` entry (directory or linked-checkout file). */
+function findRepos(root: string): string[] {
+  const repos: string[] = [];
+  const walk = (dir: string, prefix: string): void => {
+    let names: string[];
+    try {
+      names = fs.readdirSync(dir).sort();
+    } catch {
+      return;
+    }
+    if (names.includes(".git")) repos.push(prefix);
+    for (const name of names) {
+      if (name === ".git") continue;
+      const abs = path.join(dir, name);
+      let st: fs.Stats;
+      try {
+        st = fs.lstatSync(abs);
+      } catch {
+        continue;
+      }
+      if (!st.isDirectory()) continue;
+      const rel = prefix === "" ? name : `${prefix}/${name}`;
+      walk(abs, rel);
+    }
+  };
+  walk(root, "");
+  return repos;
+}
+
+function gitEnv(): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_TERMINAL_PROMPT: "0",
+    GIT_OPTIONAL_LOCKS: "0",
+    LC_ALL: "C",
+  };
+  if (process.env.PATH !== undefined) env.PATH = process.env.PATH;
+  if (process.env.HOME !== undefined) env.HOME = process.env.HOME;
+  return env;
+}
+
+function runGit(cwd: string, args: string[]): { ok: boolean; stdout: string; stderr: string } {
+  const result = spawnSync("git", ["-c", "core.fsmonitor=false", ...args], {
+    cwd,
+    encoding: "utf8",
+    env: gitEnv(),
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  if (result.error !== undefined) {
+    const code = (result.error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT") {
+      throw new SandboxError("git_unavailable", "the git hazard scan needs a `git` binary on the host PATH");
+    }
+    return { ok: false, stdout: "", stderr: result.error.message };
+  }
+  return { ok: result.status === 0, stdout: result.stdout ?? "", stderr: result.stderr ?? "" };
+}
+
+function lines(text: string): string[] {
+  return text
+    .split("\n")
+    .map((line) => line.replace(/\r$/, ""))
+    .filter((line) => line.trim() !== "");
+}
+
+function scanRepo(view: string, rel: string): GitRepoHazards {
+  const cwd = rel === "" ? view : path.join(view, rel);
+  const status = runGit(cwd, ["status", "--porcelain"]);
+  const uncommitted = status.ok ? lines(status.stdout) : [];
+  // --branches --tags, not --all: `--all` includes refs/stash, whose internal
+  // commits are reported as the stash itself, not as unpushed commits.
+  const log = runGit(cwd, ["log", "--branches", "--tags", "--not", "--remotes", "--format=%H"]);
+  const unpushedCommits = log.ok ? lines(log.stdout) : [];
+  const localRefs = runGit(cwd, ["for-each-ref", "--format=%(refname:short)", "refs/heads"]);
+  const remoteRefs = runGit(cwd, ["for-each-ref", "--format=%(refname:short)", "refs/remotes"]);
+  const localBranches = localRefs.ok ? lines(localRefs.stdout) : [];
+  const remoteBranchNames = new Set<string>();
+  for (const ref of remoteRefs.ok ? lines(remoteRefs.stdout) : []) {
+    const slash = ref.indexOf("/");
+    if (slash === -1) continue;
+    remoteBranchNames.add(ref.slice(slash + 1));
+  }
+  const localOnlyBranches = localBranches.filter((branch) => !remoteBranchNames.has(branch));
+  const stashesResult = runGit(cwd, ["stash", "list", "--format=%gd"]);
+  const stashes = stashesResult.ok ? lines(stashesResult.stdout) : [];
+  return {
+    path: rel,
+    uncommitted,
+    unpushedCommits,
+    localOnlyBranches,
+    stashes,
+    hasHazards:
+      uncommitted.length > 0 || unpushedCommits.length > 0 || localOnlyBranches.length > 0 || stashes.length > 0,
+  };
+}
