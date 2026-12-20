@@ -197,16 +197,16 @@ test("create makes an empty Sandbox, refuses a second create, and open finds onl
     () => openSandbox({ root }),
     (error: unknown) => error instanceof SandboxError && error.code === "not_found",
   );
-  // Ticket 07 owns the clone, host-path and archive sources; they fail clearly.
-  for (const source of [
-    { kind: "clone" as const, url: "https://example.invalid/repo.git" },
-    { kind: "host-path" as const, path: "/tmp/somewhere" },
-    { kind: "archive" as const, file: "/tmp/some.tar" },
-  ]) {
+  // A source that cannot be used fails clearly and leaves no store behind. The
+  // four sources themselves are tested in `test/sandbox-sources.test.ts`.
+  for (const [source, code] of [
+    [{ kind: "clone", url: "" }, "invalid_source"],
+    [{ kind: "host-path", path: "/tmp/somewhere" }, "import_root_denied"],
+    [{ kind: "archive", file: "/tmp/some.tar" }, "invalid_source"],
+  ] as const) {
     assert.throws(
       () => createSandbox({ root, source }),
-      (error: unknown) =>
-        error instanceof SandboxError && error.code === "unsupported_source" && /ticket 07/.test(error.message),
+      (error: unknown) => error instanceof SandboxError && error.code === code,
     );
     assert.equal(fs.existsSync(root), false, "a refused create leaves no store behind");
   }

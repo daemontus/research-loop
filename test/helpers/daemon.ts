@@ -199,6 +199,50 @@ export async function sendMethod(url: string, token: string | undefined, method:
   return await parse(response);
 }
 
+/** `PUT` JSON to a URL with an optional bearer token. */
+export async function putJson(url: string, token: string | undefined, body: unknown): Promise<ApiResponse> {
+  const payload = typeof body === "string" ? body : JSON.stringify(body);
+  const response = await fetch(url, {
+    method: "PUT",
+    headers: {
+      "Content-Type": "application/json",
+      ...(token === undefined ? {} : { Authorization: `Bearer ${token}` }),
+    },
+    body: payload,
+  });
+  return await parse(response);
+}
+
+/** `POST` raw bytes to a URL (the archive upload), returning status, headers and the bytes back. */
+export async function postBytes(
+  url: string,
+  token: string | undefined,
+  bytes: Buffer,
+): Promise<{ status: number; headers: Headers; body: Buffer }> {
+  const response = await fetch(url, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/octet-stream",
+      ...(token === undefined ? {} : { Authorization: `Bearer ${token}` }),
+    },
+    body: bytes,
+  });
+  const body = Buffer.from(await response.arrayBuffer());
+  return { status: response.status, headers: response.headers, body };
+}
+
+/** `GET` raw bytes (the export download), returning status, headers and the bytes. */
+export async function getBytes(
+  url: string,
+  token: string | undefined,
+): Promise<{ status: number; headers: Headers; body: Buffer }> {
+  const response = await fetch(url, {
+    headers: token === undefined ? {} : { Authorization: `Bearer ${token}` },
+  });
+  const body = Buffer.from(await response.arrayBuffer());
+  return { status: response.status, headers: response.headers, body };
+}
+
 /** Poll `probe` until it returns something other than null; fail loudly on timeout. */
 export async function waitFor<T>(
   what: string,
