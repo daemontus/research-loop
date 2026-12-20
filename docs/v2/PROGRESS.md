@@ -13,7 +13,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
 - [x] 07: Sandbox sources and export  (`07-sandbox-sources-and-export.md`)
 - [x] 08: Environments  (`08-environments.md`)
 - [x] 09: Secrets  (`09-secrets.md`)
-- [ ] 10: Skill library  (`10-skill-library.md`)
+- [x] 10: Skill library  (`10-skill-library.md`)
 - [ ] 11: Three-level lazy dashboard  (`11-three-level-lazy-dashboard.md`)
 - [ ] 12: Container lifecycle  (`12-container-lifecycle.md`)
 - [ ] 13: Usage and cost  (`13-usage-and-cost.md`)
@@ -1350,6 +1350,165 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     `npm test` would hide a real regression. `test/secrets-e2e.test.ts` is the
     new slow file (~18 s).
 
+- **10 (read before 11, 12, 14, 15, 16, 18, 20/21, 30, R1; the API is in
+  `docs/v2/api.md` → "Skills (ticket 10)"):**
+  The Skill library is in: local skill folders and skills.sh installs (through
+  the `skills` CLI on the host) into `<data dir>/skills/<name>`, SQLite
+  metadata with pins, a per-Session read-only `/skills` view mounted in every
+  Agent's Container and listed in its system prompt, and the
+  `propose_skill_install` → `reviewer_skill_review` →
+  `approve_skill_install`/`reject_skill_install` runtime path. `npm test` =
+  **200 tests** (20 new: 9 `test/skills-unit.test.ts`, 5
+  `test/skills-api.test.ts`, 5 `test/skills-e2e.test.ts`, 1
+  `test/dashboard-skills.test.ts`), **199 existing + 1 updated assertion**
+  (`test/session-e2e.test.ts` now expects `Legal control tools for you now:
+  submit_result, propose_skill_install.` because the worker's legal list grew);
+  `cd v1 && npm test` still 229. No test touches the network.
+  - **Where the code is:** `src/skills/skill-files.ts` (`parseSkillFrontmatter`,
+    `copySkillFolder`, `readSkillFolder`, `hashSkillFolder`, `isValidSkillName`,
+    `SKILL_LIMITS`, `SkillListing`), `src/skills/cli.ts` (`createSkillsCli`,
+    `skillsAddArgs`, `skillsCliCommand`, `skillsCliEnv`, `parseSkillsCliJson`,
+    `installedFromCliOutput`, `readSkillsLock`, `SKILLS_CLI_PACKAGE =
+    "skills@1.11.0"`), `src/skills/service.ts` (`SkillsService`,
+    `sessionSkillsDir`, `skillLibraryRoot`, `sweepSessionSkillDirs`),
+    `src/sessions/environment-prompt.ts` (`skillsSection`, `systemPromptFor`'s
+    third argument), `src/sessions/control-tools.ts`
+    (`BindControlToolsOptions.validateTool`), `src/sessions/one-shot.ts` (the
+    three control tools, `reviewerSkillProposalMessage`,
+    `skillApprovedMessage`, `skillInstallFailedMessage`,
+    `skillRejectedMessage`, `skillProposalOf`, `stringParam`),
+    `src/sessions/manager.ts` (`#run`'s new loop, `runSkillReview`,
+    `#validateSkillProposal`, `#installSkillForSession`),
+    `src/container/types.ts` (`SKILLS_MOUNT = "/skills"`, `ContainerSpec.skills`
+    mounted read-only, `ContainerView.skills`), `src/tools/paths.ts`
+    (`SKILLS_DIR`), `src/tools/generic.ts` (`refuseSkillsWrite`),
+    `src/daemon/server.ts` (`handleSkills`), store migration 7
+    (`SCHEMA_VERSION` **7**: `skills` table and `sessions.skills` JSON),
+    `web/src/views/SkillsView.tsx`.
+  - **Data layout:** `<data dir>/skills/<name>/` is the library copy of a
+    skill's files; `<data dir>/sessions/<sessionId>/skills/<name>/` is a
+    Session's copy (bind-mounted read-only at `/skills` in every Agent's
+    Container). The CLI runs in `<data dir>/tmp/skill-install-<rand>`, removed
+    after every attempt (success or failure). The library is not counted by
+    `SandboxStore.usage()` and `archive()` leaves it alone.
+  - **API:** `GET /api/skills` → `{skills}`; `POST /api/skills`
+    `InstallSkillRequest { source: {kind:"local", path} | {kind:"skills.sh",
+    ref, skill?}, pin?, repin? }` → 201 `Skill`; `GET /api/skills/{name}`;
+    `DELETE /api/skills/{name}` (204); `PUT /api/skills/{name}/pin`
+    `{pinned}`. New error codes: `400 unknown_skill` (launch),
+    `400 invalid_skill`, `409 skill_pinned`, `502 skill_install_failed`,
+    `503 skills_cli_unavailable`. `LaunchSessionRequest.skills` is an array of
+    skill names; `Session.skills` is `[{name, contentHash}]`. `Skill.source`
+    already has a `"bundled"` kind (nothing creates one yet; ticket 30).
+  - **For 11 (Dashboard):** new `#/skills` page (`SkillsView`), nav
+    `nav-skills`; test ids: `skill` (`data-skill-name`), `skill-name`,
+    `skill-description`, `skill-source`, `skill-version`, `skill-pinned`,
+    `pin-skill`, `remove-skill`, `skill-from-ref`, `skill-from-skill`,
+    `skill-pin-on-install`, `install-skill-registry`, `skill-local-path`,
+    `add-local-skill`, `skills-error`, `skills-notice`, `skills-empty`. The
+    launch form gained `launch-skills` (a `<select multiple>` of library
+    names) and `launch-skills-empty`; `Session.skills` is in
+    `web/src/api.ts`. The new status `reviewer_skill_review` has badge style
+    `.status-reviewer_skill_review`. `SessionView` does **not** show the
+    Session's skills yet (the Session page's `session-skills` is still to do).
+  - **For 12 (Container lifecycle):** the `/skills` mount is the stable host
+    path `<data dir>/sessions/<sessionId>/skills`; a Container restarted with
+    the same spec keeps it, and because it is a bind mount by path a skill
+    added there while the Container runs appears inside at once (no restart).
+    Do not remove that directory until the Session's Containers are gone
+    (the run disposes Containers before removing the view).
+  - **For 14 (disk & retention):** `<data dir>/skills` (library copies) and
+    `<data dir>/sessions/<id>/skills` are **not** counted by
+    `SandboxStore.usage()` and `archive()` never touches the library.
+    Per-Session views are removed when a Session ends, aborts, or fails to
+    resume, and swept for every Session not being resumed at startup
+    (`sweepSessionSkillDirs` in `Factory.recover`). `<data dir>/tmp` should be
+    empty; 14 can prune it if a crash leaves a `skill-install-*` dir.
+  - **For 15/16 (CLI):** launch `--skill <name>` (repeatable) maps to
+    `skills: string[]`; library commands map to `GET/POST /api/skills`,
+    `GET/DELETE /api/skills/{name}`, `PUT /api/skills/{name}/pin`. Print:
+    `unknown_skill`, `invalid_skill`, `skill_pinned`, `skill_install_failed`,
+    `skills_cli_unavailable`. `ref`/`skill` values starting with `-` are
+    `invalid_request`.
+  - **For 18 (Agent definitions, Slots; the state-machine additions to
+    re-express on the generic engine):**
+    - Worker legal control tools are now `[submit_result,
+      propose_skill_install]`; a new session status `reviewer_skill_review`
+      has reviewer legal tools `[approve_skill_install,
+      reject_skill_install]`; new transcript purposes `skill-review`,
+      `skill-approved`, `skill-rejected`. The `#run` loop keeps three
+      counters (worker handoffs = submissions + proposals, skill-review
+      verdicts, result submissions) and derives each phase's opening from the
+      previous one, which is what makes restart replay land in the same phase.
+    - `BindControlToolsOptions.validateTool(tool, params) → reason | null` is
+      the Workflow-level check of an otherwise legal call: a non-null reason
+      returns the same `Correction:` error result and changes nothing. (A
+      value failing the tool's typebox parameter schema — e.g. a malformed
+      skill name — is refused by pi-core's argument validation with
+      `Validation failed for tool "…"` before `execute`, and also changes
+      nothing.)
+    - A skill-review phase needs a valid `/sandbox` even before any Checkpoint
+      exists: `runSkillReview` gives the reviewer a throw-away Overlay with
+      the fixed id `skillreview`, discarded with the reviewer's Container at
+      the end of the phase. A verdict already in the reviewer's transcript is
+      replayed by `#phase` without opening the Overlay. Installing a skill is
+      idempotent on replay.
+    - Agent definitions' default skills should use `SkillListing` /
+      `skillsSection` (the `## Skills` format) and copy into the Session's
+      view the same way. Per-Slot skills do not exist yet: `Session.skills` is
+      Session-wide, like Secrets grants.
+  - **For 20/21 (Subagents):** the `/skills` view and its prompt listing are
+    Session-wide like Secrets grants: give every Subagent's Container the same
+    `skills: { host: sessionSkillsDir(...) }` and the same listing in its
+    system prompt; a skill approved at runtime is visible to already-running
+    Subagents at once (bind mount), though their prompt is only updated by
+    the Factory message. No per-Subagent skills directory is needed.
+  - **For 30 (Git identity, Projects, bundled `github` skill):** the schema
+    has `SkillSourceKind = "bundled"`, but the library has no way to insert a
+    bundled skill yet. Reuse `SkillsService.#commit` (or add e.g.
+    `installBundled(name, folder, description)`) to copy the bundled files
+    into `<data dir>/skills/<name>` with `source.kind = "bundled"`, then
+    auto-attach it to a Session with an identity by appending it to the
+    Session's skills at launch (and copying it to the per-Session view) or by
+    the equivalent of a runtime install before the Agents start.
+  - **Gotchas:** a worker turn with tool calls continues within the same
+    phase (the model is asked again with the tool results), so a nudge only
+    comes after a turn with no tool calls at all — scripts that go straight
+    from a tool-call turn to a control-tool turn get no nudge. `read_file`,
+    `list_dir`, `grep`, `read_image` and `bash` all reach `/skills`;
+    `write_file`/`edit_file` refuse it with a clear error and `bash` writes
+    fail on the read-only mount (`Read-only file system`). The skills listing
+    is part of the system prompt recorded at launch: a skill installed at
+    runtime is announced by the Factory message, not by a changed prompt, and
+    a recovered conversation keeps its original system prompt.
+  - **Fixed a pre-existing race in ticket 08's `EnvironmentsView`.** Its
+    "open the first Environment" effect ran again whenever `draft.id` became
+    `null`, i.e. right after clicking `new-environment`, and closed the
+    new-Environment form (in the browser test, `environment-id` was filled in
+    the window before the effect reset the form; under load that window was
+    lost and `test/dashboard-environments.test.ts` timed out). An
+    `openedFirst` ref now runs that effect once on the first load. No test
+    assertion changed.
+  - **Test helpers:** `test/helpers/skills.ts` (`writeSkill`,
+    `makeSkillFolder`, `writeFakeSkillsCli`, `readFakeSkillsCalls`). The fake
+    `skills` CLI (a Node shebang script) logs its argv/cwd and installs
+    `--skill`/ref-named skills into `<cwd>/.claude/skills/<name>` plus a
+    `skills-lock.json`; special refs drive failures: `fail/repo` (exit 1),
+    `empty/repo` (`[]`), `badjson/repo`, `outside/repo` (path `/etc`),
+    `multi/repo` (two skills), `badfront/repo` (SKILL.md without a
+    description), `slow/repo` (5 s, for the timeout test).
+  - **skills.sh exercised once (network, not in tests):** through the daemon
+    API on this host, `POST /api/skills` with
+    `{"source":{"kind":"skills.sh","ref":"anthropics/skills","skill":"brand-guidelines"}}`
+    ran `npx -y skills@1.11.0 add anthropics/skills --skill brand-guidelines
+    -y --copy --agent claude-code --json --no-telemetry` (no `skills` binary
+    on PATH, so the npx fallback), took ~2.6 s and answered 201:
+    `version: c82f95bc9d46711013adb11f692bcd915f559ce0` (the `commit` from
+    the CLI's `skills-lock.json`), `contentHash:
+    9652358bf74ba6f06e9869b444cec611ab5112070954857659fd5936c069276e`,
+    source `{kind:"skills.sh", ref:"anthropics/skills", skill:"brand-guidelines"}`.
+    The library copy held `SKILL.md` + `LICENSE.txt`.
+
 ## Decisions for human review
 
 - **01:** Verdict **viable with changes** (see `docs/v2/prototypes/01-overlay.md`).
@@ -2525,5 +2684,112 @@ What the new tests cover, against the acceptance criteria of `09-secrets.md`:
     (whole data directory, minus `secrets.json` and the Session's Sandbox) finds
     the value nowhere else — not in transcripts, not in SQLite (WAL included),
     not in the trace, not in the log.
+
+- **10:** Skill library, per-Session `/skills`, and `propose_skill_install`.
+  Decisions worth a human look:
+  - **Library layout.** `<data dir>/skills/<name>/` holds one copy per
+    installed skill; SQLite (`skills` table, `SCHEMA_VERSION` **7**) holds
+    the metadata. A skill's name is its frontmatter `name`, so the folder an
+    operator adds does not dictate the library name. `sessions.skills` is a
+    JSON array of `{name, contentHash}`.
+  - **Pins are a flag.** `pinned` is `true`/`false`; installing a name that
+    already exists replaces it unless it is pinned, and a pinned skill is
+    `409 skill_pinned` unless the request carries `repin: true`. A repin
+    keeps the pin unless `pin: false`. `version` is the resolved version
+    string: the `commit` from the skills CLI's `skills-lock.json` for a
+    skills.sh install (falling back to its reported `hash`, then the content
+    hash), and the content hash for a local folder; `contentHash` is always
+    the SHA-256 of the library copy.
+  - **Local folders are Operator-trusted paths, content is not.** Any host
+    folder the authenticated Operator names is read (the ticket asks for a
+    "local skill folder", not an Import root), but its contents are validated:
+    only regular files and directories are copied, **any** symbolic link is
+    refused (not only escaping ones — smallest safe policy), special files
+    are refused, entry names are checked and resolved paths must stay inside
+    the folder, and `SKILL_LIMITS` cap the folder (500 files, 200 dirs, 8 MiB
+    per file, 16 MiB total, 16 deep, `SKILL.md` ≤ 256 KiB). `SKILL.md`
+    frontmatter is parsed by a small YAML-lite parser (simple `key: value`,
+    quotes, `|`/`>` scalars, CRLF; nested blocks ignored); `name` and
+    `description` (≤ 1024 chars, folded to one line) are required. Copies are
+    staged and validated in `<home>/skills/.tmp-*` before a rename into place,
+    so a refusal leaves nothing behind.
+  - **skills.sh invocation.** The Factory runs the `skills` CLI on the host
+    (never in a Container): `skills add <ref> [--skill <selector>] -y --copy
+    --agent claude-code --json --no-telemetry`, via `spawn` with an argv
+    array (no shell), in a throw-away working directory under
+    `<data dir>/tmp`, with an allow-listed child environment (PATH, HOME,
+    TMPDIR, locale, XDG dirs, `npm_config_cache`, proxy/TLS vars, NO_COLOR,
+    CI — never the daemon's env), 120 s timeout, 256 KiB output cap. The
+    binary is `PAT_A_MAT_SKILLS_CLI` if set, else `skills` on PATH, else `npx
+    -y skills@1.11.0`. The JSON stdout must report exactly one installed
+    skill whose folder is inside the working directory; the result is then
+    validated like a local folder. Any CLI failure/timeout/unusable output is
+    `502 skill_install_failed` with the output; no CLI is `503
+    skills_cli_unavailable`. The `--agent claude-code --copy` choice gives a
+    filesystem location (`<workdir>/.claude/skills/<name>`) we control and a
+    `skills-lock.json` with the upstream commit as a real resolved version.
+    Exercised once for real (see Notes for later tickets); tests use a fake
+    `skills` binary on a temporary PATH and never touch the network.
+  - **Per-Session view, not FUSE.** A Session's skills are plain copies in
+    `<data dir>/sessions/<id>/skills`, bind-mounted **read-only** at `/skills`
+    in every Agent's Container (a new `ContainerSpec.skills` / `ContainerView.
+    skills`, `SKILLS_MOUNT`). Plain bind mount because host changes are then
+    visible in a running Container: a runtime-approved skill is copied into
+    that directory and becomes readable without a restart. The view is
+    removed when the Session ends (completed/failed/aborted), when an abort
+    has no live run, when a resume fails, and by a startup sweep for every
+    Session not being resumed; a graceful Factory shutdown keeps it for the
+    resumed Session.
+  - **Confinement.** `/skills` joins `resolveAgentPath`'s roots when
+    `ContainerView.skills` is set (read tools, `grep`, `bash` reach it).
+    `write_file`/`edit_file` refuse a `/skills` path with a clear error, and a
+    `bash` write fails on the read-only mount. The `AgentPath` shape was not
+    changed (no new field), so existing path tests were untouched.
+  - **System prompt listing format.** `systemPromptFor(rolePrompt, environment,
+    skills)` adds a `## Skills` section only when the Session has skills: a
+    lead line, then one line per skill `- <name>: <description> —
+    /skills/<name>/SKILL.md`. The description is read from the Session's copy
+    of `SKILL.md` (the library record is only a fallback). Kept as reusable
+    `SkillListing`/`skillsSection` for ticket 18's agent definitions.
+  - **`propose_skill_install` shape and the runtime path.** Arguments
+    `{ name: SkillName, reason, from? }`, `from` an optional skills.sh source
+    (`owner/repo`, `owner/repo@skill` or a URL) for a skill not in the
+    library. The Worker calls it in `worker_working` (its legal tools are now
+    `submit_result` and `propose_skill_install`); it ends the turn and the
+    Session becomes `reviewer_skill_review` with the reviewer's legal tools
+    `approve_skill_install {note?}` / `reject_skill_install {reason}`. The
+    reviewer's message carries the proposal and what the Factory knows (in the
+    library: description/source/version/pinned; already in the Session). The
+    Workflow refuses an unusable proposal (bad name, blank reason, already in
+    the Session, neither in the library nor given `from`) with a `Correction:`
+    tool result via the new `validateTool` hook; a malformed name is refused
+    earlier by the tool parameter schema. On approval the skill is resolved
+    (library copy, or installed from `from` via the CLI), copied into the
+    Session's view, added to `Session.skills`, and the worker's **next turn**
+    opens with a Factory message naming the skill, its description and
+    `/skills/<name>/SKILL.md` (purpose `skill-approved`); the system prompt
+    stays as it was recorded at launch. On rejection nothing is installed and
+    the worker's next turn opens with the reason (purpose `skill-rejected`).
+    An approved install that fails (no library entry and no source, CLI
+    failure, a differently named skill) tells the worker that instead and
+    carries on.
+  - **Choice: the reviewer decides from the proposal message, in a
+    `reviewer_skill_review` state, not by reusing `reviewer_reviewing`.** A
+    distinct status keeps the state machine's legal sets unambiguous and is
+    visible in the Dashboard. The reviewer gets a throw-away Overlay
+    (`skillreview`) at `/sandbox` for that phase so a tool call cannot fail
+    before any Checkpoint exists; it is discarded with the Container when the
+    phase ends (a crash there is cleaned up by the next replay or the
+    orphan sweep).
+  - **Recovery** replays the worker's phases, the skill-review phases and the
+    reviewer's phases from the transcripts with three counters, re-runs the
+    install idempotently, and does not re-send a Factory message the
+    transcript already holds. A crash after an approval keeps the Session's
+    view (the per-Session directory is kept for resumed Sessions) and the
+    recorded `Session.skills`; the startup sweep removes only views of
+    Sessions that are not resumed.
+  - **`skills` is per Session, not per Slot** — the spec says "for each
+    session or each slot"; per-Slot skills are left to agent definitions
+    (ticket 18) and are noted as deliberately not here yet.
 
 ## Milestone summaries

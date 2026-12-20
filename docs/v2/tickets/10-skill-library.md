@@ -12,6 +12,6 @@
 - v1's separate skills session is not reproduced.
 
 **Acceptance criteria**
-- [ ] Test, offline: install a local skill, launch with it, and the Agent's system prompt lists it and the files are readable.
-- [ ] End-to-end test: `propose_skill_install`, then approval, then the skill is available on the next turn; a rejection leaves it unavailable.
+- [x] Test, offline: install a local skill, launch with it, and the Agent's system prompt lists it and the files are readable.
+- [x] End-to-end test: `propose_skill_install`, then approval, then the skill is available on the next turn; a rejection leaves it unavailable.
 
