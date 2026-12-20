@@ -349,7 +349,8 @@ test("a one-shot Session runs end to end: tools in Containers, corrections, a nu
   assert.equal(isErrorResult(misuse), true);
   assert.match(textOf(misuse), /Correction: accept_result belongs to the reviewer Role; you are the worker\./);
   assert.match(textOf(misuse), /Nothing changed/);
-  assert.match(textOf(misuse), /Legal control tools for you now: submit_result\./);
+  // Ticket 10 added the worker's skill proposal to the legal list.
+  assert.match(textOf(misuse), /Legal control tools for you now: submit_result, propose_skill_install\./);
 
   // The ported JSON-argument recovery: `artifacts` arrived as a string and was repaired.
   const submissions = toolResults(worker, "submit_result");
