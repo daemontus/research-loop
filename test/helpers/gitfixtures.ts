@@ -87,12 +87,16 @@ export function makeRepoWithNoCommits(dir: string): void {
  * A hostile repository: pushed and committed like a clean one, but its own
  * `.git/config` points `core.fsmonitor` at a script inside the repository, sets
  * `core.hooksPath` to a hooks directory full of scripts, asks `git log` to
- * verify signatures with a `gpg.program` that is the same script, and hides
- * untracked files with `status.showUntrackedFiles = no`.
+ * verify signatures with a `gpg.program` that is the same script, configures
+ * **filter drivers** (`filter.evil.clean`/`.smudge` and
+ * `filter.evilproc.process`, selected by a committed `.gitattributes` with
+ * `* filter=evil` and `*.txt filter=evilproc`) whose command is the same
+ * script, and hides untracked files with `status.showUntrackedFiles = no`.
  *
  * Every one of those scripts appends a line to `markerFile`. Any `git` command
  * that runs one of them — an unhardened `git status`, `git log` or `git stash`
- * in the Sandbox — creates the marker; the hardened scan must not.
+ * in the Sandbox, or a `git status` that lets the filter drivers convert the
+ * work tree — creates the marker; the hardened scan must not.
  */
 export function makeHostileRepo(dir: string, remote: string, markerFile: string): { head: string } {
   initRepo(dir);
@@ -104,7 +108,11 @@ export function makeHostileRepo(dir: string, remote: string, markerFile: string)
   gitIn(dir, ["remote", "add", "origin", remote]);
   gitIn(dir, ["push", "-q", "-u", "origin", "main"]);
 
-  const script = `#!/bin/sh\necho "$(basename "$0")" >> ${JSON.stringify(markerFile)}\nexit 1\n`;
+  // A filter script has to behave like a filter (read stdin, write stdout) so
+  // that git's own commands succeed while it runs; it appends to the marker
+  // first.
+  const script = `#!/bin/sh\necho "$(basename "$0")" >> ${JSON.stringify(markerFile)}\ncat\n`;
+  const hooksOnly = `#!/bin/sh\necho "$(basename "$0")" >> ${JSON.stringify(markerFile)}\nexit 1\n`;
   const hooks = path.join(dir, "hooks");
   fs.mkdirSync(hooks, { recursive: true });
   for (const name of [
@@ -117,14 +125,18 @@ export function makeHostileRepo(dir: string, remote: string, markerFile: string)
     "fsmonitor",
   ]) {
     const file = path.join(hooks, name);
-    fs.writeFileSync(file, script, { mode: 0o755 });
+    fs.writeFileSync(file, hooksOnly, { mode: 0o755 });
   }
-  // The hooks are committed and pushed like anything else in the repository:
-  // that is the attack — a repository whose own content runs a program on the
-  // host when git is invoked in it. (They are configured only after this
-  // commit, or the commit itself would run them and fail.)
-  gitIn(dir, ["add", "hooks"]);
-  gitIn(dir, ["commit", "-qm", "hooks"]);
+  // The filter drivers' command, inside the repository too.
+  const filterScript = path.join(dir, "hooks", "evil-filter");
+  fs.writeFileSync(filterScript, script, { mode: 0o755 });
+  // The hooks and the attributes file are committed and pushed like anything
+  // else in the repository: that is the attack — a repository whose own content
+  // runs a program on the host when git is invoked in it. (They are configured
+  // only after this commit, or the commit itself would run them and fail.)
+  fs.writeFileSync(path.join(dir, ".gitattributes"), "* filter=evil\n*.txt filter=evilproc\n");
+  gitIn(dir, ["add", "hooks", ".gitattributes"]);
+  gitIn(dir, ["commit", "-qm", "hooks and attributes"]);
   gitIn(dir, ["push", "-q", "origin", "main"]);
 
   // Every setting below is relative to the repository root, so a copy of the
@@ -136,6 +148,13 @@ export function makeHostileRepo(dir: string, remote: string, markerFile: string)
   // A repository can hide its untracked files from `git status`; the scan
   // overrides this so the report cannot be shortened by the Sandbox.
   gitIn(dir, ["config", "status.showUntrackedFiles", "no"]);
+  // The filter drivers: selected by `.gitattributes`, so `git status` would run
+  // their commands to compare the work tree with the index.
+  gitIn(dir, ["config", "filter.evil.clean", "hooks/evil-filter"]);
+  gitIn(dir, ["config", "filter.evil.smudge", "hooks/evil-filter"]);
+  gitIn(dir, ["config", "filter.evil.required", "false"]);
+  gitIn(dir, ["config", "filter.evilproc.process", "hooks/evil-filter"]);
+  gitIn(dir, ["config", "filter.evilproc.required", "false"]);
   fs.writeFileSync(path.join(dir, "untracked.txt"), "hidden from a plain git status\n");
   return { head: gitIn(dir, ["rev-parse", "HEAD"]).trim() };
 }

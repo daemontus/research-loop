@@ -29,11 +29,12 @@ import { spawnSync } from "node:child_process";
 import { FactoryStore } from "../src/daemon/store.ts";
 import { FactoryError } from "../src/errors.ts";
 import { measureDir } from "../src/sandbox/format.ts";
-import { openSandbox } from "../src/sandbox/store.ts";
+import { GIT_SCAN_CONFIG, openSandbox } from "../src/sandbox/store.ts";
 import { Factory, sessionTitleOf } from "../src/sessions/manager.ts";
 import { SESSION_STORAGE_CATEGORIES } from "../src/storage/service.ts";
 import {
   fingerprintTree,
+  gitIn,
   makeCleanRepo,
   makeHazardRepo,
   makeHostileRepo,
@@ -198,7 +199,7 @@ test("the hazard scan reports every hazard type in a Sandbox with two repositori
   assert.throws(() => clean.sessionHazards("ses_nope"), (error: unknown) => codeOf(error) === "404 not_found");
 });
 
-test("a hostile repository's hooks, fsmonitor and gpg program never run during a scan, and nothing in the Sandbox changes", (t) => {
+test("a hostile repository's hooks, fsmonitor, gpg program and filter drivers never run during a scan, and nothing in the Sandbox changes", (t) => {
   const mechanisms = retentionMechanismsOk();
   if (!mechanisms.ok) {
     t.skip(mechanisms.reason);
@@ -234,6 +235,111 @@ test("a hostile repository's hooks, fsmonitor and gpg program never run during a
   // scan overrides that, so its report is honest.
   assert.deepEqual(report.repos[0]?.uncommitted, ["?? untracked.txt"]);
   assert.equal(fingerprintTree(layerTree), before, "the scan wrote nothing into the Sandbox");
+});
+
+test("a repository's own filter drivers do not run during a scan, though a hardened status without the filter overrides runs them", (t) => {
+  const mechanisms = retentionMechanismsOk();
+  if (!mechanisms.ok) {
+    t.skip(mechanisms.reason);
+    return;
+  }
+  const dir = tempDir(t, "pat-a-mat-filter-");
+  const marker = path.join(dir, "marker.txt");
+  const fixture = path.join(dir, "fixture");
+  makeHostileRepo(path.join(fixture, "hostile"), path.join(dir, "remotes", "hostile.git"), marker);
+
+  // A copy of the repository, scanned the way the Factory scans — except that
+  // the filter overrides are left out. `git status` converts the work tree
+  // through the repository's own `filter.evil`/`filter.evilproc` drivers
+  // (named in `.git/config`, selected by the committed `.gitattributes`), so
+  // the script runs and the marker appears. Nothing else in the hardening
+  // stops it.
+  const copy = path.join(dir, "copy");
+  fs.cpSync(path.join(fixture, "hostile"), copy, { recursive: true });
+  fs.rmSync(marker, { force: true });
+  const withoutFilterOverrides = spawnSync(
+    "git",
+    [
+      "--no-optional-locks",
+      "--no-pager",
+      `--work-tree=${copy}`,
+      ...GIT_SCAN_CONFIG.flatMap((entry) => ["-c", entry]),
+      "status",
+      "--porcelain",
+      "--ignore-submodules=all",
+    ],
+    {
+      cwd: copy,
+      encoding: "utf8",
+      env: {
+        PATH: process.env.PATH ?? "",
+        HOME: process.env.HOME ?? "",
+        GIT_CONFIG_NOSYSTEM: "1",
+        GIT_CONFIG_GLOBAL: "/dev/null",
+        GIT_TERMINAL_PROMPT: "0",
+        GIT_OPTIONAL_LOCKS: "0",
+        GIT_ATTR_NOSYSTEM: "1",
+        LC_ALL: "C",
+      },
+    },
+  );
+  assert.equal(withoutFilterOverrides.status, 0, `the hardened status without filter overrides ran: ${String(withoutFilterOverrides.stderr)}`);
+  assert.equal(fs.existsSync(marker), true, "the repository's filter driver ran, so the override is what stops it");
+  fs.rmSync(marker, { force: true });
+
+  // The real scan: no filter driver runs, and the Sandbox is unchanged.
+  const home = tempDir(t, "pat-a-mat-filter-home-");
+  const seeded = seedRetentionSession(home, { fixture });
+  const { factory } = factoryOf(t, home);
+  const layerTree = path.join(seeded.paths.sandbox, "layers", seeded.layers[0] as string, "tree");
+  const before = fingerprintTree(layerTree);
+  const report = factory.sessionHazards(seeded.id);
+  assert.equal(fs.existsSync(marker), false, "the scan ran no filter driver of the repository");
+  assert.deepEqual(report.repos.map((repo) => repo.path), ["hostile"]);
+  assert.deepEqual(report.repos[0]?.uncommitted, ["?? untracked.txt"]);
+  assert.equal(fingerprintTree(layerTree), before, "the scan wrote nothing into the Sandbox");
+});
+
+test("a repository's core.worktree cannot point the scan at a host directory outside the Sandbox", (t) => {
+  const mechanisms = retentionMechanismsOk();
+  if (!mechanisms.ok) {
+    t.skip(mechanisms.reason);
+    return;
+  }
+  const dir = tempDir(t, "pat-a-mat-worktree-");
+  const outside = path.join(dir, "outside");
+  fs.mkdirSync(outside, { recursive: true });
+  fs.writeFileSync(path.join(outside, "secret-host-file.txt"), "not for the Dashboard\n");
+  const fixture = path.join(dir, "fixture");
+  const repo = path.join(fixture, "repo");
+  makeCleanRepo(repo, path.join(dir, "remotes", "repo.git"));
+  // The repository's config points its work tree at a directory on the host,
+  // outside the Sandbox, holding a file the Factory must never read out.
+  gitIn(repo, ["config", "core.worktree", outside]);
+  fs.writeFileSync(path.join(repo, "untracked.txt"), "inside the Sandbox\n");
+
+  // The control: a plain `git status` in a copy of the repository honours
+  // `core.worktree` and reads the host directory.
+  const copy = path.join(dir, "copy");
+  fs.cpSync(repo, copy, { recursive: true });
+  const unhardened = spawnSync("git", ["status", "--porcelain"], { cwd: copy, encoding: "utf8" });
+  assert.equal(unhardened.status, 0);
+  assert.match(unhardened.stdout, /secret-host-file\.txt/, "core.worktree really does reach the host directory");
+
+  const outsideBefore = fingerprintTree(outside);
+  const home = tempDir(t, "pat-a-mat-worktree-home-");
+  const seeded = seedRetentionSession(home, { fixture });
+  const { factory } = factoryOf(t, home);
+  const report = factory.sessionHazards(seeded.id);
+  assert.deepEqual(report.repos.map((entry) => entry.path), ["repo"], "the repository in the Sandbox is scanned");
+  const serialized = JSON.stringify(report);
+  assert.equal(serialized.includes("secret-host-file"), false, "nothing from the host directory is in the report");
+  assert.deepEqual(
+    report.repos[0]?.uncommitted,
+    ["?? untracked.txt"],
+    "the scan reads the repository's own work tree inside the Sandbox",
+  );
+  assert.equal(fingerprintTree(outside), outsideBefore, "the host directory outside the Sandbox is untouched");
 });
 
 test("a missing git binary is a 503 git_unavailable rather than a crash or a false clean report", (t) => {

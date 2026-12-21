@@ -1303,14 +1303,26 @@ function gitEnv(): NodeJS.ProcessEnv {
 }
 
 /**
- * The `git` command line of a scan. Every option here is a defence against a
- * Sandbox repository's own configuration, because a Sandbox may hold a
- * repository whose `.git/config` an Agent wrote:
+ * The `git` configuration a scan overrides on the command line
+ * (`git -c <entry> ...`). Every option here is a defence against a Sandbox
+ * repository's own configuration, because a Sandbox may hold a repository whose
+ * `.git/config` an Agent wrote:
  *
  * - `--no-optional-locks` and `GIT_OPTIONAL_LOCKS=0`: git writes nothing (no
  *   index refresh) — the scan reads and nothing else;
+ * - `--work-tree=<repo dir in the view>` (see `gitArgs`): the work tree the
+ *   scan reads is the repository's directory **inside the Sandbox view**,
+ *   whatever the repository's `core.worktree` says — a repository cannot point
+ *   the scan at a directory on the host;
  * - `-c core.hooksPath=/dev/null`: no hook of the repository can run;
  * - `-c core.fsmonitor=false`: no fsmonitor program of the repository runs;
+ * - `-c filter.<name>.clean=cat -c filter.<name>.smudge=cat
+ *   -c filter.<name>.process=` for **every** filter driver the repository's
+ *   config names (see `filterOverrides`): a `.gitattributes` with
+ *   `filter=<name>` cannot run a filter program — a `git-lfs` checkout filter
+ *   or a hostile one — while `git status` compares the work tree with the index;
+ * - `-c core.attributesFile=/dev/null` with `GIT_ATTR_NOSYSTEM=1`: no attributes
+ *   file of the host takes part;
  * - `-c log.showSignature=false` and `-c gpg.program=false`: no gpg for
  *   signed commits;
  * - `-c core.pager=cat` with `--no-pager` and `GIT_PAGER=cat`: nothing is piped
@@ -1341,17 +1353,77 @@ export const GIT_SCAN_CONFIG: readonly string[] = [
   "status.showUntrackedFiles=normal",
   "status.submoduleSummary=false",
   "safe.directory=*",
+  "core.attributesFile=/dev/null",
 ];
 
-function gitArgs(args: readonly string[]): string[] {
-  const out = ["--no-optional-locks", "--no-pager"];
-  for (const entry of GIT_SCAN_CONFIG) out.push("-c", entry);
+/**
+ * The filter drivers a repository's own config names, read with a command that
+ * **runs nothing** (`git config --name-only`), including whatever its
+ * `include.path` files name.
+ *
+ * A driver that git runs has to be named in the config (`filter.<name>.clean`,
+ * `.smudge` or `.process`) and be selected by an attributes file; the scan
+ * overrides each name it finds with the identity command, so no filter program
+ * can run. A repository with no filter drivers, or a config that cannot be
+ * read, yields nothing — and every scan command still runs with the rest of
+ * `GIT_SCAN_CONFIG`.
+ */
+function filterOverrides(cwd: string): string[] {
+  const result = spawnSync(
+    "git",
+    [
+      "--no-optional-locks",
+      "--no-pager",
+      `--work-tree=${path.resolve(cwd)}`,
+      "-c",
+      "core.fsmonitor=false",
+      "config",
+      "--local",
+      "--includes",
+      "--name-only",
+      "-z",
+      "--get-regexp",
+      "^filter\\..*\\.(clean|smudge|process)$",
+    ],
+    {
+      cwd,
+      encoding: "utf8",
+      env: gitEnv(),
+      maxBuffer: 16 * 1024 * 1024,
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 60_000,
+    },
+  );
+  if (result.error !== undefined || result.status !== 0 || typeof result.stdout !== "string") return [];
+  const names = new Set<string>();
+  for (const key of result.stdout.split("\0")) {
+    const match = /^filter\.(.+)\.(clean|smudge|process)$/.exec(key);
+    if (match?.[1] !== undefined) names.add(match[1]);
+  }
+  const overrides: string[] = [];
+  for (const name of [...names].sort()) {
+    // `cat` is the identity filter: git runs it with the file name and gets the
+    // file's own bytes back. The empty process value disables a long-running
+    // filter process.
+    overrides.push(`filter.${name}.clean=cat`, `filter.${name}.smudge=cat`, `filter.${name}.process=`);
+  }
+  return overrides;
+}
+
+/**
+ * The `git` command line of a scan in `cwd` (a repository's directory inside
+ * the throw-away view): the global options, `--work-tree` pinned to that
+ * directory, and `GIT_SCAN_CONFIG` plus this repository's filter overrides.
+ */
+function gitArgs(cwd: string, args: readonly string[]): string[] {
+  const out = ["--no-optional-locks", "--no-pager", `--work-tree=${path.resolve(cwd)}`];
+  for (const entry of [...GIT_SCAN_CONFIG, ...filterOverrides(cwd)]) out.push("-c", entry);
   out.push(...args);
   return out;
 }
 
 function runGit(cwd: string, args: string[]): { ok: boolean; stdout: string; stderr: string } {
-  const result = spawnSync("git", gitArgs(args), {
+  const result = spawnSync("git", gitArgs(cwd, args), {
     cwd,
     encoding: "utf8",
     env: gitEnv(),
