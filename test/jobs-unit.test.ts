@@ -242,7 +242,7 @@ test("job_output reads a tail or a line range and never loads a big log whole", 
   assert.deepEqual(beyond?.lines, []);
   assert.match(
     formatJobOutput({ id: "job-1", status: "exited", exitCode: 0, logPath: "/x" }, { from: 9, to: 12 }, beyond),
-    /no output in that part of the log/,
+    /no lines there: the log has fewer lines than that/,
   );
   // A tail's text is unnumbered and says how many lines it holds.
   const tailText = formatJobOutput({ id: "job-1", status: "failed", exitCode: 7, logPath: "/scratch/jobs/job-1.log" }, { tail: 2 }, tail);
@@ -290,6 +290,10 @@ test("job_output reads a tail or a line range and never loads a big log whole", 
   const empty = path.join(dir, "empty.log");
   fs.writeFileSync(empty, "");
   assert.deepEqual(readJobLog(empty, { tail: 2 })?.lines, []);
+  assert.match(
+    formatJobOutput({ id: "job-1", status: "running", exitCode: null, logPath: "/x" }, { tail: 2 }, readJobLog(empty, { tail: 2 })),
+    /the log has no output yet/,
+  );
 });
 
 test("the completion message names the Job, its command, its status and its exit code", () => {

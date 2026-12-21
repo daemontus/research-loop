@@ -3888,8 +3888,8 @@ result too.
   - The output starts with a header naming the Job, its status, the lines and
     the log path (`--- job-1 (failed (exit code 7)) last 2 lines of
     /scratch/jobs/job-1.log (8 bytes) ---`), and ends with a note when the log
-    holds more than was returned. A log that does not exist yet is a sentence,
-    not an error.
+    holds more than was returned. A log that does not exist yet, an empty log
+    and a range past the end are sentences, not errors.
   - All of it passes the Session's **redactor** (ticket 09) twice: once before
     the lines are cut, once in the tools' wrapper — a granted Secret's value
     comes back as `[REDACTED:<NAME>]`.

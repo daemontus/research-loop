@@ -350,9 +350,11 @@ export function formatJobOutput(
       ? `--- ${job.id} (${jobStatusText(job)}) lines ${query.from}-${query.from + Math.max(0, read.lines.length - 1)} of ${job.logPath} (${read.bytes} bytes) ---`
       : `--- ${job.id} (${jobStatusText(job)}) last ${read.lines.length} line${read.lines.length === 1 ? "" : "s"} of ${job.logPath} (${read.bytes} bytes) ---`;
   if (read.lines.length === 0) {
-    return `${header}\n(no output in that part of the log${
-      query.from !== undefined ? ": the log may have fewer lines, or the range starts past the first 1 MiB read" : ""
-    })`;
+    return `${header}\n${
+      query.from !== undefined
+        ? "(no lines there: the log has fewer lines than that, or the range starts past the first 1 MiB read)"
+        : "(the log has no output yet)"
+    }`;
   }
   const body =
     query.from !== undefined
