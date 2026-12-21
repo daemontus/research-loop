@@ -23,7 +23,14 @@ import type { ControlToolSpec, Handoff } from "../sessions/control-tools.ts";
 import { SkillName } from "../schema.ts";
 import { Type } from "typebox";
 import { resultFromHandoff } from "../notifications/content.ts";
-import type { OpeningMessage, SkillProposal, SkillProposalContext, WorkflowDefinition } from "./types.ts";
+import {
+  stringListParam,
+  stringParam,
+  type OpeningMessage,
+  type SkillProposal,
+  type SkillProposalContext,
+  type WorkflowDefinition,
+} from "./index.ts";
 
 /** The one-shot Workflow's name. */
 export const ONE_SHOT_WORKFLOW = "one-shot";
@@ -146,8 +153,8 @@ export function workerTaskMessage(prompt: string): string {
 /** The message that sends the worker back with the reviewer's required changes. */
 export function changesRequestedMessage(handoff: Handoff): string {
   const feedback = typeof handoff.params.feedback === "string" ? handoff.params.feedback : "";
-  const required = Array.isArray(handoff.params.required) ? (handoff.params.required as unknown[]) : [];
-  const list = required.map((item) => `- ${String(item)}`).join("\n");
+  const required = stringListParam(handoff.params.required);
+  const list = required.map((item) => `- ${item}`).join("\n");
   return [
     "The reviewer requested changes to your result.",
     "",
@@ -165,7 +172,7 @@ export function changesRequestedMessage(handoff: Handoff): string {
 export function reviewerTaskMessage(prompt: string, handoff: Handoff, round: number): string {
   const summary = typeof handoff.params.summary === "string" ? handoff.params.summary : "";
   const report = typeof handoff.params.report === "string" ? handoff.params.report : "";
-  const artifacts = Array.isArray(handoff.params.artifacts) ? (handoff.params.artifacts as unknown[]) : [];
+  const artifacts = stringListParam(handoff.params.artifacts);
   return [
     "## Task (what the Operator asked for)",
     prompt,
@@ -175,7 +182,7 @@ export function reviewerTaskMessage(prompt: string, handoff: Handoff, round: num
     "",
     report,
     "",
-    `- Artifacts: ${artifacts.length === 0 ? "(none given)" : artifacts.map((item) => String(item)).join(", ")}`,
+    `- Artifacts: ${artifacts.length === 0 ? "(none given)" : artifacts.join(", ")}`,
     "",
     `Inspect the result in /sandbox and call ${ACCEPT_RESULT} or ${REQUEST_RESULT_CHANGES}.`,
   ].join("\n");
@@ -187,11 +194,6 @@ export function skillProposalOf(params: Record<string, unknown>): SkillProposal 
   const reason = typeof params.reason === "string" ? params.reason.trim() : "";
   const from = typeof params.from === "string" ? params.from.trim() : "";
   return { name, reason, ...(from === "" ? {} : { from }) };
-}
-
-/** A string parameter, or a fallback when it is missing or blank. */
-export function stringParam(value: unknown, fallback: string): string {
-  return typeof value === "string" && value.trim() !== "" ? value.trim() : fallback;
 }
 
 /**

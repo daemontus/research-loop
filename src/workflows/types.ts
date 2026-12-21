@@ -11,8 +11,23 @@
  * human messages, idle Containers, recovery from transcripts) is engine-level
  * and identical for every Workflow.
  *
- * See `docs/v2/workflows.md` for the guide, and `one-shot.ts` for the worked
- * example.
+ * See `docs/v2/workflows.md` for the guide, `src/workflows/index.ts` for the
+ * one module a Workflow imports the authoring API from, and `one-shot.ts` for
+ * the worked example.
+ *
+ * The rules every Workflow must obey (the guide's author checklist):
+ *
+ * - a state's id is the Session status it writes, so a new state id is a new
+ *   `SessionStatus` in `src/schema.ts`, and the state a Session completes in is
+ *   called `completed`;
+ * - a state's `opening().purpose` is the same on every visit (transcript
+ *   recovery matches the purpose of the opening it is about to send);
+ * - two states of the same Slot never share a legal control tool (recovery
+ *   counts accepted calls of a state's legal tools in the Slot's transcript);
+ * - transitions re-run on recovery: rebuild `data` from `initialData()` by
+ *   mutating it in the transition, and keep every effect idempotent;
+ * - the engine enforces `host.limits`; a Workflow's own review-loop guard
+ *   defers to a Session's `maxReviewRejections` when one is set.
  */
 import type { AcceptedResult } from "../notifications/content.ts";
 import type { AgentRole, Plan, SessionLimits, Skill, TranscriptPurpose } from "../schema.ts";
@@ -21,6 +36,17 @@ import type { ControlToolSpec } from "../sessions/control-tools.ts";
 
 /** How a Slot's Agent sees the Sandbox when it is not reviewing a Checkpoint. */
 export type SlotOverlay = "persistent" | "scratch" | "read-only";
+
+/**
+ * The alternative overlay a Slot uses when one of the Workflow's options is on
+ * (ticket 21): `{ option: "orchestratorWrites", overlay: "persistent" }`.
+ */
+export interface SlotOverlayWhen {
+  /** The Workflow option the Slot reads; it must be declared in `WorkflowDefinition.options`. */
+  option: string;
+  /** The overlay the Slot uses instead while the option is `true`. */
+  overlay: SlotOverlay;
+}
 
 /**
  * A Workflow option (ticket 21): a named switch a launch may set in
@@ -67,7 +93,7 @@ export interface SlotSpec {
    * Session was launched with `options: { orchestratorWrites: true }`. The
    * option must be declared in the Workflow's `options`.
    */
-  overlayWhen?: { option: string; overlay: SlotOverlay };
+  overlayWhen?: SlotOverlayWhen;
   /** The name of the Notes directory the Slot's Agent gets at `/notes`, if any. */
   notes?: string;
 }
@@ -159,16 +185,10 @@ export type ViewRequest =
   | { kind: "read-only" };
 
 /**
- * The actions a Workflow author may call: the Factory's effects. Every one is
- * idempotent or safe to repeat, because a restart replays the transitions
- * that already ran (a `checkpoint` with the same key returns the Checkpoint it
- * froze, `integrate` of an integrated Checkpoint changes nothing, installing a
- * Session skill that is already there is a no-op).
- */
-/**
  * What a `propose_subagent` check needs to know about the proposal it is part
  * of (ticket 22): the Session's tree limits are checked once for the whole
- * call, so a batch is counted as the batch it is.
+ * call, so a batch is counted as the batch it is. `validateSubagentProposals`
+ * in `engine.ts` passes it for every child of a proposal.
  */
 export interface SubagentProposalContext {
   /** Where this child sits in the proposal, 0-based. */
@@ -177,6 +197,18 @@ export interface SubagentProposalContext {
   batchSize: number;
 }
 
+/**
+ * The actions a Workflow author may call: the Factory's effects. Every one is
+ * idempotent or safe to repeat, because a restart replays the transitions
+ * that already ran (a `checkpoint` with the same key returns the Checkpoint it
+ * froze, `integrate` of an integrated Checkpoint changes nothing, installing a
+ * Session skill that is already there is a no-op).
+ *
+ * Every member that does something to the Session returns a Promise and should
+ * be awaited in a transition; `log` is the one synchronous call (a daemon log
+ * line, not an effect). `validateSkillProposal` and `validateSubagentProposal`
+ * take the raw arguments of the control tool call, as the model passed them.
+ */
 export interface WorkflowHost {
   /**
    * The Session's effective Workflow options (ticket 21), by name: the
@@ -218,7 +250,7 @@ export interface WorkflowHost {
    * Dashboard show it, and a restart can show the last Plan a failed Session
    * had. `null` clears it. Writing the same Plan twice changes nothing.
    */
-  savePlan(plan: Plan | null): void;
+  savePlan(plan: Plan | null): Promise<void>;
   /** What the Factory knows about a skill for this Session (for a reviewer's decision message). */
   skillLookup(name: string): SkillProposalContext;
   /**
@@ -267,10 +299,21 @@ export interface WorkflowHost {
   runSubagents(requests: readonly SubagentRequest[]): Promise<SubagentOutcome[]>;
 }
 
+/**
+ * The purposes an opening message may carry: the purposes a Workflow uses to
+ * start a visit. `nudge` is the engine's own (a turn without a control tool)
+ * and `human` is an Operator's message (engine-level, outside the state
+ * machine), so neither belongs to an opening.
+ */
+export type OpeningPurpose = Exclude<TranscriptPurpose, "nudge" | "human">;
+
 /** What a state's opening message is: the Factory message that starts a visit to the state. */
 export interface OpeningMessage {
-  /** Why the Factory sent it (recorded on the transcript entry). */
-  purpose: TranscriptPurpose;
+  /**
+   * Why the Factory sent it (recorded on the transcript entry), and what
+   * recovery looks for. It must be the same on every visit to the state.
+   */
+  purpose: OpeningPurpose;
   text: string;
 }
 
@@ -328,13 +371,27 @@ export interface AgentState<D> {
   transition: (context: TransitionContext<D>) => string | Promise<string>;
 }
 
+/** The context a `final-approval` state's `onApproved` computes the next state from. */
+export interface FinalApprovalContext<D> {
+  data: D;
+  host: WorkflowHost;
+  prompt: string;
+}
+
 /** The Session waits here for the Operator's Final approval. */
 export interface FinalApprovalState<D> {
   kind: "final-approval";
   /** The log line written on entering the state, without the Session prefix (e.g. `awaiting Final approval`). */
   log: string;
   /** The next state's id once the Operator gives Final approval. */
-  onApproved: (context: { data: D; host: WorkflowHost; prompt: string }) => string | Promise<string>;
+  onApproved: (context: FinalApprovalContext<D>) => string | Promise<string>;
+}
+
+/** The context a terminal state's `log` computes the log line from. */
+export interface TerminalLogContext<D> {
+  data: D;
+  /** True when the launch asked to skip the Final approval (`autoApproveFinal`). */
+  autoApproveFinal: boolean;
 }
 
 /** A state a Session ends in. */
@@ -344,7 +401,7 @@ export interface TerminalState<D> {
   /** Why a failed state failed (the Session's error). */
   message?: string;
   /** The log line written on reaching the state, without the Session prefix. */
-  log?: (context: { data: D; autoApproveFinal: boolean }) => string;
+  log?: (context: TerminalLogContext<D>) => string;
 }
 
 /** One state of a Workflow's state machine. Its id is also the Session status the Factory writes. */

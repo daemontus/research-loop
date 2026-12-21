@@ -42,14 +42,17 @@ import { Type } from "typebox";
 import { resultFromHandoff } from "../notifications/content.ts";
 import type { ControlToolSpec, Handoff } from "../sessions/control-tools.ts";
 import type { Tier } from "../schema.ts";
-import { ONE_SHOT_CONTROL_TOOLS, stringParam } from "./one-shot.ts";
-import type {
-  OpeningMessage,
-  SubagentOutcome,
-  SubagentRequest,
-  WorkflowDefinition,
-  WorkflowOptionSpec,
-} from "./types.ts";
+import {
+  stringListParam,
+  stringParam,
+  validateSubagentProposals,
+  type OpeningMessage,
+  type SubagentOutcome,
+  type SubagentRequest,
+  type WorkflowDefinition,
+  type WorkflowOptionSpec,
+} from "./index.ts";
+import { ONE_SHOT_CONTROL_TOOLS } from "./one-shot.ts";
 
 /** The multi-task Workflow's name. */
 const MULTI_TASK_WORKFLOW = "multi-task";
@@ -125,7 +128,7 @@ export interface SubagentProposal {
 }
 
 /** What one `propose_subagent` call's arguments came to: one or more Subagents, or why not. */
-export type SubagentProposalParse =
+type SubagentProposalParse =
   | { ok: true; children: SubagentProposal[] }
   | { ok: false; reason: string };
 
@@ -390,8 +393,8 @@ function subagentOutcomesMessage(outcomes: readonly SubagentOutcome[]): string {
 /** The opening that sends the orchestrator back with the reviewer's required changes. */
 function orchestratorChangesRequestedMessage(handoff: Handoff): string {
   const feedback = typeof handoff.params.feedback === "string" ? handoff.params.feedback : "";
-  const required = Array.isArray(handoff.params.required) ? (handoff.params.required as unknown[]) : [];
-  const list = required.map((item) => `- ${String(item)}`).join("\n");
+  const required = stringListParam(handoff.params.required);
+  const list = required.map((item) => `- ${item}`).join("\n");
   return [
     "The reviewer requested changes to your result.",
     "",
@@ -419,7 +422,7 @@ function reviewerOverallMessage(
 ): string {
   const summary = stringParam(submission.params.summary, "");
   const report = typeof submission.params.report === "string" ? submission.params.report : "";
-  const artifacts = Array.isArray(submission.params.artifacts) ? (submission.params.artifacts as unknown[]) : [];
+  const artifacts = stringListParam(submission.params.artifacts);
   const lines = [
     "## Task (what the Operator asked for)",
     prompt,
@@ -429,7 +432,7 @@ function reviewerOverallMessage(
     "",
     report,
     "",
-    `- Artifacts: ${artifacts.length === 0 ? "(none given)" : artifacts.map((item) => String(item)).join(", ")}`,
+    `- Artifacts: ${artifacts.length === 0 ? "(none given)" : artifacts.join(", ")}`,
     "",
   ];
   if (outcomes.length === 0) {
@@ -509,15 +512,7 @@ export const MULTI_TASK_DEFINITION: WorkflowDefinition<MultiTaskData> = {
           // because the limits count the whole proposal.
           const parsed = parseSubagentProposals(params);
           if (!parsed.ok) return parsed.reason;
-          for (let index = 0; index < parsed.children.length; index += 1) {
-            const child = parsed.children[index] as SubagentProposal;
-            const reason = context.host.validateSubagentProposal(
-              { ...child },
-              { index, batchSize: parsed.children.length },
-            );
-            if (reason !== null) return reason;
-          }
-          return null;
+          return validateSubagentProposals(context.host, parsed.children);
         }
         if (tool === MT_SUBMIT_RESULT) {
           if (stringParam(params.summary, "") === "") return "give a one-line summary in `summary`.";

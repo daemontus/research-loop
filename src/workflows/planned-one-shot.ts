@@ -56,7 +56,7 @@ import {
   taskById,
   type PlanOperation,
 } from "./plan.ts";
-import type { OpeningMessage, WorkflowDefinition } from "./types.ts";
+import type { OpeningMessage, WorkflowDefinition } from "./index.ts";
 
 /** The planned one-shot Workflow's name. */
 export const PLANNED_ONE_SHOT_WORKFLOW = "planned-one-shot";
@@ -387,7 +387,7 @@ export function planChangesRequestedMessage(plan: Plan | null, handoff: Handoff)
 }
 
 /** The message that gives the reviewer the task and the Plan the worker submitted. */
-export function reviewerPlanMessage(prompt: string, plan: Plan, round: number): string {
+function reviewerPlanMessage(prompt: string, plan: Plan, round: number): string {
   return [
     "## Task (what the Operator asked for)",
     prompt,
@@ -544,7 +544,7 @@ function describeOperation(operation: PlanOperation): string {
 }
 
 /** The message that asks the reviewer to decide a Plan amendment. */
-export function reviewerAmendmentMessage(plan: Plan, amendment: PlanAmendment, round: number): string {
+function reviewerAmendmentMessage(plan: Plan, amendment: PlanAmendment, round: number): string {
   const amended = applyAmendment(plan, amendment.operations);
   return [
     `## A Plan amendment (round ${round})`,
@@ -702,7 +702,7 @@ function startNextTask(plan: Plan): PlanTask | null {
 }
 
 /** The amendment a `propose_plan_amendment` handoff carries, read defensively. */
-export function amendmentOf(params: Record<string, unknown>): PlanAmendment {
+function amendmentOf(params: Record<string, unknown>): PlanAmendment {
   const reason = textOf(params.reason);
   const raw = Array.isArray(params.operations) ? (params.operations as unknown[]) : [];
   const operations: PlanOperation[] = [];
@@ -772,11 +772,11 @@ export const PLANNED_ONE_SHOT_DEFINITION: WorkflowDefinition<PlannedOneShotData>
       legal: [BEGIN_PLAN, ADD_PLAN_TASKS, SUBMIT_PLAN],
       opening: ({ data, prompt }) => planningMessage(data, prompt),
       validate: (tool, params, context) => validatePlanning(tool, params, context.data),
-      transition: ({ data, handoff, host }) => {
+      transition: async ({ data, handoff, host }) => {
         if (handoff.tool === BEGIN_PLAN) {
           data.plan = newPlan(textOf(handoff.params.title), textOf(handoff.params.summary));
           data.planningOpening = "collecting";
-          host.savePlan(data.plan);
+          await host.savePlan(data.plan);
           host.log(`the worker began a Plan: ${data.plan.title}`);
           return "worker_planning";
         }
@@ -787,7 +787,7 @@ export const PLANNED_ONE_SHOT_DEFINITION: WorkflowDefinition<PlannedOneShotData>
             plan.tasks = [...plan.tasks, ...checked.tasks.map((task) => ({ ...task, status: "pending" as const }))];
           }
           data.planningOpening = "collecting";
-          host.savePlan(plan);
+          await host.savePlan(plan);
           host.log(
             `the worker added ${checked.ok ? checked.tasks.length : 0} task(s) to the Plan ` +
               `(now ${plan.tasks.length}: ${plan.tasks.map((task) => task.id).join(", ")})`,
@@ -797,7 +797,7 @@ export const PLANNED_ONE_SHOT_DEFINITION: WorkflowDefinition<PlannedOneShotData>
         // submit_plan
         const plan = data.plan as Plan;
         plan.status = "in_review";
-        host.savePlan(plan);
+        await host.savePlan(plan);
         host.log(`the worker submitted the Plan (${plan.tasks.length} tasks)`);
         return "reviewer_plan_review";
       },
@@ -814,12 +814,12 @@ export const PLANNED_ONE_SHOT_DEFINITION: WorkflowDefinition<PlannedOneShotData>
         text: reviewerPlanMessage(prompt, data.plan as Plan, visit),
       }),
       validate: (tool, params, context) => validatePlanReview(tool, params, context.data),
-      transition: ({ data, handoff, host }) => {
+      transition: async ({ data, handoff, host }) => {
         const plan = data.plan as Plan;
         if (handoff.tool === APPROVE_PLAN) {
           plan.status = "approved";
           const task = startNextTask(plan);
-          host.savePlan(plan);
+          await host.savePlan(plan);
           data.taskOpening = "plan-approved";
           host.log(
             `the reviewer approved the Plan (${plan.tasks.length} tasks: ${plan.tasks.map((entry) => entry.id).join(", ")}` +
@@ -835,7 +835,7 @@ export const PLANNED_ONE_SHOT_DEFINITION: WorkflowDefinition<PlannedOneShotData>
           throw new Error(`the reviewer asked for Plan changes ${MAX_PLAN_ROUNDS} times; the Session is giving up`);
         }
         plan.status = "changes_requested";
-        host.savePlan(plan);
+        await host.savePlan(plan);
         data.planChanges = handoff;
         data.planningOpening = "changes-requested";
         host.log(`the reviewer requested changes to the Plan (round ${data.planRounds})`);
@@ -903,7 +903,7 @@ export const PLANNED_ONE_SHOT_DEFINITION: WorkflowDefinition<PlannedOneShotData>
           data.acceptedCompletion = data.completion;
           data.verdict = textOf(handoff.params.feedback) || "approved";
           const next = startNextTask(plan);
-          host.savePlan(plan);
+          await host.savePlan(plan);
           host.log(`the reviewer approved task ${task.id}${next === null ? "" : `; the worker moves on to ${next.id}`}`);
           if (next === null) {
             // Every task is approved: the Notes go and every Checkpoint the
@@ -944,7 +944,7 @@ export const PLANNED_ONE_SHOT_DEFINITION: WorkflowDefinition<PlannedOneShotData>
         const amendment = data.amendment as PlanAmendment;
         if (handoff.tool === APPROVE_AMENDMENT) {
           data.plan = applyAmendment(plan, amendment.operations);
-          host.savePlan(data.plan);
+          await host.savePlan(data.plan);
           const next = startNextTask(data.plan);
           host.log(
             `the reviewer approved the Plan amendment (${amendment.operations.map(describeOperation).join("; ")}); ` +

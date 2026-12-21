@@ -147,7 +147,7 @@ function fakeHost(options: {
     prompt: options.prompt ?? "the prompt",
     autoApproveFinal: options.autoApproveFinal === true,
     subagentId: null,
-    reviewRejectionLimit: () => {},
+    blockForReviewRejectionLimit: () => {},
     data: () => null,
     runPhase: async (request) => {
       phases.push(request);
@@ -185,7 +185,7 @@ function fakeHost(options: {
         effects.push({ effect: "installSkill", args: [proposal] });
         return options.installSkill?.(proposal) ?? { ok: true, name: proposal.name, description: "a skill" };
       },
-      savePlan: (plan) => {
+      savePlan: async (plan) => {
         effects.push({ effect: "savePlan", args: [plan] });
       },
       skillLookup: (name) => {

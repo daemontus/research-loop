@@ -258,7 +258,7 @@ function oneShotHost(options: {
     },
     setStatus: () => {},
     awaitFinalApproval: async () => {},
-    reviewRejectionLimit: (detail) => {
+    blockForReviewRejectionLimit: (detail) => {
       blocks.push(detail);
     },
     log: () => {},
@@ -277,7 +277,7 @@ function oneShotHost(options: {
         effects.push(`deleteNotes ${name}`);
       },
       installSkill: async () => ({ ok: true, name: "s", description: "d" }),
-      savePlan: () => {},
+      savePlan: async () => {},
       skillLookup: () => ({ library: null, inSession: false }),
       validateSkillProposal: () => null,
       validateSubagentProposal: () => null,

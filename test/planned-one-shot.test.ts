@@ -103,7 +103,7 @@ function fakeHost(options: {
     prompt: options.prompt ?? "the prompt",
     autoApproveFinal: options.autoApproveFinal === true,
     subagentId: null,
-    reviewRejectionLimit: () => {},
+    blockForReviewRejectionLimit: () => {},
     data: () => null,
     runPhase: async (request) => {
       phases.push(request);
@@ -157,7 +157,7 @@ function fakeHost(options: {
       runSubagent: async () => {
         throw new Error("this test's fake host has no Subagents");
       },
-      savePlan: (plan) => {
+      savePlan: async (plan) => {
         effects.push({ effect: "savePlan", args: [plan === null ? null : plan.status] });
         // A snapshot: the Workflow mutates its own data as it goes.
         plans.push(plan === null ? null : (JSON.parse(JSON.stringify(plan)) as Plan));

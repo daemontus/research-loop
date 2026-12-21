@@ -25,8 +25,11 @@
  * only state the engine carries in memory.
  *
  * The engine also holds the shared pieces every Workflow uses: the nudge
- * text, the definition check (authoring errors fail loudly when a registry is
- * built, not in the middle of a Session) and the `runWorkflow` loop itself.
+ * text, the authoring helpers (`effectiveSlot`, `slotOverlayFor`,
+ * `validateSubagentProposals`), the definition check (authoring errors fail
+ * loudly when a registry is built, not in the middle of a Session) and the
+ * `runWorkflow` loop itself. `src/workflows/index.ts` is the one module a
+ * Workflow imports all of it from.
  */
 import type { Handoff } from "../sessions/control-tools.ts";
 import { reviewRejectionLimitMessage } from "../sessions/limits.ts";
@@ -66,6 +69,34 @@ export function slotOverlayFor(
 export function effectiveSlot(slot: SlotSpec, options: Readonly<Record<string, boolean>> | undefined): SlotSpec {
   const overlay = slotOverlayFor(slot, options);
   return overlay === slot.overlay ? slot : { ...slot, overlay };
+}
+
+/**
+ * The Factory's check of every child of **one** `propose_subagent` call, as
+ * the whole proposal it is (ticket 22): the tree limits count the batch as the
+ * batch it is, so each child is checked with `{ index, batchSize }` and the
+ * first refusal is returned. A Workflow that spawns Subagents calls this from
+ * the state's `validate`, so an over-limit proposal is a `Correction:` the
+ * orchestrator can act on and nothing is created.
+ *
+ * ```ts
+ * const parsed = parseSubagentProposals(params);
+ * if (!parsed.ok) return parsed.reason;
+ * return validateSubagentProposals(context.host, parsed.children);
+ * ```
+ */
+export function validateSubagentProposals(
+  host: WorkflowHost,
+  children: readonly object[],
+): string | null {
+  for (let index = 0; index < children.length; index += 1) {
+    const reason = host.validateSubagentProposal(
+      { ...(children[index] as Record<string, unknown>) },
+      { index, batchSize: children.length },
+    );
+    if (reason !== null) return reason;
+  }
+  return null;
 }
 
 /** The message injected when a turn ends without a control tool. */
@@ -119,16 +150,19 @@ export interface WorkflowEngineHost<D> {
   /** Raise the Final-approval notification and wait for the Operator's Final approval. */
   awaitFinalApproval: (state: string, result: AcceptedResult | null) => Promise<void>;
   /**
-   * The run reached the Session's review-rejection limit (ticket 22): its
-   * reviewer rejected the work as often as `maxReviewRejections` allows, and
-   * this is the Session's own run. The Factory **blocks** the Session for the
+   * Called when the **Session's own** run reached its review-rejection limit
+   * (ticket 22): its reviewer rejected the work as often as the Session's
+   * `maxReviewRejections` allows. The Factory **blocks** the Session for the
    * Operator (pause reason `review_limit`, a needs-you item and a notice) and
    * the run's next phase parks at the pause gate, so no further model request
    * is made until the Operator resumes it. A replayed rejection is not a new
    * one: the Factory does not block again for a rejection it had already
    * counted before a restart.
+   *
+   * A Subagent's run never calls this: the engine ends it at the limit and the
+   * Subagent's record says `failed` with the reason.
    */
-  reviewRejectionLimit: (detail: { rejections: number; limit: number; tool: string }) => void;
+  blockForReviewRejectionLimit: (detail: { rejections: number; limit: number; tool: string }) => void;
   /** The Factory's effects. */
   effects: WorkflowHost;
   /** A log line for the daemon log, without the Session prefix. */
@@ -228,7 +262,7 @@ export async function runWorkflow<D>(
       // has the reviewer's required changes) and the Factory blocks the
       // Session: the next phase parks at the pause gate until the Operator
       // resumes it, and a further rejection blocks it again.
-      host.reviewRejectionLimit({ rejections, limit, tool: handoff.tool });
+      host.blockForReviewRejectionLimit({ rejections, limit, tool: handoff.tool });
     }
   }
 }
@@ -253,10 +287,11 @@ export class WorkflowDefinitionError extends Error {
 
 /**
  * Check a Workflow definition for authoring errors before any Session runs it:
- * unique Slot ids, valid Roles, every Agent state naming a declared Slot, its
- * legal tools declared in `controlTools` with a Role the Slot's Role has, a
- * `checkpoint` state for a persistent Slot, a terminal state for `completed`,
- * and default bindings that name declared Slots.
+ * unique Slot ids and option names, every Agent state naming a declared Slot,
+ * its legal tools declared in `controlTools` with a Role the Slot's Role has
+ * and listed once, no legal tool shared by two states of one Slot (the
+ * recovery rule), an `overlayWhen` naming a declared option, a terminal state
+ * called `completed`, and default bindings that name declared Slots.
  */
 export function validateWorkflowDefinition<D>(workflow: WorkflowDefinition<D>): void {
   const fail = (message: string): never => {
@@ -306,6 +341,10 @@ export function validateWorkflowDefinition<D>(workflow: WorkflowDefinition<D>): 
     fail(`has no initial state ${JSON.stringify(workflow.initialState)}`);
   }
   let terminalOutcomes = { completed: false, failed: false, aborted: false };
+  // The legal tools each Slot already has in another state: recovery counts
+  // the accepted calls of a state's legal tools in the Slot's whole
+  // transcript, so two states of one Slot may not share one.
+  const legalOwner = new Map<string, string>();
   for (const [id, state] of states) {
     if (id.trim() === "") fail("has a state with an empty id");
     if (state.kind === "terminal") {
@@ -328,6 +367,21 @@ export function validateWorkflowDefinition<D>(workflow: WorkflowDefinition<D>): 
       continue;
     }
     validateAgentState(id, state, workflow.slots, tools, fail);
+    const seenTools = new Set<string>();
+    for (const toolName of state.legal) {
+      if (seenTools.has(toolName)) fail(`state ${id} lists ${JSON.stringify(toolName)} twice in its legal tools`);
+      seenTools.add(toolName);
+      const key = `${state.slot}\u0000${toolName}`;
+      const owner = legalOwner.get(key);
+      if (owner !== undefined) {
+        fail(
+          `states ${owner} and ${id} are both Slot ${JSON.stringify(state.slot)} and both list the legal tool ` +
+            `${JSON.stringify(toolName)}: two states of one Slot may not share a legal tool (recovery counts ` +
+            "a state's handoffs by tool in the Slot's whole transcript)",
+        );
+      }
+      legalOwner.set(key, id);
+    }
   }
   if (!terminalOutcomes.completed) fail("has no `completed` terminal state");
   for (const [slotId, binding] of Object.entries(workflow.defaultBindings ?? {})) {

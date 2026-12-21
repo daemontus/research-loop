@@ -97,7 +97,7 @@ function fakeHost(options: {
       effects.push({ effect: "installSkill", args: [proposal] });
       return { ok: true, name: proposal.name, description: "a skill" };
     },
-    savePlan: (plan) => {
+    savePlan: async (plan) => {
       effects.push({ effect: "savePlan", args: [plan] });
     },
     skillLookup: (name): SkillProposalContext => {
@@ -133,7 +133,7 @@ function fakeHost(options: {
     prompt: options.prompt ?? "the Session prompt",
     autoApproveFinal: options.autoApproveFinal === true,
     subagentId: null,
-    reviewRejectionLimit: () => {},
+    blockForReviewRejectionLimit: () => {},
     data: () => data,
     runPhase: async (request) => {
       phases.push(request);
@@ -288,7 +288,7 @@ test("an orchestrator's illegal and refused control tool calls change nothing an
           integrate: async () => {},
           deleteNotes: async () => {},
           installSkill: async () => ({ ok: true, name: "", description: "" }),
-          savePlan: () => {},
+          savePlan: async () => {},
           skillLookup: () => ({ library: null, inSession: false }),
           validateSkillProposal: () => null,
           validateSubagentProposal: (params) =>

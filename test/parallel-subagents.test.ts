@@ -1190,7 +1190,7 @@ function fakeEffects(options: {
       effects.push({ effect: "installSkill", args: [proposal] });
       return { ok: true, name: proposal.name, description: "a skill" };
     },
-    savePlan: (plan) => {
+    savePlan: async (plan) => {
       effects.push({ effect: "savePlan", args: [plan] });
     },
     skillLookup: (name) => {
@@ -1225,7 +1225,7 @@ function fakeMultiTaskHost(options: {
     prompt: "the Session prompt",
     autoApproveFinal: true,
     subagentId: null,
-    reviewRejectionLimit: () => {},
+    blockForReviewRejectionLimit: () => {},
     data: () => data,
     runPhase: async (request) => {
       phases.push(request);

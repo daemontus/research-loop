@@ -3097,7 +3097,7 @@ export class Factory {
       // Session whenever the root Workflow changes it, and on the Subagent
       // record when a Subagent's own Workflow has a Plan (ticket 20), so the
       // API and the Dashboard show it live and a restart rebuilds the same one.
-      savePlan: (plan) => {
+      savePlan: async (plan) => {
         if (scope.id === null) this.#store.setSessionPlan(sessionId, plan);
         else this.#updateSubagent(running, scope.id, (record) => { record.plan = plan; });
       },
@@ -3280,7 +3280,7 @@ export class Factory {
         // The wait also ends when the Session is aborted or the Factory stops.
         this.#checkStopped(running);
       },
-      reviewRejectionLimit: (detail) => this.#blockForReviewLimit(running, scope, detail),
+      blockForReviewRejectionLimit: (detail) => this.#blockForReviewLimit(running, scope, detail),
       effects,
       log: (line) => this.#log(`session ${sessionId}: ${line}`),
     };
@@ -3800,7 +3800,7 @@ export class Factory {
       },
       // The engine ends a child's run at the cap (see `subagentId` above), so
       // this is never called for a Subagent.
-      reviewRejectionLimit: () => {
+      blockForReviewRejectionLimit: () => {
         this.#log(`session ${sessionId}: ${id}: the engine asked to block the Session for a review rejection`);
       },
       effects,

@@ -182,7 +182,9 @@ test("a Slot bound to a custom definition runs with its prompt; the defaults, ov
     id: "bad-model-reviewer",
     role: "reviewer",
     body: "Bad model.",
-    model: "anthropic/claude-sonnet",
+    // A Provider this Factory has never been configured with: refused before
+    // any request, and no real Provider is named anywhere in this test.
+    model: "nowhere/m1",
   });
   await createDefinition(daemon, {
     id: "unknown-skill-reviewer",
@@ -275,7 +277,7 @@ test("a Slot bound to a custom definition runs with its prompt; the defaults, ov
       { bindings: { worker: { definition: "worker" }, reviewer: { definition: "bad-model-reviewer" } } },
       400,
       "provider_not_configured",
-      /anthropic/,
+      /no Provider "nowhere" is configured/,
     ],
     [
       { bindings: { worker: { definition: "worker" }, reviewer: { definition: "unknown-skill-reviewer" } } },
