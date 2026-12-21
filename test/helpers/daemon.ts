@@ -63,6 +63,9 @@ function baseEnv(): NodeJS.ProcessEnv {
   delete env.PAT_A_MAT_PORT;
   delete env.PAT_A_MAT_BIND;
   delete env.PAT_A_MAT_TOKEN;
+  // The mail transport is chosen per test (ticket 15): a value in the runner's
+  // own environment must never leak into a daemon the test did not ask for it.
+  delete env.PAT_A_MAT_MAIL_TRANSPORT;
   return env;
 }
 

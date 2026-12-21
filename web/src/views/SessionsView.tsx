@@ -4,6 +4,7 @@ import {
   fetchEnvironments,
   fetchProviders,
   fetchSecrets,
+  fetchSettings,
   fetchSessions,
   fetchSkills,
   fetchStorage,
@@ -90,6 +91,10 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
   const [granted, setGranted] = useState<string[]>([]);
   const [skills, setSkills] = useState<Skill[]>([]);
   const [chosenSkills, setChosenSkills] = useState<string[]>([]);
+  /** Who this Session's notifications are emailed to (ticket 15): one address per line. */
+  const [recipients, setRecipients] = useState("");
+  /** The Operator's own address, the placeholder: the default when the field is empty. */
+  const [operatorEmail, setOperatorEmail] = useState("");
   const [busy, setBusy] = useState(false);
   const [launchError, setLaunchError] = useState<string | null>(null);
   /** `GET /api/storage`: free space, the disk guard and every Session's disk use (ticket 14). */
@@ -233,6 +238,21 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
     return () => controller.abort();
   }, [token]);
 
+  // The Operator's email address (ticket 15), the default recipient: it is the
+  // launch form's placeholder, so an empty field says who the email will go to.
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchSettings(token, controller.signal)
+      .then((settings) => {
+        if (controller.signal.aborted) return;
+        setOperatorEmail(settings.smtp.operatorEmail);
+      })
+      .catch(() => {
+        // Without it the placeholder simply says "the Operator's address".
+      });
+    return () => controller.abort();
+  }, [token]);
+
   // The Environments the Operator may launch in; the built-in `default` is the
   // choice until they pick another.
   useEffect(() => {
@@ -334,6 +354,10 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
         } else {
           source = { kind: "empty" };
         }
+        const recipientList = recipients
+          .split(/[\n,]/)
+          .map((line) => line.trim())
+          .filter((line) => line !== "");
         return await launchSession(token, {
           prompt: trimmedPrompt,
           model: trimmedModel,
@@ -341,6 +365,7 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
           environment: environmentId,
           ...(granted.length === 0 ? {} : { secrets: granted }),
           ...(chosenSkills.length === 0 ? {} : { skills: chosenSkills }),
+          ...(recipientList.length === 0 ? {} : { recipients: recipientList }),
         });
       })()
         .then((session) => {
@@ -348,6 +373,7 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
           setPromptFile(null);
           setGranted([]);
           setChosenSkills([]);
+          setRecipients("");
           setSessions((current) => [session, ...(current ?? []).filter((item) => item.id !== session.id)]);
           onOpen(session);
         })
@@ -367,6 +393,7 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
       model,
       onOpen,
       prompt,
+      recipients,
       sourceKind,
       sourceReady,
       token,
@@ -577,6 +604,25 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
               ))}
             </select>
           )}
+          <label htmlFor="launch-recipients">Email recipients (optional)</label>
+          <p className="muted">
+            One address per line. Final approval, blocked and finished or failed emails for this Session go to exactly
+            these addresses; leave it empty for{" "}
+            <span data-testid="launch-recipients-default">
+              {operatorEmail === "" ? "the Operator's address (not configured yet)" : operatorEmail}
+            </span>
+            .
+          </p>
+          <textarea
+            id="launch-recipients"
+            data-testid="launch-recipients"
+            name="recipients"
+            rows={2}
+            spellCheck={false}
+            placeholder={operatorEmail === "" ? "the Operator's address" : operatorEmail}
+            value={recipients}
+            onChange={(event) => setRecipients(event.target.value)}
+          />
           <button type="submit" disabled={busy || prompt.trim() === "" || model.trim() === "" || !sourceReady}>
             {busy ? "Launching…" : "Launch"}
           </button>

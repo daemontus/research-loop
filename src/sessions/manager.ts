@@ -58,7 +58,6 @@ import type {
   AgentRow,
   FactoryStore,
   HumanMessageRow,
-  OwnerNoticeRow,
   SessionRow,
   TombstoneRow,
   UsageRow,
@@ -92,6 +91,7 @@ import { sessionCachesRoot } from "./caches.ts";
 import { isValidSkillName, type SkillListing } from "../skills/skill-files.ts";
 import { UploadStore } from "../uploads.ts";
 import {
+  SMTP_PASSWORD_SECRET,
   TERMINAL_SESSION_STATUSES,
   UsageTotals as UsageTotalsSchema,
   type AgentRole,
@@ -101,7 +101,10 @@ import {
   type Environment,
   type GitHazardReport,
   type HumanMessage,
+  type InboxDismissResponse,
+  type InboxResponse,
   type LaunchSessionRequest,
+  type Notification,
   type OwnerNotice,
   type PurgeResponse,
   type SandboxSourceSpec,
@@ -137,6 +140,10 @@ import { makeGenericTools } from "../tools/generic.ts";
 import { bindControlTools, newControlState, type ControlState, type Handoff } from "./control-tools.ts";
 import { SessionGate } from "./gate.ts";
 import { humanMessageText, toHumanMessage } from "./human.ts";
+import { resultFromHandoff, sessionTitleOf, type AcceptedResult } from "../notifications/content.ts";
+import { NotificationService, type RaiseNotificationInput } from "../notifications/service.ts";
+import type { MailTransport } from "../notifications/mail.ts";
+import { normalizeEmailRecipients } from "../notifications/recipients.ts";
 import { IdleMonitor } from "./idle.ts";
 import {
   ACCEPT_RESULT,
@@ -319,6 +326,14 @@ export interface FactoryOptions {
   freeSpace?: FreeSpaceProbe;
   /** How often the disk guard looks at free space once started (default 30 s). */
   diskGuardIntervalMs?: number;
+  /**
+   * A mail transport for notification email (ticket 15), chosen explicitly by
+   * a test. The daemon passes nothing: the Factory then uses the SMTP settings
+   * with the `SMTP_PASSWORD` Secret, or the **test-only** fake selected by
+   * `PAT_A_MAT_MAIL_TRANSPORT`. This option is the in-process seam a unit test
+   * uses; it is not reachable from configuration, the API or a Session.
+   */
+  mailTransport?: MailTransport;
   log?: (line: string) => void;
 }
 
@@ -330,6 +345,17 @@ function newAgentId(): string {
   return `agt_${crypto.randomBytes(4).toString("hex")}`;
 }
 
+/**
+ * The accepted result a `submit_result` handoff holds (ticket 15), or null
+ * when the run has no submission in hand. It is what a notification email
+ * carries inline, so a recipient who cannot open the Dashboard still reads
+ * what the worker did.
+ */
+function resultOf(handoff: Handoff | null): AcceptedResult | null {
+  if (handoff === null) return null;
+  return resultFromHandoff(handoff.params);
+}
+
 /** True when a Session is over: it never runs again. */
 export function isTerminalStatus(status: string): boolean {
   return (TERMINAL_SESSION_STATUSES as readonly string[]).includes(status);
@@ -339,14 +365,10 @@ export function isTerminalStatus(status: string): boolean {
  * A Session's **title** (ticket 14): the first non-blank line of its prompt,
  * its runs of whitespace squashed to one space, at most 120 characters. There
  * is no title field on a Session yet, so this is what a Tombstone reports and
- * what the Dashboard shows for a Session that has no prompt to show.
+ * what the Dashboard shows for a Session that has no prompt to show. The one
+ * implementation lives in `src/notifications/content.ts` (ticket 15).
  */
-export function sessionTitleOf(prompt: string): string {
-  const line = prompt.split(/\r?\n/).find((candidate) => candidate.trim() !== "") ?? "";
-  const squashed = line.replace(/\s+/g, " ").trim();
-  if (squashed === "") return "(no prompt)";
-  return squashed.length <= 120 ? squashed : `${squashed.slice(0, 119)}…`;
-}
+export { sessionTitleOf };
 
 function toTombstone(row: TombstoneRow): Tombstone {
   let usage: unknown;
@@ -404,18 +426,6 @@ function scanHazardsOf(store: SandboxStore): GitHazardReport {
     }
     throw error;
   }
-}
-
-function toOwnerNotice(row: OwnerNoticeRow): OwnerNotice {
-  return {
-    id: row.id,
-    kind: row.kind as OwnerNotice["kind"],
-    title: row.title,
-    message: row.message,
-    sessionId: row.sessionId,
-    createdAt: row.createdAt,
-    readAt: row.readAt,
-  };
 }
 
 /**
@@ -481,6 +491,8 @@ function toSession(row: SessionRow, agents: AgentSummary[], usage: UsageTotals):
     autoApproveFinal: row.autoApproveFinal,
     status: row.status as SessionStatus,
     paused: row.paused,
+    pauseReason: row.pauseReason as Session["pauseReason"],
+    recipients: row.recipients,
     archived: row.archived,
     archivedAt: row.archivedAt,
     finishedAt: row.finishedAt,
@@ -694,6 +706,7 @@ export class Factory {
   #diskGuardIntervalMs: number;
   #diskGuard: DiskGuard;
   #storage: StorageService;
+  #notifications: NotificationService;
 
   constructor(options: FactoryOptions) {
     this.#home = path.resolve(options.home);
@@ -734,6 +747,20 @@ export class Factory {
         this.#idle.reconfigure();
         if (this.#diskGuard.armed) this.#diskGuard.check();
       },
+      // The SMTP password is a named Secret (ticket 15): the settings report
+      // whether one is stored, and the mail transport reads the value; it is
+      // never stored in the settings table, in SQLite or in a response.
+      smtpPassword: () => this.#secrets.values([SMTP_PASSWORD_SECRET])[0]?.value ?? null,
+    });
+    this.#notifications = new NotificationService({
+      store: this.#store,
+      settings: this.#settings,
+      secrets: this.#secrets,
+      home: this.#home,
+      env: this.#env,
+      log: this.#log,
+      ...(this.#events === undefined ? {} : { events: this.#events }),
+      ...(options.mailTransport === undefined ? {} : { transport: options.mailTransport }),
     });
     this.#freeSpace = options.freeSpace ?? statfsProbe(this.#home);
     this.#diskGuardIntervalMs = options.diskGuardIntervalMs ?? DEFAULT_DISK_GUARD_INTERVAL_MS;
@@ -993,7 +1020,9 @@ export class Factory {
         alreadyPaused += 1;
         continue;
       }
-      this.#store.setSessionPaused(row.id, true);
+      // The reason is recorded so the pause makes the Session **blocked**: the
+      // needs-you inbox lists it until the Operator resumes it (ticket 15).
+      this.#store.setSessionPaused(row.id, true, "disk_guard");
       paused.push(row.id);
     }
     this.#log(
@@ -1003,51 +1032,106 @@ export class Factory {
     );
     const freeBytes = this.#diskGuard.freeBytes ?? 0;
     const thresholdBytes = this.#diskGuard.thresholdBytes;
+    // The guard's own notice: the Owner only, one per crossing (the dedupe key
+    // is the crossing's activation time, so a repeated check inside one
+    // crossing can never raise a second one).
+    const crossing = this.#diskGuard.activatedAt ?? new Date().toISOString();
     this.#notify({
       kind: "disk_guard",
-      title: "Free disk space is below the threshold",
+      dedupeKey: `disk_guard:${crossing}`,
+      sessionId: null,
       message:
         `The Factory's data filesystem has ${formatBytesForLog(freeBytes)} free, below the threshold of ` +
         `${formatBytesForLog(thresholdBytes)}. Every Session that was not finished was paused and new launches ` +
         "are refused until free space recovers. Nothing resumes on its own: free some space, then resume the " +
         "Sessions you want to continue.",
-      sessionId: null,
+      freeBytes,
+      thresholdBytes,
     });
+    // Every Session the guard just paused is **blocked**. The disk guard
+    // notifies the Owner only (SPEC, Notifications), so these go to the Owner's
+    // address and never to a Session's recipients: the pause is the Factory's
+    // disk, not the Session's work.
+    for (const sessionId of paused) {
+      const row = this.#store.getSession(sessionId);
+      if (row === null) continue;
+      this.#notify({
+        kind: "session_blocked",
+        dedupeKey: `session_blocked:${sessionId}:disk_guard:${crossing}`,
+        sessionId,
+        ownerOnly: true,
+        reason: "disk_guard",
+      });
+    }
+  }
+
+  /** The notification service (ticket 15): raised notifications, email delivery and the needs-you inbox. */
+  get notifications(): NotificationService {
+    return this.#notifications;
   }
 
   /**
-   * Raise an owner notice (ticket 14): stored durably in SQLite, published to
-   * every Dashboard subscription as a `notice` event, and listed by
-   * `GET /api/notices` until the Operator dismisses it. Ticket 15 extends
-   * these into the needs-you inbox, browser notifications and email.
+   * Raise one notification (ticket 15) for one transition. Deduplicated by its
+   * key, published on the WebSocket, emailed to the Session's recipients (or
+   * to the Owner only, for the owner-only kinds) and never fatal: the
+   * notification service logs and carries on.
    */
-  #notify(notice: { kind: OwnerNotice["kind"]; title: string; message: string; sessionId?: string | null }): OwnerNotice {
-    const row = this.#store.createNotice({
-      kind: notice.kind,
-      title: notice.title,
-      message: notice.message,
-      sessionId: notice.sessionId ?? null,
-    });
-    const published = toOwnerNotice(row);
-    this.#log(`notice: ${published.kind}: ${published.title}`);
+  #notify(input: RaiseNotificationInput): Notification | null {
     try {
-      this.#events?.notice(published);
+      return this.#notifications.raise(input).notification;
     } catch (error) {
-      this.#log(`notice ${published.id}: the live event could not be published: ${errorMessage(error)}`);
+      this.#log(`notification ${input.kind}: could not be raised: ${errorMessage(error)}`);
+      return null;
     }
-    return published;
   }
 
-  /** `GET /api/notices`: every owner notice, newest first (`unreadOnly` leaves out the dismissed ones). */
+  /** `GET /api/notices`: every owner notice (the disk guard's, a crash's), newest first. */
   notices(options: { unreadOnly?: boolean } = {}): OwnerNotice[] {
-    return this.#store.listNotices(options).map(toOwnerNotice);
+    return this.#notifications.notices(options);
   }
 
   /** `POST /api/notices/{id}/read`: the Operator dismissed a notice. Idempotent. */
   markNoticeRead(id: string): OwnerNotice {
-    const row = this.#store.markNoticeRead(id);
-    if (row === null) throw notFound(`no owner notice ${id}`);
-    return toOwnerNotice(row);
+    return this.#notifications.markNoticeRead(id);
+  }
+
+  /** `GET /api/inbox`: the needs-you inbox — Final approvals, blocked Sessions and open owner notices. */
+  inbox(): InboxResponse {
+    return this.#notifications.inbox();
+  }
+
+  /** `POST /api/inbox/{id}/dismiss`: dismiss one owner notice. A derived item is a `409 invalid_state`. */
+  dismissInboxItem(id: string): InboxDismissResponse {
+    return this.#notifications.dismiss(id);
+  }
+
+  /** `GET /api/notifications`: the notifications raised, newest first. */
+  notificationList(options: { sessionId?: string } = {}): Notification[] {
+    return this.#notifications.list(options);
+  }
+
+  /**
+   * Raise the **crash** notice (ticket 15): the previous run of the daemon
+   * wrote its running marker and never removed it, so it did not shut down
+   * cleanly. Owner-only — stored, published and emailed to the Owner's
+   * address, and listed by the needs-you inbox until the Operator dismisses
+   * it. `previous` is what the marker said (its `startedAt` is the dedupe key:
+   * one notice per unclean run, however often the daemon restarts after it
+   * without crashing again).
+   */
+  raiseCrashNotice(previous: { startedAt?: string | null; pid?: number | null }): Notification | null {
+    const started = typeof previous.startedAt === "string" && previous.startedAt !== "" ? previous.startedAt : "unknown";
+    return this.#notify({
+      kind: "crash",
+      dedupeKey: `crash:${started}`,
+      sessionId: null,
+      message:
+        "The previous run of the Factory daemon did not shut down cleanly" +
+        `${previous.pid === null || previous.pid === undefined ? "" : ` (process ${previous.pid})`}` +
+        `${typeof previous.startedAt === "string" ? `, started at ${previous.startedAt}` : ""}. ` +
+        "Every Session that was still going was recovered from its transcripts at startup; check the daemon " +
+        "log for what happened.",
+    });
   }
 
   /** `GET /api/tombstones`: every Tombstone, most recently deleted first. */
@@ -1133,6 +1217,7 @@ export class Factory {
         this.#removeSessionDir(sessionId);
         this.#store.deleteSession(sessionId);
       }
+      this.#store.deleteNotificationsForSession(sessionId);
       return toTombstone(existing);
     }
     if (row === null) throw notFound(`no Session ${sessionId}`);
@@ -1156,9 +1241,13 @@ export class Factory {
       prLinks: [],
     });
     this.#store.deleteSession(row.id);
+    // A delete takes the Session's notifications with it (ticket 15): no
+    // record of it stays in the inbox or in GET /api/notifications. Owner
+    // notices have no Session and stay.
+    const notificationsRemoved = this.#store.deleteNotificationsForSession(row.id);
     this.#log(
       `session ${sessionId}: deleted (files, transcripts and Plans removed; a Tombstone keeps title, dates, ` +
-        "outcome and usage; the usage records stay)",
+        `outcome and usage; the usage records stay; ${notificationsRemoved} notification(s) removed)`,
     );
     this.#sessionRemoved(sessionId);
     return toTombstone(stored);
@@ -1183,7 +1272,8 @@ export class Factory {
     const dir = path.join(this.#home, "sessions", sessionId);
     const hadDir = fs.existsSync(dir);
     const usageRecords = this.#store.countUsageForSession(sessionId);
-    if (row === null && tombstone === null && usageRecords === 0 && !hadDir) {
+    const notificationRows = this.#store.listNotifications({ sessionId }).length;
+    if (row === null && tombstone === null && usageRecords === 0 && !hadDir && notificationRows === 0) {
       throw notFound(`no Session ${sessionId}`);
     }
     const removed: string[] = [];
@@ -1199,6 +1289,10 @@ export class Factory {
     }
     const usageRecordsRemoved = this.#store.deleteUsageForSession(sessionId);
     if (usageRecordsRemoved > 0) removed.push("usageRecords");
+    // A purge takes the Session's notifications too (ticket 15) — including
+    // any a delete left behind (a purge of a deleted Session).
+    const notificationsRemoved = this.#store.deleteNotificationsForSession(sessionId);
+    if (notificationsRemoved > 0) removed.push("notifications");
     this.#log(
       `session ${sessionId}: purged (removed ${removed.join(", ") || "nothing"}; ` +
         `${usageRecordsRemoved} usage record(s) deleted, so its totals leave the usage history)`,
@@ -1421,6 +1515,11 @@ export class Factory {
     // created: a name that is not in the Skill library is a 400 and leaves no
     // Session, no Sandbox and no `/skills` copy behind.
     const chosenSkills = this.#skills.requireForLaunch(request.skills ?? []);
+    // Who the Session's notifications are emailed to (ticket 15): the launch's
+    // list, or the Operator's own address when it names none. An address that
+    // is not a plain email address is `400 invalid_recipient` before anything
+    // is created; no Operator address and no list means no email at all.
+    const recipients = normalizeEmailRecipients(request.recipients, this.#settings.operatorEmail());
 
     for (const { slot } of ONE_SHOT_SLOTS) {
       resolveModel(request.model, { slot, env: this.#env, providers: this.#providers });
@@ -1472,6 +1571,7 @@ export class Factory {
         image: image.tag,
         secrets: grants,
         skills: chosenSkills.map((skill) => ({ name: skill.name, contentHash: skill.contentHash })),
+        recipients,
       });
       for (const { slot, role } of ONE_SHOT_SLOTS) {
         this.#store.createAgent({ id: newAgentId(), sessionId, slot, role, model: request.model, status: "idle" });
@@ -1486,7 +1586,8 @@ export class Factory {
         `source ${request.source?.kind ?? "empty"}` +
         `${grants.length === 0 ? "" : `, Secrets granted: ${grants.join(", ")}`}` +
         `${chosenSkills.length === 0 ? "" : `, skills: ${chosenSkills.map((skill) => skill.name).join(", ")}`}` +
-        `${autoApproveFinal ? ", final approval auto-approved" : ""})`,
+        `${autoApproveFinal ? ", final approval auto-approved" : ""})` +
+        `${recipients.length === 0 ? "" : `; notifications go to ${recipients.join(", ")}`}`,
     );
     this.#startRun(sessionId, new SessionGate(false), image, environment, grants);
     return this.getSession(sessionId);
@@ -1620,6 +1721,12 @@ export class Factory {
         this.#log(`session ${row.id}: cannot be resumed: ${safe}`);
         this.#store.setSessionStatus(row.id, "failed", `the Session could not be resumed: ${safe}`);
         this.#skills.removeSessionSkills(row.id);
+        // A Session that cannot be resumed has failed: its recipients are told
+        // (ticket 15), once, like any other failure.
+        this.#notifyForTransition(row.id, "session_failed", {
+          reason: `the Session could not be resumed: ${safe}`,
+          lookUpResult: true,
+        });
         continue;
       }
       this.#log(
@@ -1688,7 +1795,9 @@ export class Factory {
       throw conflict("invalid_state", `the Session ${sessionId} is ${row.status}, so it cannot be paused`);
     }
     if (row.paused) return this.getSession(sessionId);
-    this.#store.setSessionPaused(sessionId, true);
+    // The Operator's own pause: recorded as such, so it is never listed as a
+    // **blocked** Session in the needs-you inbox (ticket 15).
+    this.#store.setSessionPaused(sessionId, true, "operator");
     this.#running.get(sessionId)?.gate.pause();
     this.#log(`session ${sessionId}: paused by the Operator`);
     return this.getSession(sessionId);
@@ -1778,10 +1887,14 @@ export class Factory {
     const running = this.#running.get(sessionId);
     if (running === undefined) {
       // No live run to wake (the daemon recovered it before it could wait).
+      this.#store.setSessionPaused(sessionId, false);
       this.#store.setSessionStatus(sessionId, "completed", null);
       for (const agent of this.#store.listAgents(sessionId)) {
         this.#store.setAgentStatus(sessionId, agent.slot, "done");
       }
+      // The finish notification still goes out; the accepted result is read
+      // back from the worker's transcript, which is where it lives.
+      this.#notifyForTransition(sessionId, "session_finished", { lookUpResult: true });
       return this.getSession(sessionId);
     }
     running.approved = true;
@@ -1810,8 +1923,12 @@ export class Factory {
       session.wake?.();
       session.active?.abort();
     }
-    if (running.length === 0) return;
-    await waitAtMost(Promise.all(running.map((session) => session.done)).then(() => undefined), 15_000);
+    if (running.length > 0) {
+      await waitAtMost(Promise.all(running.map((session) => session.done)).then(() => undefined), 15_000);
+    }
+    // Any notification email still queued goes out before the process exits
+    // (ticket 15); a transport that hangs is bounded inside `flush`.
+    await this.#notifications.flush();
   }
 
   /** Start the run of one Session. Never two runs for one Session. */
@@ -2097,6 +2214,9 @@ export class Factory {
       if (!row.autoApproveFinal) {
         this.#setStatus(running, "awaiting_final_approval");
         this.#log(`session ${sessionId}: awaiting Final approval`);
+        // The Operator (and the Session's recipients) are told once per
+        // Session: "Final approval needed", with the accepted result inline.
+        this.#notifyForTransition(sessionId, "final_approval_needed", { result: resultOf(submission) });
         await this.#awaitFinalApproval(running);
         running.wake = null;
       }
@@ -2114,6 +2234,7 @@ export class Factory {
       this.#log(
         `session ${sessionId}: completed${row.autoApproveFinal ? " (Final approval auto-approved by the launch flag)" : ""}`,
       );
+      this.#notifyForTransition(sessionId, "session_finished", { result: resultOf(submission) });
     } catch (error) {
       if (error instanceof SessionAborted || running.aborted) {
         this.#store.setSessionPaused(sessionId, false);
@@ -2915,5 +3036,29 @@ export class Factory {
     const safe = this.#secrets.redactAll(message);
     this.#setStatus(running, "failed", safe);
     this.#log(`session ${running.id}: failed: ${safe}`);
+    this.#notifyForTransition(running.id, "session_failed", { reason: safe });
+  }
+
+  /**
+   * Raise the notification for a Session's transition (ticket 15): "Final
+   * approval needed", "Session finished" or "Session failed", deduplicated by
+   * `kind:sessionId` so a restart that replays the transition never sends a
+   * second email. The email goes to exactly the Session's recipients, with the
+   * summary and the accepted result inline; nothing here can fail the run.
+   */
+  #notifyForTransition(
+    sessionId: string,
+    kind: "final_approval_needed" | "session_finished" | "session_failed" | "session_blocked",
+    extra: { result?: AcceptedResult | null; reason?: string | null; lookUpResult?: boolean } = {},
+  ): void {
+    const input: RaiseNotificationInput = {
+      kind,
+      sessionId,
+      dedupeKey: `${kind}:${sessionId}`,
+      ...(extra.result === undefined || extra.result === null ? {} : { result: extra.result }),
+      ...(extra.reason === undefined || extra.reason === null ? {} : { reason: extra.reason }),
+      ...(extra.lookUpResult === true ? { lookUpResult: true } : {}),
+    };
+    this.#notify(input);
   }
 }

@@ -27,7 +27,7 @@ import {
   type Settings,
 } from "../src/schema.ts";
 import { IdleMonitor } from "../src/sessions/idle.ts";
-import { IDLE_GRACE_SETTING, SettingsService } from "../src/settings.ts";
+import { DEFAULT_SMTP_SETTINGS, IDLE_GRACE_SETTING, SettingsService } from "../src/settings.ts";
 import { getJson, putJson, removeTestHome, startDaemonProcess, waitFor } from "./helpers/daemon.ts";
 
 /** Wait until `probe` is true, or fail after `timeoutMs`. */
@@ -194,9 +194,15 @@ test("the idle grace Setting defaults to 10 minutes, is validated, and absent fi
       },
     });
     assert.equal(DEFAULT_IDLE_GRACE_SECONDS, 600, "ten minutes by default");
-    // The Settings shape grew again in ticket 14: the disk guard's free-space
-    // threshold is a Setting too, and its default is 10 GiB.
-    const defaults = { importRoots: [], idleGraceSeconds: 600, diskGuardFreeBytes: DEFAULT_DISK_GUARD_FREE_BYTES };
+    // The Settings shape grew again in ticket 14 (the disk guard's free-space
+    // threshold, default 10 GiB) and in ticket 15 (the notification email
+    // settings, with email off and nothing filled in, and no password stored).
+    const defaults = {
+      importRoots: [],
+      idleGraceSeconds: 600,
+      diskGuardFreeBytes: DEFAULT_DISK_GUARD_FREE_BYTES,
+      smtp: DEFAULT_SMTP_SETTINGS,
+    };
     assert.deepEqual(settings.get(), defaults);
     assert.equal(settings.idleGraceMs(), 600_000);
     assert.deepEqual(settings.update({}), defaults);
@@ -207,6 +213,7 @@ test("the idle grace Setting defaults to 10 minutes, is validated, and absent fi
       importRoots: [],
       idleGraceSeconds: 0.5,
       diskGuardFreeBytes: DEFAULT_DISK_GUARD_FREE_BYTES,
+      smtp: DEFAULT_SMTP_SETTINGS,
     });
     assert.equal(settings.idleGraceMs(), 500);
     assert.equal(changes, 1);

@@ -339,10 +339,10 @@ export function TranscriptView({
         if (event.session.id === sessionId) setSession(event.session);
         return;
       }
-      // Owner notices and a Session's removal (ticket 14) are not transcript
-      // events: the App's shell handles notices, and a removed Session simply
-      // stops producing entries.
-      if (event.kind === "notice" || event.kind === "session.removed") return;
+      // Owner notices, notifications and a Session's removal (tickets 14 and
+      // 15) are not transcript events: the App's shell handles them, and a
+      // removed Session simply stops producing entries.
+      if (event.kind === "notice" || event.kind === "session.removed" || event.kind === "notification") return;
       if (event.sessionId !== sessionId || event.slot !== slot) return;
       if (event.kind === "transcript.entry") {
         // The finalized message replaces whatever partial text the stream showed.

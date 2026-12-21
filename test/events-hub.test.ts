@@ -74,6 +74,10 @@ function sessionOf(id: string, status = "worker_working"): Session {
     autoApproveFinal: false,
     status: status as Session["status"],
     paused: false,
+    // The pause reason and the recipients are ticket 15's fields; the hub only
+    // carries them along.
+    pauseReason: null,
+    recipients: [],
     // Archived, its archive time and its finish time are ticket 14's fields;
     // the hub only carries them along.
     archived: false,
@@ -455,4 +459,38 @@ test("an owner notice reaches every subscription, and a removed Session only its
   assert.equal(seqBefore(sessionB), before.sessionB, "another Session's view is not told");
   assert.deepEqual(sessionA.sink.events().at(-1)?.event, { kind: "session.removed", sessionId: "ses_a" });
   assert.deepEqual(transcriptA.sink.events().at(-1)?.event, { kind: "session.removed", sessionId: "ses_a" });
+});
+
+test("a notification reaches every subscription too, like an owner notice (ticket 15)", () => {
+  const hub = makeHub();
+  const overview = connected(hub);
+  const sessionA = connected(hub);
+  const transcriptA = connected(hub);
+  overview.connection.receive(JSON.stringify({ type: "subscribe", view: { kind: "overview" } }));
+  sessionA.connection.receive(JSON.stringify({ type: "subscribe", view: { kind: "session", sessionId: "ses_a" } }));
+  transcriptA.connection.receive(
+    JSON.stringify({ type: "subscribe", view: { kind: "transcript", sessionId: "ses_a", slot: "worker" } }),
+  );
+
+  const notification = {
+    id: "ntc_0000000000aa",
+    kind: "final_approval_needed" as const,
+    sessionId: "ses_a",
+    title: "Final approval needed: Fix the parser",
+    message: "The Session is waiting for your Final approval.",
+    createdAt: "2026-01-01T00:00:00.000Z",
+    readAt: null,
+    delivery: { status: "sent" as const, recipients: ["a@example.com"], error: null, at: "2026-01-01T00:00:01.000Z" },
+  };
+  hub.notification(notification);
+  // A notification is about the Factory, not about one view: the needs-you
+  // badge and the browser notifications are not tied to the page that is open.
+  for (const client of [overview, sessionA, transcriptA]) {
+    assert.equal(client.sink.events().length, 1, "the notification reached every subscription");
+    assert.deepEqual(client.sink.events()[0]?.event, { kind: "notification", notification });
+  }
+  // A connection with no subscription at all gets nothing.
+  const idle = connected(hub);
+  hub.notification({ ...notification, id: "ntc_0000000000ab" });
+  assert.deepEqual(idle.sink.events(), []);
 });

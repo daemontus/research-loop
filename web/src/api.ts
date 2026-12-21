@@ -21,6 +21,9 @@ export interface ApiError {
   error: { code: string; message: string };
 }
 
+/** Why a Session is paused (ticket 15). Only a Factory-imposed pause blocks it. */
+export type PauseReason = "operator" | "disk_guard" | "token_budget";
+
 export type SessionStatus =
   | "worker_working"
   | "reviewer_reviewing"
@@ -120,6 +123,18 @@ export interface Session {
   status: SessionStatus;
   /** True while the Session is paused: no new model requests until it is resumed. */
   paused: boolean;
+  /**
+   * Why the Session is paused (ticket 15): `operator` when the Operator paused
+   * it, `disk_guard` when the disk guard did; null while it is not paused. A
+   * pause the Factory imposed is what makes a Session **blocked**.
+   */
+  pauseReason: PauseReason | null;
+  /**
+   * The email addresses this Session's notifications go to (ticket 15): the
+   * list given at launch, or the Operator's address when the launch named
+   * none. Empty when no Operator address was configured.
+   */
+  recipients: string[];
   /**
    * True once the Session was archived (ticket 14): its Layers, caches and
    * scratch are gone; its transcripts, Plans, reports and statistics stay and
@@ -241,12 +256,19 @@ export interface SessionRemovedEvent {
   sessionId: string;
 }
 
+/** A notification was raised (ticket 15). Delivered to every subscription. */
+export interface NotificationEvent {
+  kind: "notification";
+  notification: Notification;
+}
+
 export type FactoryEvent =
   | SessionEvent
   | TranscriptEntryEvent
   | TranscriptDeltaEvent
   | NoticeEvent
-  | SessionRemovedEvent;
+  | SessionRemovedEvent
+  | NotificationEvent;
 
 /** A frame the server sends on `/api/events`. */
 export type EventServerFrame =
@@ -457,13 +479,52 @@ export interface EnvironmentChange {
   nestedPodman?: boolean;
 }
 
-/** The Operator's settings: the Import roots, the idle grace period and the disk guard threshold. */
+/**
+ * The notification email settings (ticket 15). The SMTP **password is not
+ * here**: it is the named Secret `SMTP_PASSWORD`, stored in the owner-only
+ * secrets file; `hasPassword` only says whether one is stored.
+ */
+export interface SmtpSettings {
+  enabled: boolean;
+  host: string;
+  port: number;
+  /** True for implicit TLS (port 465); false for STARTTLS on a plain connection (port 587). */
+  secure: boolean;
+  username: string;
+  from: string;
+  /** The Operator's own address: the default Session recipient and the owner-notice recipient. */
+  operatorEmail: string;
+  hasPassword: boolean;
+}
+
+/** `PUT /api/settings`: the SMTP fields are all optional; an absent one keeps its value. */
+export interface UpdateSmtpSettings {
+  enabled?: boolean;
+  host?: string;
+  port?: number;
+  secure?: boolean;
+  username?: string;
+  from?: string;
+  operatorEmail?: string;
+}
+
+/** The Operator's settings: the Import roots, the idle grace period, the disk guard threshold and the SMTP settings. */
 export interface Settings {
   importRoots: string[];
   /** How long an Agent must be idle before its Container is stopped (default 600 s). */
   idleGraceSeconds: number;
   /** The disk guard's free-space threshold in bytes (default 10 GiB = 10737418240; 0 disables it). */
   diskGuardFreeBytes: number;
+  /** The notification email settings (ticket 15). */
+  smtp: SmtpSettings;
+}
+
+/** `PUT /api/settings`: every field is optional; an absent one keeps its value. */
+export interface SettingsUpdate {
+  importRoots?: string[];
+  idleGraceSeconds?: number;
+  diskGuardFreeBytes?: number;
+  smtp?: UpdateSmtpSettings;
 }
 
 /** One category of disk use (ticket 14). */
@@ -542,15 +603,64 @@ export interface PurgeResponse {
   bytesFreed: number;
 }
 
-/** An owner notice: a durable message for the Operator only (ticket 14). */
+/** An owner notice: a durable message for the Operator only (ticket 14, ticket 15's crash). */
 export interface OwnerNotice {
   id: string;
-  kind: "disk_guard";
+  kind: "disk_guard" | "crash";
   title: string;
   message: string;
   sessionId: string | null;
   createdAt: string;
   readAt: string | null;
+}
+
+/** What a notification is about (ticket 15). */
+export type NotificationKind =
+  | "final_approval_needed"
+  | "session_blocked"
+  | "session_finished"
+  | "session_failed"
+  | "disk_guard"
+  | "crash"
+  | "pr_ready";
+
+/** How the email for one notification went (ticket 15). */
+export interface NotificationDelivery {
+  status: "pending" | "sent" | "failed" | "skipped";
+  recipients: string[];
+  error: string | null;
+  at: string | null;
+}
+
+/** One notification the Factory raised (ticket 15): its record, without the email's body. */
+export interface Notification {
+  id: string;
+  kind: NotificationKind;
+  sessionId: string | null;
+  title: string;
+  message: string;
+  createdAt: string;
+  readAt: string | null;
+  delivery: NotificationDelivery;
+}
+
+/** One item of the Operator's needs-you inbox (ticket 15). Derived, never stored. */
+export interface InboxItem {
+  /** `approval:<sessionId>`, `blocked:<sessionId>` or `notice:<noticeId>`. */
+  id: string;
+  kind: "final_approval_needed" | "session_blocked" | "disk_guard" | "crash";
+  sessionId: string | null;
+  title: string;
+  text: string;
+  createdAt: string;
+  /** True for an owner notice, which `POST /api/inbox/{id}/dismiss` dismisses. */
+  dismissible: boolean;
+}
+
+/** `GET /api/inbox`: the open items and the count the Dashboard badges. */
+export interface InboxResponse {
+  items: InboxItem[];
+  count: number;
 }
 
 /** A human message the Operator sent to one Agent of a Session (ticket 12). */
@@ -826,6 +936,8 @@ export async function launchSession(
     environment?: string;
     /** The Secrets granted to the Session, by name. */
     secrets?: string[];
+    /** The email addresses this Session's notifications go to (default: the Operator's address). */
+    recipients?: string[];
   },
   signal?: AbortSignal,
 ): Promise<Session> {
@@ -868,10 +980,10 @@ export async function fetchSettings(token: string, signal?: AbortSignal): Promis
   return await request<Settings>(token, "/api/settings", signal === undefined ? {} : { signal });
 }
 
-/** `PUT /api/settings`: change the Import roots and/or the idle grace period. */
+/** `PUT /api/settings`: change the Import roots, the idle grace period, the disk guard threshold or the SMTP settings. */
 export async function saveSettings(
   token: string,
-  settings: Partial<Settings>,
+  settings: SettingsUpdate,
 ): Promise<Settings> {
   return await request<Settings>(token, "/api/settings", { method: "PUT", body: JSON.stringify(settings) });
 }
@@ -1022,6 +1134,33 @@ export async function markNoticeRead(token: string, id: string): Promise<OwnerNo
     method: "POST",
     body: JSON.stringify({}),
   });
+}
+
+/** `GET /api/inbox`: the Operator's needs-you inbox (ticket 15). */
+export async function fetchInbox(token: string, signal?: AbortSignal): Promise<InboxResponse> {
+  return await request<InboxResponse>(token, "/api/inbox", signal === undefined ? {} : { signal });
+}
+
+/** `POST /api/inbox/{id}/dismiss`: dismiss one owner notice. A derived item answers `409`. */
+export async function dismissInboxItem(
+  token: string,
+  id: string,
+): Promise<{ id: string; dismissed: boolean; dismissedAt: string }> {
+  return await request<{ id: string; dismissed: boolean; dismissedAt: string }>(
+    token,
+    `/api/inbox/${encodeURIComponent(id)}/dismiss`,
+    { method: "POST", body: JSON.stringify({}) },
+  );
+}
+
+/** `GET /api/notifications`: the notifications raised, newest first. */
+export async function fetchNotifications(token: string, signal?: AbortSignal): Promise<Notification[]> {
+  const body = await request<{ notifications: Notification[] }>(
+    token,
+    "/api/notifications",
+    signal === undefined ? {} : { signal },
+  );
+  return body.notifications;
 }
 
 /** `GET /api/sessions/{id}/hazards`: the git hazard scan of a Session's Sandbox (a warning, not a block). */

@@ -47,10 +47,12 @@ import { EventHub, WS_CLOSE_GOING_AWAY } from "./events.ts";
 import { readJsonBody, readRawBody, sendApiError, sendJson, validateBody } from "./http.ts";
 import { defaultWebRoot, serveStatic } from "./static-files.ts";
 import { resolvePaths, type DaemonPaths } from "./paths.ts";
+import { readRunningMarker, removeRunningMarker, writeRunningMarker, type RunningMarker } from "./running-marker.ts";
 import { FactoryStore } from "./store.ts";
 import { bearerToken, loadOrCreateToken, tokenMatches, type ResolvedToken } from "./token.ts";
 import { wsSink } from "./ws-sink.ts";
 import type { FreeSpaceProbe } from "../storage/disk.ts";
+import type { MailTransport } from "../notifications/mail.ts";
 
 /** Default TCP port of the Dashboard and API. */
 export const DEFAULT_PORT = 8787;
@@ -85,6 +87,13 @@ export interface DaemonOptions {
   freeSpace?: FreeSpaceProbe;
   /** How often the disk guard looks at free space (default 30 s); a test passes a short interval. */
   diskGuardIntervalMs?: number;
+  /**
+   * A mail transport for notification email (ticket 15), chosen explicitly by
+   * an in-process test. The daemon passes nothing in production: the Factory
+   * then uses the SMTP settings and the `SMTP_PASSWORD` Secret, or the
+   * **test-only** fake selected with `PAT_A_MAT_MAIL_TRANSPORT`.
+   */
+  mailTransport?: MailTransport;
 }
 
 /** A running daemon. */
@@ -542,6 +551,43 @@ async function handleApi(
     return;
   }
 
+  // /api/inbox: the Operator's **needs-you inbox** (ticket 15) — Final
+  // approvals, blocked Sessions and open owner notices, derived from live
+  // state so an item clears itself when the Session is approved or resumed.
+  if (parts[1] === "inbox") {
+    if (parts.length === 2) {
+      if (!READ_METHODS.has(method)) return methodNotAllowed(res, req, pathname);
+      sendJson(res, 200, factory.inbox());
+      return;
+    }
+    // POST /api/inbox/{id}/dismiss: dismiss one owner notice. A derived item
+    // (a Final approval, a blocked Session) cannot be dismissed: `409 invalid_state`.
+    if (parts.length === 4 && parts[3] === "dismiss") {
+      if (method !== "POST") return methodNotAllowed(res, req, pathname);
+      validateBody(SessionControlRequest, await readJsonBody(req));
+      sendJson(res, 200, factory.dismissInboxItem(decodeSegment(parts[2] ?? "")));
+      return;
+    }
+    sendApiError(res, 404, "not_found", `no API route ${method} ${pathname}`);
+    return;
+  }
+
+  // /api/notifications: every notification raised, with how its email went
+  // (ticket 15). `?sessionId=` narrows it to one Session's. No email body and
+  // no Secret value is ever part of it.
+  if (parts[1] === "notifications") {
+    if (parts.length !== 2) {
+      sendApiError(res, 404, "not_found", `no API route ${method} ${pathname}`);
+      return;
+    }
+    if (!READ_METHODS.has(method)) return methodNotAllowed(res, req, pathname);
+    const sessionId = url.searchParams.get("sessionId");
+    sendJson(res, 200, {
+      notifications: factory.notificationList(sessionId === null || sessionId === "" ? {} : { sessionId }),
+    });
+    return;
+  }
+
   if (parts[1] === "settings") {
     if (parts.length !== 2) {
       sendApiError(res, 404, "not_found", `no API route ${method} ${pathname}`);
@@ -748,6 +794,10 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
     rawLog(redact(line));
   };
   const paths = resolvePaths(options.home);
+  // The running marker (ticket 15): a marker that is here now was left by a
+  // daemon that never finished its shutdown, so this start raises one
+  // owner-only crash notice. It is written again below, once the port is open.
+  const staleMarker: RunningMarker | null = readRunningMarker(paths.running);
   const store = new FactoryStore(paths.database);
   const token = loadOrCreateToken(paths.token, options.env);
   const webRoot = options.webRoot ?? defaultWebRoot();
@@ -780,6 +830,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
     events: hub,
     ...(options.freeSpace === undefined ? {} : { freeSpace: options.freeSpace }),
     ...(options.diskGuardIntervalMs === undefined ? {} : { diskGuardIntervalMs: options.diskGuardIntervalMs }),
+    ...(options.mailTransport === undefined ? {} : { mailTransport: options.mailTransport }),
   });
   factoryRef = factory;
   redact = (text: string): string => factory.redactAll(text);
@@ -885,6 +936,17 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   });
 
   const url = `http://${host.includes(":") ? `[${host}]` : host}:${port}`;
+  // This run's marker: written now that the port is open (a start that failed
+  // before this point leaves nothing behind to mistake for a crash), and
+  // removed by `close()` as the last thing a clean shutdown does.
+  writeRunningMarker(paths.running, { pid: process.pid, startedAt: startedAt.toISOString(), version: VERSION });
+  if (staleMarker !== null) {
+    log(
+      `crash: the previous run did not shut down cleanly (the running marker ${paths.running} was left behind` +
+        `${staleMarker.pid === 0 ? "" : ` by process ${staleMarker.pid}`}); raising an owner notice`,
+    );
+    factory.raiseCrashNotice({ startedAt: staleMarker.startedAt, pid: staleMarker.pid });
+  }
   log(`pat-a-mat ${VERSION}`);
   log(`data dir:  ${paths.home}`);
   log(`database:  ${paths.database}`);
@@ -918,6 +980,9 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
       await stopped;
       await factory.close();
       store.close();
+      // The last thing a clean shutdown does: its marker goes, so the next
+      // start is not reported as a crash.
+      removeRunningMarker(paths.running);
     },
   };
 }

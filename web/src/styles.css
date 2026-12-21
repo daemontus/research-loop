@@ -813,3 +813,60 @@ code.secret-name {
 .tombstone-list dt {
   color: var(--muted);
 }
+
+/* The needs-you inbox (ticket 15). */
+.header {
+  position: relative;
+}
+
+.inbox-badge {
+  position: absolute;
+  top: 0.4rem;
+  right: 0;
+  border: 1px solid color-mix(in srgb, var(--fg) 20%, transparent);
+  border-radius: 999px;
+  padding: 0.2rem 0.7rem;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.inbox-badge[data-count="0"] {
+  opacity: 0.55;
+}
+
+.inbox {
+  list-style: none;
+  margin: 0.5rem 0 0;
+  padding: 0;
+  display: grid;
+  gap: 0.6rem;
+}
+
+.inbox-item {
+  border: 1px solid color-mix(in srgb, var(--fg) 15%, transparent);
+  border-radius: 0.4rem;
+  padding: 0.6rem 0.8rem;
+}
+
+.inbox-item-head {
+  display: flex;
+  gap: 0.5rem;
+  align-items: baseline;
+  flex-wrap: wrap;
+}
+
+.inbox-item-actions {
+  display: flex;
+  gap: 0.6rem;
+  align-items: center;
+  flex-wrap: wrap;
+  margin-top: 0.4rem;
+}
+
+label.checkbox {
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+}

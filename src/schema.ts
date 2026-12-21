@@ -210,6 +210,29 @@ export type SessionStatus = Static<typeof SessionStatus>;
 /** The statuses a Session never leaves: it is over. */
 export const TERMINAL_SESSION_STATUSES: readonly SessionStatus[] = ["completed", "failed", "aborted"];
 
+/**
+ * Why a Session is paused (ticket 15). Pausing is not a status, so the reason
+ * is what tells an Operator's own pause apart from a pause the Factory
+ * imposed — and only a pause the Factory imposed makes a Session **blocked**,
+ * which is what the needs-you inbox lists:
+ *
+ * - `operator`: the Operator paused it (`POST /api/sessions/{id}/pause`);
+ * - `disk_guard`: the disk guard paused it when free space crossed the
+ *   threshold (ticket 14);
+ * - `token_budget`: the Session's token budget ran out (ticket 22, not built
+ *   yet).
+ *
+ * Resuming a Session, or its reaching a terminal status, clears the reason.
+ */
+export const PauseReason = Type.Union(
+  [Type.Literal("operator"), Type.Literal("disk_guard"), Type.Literal("token_budget")],
+  { $id: "PauseReason" },
+);
+export type PauseReason = Static<typeof PauseReason>;
+
+/** The reasons that make a paused Session **blocked**: everything but the Operator's own pause. */
+export const BLOCKING_PAUSE_REASONS: readonly PauseReason[] = ["disk_guard", "token_budget"];
+
 /** A Slot's Role: the kind of part an Agent plays. */
 export const AgentRole = Type.Union([Type.Literal("worker"), Type.Literal("reviewer")], { $id: "AgentRole" });
 export type AgentRole = Static<typeof AgentRole>;
@@ -308,6 +331,16 @@ export const Session = Type.Object(
     status: SessionStatus,
     paused: Type.Boolean({
       description: "true while the Session is paused: no Agent of it makes a new model request until it is resumed",
+    }),
+    pauseReason: Type.Union([PauseReason, Type.Null()], {
+      description:
+        "why the Session is paused (ticket 15): `operator` when the Operator paused it, `disk_guard` when the disk " +
+        "guard did; null while it is not paused. A pause the Factory imposed is what makes a Session **blocked**",
+    }),
+    recipients: Type.Array(Type.String(), {
+      description:
+        "the email addresses this Session's notifications go to (ticket 15): the list given at launch, or the " +
+        "Operator's address when the launch named none. Empty when no Operator address was configured",
     }),
     archived: Type.Boolean({
       description:
@@ -621,6 +654,15 @@ export const LaunchSessionRequest = Type.Object(
           "Agents start (ticket 10); a name that is not in the library is `400 unknown_skill`",
       }),
     ),
+    recipients: Type.Optional(
+      Type.Array(Type.String({ maxLength: 320 }), {
+        maxItems: 20,
+        description:
+          "the email addresses this Session's notifications go to (ticket 15). Each must be a plain email " +
+          "address (`400 invalid_recipient` otherwise); an empty or absent list means the Operator's address " +
+          "from the notification settings",
+      }),
+    ),
   },
   { $id: "LaunchSessionRequest", additionalProperties: false },
 );
@@ -777,6 +819,71 @@ export const MIN_DISK_GUARD_FREE_BYTES = 0;
 export const MAX_DISK_GUARD_FREE_BYTES = 1024 ** 5;
 
 /**
+ * The SMTP settings for notification email (ticket 15), as
+ * `GET /api/settings` reports them.
+ *
+ * The **password is not here**: it is a named Secret (`SMTP_PASSWORD`) in the
+ * owner-only secrets file, and no API response ever carries its value —
+ * `hasPassword` says whether one is stored. Every field is editable with
+ * `PUT /api/settings`; the Gmail preset the Dashboard offers fills
+ * `host: "smtp.gmail.com"`, `port: 465`, `secure: true` and
+ * `username: <the Gmail address>`, and points the Operator at an app password
+ * to store as the Secret.
+ *
+ * - `enabled`: email is sent at all. When it is off, every notification is
+ *   recorded with the delivery status `skipped`;
+ * - `host`, `port`, `secure`: the SMTP server. `secure: true` is implicit TLS
+ *   (port 465); `secure: false` is STARTTLS (port 587);
+ * - `username`: the SMTP login (for Gmail: the full address);
+ * - `from`: the From address of the emails;
+ * - `operatorEmail`: the **Operator's** own address. It is the default
+ *   recipient of every Session (when a launch names none) and the only
+ *   recipient of the owner-only notices (disk guard, crash).
+ * - `hasPassword`: read-only — whether a Secret named `SMTP_PASSWORD` is
+ *   stored. Never a value, never a mask.
+ */
+export const SmtpSettings = Type.Object(
+  {
+    enabled: Type.Boolean({ description: "true when notification email may be sent" }),
+    host: Type.String({ description: "the SMTP server, e.g. `smtp.gmail.com`" }),
+    port: Type.Integer({ minimum: 1, maximum: 65535, description: "the SMTP port (465 with `secure`, else 587)" }),
+    secure: Type.Boolean({
+      description: "true for implicit TLS (port 465); false for STARTTLS on a plain connection (port 587)",
+    }),
+    username: Type.String({ description: "the SMTP login (for Gmail: the full address)" }),
+    from: Type.String({ description: "the From address of notification emails" }),
+    operatorEmail: Type.String({
+      description:
+        "the Operator's own address: the default Session recipient and the only recipient of owner-only notices; " +
+        "empty when not configured, in which case a Session launched without recipients sends no email",
+    }),
+    hasPassword: Type.Boolean({
+      description: "whether a Secret named `SMTP_PASSWORD` is stored; the value is never part of any response",
+    }),
+  },
+  { $id: "SmtpSettings", additionalProperties: false },
+);
+export type SmtpSettings = Static<typeof SmtpSettings>;
+
+/** What `PUT /api/settings` accepts for the SMTP settings: every field optional, absent = keep. */
+export const UpdateSmtpSettings = Type.Object(
+  {
+    enabled: Type.Optional(Type.Boolean()),
+    host: Type.Optional(Type.String({ maxLength: 255 })),
+    port: Type.Optional(Type.Integer({ minimum: 1, maximum: 65535 })),
+    secure: Type.Optional(Type.Boolean()),
+    username: Type.Optional(Type.String({ maxLength: 320 })),
+    from: Type.Optional(Type.String({ maxLength: 320 })),
+    operatorEmail: Type.Optional(Type.String({ maxLength: 320 })),
+  },
+  { $id: "UpdateSmtpSettings", additionalProperties: false },
+);
+export type UpdateSmtpSettings = Static<typeof UpdateSmtpSettings>;
+
+/** The name of the Secret that holds the SMTP password (ticket 15). */
+export const SMTP_PASSWORD_SECRET = "SMTP_PASSWORD";
+
+/**
  * `GET /api/settings` and `PUT /api/settings`: the Operator's settings.
  *
  * - `importRoots`: the **Import roots** — host directories allowed to seed new
@@ -786,7 +893,9 @@ export const MAX_DISK_GUARD_FREE_BYTES = 1024 ** 5;
  *   86400. Fractions are allowed, so a test can use a fraction of a second;
  * - `diskGuardFreeBytes`: the disk guard's free-space threshold, in bytes
  *   (ticket 14). Default 10 GB read as 10 GiB (10 737 418 240 bytes); 0
- *   disables the guard, and it may not be set above 1 PiB.
+ *   disables the guard, and it may not be set above 1 PiB;
+ * - `smtp`: the notification email settings (ticket 15), including the
+ *   read-only `hasPassword`.
  */
 export const Settings = Type.Object(
   {
@@ -808,6 +917,7 @@ export const Settings = Type.Object(
         "the disk guard's threshold: when the data filesystem has less free space than this, every non-terminal " +
         "Session is paused (default 10 GiB = 10737418240 bytes; 0 disables the guard)",
     }),
+    smtp: SmtpSettings,
   },
   { $id: "Settings", additionalProperties: false },
 );
@@ -839,6 +949,7 @@ export const UpdateSettingsRequest = Type.Object(
         description: "the disk guard's free-space threshold, in bytes (0 to 1 PiB)",
       }),
     ),
+    smtp: Type.Optional(UpdateSmtpSettings),
   },
   { $id: "UpdateSettingsRequest", additionalProperties: false },
 );
@@ -1144,16 +1255,175 @@ export const TranscriptDeltaEvent = Type.Object(
 export type TranscriptDeltaEvent = Static<typeof TranscriptDeltaEvent>;
 
 /**
+ * What a notification is about (ticket 15).
+ *
+ * - `final_approval_needed`: a Session entered `awaiting_final_approval`;
+ * - `session_blocked`: a Session became **blocked** — the Factory paused it
+ *   for a reason of its own (today: the disk guard; ticket 22 adds the token
+ *   budget). An Operator's own pause is not a block;
+ * - `session_finished`: a Session completed (Final approval given or
+ *   auto-approved);
+ * - `session_failed`: a Session failed;
+ * - `disk_guard`: the disk guard crossed its threshold and paused the factory
+ *   — the **Owner only**;
+ * - `crash`: the previous run of the daemon did not shut down cleanly — the
+ *   **Owner only**;
+ * - `pr_ready`: a pull request is ready for review (ticket 31).
+ */
+export const NotificationKind = Type.Union(
+  [
+    Type.Literal("final_approval_needed"),
+    Type.Literal("session_blocked"),
+    Type.Literal("session_finished"),
+    Type.Literal("session_failed"),
+    Type.Literal("disk_guard"),
+    Type.Literal("crash"),
+    Type.Literal("pr_ready"),
+  ],
+  { $id: "NotificationKind" },
+);
+export type NotificationKind = Static<typeof NotificationKind>;
+
+/** The kinds that are about the Factory itself and go to the Owner only. */
+export const OWNER_ONLY_NOTIFICATION_KINDS: readonly NotificationKind[] = ["disk_guard", "crash"];
+
+/**
+ * How the email for one notification went (ticket 15): `pending` while it is
+ * queued, `sent` when the mail transport took it, `failed` when the transport
+ * refused it (the error is recorded), `skipped` when no email was attempted at
+ * all — email is disabled or unconfigured, the password is missing, or the
+ * Session has no recipients. A delivery outcome never contains a Secret's
+ * value.
+ */
+export const EmailDeliveryStatus = Type.Union(
+  [Type.Literal("pending"), Type.Literal("sent"), Type.Literal("failed"), Type.Literal("skipped")],
+  { $id: "EmailDeliveryStatus" },
+);
+export type EmailDeliveryStatus = Static<typeof EmailDeliveryStatus>;
+
+/** The email side of one notification. */
+export const NotificationDelivery = Type.Object(
+  {
+    status: EmailDeliveryStatus,
+    recipients: Type.Array(Type.String(), {
+      description: "the addresses the email was (or was to be) sent to; empty when there were none",
+    }),
+    error: Type.Union([Type.String(), Type.Null()], {
+      description: "why the email was skipped or failed; null when it was sent or is still pending",
+    }),
+    at: Type.Union([Type.String({ format: "date-time" }), Type.Null()], {
+      description: "when the delivery outcome was recorded; null while it is pending",
+    }),
+  },
+  { $id: "NotificationDelivery", additionalProperties: false },
+);
+export type NotificationDelivery = Static<typeof NotificationDelivery>;
+
+/**
+ * One notification (ticket 15): a durable record of a transition the Operator
+ * (or a Session's recipients) were told about. It carries the **subject and
+ * the body's first line**, not the whole email: the body is built once, when
+ * the email is queued, and never stored.
+ */
+export const Notification = Type.Object(
+  {
+    id: Type.String({ description: "`ntf_` and twelve hex characters" }),
+    kind: NotificationKind,
+    sessionId: Type.Union([Type.String(), Type.Null()], {
+      description: "the Session the notification is about; null for an owner-only notice",
+    }),
+    title: Type.String({ description: "the notification's title, sanitised to one line" }),
+    message: Type.String({ description: "the one-paragraph text the Dashboard shows" }),
+    createdAt: Type.String({ format: "date-time" }),
+    readAt: Type.Union([Type.String({ format: "date-time" }), Type.Null()], {
+      description: "when the Operator dismissed it; null while it is open. Only owner-only notices are dismissible",
+    }),
+    delivery: NotificationDelivery,
+  },
+  { $id: "Notification", additionalProperties: false },
+);
+export type Notification = Static<typeof Notification>;
+
+/** `GET /api/notifications`: the notifications raised, newest first. */
+export const NotificationListResponse = Type.Object(
+  { notifications: Type.Array(Notification) },
+  { $id: "NotificationListResponse", additionalProperties: false },
+);
+export type NotificationListResponse = Static<typeof NotificationListResponse>;
+
+/**
+ * One item of the Operator's **needs-you inbox** (ticket 15): something the
+ * Operator has to do. Items are **derived**, not stored: a Final approval item
+ * exists while its Session is `awaiting_final_approval`, a blocked item while
+ * its Session is blocked, and an owner-notice item until the Operator dismisses
+ * it — so an item never outlives the condition that raised it, and a restart
+ * never brings a stale one back.
+ *
+ * `id` is `approval:<sessionId>`, `blocked:<sessionId>` or `notice:<noticeId>`.
+ * (A Final approval item's id and a blocked item's can never collide: a blocked
+ * item is only raised for a Session that is not awaiting Final approval.)
+ */
+export const InboxItemKind = Type.Union(
+  [
+    Type.Literal("final_approval_needed"),
+    Type.Literal("session_blocked"),
+    Type.Literal("disk_guard"),
+    Type.Literal("crash"),
+  ],
+  { $id: "InboxItemKind" },
+);
+export type InboxItemKind = Static<typeof InboxItemKind>;
+
+export const InboxItem = Type.Object(
+  {
+    id: Type.String({ description: "`approval:<sessionId>`, `blocked:<sessionId>` or `notice:<noticeId>`" }),
+    kind: InboxItemKind,
+    sessionId: Type.Union([Type.String(), Type.Null()], {
+      description: "the Session to open; null for an owner-only notice",
+    }),
+    title: Type.String({ description: "one line: what the item is about" }),
+    text: Type.String({ description: "what the Operator has to do, or why the Session is blocked" }),
+    createdAt: Type.String({ format: "date-time" }),
+    dismissible: Type.Boolean({
+      description: "true for an owner notice (POST /api/inbox/{id}/dismiss); false for a derived item, which clears itself",
+    }),
+  },
+  { $id: "InboxItem", additionalProperties: false },
+);
+export type InboxItem = Static<typeof InboxItem>;
+
+/** `GET /api/inbox`: the needs-you inbox and its count (what the Dashboard badges). */
+export const InboxResponse = Type.Object(
+  {
+    items: Type.Array(InboxItem),
+    count: Type.Integer({ minimum: 0, description: "how many items are open — the badge's number" }),
+  },
+  { $id: "InboxResponse", additionalProperties: false },
+);
+export type InboxResponse = Static<typeof InboxResponse>;
+
+/** `POST /api/inbox/{id}/dismiss`: the Operator dismissed one owner notice. */
+export const InboxDismissResponse = Type.Object(
+  {
+    id: Type.String(),
+    dismissed: Type.Boolean({ description: "true once the item is gone; dismissing twice is a no-op" }),
+    dismissedAt: Type.String({ format: "date-time" }),
+  },
+  { $id: "InboxDismissResponse", additionalProperties: false },
+);
+export type InboxDismissResponse = Static<typeof InboxDismissResponse>;
+
+/**
  * An **owner notice** (ticket 14): a durable message for the Operator's eyes
- * only. The disk guard raises one when it pauses the factory; ticket 15
- * extends these into the needs-you inbox, browser notifications and email.
- * `kind` names what happened; `sessionId` is null for a notice that is not
- * about one Session (the disk guard's, a crash's).
+ * only. The disk guard raises one when it pauses the factory and a daemon that
+ * did not shut down cleanly raises one at the next start (ticket 15); both are
+ * notifications that go to the Owner only. `sessionId` is null for a notice
+ * that is not about one Session.
  */
 export const OwnerNotice = Type.Object(
   {
     id: Type.String({ description: "`ntc_` and twelve hex characters" }),
-    kind: Type.Union([Type.Literal("disk_guard")], { $id: "OwnerNoticeKind" }),
+    kind: Type.Union([Type.Literal("disk_guard"), Type.Literal("crash")], { $id: "OwnerNoticeKind" }),
     title: Type.String(),
     message: Type.String(),
     sessionId: Type.Union([Type.String(), Type.Null()], {
@@ -1186,6 +1456,20 @@ export const NoticeEvent = Type.Object(
 export type NoticeEvent = Static<typeof NoticeEvent>;
 
 /**
+ * A notification was raised or its email delivery settled (ticket 15),
+ * delivered to **every** subscription — a notification is about the Factory,
+ * not about one view. An owner-only notification is published twice: as a
+ * `notice` event (the existing owner-notice contract, which the Dashboard's
+ * banner follows) and as this `notification` event (which the needs-you badge
+ * and the browser notifications follow).
+ */
+export const NotificationEvent = Type.Object(
+  { kind: Type.Literal("notification"), notification: Notification },
+  { $id: "NotificationEvent", additionalProperties: false },
+);
+export type NotificationEvent = Static<typeof NotificationEvent>;
+
+/**
  * A Session's record is gone (ticket 14): it was **deleted** or **purged**, so
  * `GET /api/sessions` no longer lists it and a client drops it from its list.
  * Sent for an `overview` subscription, that Session's `session` subscription
@@ -1200,10 +1484,12 @@ export type SessionRemovedEvent = Static<typeof SessionRemovedEvent>;
 /**
  * What a subscribed view can receive. `notice` and `session.removed` are
  * ticket 14's: an owner notice (delivered to every subscription) and the end
- * of a Session's record (a delete or a purge).
+ * of a Session's record (a delete or a purge). `notification` is ticket 15's:
+ * every notification (owner-only ones included), delivered to every
+ * subscription.
  */
 export const FactoryEvent = Type.Union(
-  [SessionEvent, TranscriptEntryEvent, TranscriptDeltaEvent, NoticeEvent, SessionRemovedEvent],
+  [SessionEvent, TranscriptEntryEvent, TranscriptDeltaEvent, NoticeEvent, SessionRemovedEvent, NotificationEvent],
   { $id: "FactoryEvent" },
 );
 export type FactoryEvent = Static<typeof FactoryEvent>;

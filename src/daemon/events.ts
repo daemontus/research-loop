@@ -38,6 +38,7 @@ import { Value } from "typebox/value";
 import type {
   EventView,
   FactoryEvent,
+  Notification,
   OwnerNotice,
   Session,
   TranscriptDeltaEvent,
@@ -113,6 +114,12 @@ export interface FactoryEventSink {
    * Factory, not about one view.
    */
   notice(notice: OwnerNotice): void;
+  /**
+   * A notification was raised (ticket 15): the record the needs-you badge and
+   * the browser notifications follow. Delivered to every subscription, like an
+   * owner notice.
+   */
+  notification(notification: Notification): void;
 }
 
 /** Which views name something that exists: the hub asks before subscribing. */
@@ -334,8 +341,11 @@ export class EventConnection {
   #matches(event: FactoryEvent): boolean {
     // A notice is about the Factory, not about one view: every subscription
     // (of any kind) receives it, so the Operator sees a disk guard's notice
-    // wherever they are in the Dashboard (ticket 14).
+    // wherever they are in the Dashboard (ticket 14). A notification is the
+    // same (ticket 15): the needs-you badge and the browser notifications are
+    // not tied to the page the Operator happens to be on.
     if (event.kind === "notice") return this.#subscriptions.size > 0;
+    if (event.kind === "notification") return this.#subscriptions.size > 0;
     for (const view of this.#subscriptions.values()) {
       if (event.kind === "session") {
         if (view.kind === "overview") return true;
@@ -484,5 +494,9 @@ export class EventHub implements FactoryEventSink {
 
   notice(notice: OwnerNotice): void {
     this.publish({ kind: "notice", notice });
+  }
+
+  notification(notification: Notification): void {
+    this.publish({ kind: "notification", notification });
   }
 }

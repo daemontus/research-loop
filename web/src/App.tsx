@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useState, type FormEvent, type JSX } from "react";
+import { useCallback, useEffect, useRef, useState, type FormEvent, type JSX } from "react";
 
 import {
   fetchHealth,
+  fetchInbox,
   fetchNotices,
   forgetToken,
   markNoticeRead,
@@ -13,6 +14,8 @@ import {
 } from "./api.ts";
 import { EventClient, type ConnectionStatus } from "./events.ts";
 import { primaryAgentSlot, skipsSessionPage } from "./format.ts";
+import { showBrowserNotification } from "./browser-notifications.ts";
+import { InboxView } from "./views/InboxView.tsx";
 import { EnvironmentsView } from "./views/EnvironmentsView.tsx";
 import { ProvidersView } from "./views/ProvidersView.tsx";
 import { SecretsView } from "./views/SecretsView.tsx";
@@ -33,6 +36,7 @@ import { UsageView } from "./views/UsageView.tsx";
  *   #/sessions/<id>/agents/<slot>     level 3: one Agent's transcript, windowed and paged by cursor
  *
  * The other pages stay reachable from the footer:
+ *   #/inbox (ticket 15: the needs-you inbox — Final approvals and blocked Sessions),
  *   #/usage (ticket 13: what the model requests used and cost),
  *   #/providers, #/secrets, #/environments, #/skills, #/settings
  *
@@ -41,6 +45,7 @@ import { UsageView } from "./views/UsageView.tsx";
  */
 type Route =
   | { view: "sessions" }
+  | { view: "inbox" }
   | { view: "usage" }
   | { view: "providers" }
   | { view: "secrets" }
@@ -52,6 +57,7 @@ type Route =
 
 function parseHash(hash: string): Route {
   const parts = hash.replace(/^#\/?/, "").split("/").filter((part) => part !== "");
+  if (parts[0] === "inbox") return { view: "inbox" };
   if (parts[0] === "usage") return { view: "usage" };
   if (parts[0] === "providers") return { view: "providers" };
   if (parts[0] === "secrets") return { view: "secrets" };
@@ -69,6 +75,7 @@ function parseHash(hash: string): Route {
 }
 
 function routeHash(route: Route): string {
+  if (route.view === "inbox") return "#/inbox";
   if (route.view === "usage") return "#/usage";
   if (route.view === "providers") return "#/providers";
   if (route.view === "secrets") return "#/secrets";
@@ -100,6 +107,9 @@ export function App(): JSX.Element {
   const [notices, setNotices] = useState<OwnerNotice[]>([]);
   /** What the Session page reported about a Session that is gone (a delete or a purge). */
   const [removedNotice, setRemovedNotice] = useState<string | null>(null);
+  /** How many items the needs-you inbox holds right now — what the header badge shows (ticket 15). */
+  const [inboxCount, setInboxCount] = useState(0);
+  const inboxTimer = useRef<number | null>(null);
 
   useEffect(() => {
     const onHashChange = (): void => setRoute(parseHash(window.location.hash));
@@ -177,16 +187,65 @@ export function App(): JSX.Element {
     return () => controller.abort();
   }, [token, health]);
 
+  // The needs-you inbox's count, for the header badge (ticket 15): read once
+  // when the page unlocks, then refetched (coalesced at 250 ms) whenever an
+  // event says the inbox may have changed — a notification, an owner notice, a
+  // Session's change or removal — and after a resync. There is no polling.
+  const refreshInbox = useCallback(() => {
+    fetchInbox(token)
+      .then((inbox) => setInboxCount(inbox.count))
+      .catch(() => {
+        // A count that cannot be read leaves the last one; the page still works.
+      });
+  }, [token]);
+
+  const refreshInboxSoon = useCallback(() => {
+    if (inboxTimer.current !== null) return;
+    inboxTimer.current = window.setTimeout(() => {
+      inboxTimer.current = null;
+      refreshInbox();
+    }, 250);
+  }, [refreshInbox]);
+
+  useEffect(() => {
+    if (token === "" || health === null) {
+      setInboxCount(0);
+      return;
+    }
+    refreshInbox();
+    return () => {
+      if (inboxTimer.current !== null) {
+        window.clearTimeout(inboxTimer.current);
+        inboxTimer.current = null;
+      }
+    };
+  }, [health, refreshInbox, token]);
+
   useEffect(() => {
     if (events === null) return;
     const offEvent = events.onEvent((event) => {
-      if (event.kind !== "notice") return;
-      const notice = event.notice;
-      setNotices((current) =>
-        current.some((entry) => entry.id === notice.id)
-          ? current.map((entry) => (entry.id === notice.id ? notice : entry))
-          : [notice, ...current],
-      );
+      if (event.kind === "notification") {
+        // A browser notification for every notification the Factory raises,
+        // while the Operator has them enabled (ticket 15); clicking it opens
+        // the Session it is about (or the inbox, for an owner-only notice).
+        showBrowserNotification(event.notification, (href) => {
+          window.location.hash = href;
+        });
+        refreshInboxSoon();
+        return;
+      }
+      if (event.kind === "notice") {
+        const notice = event.notice;
+        setNotices((current) =>
+          current.some((entry) => entry.id === notice.id)
+            ? current.map((entry) => (entry.id === notice.id ? notice : entry))
+            : [notice, ...current],
+        );
+        refreshInboxSoon();
+        return;
+      }
+      // A Session's status change or removal can open or clear an inbox item.
+      if (event.kind === "session" || event.kind === "session.removed") refreshInboxSoon();
     });
     const offResync = events.onResync(() => {
       fetchNotices(token)
@@ -194,22 +253,25 @@ export function App(): JSX.Element {
         .catch(() => {
           // ignore: the banner simply keeps what it has
         });
+      refreshInbox();
     });
     return () => {
       offEvent();
       offResync();
     };
-  }, [events, token]);
+  }, [events, refreshInbox, refreshInboxSoon, token]);
 
   /** Dismiss one notice: it is marked read in the daemon and leaves the banner. */
   const dismissNotice = useCallback(
     (id: string) => {
       setNotices((current) => current.filter((notice) => notice.id !== id));
-      void markNoticeRead(token, id).catch(() => {
-        // The notice stays dismissed in this page view; a reload shows it again.
-      });
+      void markNoticeRead(token, id)
+        .then(() => refreshInbox())
+        .catch(() => {
+          // The notice stays dismissed in this page view; a reload shows it again.
+        });
     },
-    [token],
+    [refreshInbox, token],
   );
 
   /**
@@ -224,6 +286,14 @@ export function App(): JSX.Element {
         return;
       }
       navigate({ view: "session", sessionId: session.id });
+    },
+    [navigate],
+  );
+
+  /** Open a Session from the inbox: the Session page works for every Workflow. */
+  const openSessionById = useCallback(
+    (sessionId: string) => {
+      navigate({ view: "session", sessionId });
     },
     [navigate],
   );
@@ -263,6 +333,18 @@ export function App(): JSX.Element {
             </>
           )}
         </p>
+        {health === null ? null : (
+          <button
+            type="button"
+            className="inbox-badge"
+            data-testid="inbox-badge"
+            data-count={inboxCount}
+            title="The needs-you inbox: Final approvals and blocked Sessions"
+            onClick={() => navigate({ view: "inbox" })}
+          >
+            Needs you: <span data-testid="inbox-badge-count">{inboxCount}</span>
+          </button>
+        )}
       </header>
 
       {health === null || removedNotice === null ? null : (
@@ -325,6 +407,13 @@ export function App(): JSX.Element {
               </p>
             ) : null}
           </section>
+        ) : route.view === "inbox" ? (
+          <InboxView
+            token={token}
+            events={events}
+            onOpenSession={openSessionById}
+            onChanged={refreshInbox}
+          />
         ) : route.view === "sessions" ? (
           <SessionsView token={token} events={events} onOpen={openSession} />
         ) : route.view === "usage" ? (
@@ -373,6 +462,14 @@ export function App(): JSX.Element {
               onClick={() => navigate({ view: "sessions" })}
             >
               Sessions
+            </button>
+            <button
+              type="button"
+              className="link"
+              data-testid="nav-inbox"
+              onClick={() => navigate({ view: "inbox" })}
+            >
+              Needs you{inboxCount === 0 ? "" : ` (${inboxCount})`}
             </button>
             <button
               type="button"

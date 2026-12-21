@@ -32,7 +32,7 @@ import {
 import { utcDayOf } from "../usage/cost.ts";
 
 /** Schema version written by this build. */
-export const SCHEMA_VERSION = 11;
+export const SCHEMA_VERSION = 12;
 
 const MIGRATIONS: string[] = [
   // 1: the configuration records and the Factory's own metadata.
@@ -249,6 +249,33 @@ const MIGRATIONS: string[] = [
   );
   CREATE INDEX owner_notices_created ON owner_notices(created_at);
   `,
+  // 12: notifications (ticket 15). Ticket 14's `owner_notices` table becomes
+  // the one `notifications` table: an owner notice is a notification whose
+  // kind is owner-only (`disk_guard`, `crash`) and whose `session_id` is null.
+  // A notification is one row per transition, keyed by `dedupe_key` (a
+  // restart that replays the same transition stores nothing and sends no
+  // second email), and it records how the email went — `email_status` is
+  // `pending`, `sent`, `failed` or `skipped`, with the error when there was
+  // one. Neither the email's body nor any Secret's value is ever stored.
+  // `sessions.pause_reason` says why a Session is paused (a pause the Factory
+  // imposed is what makes it **blocked**), and `sessions.recipients` holds the
+  // email addresses the Session's notifications go to.
+  `
+  ALTER TABLE owner_notices RENAME TO notifications;
+  DROP INDEX owner_notices_created;
+  ALTER TABLE notifications ADD COLUMN dedupe_key TEXT;
+  ALTER TABLE notifications ADD COLUMN recipients TEXT NOT NULL DEFAULT '[]';
+  ALTER TABLE notifications ADD COLUMN email_status TEXT NOT NULL DEFAULT 'pending';
+  ALTER TABLE notifications ADD COLUMN email_error TEXT;
+  ALTER TABLE notifications ADD COLUMN email_at TEXT;
+  CREATE UNIQUE INDEX notifications_dedupe ON notifications(dedupe_key)
+    WHERE dedupe_key IS NOT NULL;
+  CREATE INDEX notifications_created ON notifications(created_at);
+  CREATE INDEX notifications_session ON notifications(session_id);
+  CREATE INDEX notifications_kind ON notifications(kind);
+  ALTER TABLE sessions ADD COLUMN pause_reason TEXT;
+  ALTER TABLE sessions ADD COLUMN recipients TEXT NOT NULL DEFAULT '[]';
+  `,
 ];
 
 /** A Session as stored. */
@@ -260,6 +287,10 @@ export interface SessionRow {
   autoApproveFinal: boolean;
   status: string;
   paused: boolean;
+  /** Why it is paused (ticket 15): `operator`, `disk_guard`, `token_budget`; null while it is not. */
+  pauseReason: string | null;
+  /** The email addresses the Session's notifications go to (ticket 15); empty when it has none. */
+  recipients: string[];
   /** The Environment the Session was launched in (its id). */
   environment: string;
   /** The Environment image reference the Session ran in, when it has one. */
@@ -318,23 +349,49 @@ export interface NewTombstone {
   prLinks: readonly string[];
 }
 
-/** An **owner notice** as stored (ticket 14): a durable message for the Operator only. */
-export interface OwnerNoticeRow {
+/**
+ * A **notification** as stored (ticket 15; ticket 14's `owner_notices` table
+ * renamed and widened): one row per transition the Operator or a Session's
+ * recipients were told about. `email_status` is `pending`, `sent`, `failed` or
+ * `skipped`; the email's body is never stored.
+ */
+export interface NotificationRow {
   id: string;
   kind: string;
   title: string;
   message: string;
   sessionId: string | null;
+  /** The transition this notification is for, e.g. `final_approval_needed:ses_ab12`; null when there is none. */
+  dedupeKey: string | null;
+  /** The addresses the email was (or was to be) sent to; empty when there were none. */
+  recipients: string[];
+  emailStatus: string;
+  emailError: string | null;
+  emailAt: string | null;
   createdAt: string;
   readAt: string | null;
 }
 
-/** An owner notice to store. */
-export interface NewOwnerNotice {
+/** A notification to store. */
+export interface NewNotification {
   kind: string;
   title: string;
   message: string;
   sessionId?: string | null;
+  /** The transition's key: a second notification with the same key is not stored. */
+  dedupeKey?: string | null;
+  /** The addresses the email goes to; empty for a notification with no email. */
+  recipients?: readonly string[];
+  /** `skipped` when no email is attempted at all (recorded at creation). */
+  emailStatus?: string;
+  emailError?: string | null;
+}
+
+/** What a notification's email delivery came to. */
+export interface NotificationDeliveryRow {
+  emailStatus: string;
+  emailError: string | null;
+  emailAt: string | null;
 }
 
 /** One skill installed into a Session's `/skills` view, as stored. */
@@ -514,6 +571,8 @@ export interface NewSession {
   secrets?: readonly string[];
   /** The skills installed into the Session's /skills view. */
   skills?: readonly SessionSkillRow[];
+  /** The email addresses the Session's notifications go to (ticket 15). */
+  recipients?: readonly string[];
 }
 
 /** What is needed to record a new Agent. */
@@ -541,6 +600,8 @@ interface RawSession {
   auto_approve_final: number;
   status: string;
   paused: number;
+  pause_reason: string | null;
+  recipients: string;
   environment: string;
   image: string | null;
   secrets: string;
@@ -569,12 +630,17 @@ interface RawTombstone {
   pr_links: string;
 }
 
-interface RawOwnerNotice {
+interface RawNotification {
   id: string;
   kind: string;
   title: string;
   message: string;
   session_id: string | null;
+  dedupe_key: string | null;
+  recipients: string;
+  email_status: string;
+  email_error: string | null;
+  email_at: string | null;
   created_at: string;
   read_at: string | null;
 }
@@ -834,10 +900,11 @@ function toProviderModelRow(row: RawProviderModel): ProviderModelRow {
 }
 
 const SESSION_COLUMNS =
-  "SELECT id, workflow, prompt, model, auto_approve_final, status, paused, environment, image, secrets, skills, error, archived, archived_at, finished_at, created_at, updated_at";
+  "SELECT id, workflow, prompt, model, auto_approve_final, status, paused, pause_reason, recipients, environment, image, secrets, skills, error, archived, archived_at, finished_at, created_at, updated_at";
 const TOMBSTONE_COLUMNS =
   "SELECT session_id, workflow, model, title, project, created_at, finished_at, archived_at, deleted_at, outcome_status, outcome_error, usage, pr_links";
-const NOTICE_COLUMNS = "SELECT id, kind, title, message, session_id, created_at, read_at";
+const NOTIFICATION_COLUMNS =
+  "SELECT id, kind, title, message, session_id, dedupe_key, recipients, email_status, email_error, email_at, created_at, read_at";
 const SKILL_COLUMNS =
   "SELECT name, description, source_kind, source_ref, source_skill, version, content_hash, pinned, installed_at, updated_at";
 const ENVIRONMENT_COLUMNS =
@@ -898,6 +965,8 @@ function toSessionRow(row: RawSession): SessionRow {
     autoApproveFinal: row.auto_approve_final === 1,
     status: row.status,
     paused: row.paused === 1,
+    pauseReason: row.pause_reason ?? null,
+    recipients: parseRecipients(row.recipients ?? "[]"),
     environment: row.environment ?? "default",
     image: row.image ?? null,
     secrets: parseSecretNames(row.secrets),
@@ -929,13 +998,29 @@ function toTombstoneRow(row: RawTombstone): TombstoneRow {
   };
 }
 
-function toOwnerNoticeRow(row: RawOwnerNotice): OwnerNoticeRow {
+/** The email addresses a notification row holds; unreadable JSON is no addresses. */
+function parseRecipients(raw: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) return parsed.filter((entry): entry is string => typeof entry === "string");
+  } catch (error) {
+    void error;
+  }
+  return [];
+}
+
+function toNotificationRow(row: RawNotification): NotificationRow {
   return {
     id: row.id,
     kind: row.kind,
     title: row.title,
     message: row.message,
     sessionId: row.session_id,
+    dedupeKey: row.dedupe_key,
+    recipients: parseRecipients(row.recipients),
+    emailStatus: row.email_status,
+    emailError: row.email_error,
+    emailAt: row.email_at,
     createdAt: row.created_at,
     readAt: row.read_at,
   };
@@ -1147,9 +1232,9 @@ export class FactoryStore {
     this.#db
       .prepare(
         `INSERT INTO sessions
-           (id, workflow, prompt, model, auto_approve_final, status, paused, environment, image, secrets, skills,
-            error, archived, archived_at, finished_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, NULL, ?, ?, ?)`,
+           (id, workflow, prompt, model, auto_approve_final, status, paused, pause_reason, recipients, environment,
+            image, secrets, skills, error, archived, archived_at, finished_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, NULL, 0, NULL, ?, ?, ?)`,
       )
       .run(
         session.id,
@@ -1159,6 +1244,7 @@ export class FactoryStore {
         session.autoApproveFinal ? 1 : 0,
         session.status,
         session.paused === true ? 1 : 0,
+        JSON.stringify([...(session.recipients ?? [])]),
         session.environment ?? "default",
         session.image ?? null,
         JSON.stringify([...(session.secrets ?? [])]),
@@ -1291,52 +1377,116 @@ export class FactoryStore {
     return Number(result.changes) > 0;
   }
 
-  // -- Owner notices (ticket 14) ------------------------------------------
+  // -- Notifications and owner notices (tickets 14 and 15) ----------------
 
-  /** Store an owner notice. Notices are never about one Session only, and never deleted. */
-  createNotice(notice: NewOwnerNotice): OwnerNoticeRow {
+  /**
+   * Store a notification. `dedupeKey` makes it idempotent: a notification with
+   * a key that is already stored is **not** stored again and the existing row
+   * comes back with `created: false`, which is what keeps a restart from
+   * raising (and emailing) the same transition twice.
+   */
+  createNotification(notification: NewNotification): { row: NotificationRow; created: boolean } {
+    const dedupeKey = notification.dedupeKey ?? null;
+    if (dedupeKey !== null) {
+      const existing = this.getNotificationByDedupeKey(dedupeKey);
+      if (existing !== null) return { row: existing, created: false };
+    }
     const id = `ntc_${crypto.randomBytes(6).toString("hex")}`;
     const createdAt = new Date().toISOString();
     this.#db
       .prepare(
-        "INSERT INTO owner_notices (id, kind, title, message, session_id, created_at, read_at) VALUES (?, ?, ?, ?, ?, ?, NULL)",
+        `INSERT INTO notifications
+           (id, kind, title, message, session_id, dedupe_key, recipients, email_status, email_error, email_at,
+            created_at, read_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, NULL)`,
       )
-      .run(id, notice.kind, notice.title, notice.message, notice.sessionId ?? null, createdAt);
-    const row = this.getNotice(id);
-    if (row === null) throw new Error(`the owner notice ${id} was not stored`);
-    return row;
+      .run(
+        id,
+        notification.kind,
+        notification.title,
+        notification.message,
+        notification.sessionId ?? null,
+        dedupeKey,
+        JSON.stringify([...(notification.recipients ?? [])]),
+        notification.emailStatus ?? "pending",
+        notification.emailError ?? null,
+        createdAt,
+      );
+    const row = this.getNotification(id);
+    if (row === null) throw new Error(`the notification ${id} was not stored`);
+    return { row, created: true };
   }
 
-  /** One owner notice, or null. */
-  getNotice(id: string): OwnerNoticeRow | null {
-    const row = this.#db.prepare(`${NOTICE_COLUMNS} FROM owner_notices WHERE id = ?`).get(id) as unknown as
-      | RawOwnerNotice
+  /** One notification, or null. */
+  getNotification(id: string): NotificationRow | null {
+    const row = this.#db.prepare(`${NOTIFICATION_COLUMNS} FROM notifications WHERE id = ?`).get(id) as unknown as
+      | RawNotification
       | undefined;
-    return row === undefined ? null : toOwnerNoticeRow(row);
+    return row === undefined ? null : toNotificationRow(row);
   }
 
-  /** Every owner notice, newest first. `unreadOnly` leaves out the dismissed ones. */
-  listNotices(options: { unreadOnly?: boolean } = {}): OwnerNoticeRow[] {
-    const where = options.unreadOnly === true ? " WHERE read_at IS NULL" : "";
-    const rows = this.#db
-      .prepare(`${NOTICE_COLUMNS} FROM owner_notices${where} ORDER BY created_at DESC, id DESC`)
-      .all() as unknown as RawOwnerNotice[];
-    return rows.map(toOwnerNoticeRow);
+  /** The notification stored for one transition, or null. */
+  getNotificationByDedupeKey(dedupeKey: string): NotificationRow | null {
+    const row = this.#db
+      .prepare(`${NOTIFICATION_COLUMNS} FROM notifications WHERE dedupe_key = ?`)
+      .get(dedupeKey) as unknown as RawNotification | undefined;
+    return row === undefined ? null : toNotificationRow(row);
   }
 
-  /** Mark an owner notice read (dismissed); reading it twice keeps the first time. Returns the row or null. */
-  markNoticeRead(id: string): OwnerNoticeRow | null {
+  /**
+   * Notifications, newest first. `ownerOnly` leaves out everything that is
+   * about one Session (that is `GET /api/notices`); `unreadOnly` leaves out
+   * the dismissed ones; `sessionId` narrows to one Session's.
+   */
+  listNotifications(options: { unreadOnly?: boolean; ownerOnly?: boolean; sessionId?: string } = {}): NotificationRow[] {
+    const where: string[] = [];
+    const params: string[] = [];
+    if (options.ownerOnly === true) where.push("session_id IS NULL");
+    if (options.unreadOnly === true) where.push("read_at IS NULL");
+    if (options.sessionId !== undefined) {
+      where.push("session_id = ?");
+      params.push(options.sessionId);
+    }
+    const clause = where.length === 0 ? "" : ` WHERE ${where.join(" AND ")}`;
+    const statement = this.#db.prepare(
+      `${NOTIFICATION_COLUMNS} FROM notifications${clause} ORDER BY created_at DESC, id DESC`,
+    );
+    const rows = (params.length === 0 ? statement.all() : statement.all(...params)) as unknown as RawNotification[];
+    return rows.map(toNotificationRow);
+  }
+
+  /** Record how a notification's email went. Never stores the email's body or a Secret's value. */
+  setNotificationDelivery(id: string, delivery: NotificationDeliveryRow): NotificationRow | null {
     this.#db
-      .prepare("UPDATE owner_notices SET read_at = COALESCE(read_at, ?) WHERE id = ?")
+      .prepare("UPDATE notifications SET email_status = ?, email_error = ?, email_at = ? WHERE id = ?")
+      .run(delivery.emailStatus, delivery.emailError, delivery.emailAt, id);
+    return this.getNotification(id);
+  }
+
+  /** Mark a notification read (dismissed); reading it twice keeps the first time. Returns the row or null. */
+  markNotificationRead(id: string): NotificationRow | null {
+    this.#db
+      .prepare("UPDATE notifications SET read_at = COALESCE(read_at, ?) WHERE id = ?")
       .run(new Date().toISOString(), id);
-    return this.getNotice(id);
+    return this.getNotification(id);
   }
 
-  /** Pause or resume a Session. The flag is durable: it survives a restart. */
-  setSessionPaused(id: string, paused: boolean): void {
+  /**
+   * Remove every notification about one Session (ticket 14's retention, with
+   * ticket 15's rows): a **delete** or a **purge** takes the Session's
+   * notifications with it. An owner notice has no Session and is never
+   * removed. Returns how many rows went.
+   */
+  deleteNotificationsForSession(sessionId: string): number {
+    const result = this.#db.prepare("DELETE FROM notifications WHERE session_id = ?").run(sessionId);
+    return Number(result.changes);
+  }
+
+  /** Pause or resume a Session. The flag and its reason are durable: they survive a restart. */
+  setSessionPaused(id: string, paused: boolean, reason: string | null = null): void {
     this.#db
-      .prepare("UPDATE sessions SET paused = ?, updated_at = ? WHERE id = ?")
-      .run(paused ? 1 : 0, new Date().toISOString(), id);
+      .prepare("UPDATE sessions SET paused = ?, pause_reason = ?, updated_at = ? WHERE id = ?")
+      .run(paused ? 1 : 0, paused ? reason : null, new Date().toISOString(), id);
     this.#changed(id);
   }
 

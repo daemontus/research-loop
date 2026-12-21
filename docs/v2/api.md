@@ -459,7 +459,17 @@ covers both, with real rootless Podman, offline.
 {
   "importRoots": ["/home/me/projects", "/srv/imports"],
   "idleGraceSeconds": 600,
-  "diskGuardFreeBytes": 10737418240
+  "diskGuardFreeBytes": 10737418240,
+  "smtp": {
+    "enabled": false,
+    "host": "",
+    "port": 587,
+    "secure": false,
+    "username": "",
+    "from": "",
+    "operatorEmail": "",
+    "hasPassword": false
+  }
 }
 ```
 
@@ -468,6 +478,7 @@ covers both, with real rootless Podman, offline.
 | `importRoots` | string[] | `[]` | the **Import roots**: host directories a `host-path` Sandbox source may copy from (ticket 07) |
 | `idleGraceSeconds` | number | `600` | how long an Agent must be idle before its Container is stopped (ticket 12): 0.1 to 86 400 seconds, fractions allowed |
 | `diskGuardFreeBytes` | integer | `10737418240` | the disk guard's free-space threshold, in bytes (ticket 14): 10 GiB — the spec's "10 GB", the unit `df -h` prints — to 1 PiB; `0` turns the guard off |
+| `smtp` | object | see below | the **notification email** settings (ticket 15) |
 
 `PUT` changes the settings (body `UpdateSettingsRequest`) and answers `200`
 with the stored `Settings`. **Every field is optional**: one that is absent
@@ -501,12 +512,50 @@ can set one setting without re-sending the others.
   in **gigabytes** (1 GB = 1024³ bytes) and converts. See "Disk and retention"
   below for what crossing it does.
 
+- `smtp` changes the **notification email** settings (ticket 15). Every field
+  of the object is optional too; an absent one keeps its value. `host` may be
+  empty (or a host name / address, no whitespace or control characters),
+  `port` is 1..65535, `username` is at most 320 characters, `from` and
+  `operatorEmail` are either empty ("not set") or a **plain email address** —
+  anything else is `400 invalid_request` and nothing is stored. **The password
+  is not part of `smtp`**: it is the named Secret `SMTP_PASSWORD`, stored in
+  the owner-only secrets file (`POST /api/secrets`, `PUT /api/secrets/SMTP_PASSWORD`),
+  and `smtp.hasPassword` only reports whether one is stored. No response of the
+  API ever carries its value. See "Notifications (ticket 15)" below.
+
 Settings are configuration records in the existing `settings` table
 (`sandbox.importRoots`, `container.idleGraceSeconds`,
-`disk.guardFreeBytes`), so no schema migration was needed for any of them. An **Import root** is the only place a `host-path`
+`disk.guardFreeBytes`, `notifications.smtp`), so no schema migration was needed
+for any of them. An **Import root** is the only place a `host-path`
 Sandbox source may copy from. There is no environment override for the grace
 period: this API (and the Settings page of the Dashboard) is the one place it
 is configured.
+
+### `POST /api/sessions` and `recipients` (ticket 15)
+
+`LaunchSessionRequest.recipients` is an optional array of **at most 20 plain
+email addresses** (`name@example.com` and nothing else — no display name, no
+comma, no angle bracket, no control character): the addresses this Session's
+notifications are emailed to.
+
+- An address that is not a plain address is `400 invalid_recipient`, and the
+  launch creates nothing: no Session, no Sandbox, no upload consumed.
+- An **empty or absent** list means the Operator's address from
+  `smtp.operatorEmail`. When no Operator address is configured either, the
+  Session has **no** recipients: its notifications are still recorded and still
+  reach the Dashboard, and their email is recorded as `skipped` with that
+  reason.
+- The resolved list is stored on the Session (`Session.recipients`) and is
+  returned by `GET /api/sessions`, `GET /api/sessions/{id}` and every `session`
+  event, so recovery keeps exactly the recipients the Session was launched
+  with. Emails go to **exactly** those addresses.
+- Ticket 30 adds Project defaults in front of this; nothing else pre-fills it
+  today.
+
+`Session` also gained `pauseReason` (ticket 15): `operator` when the Operator
+paused it, `disk_guard` when the disk guard did, `token_budget` when ticket 22
+does; `null` while the Session is not paused. A pause the Factory imposed is
+what makes a Session **blocked** (see the inbox below).
 
 ### `GET /api/sessions`
 
@@ -2192,13 +2241,16 @@ An **owner notice** is a durable message for the Operator's eyes only:
 }
 ```
 
-`kind` is `disk_guard` today — the only notice this ticket raises; ticket 15
-extends the same record into the needs-you inbox, browser notifications and
-email. `sessionId` is null for a notice that is about the Factory rather than
-one Session. `GET /api/notices` lists them newest first; `POST
-/api/notices/{id}/read` marks one dismissed (idempotent — the first `readAt` is
-kept, and an unknown id is `404 not_found`). Notices are never deleted, and
-nothing about a Session's retention removes one.
+`kind` is `disk_guard` (ticket 14) or `crash` (ticket 15: the previous run of
+the daemon did not shut down cleanly). `sessionId` is null for a notice that is
+about the Factory rather than one Session. `GET /api/notices` lists them newest
+first; `POST /api/notices/{id}/read` marks one dismissed (idempotent — the
+first `readAt` is kept, and an unknown id is `404 not_found`). An owner notice
+is one **notification** whose kind is owner-only (see "Notifications (ticket
+15)" below): it is stored in the same `notifications` table, it is emailed to
+the Owner's address, and it is an item of the needs-you inbox until it is
+dismissed. Notices are never deleted, and nothing about a Session's retention
+removes one.
 
 ### New live events
 
@@ -2214,6 +2266,270 @@ Two `FactoryEvent` kinds join the session and transcript events (ticket 11):
   subscriptions of its Agents, and the client drops the Session from its list.
   An archive needs no new event: the archived `Session` arrives as an ordinary
   `session` event.
+
+Ticket 15 adds one more `FactoryEvent` kind, delivered like `notice` to **every
+subscription** of every view:
+
+- `{ "kind": "notification", "notification": Notification }` — a notification
+  was raised, with how its email went. The Dashboard's needs-you badge and its
+  browser notifications follow this one event, so they work on whatever page is
+  open. An owner-only notification is published twice: as `notice` (the owner
+  notice record the banner follows) and as `notification`.
+
+
+## Notifications (ticket 15)
+
+The Factory tells the Operator — and a Session's recipients — about the
+transitions that matter: **Final approval needed**, a **blocked Session**, a
+Session **finished** or **failed**, and the owner-only **disk guard** and
+**crash** notices. Three channels carry them: the Dashboard's **needs-you
+inbox**, **browser notifications**, and **email over SMTP**.
+
+### What a notification is
+
+One `Notification` is one row per transition, stored in SQLite (`notifications`,
+migration 12 — ticket 14's `owner_notices` table renamed and widened):
+
+```json
+{
+  "id": "ntc_0a1b2c3d4e5f",
+  "kind": "final_approval_needed",
+  "sessionId": "ses_abc123",
+  "title": "Final approval needed: Fix the parser",
+  "message": "The Session \"Fix the parser\" is waiting for your Final approval. ...",
+  "createdAt": "2026-02-02T11:30:00.000Z",
+  "readAt": null,
+  "delivery": {
+    "status": "sent",
+    "recipients": ["alice@example.com", "bob@example.com"],
+    "error": null,
+    "at": "2026-02-02T11:30:00.420Z"
+  }
+}
+```
+
+| Field | Notes |
+| --- | --- |
+| `kind` | `final_approval_needed`, `session_blocked`, `session_finished`, `session_failed`, `disk_guard`, `crash`; `pr_ready` is reserved for ticket 31 |
+| `sessionId` | the Session it is about; `null` for an owner-only notice |
+| `title` | one line, at most 200 characters, control characters removed |
+| `message` | one paragraph: what happened and what to do |
+| `delivery.status` | `pending` (queued), `sent`, `failed` (the transport refused it), `skipped` (no email was attempted: email is off or unconfigured, the password is missing, or there were no recipients) |
+| `delivery.recipients` | the addresses the email was (or was to be) sent to; empty when there were none |
+| `delivery.error` | why it was skipped or failed; never a Secret's value |
+| `readAt` | when the Operator dismissed an owner-only notice |
+
+`GET /api/notifications` lists them, newest first; `?sessionId=<id>` narrows it
+to one Session's. There is no endpoint that stores or sends one, and **the
+email's body is never stored**: it is built once, when the email is queued.
+No response carries a Secret's value.
+
+### When each notification is raised, and who gets it
+
+| Kind | Raised when | Email goes to |
+| --- | --- | --- |
+| `final_approval_needed` | a Session enters `awaiting_final_approval` | the Session's `recipients` |
+| `session_finished` | a Session reaches `completed` (Final approval given, or auto-approved) | the Session's `recipients` |
+| `session_failed` | a Session reaches `failed` — a run error, or a Session that could not be resumed | the Session's `recipients` |
+| `session_blocked` | the Factory pauses a Session (today: the disk guard; ticket 22 adds the token budget) | the Session's `recipients`, **but the Owner only** when the disk guard caused the block |
+| `disk_guard` | the disk guard crosses its threshold | the Owner only (`smtp.operatorEmail`) |
+| `crash` | the previous run of the daemon did not shut down cleanly | the Owner only |
+
+- **A Session's notification emails exactly its `recipients`** — the list given
+  at launch, or the Operator's address when the launch named none. There is no
+  owner copy, no other address, and an aborted Session sends nothing (the
+  Operator stopped it themselves).
+- **The disk guard notifies the Owner only** (SPEC, Notifications): its own
+  notice, and the `session_blocked` notification of every Session it pauses,
+  go to `smtp.operatorEmail` and never to a Session's recipients.
+- **Deduplication.** Every notification has a `dedupeKey` with a unique index,
+  and one notification per transition, ever:
+  `final_approval_needed:<sessionId>`, `session_finished:<sessionId>`,
+  `session_failed:<sessionId>`, `session_blocked:<sessionId>:<reason>:<crossing>`,
+  `disk_guard:<crossing's activatedAt>`, `crash:<the previous run's startedAt>`.
+  A second notification with a key that is already stored is **not** stored and
+  sends **no** email: a restart that replays a transition, a recovered Session
+  that lands in `awaiting_final_approval` again, or a disk-guard check that
+  runs again inside one crossing never re-spams anybody.
+- **Email never fails a Session.** A delivery that fails or is skipped is
+  recorded on the notification and logged; the Session carries on.
+
+### What the email says
+
+Plain text, one email per notification, sent through the `MailTransport` seam
+(`src/notifications/mail.ts`):
+
+- **Subject**, one line, at most 200 characters, distinct per kind and Session:
+  `[pat-a-mat] Final approval needed: <title> (<sessionId>)`,
+  `[pat-a-mat] Session finished: ...`, `[pat-a-mat] Session failed: ...`,
+  `[pat-a-mat] Session blocked: ...`,
+  `[pat-a-mat] Free disk space is below the threshold`,
+  `[pat-a-mat] The Factory stopped unexpectedly`.
+  A Session's title is the first non-blank line of its prompt, so it is
+  sanitised first: every control character (CR, LF, NUL, …) is removed and runs
+  of whitespace collapse to one space, so nothing an Agent wrote can start a
+  new mail header. Recipients are plain addresses for the same reason.
+- **Body**, in this order: the summary block (`Session`, `Title`, `Status`,
+  `Model`, `Environment`, `Launched`, `Usage` — requests, tokens and cost),
+  the one-paragraph message, the error (for a failed Session) or the reason (for
+  a blocked one), and then the **accepted result inline**: the worker's
+  `submit_result` `summary`, its `report`, and its `artifacts` list.
+  - The result is the one the reviewer accepted. The Factory has it in hand
+    when the transition happens inside a run; when it does not (Final approval
+    given to a Session whose run is gone, a Session recovered straight into
+    `awaiting_final_approval`), it is read back from the `worker` Slot's
+    transcript: the last `submit_result` tool call.
+  - **Size bound**: the report is cut at 4 000 characters (marked with `…`),
+    the summary line at 400, the artifacts list at 20 paths of 200 characters.
+    An email is a notification, never a copy of the transcript.
+  - Every Secret's stored value is redacted out of the subject and the body
+    (`[REDACTED:<NAME>]`), exactly as it is out of tool output and the log.
+  - **PR links** are not part of the body yet: they arrive with ticket 31,
+    which extends the same builder.
+
+### The mail transport
+
+`MailTransport` is one method — send one plain-text `OutgoingMail` (`from`,
+`to[]`, `subject`, `text`):
+
+- **SMTP** (`SmtpMailTransport`, above): the transport the Factory uses when
+  `PAT_A_MAT_MAIL_TRANSPORT` is unset. It needs `smtp.enabled`, a `host`, a
+  `from` address and the `SMTP_PASSWORD` Secret; `secure: true` is implicit TLS
+  (port 465), `secure: false` connects in the clear and **requires** STARTTLS
+  (port 587). `nodemailer` is imported lazily inside `send`, so a Factory that
+  never sends an email never loads it. Connection, greeting and socket timeouts
+  are 10 s, 10 s and 30 s.
+- **No transport at all** when the settings are incomplete: the delivery is
+  recorded as `skipped` with the reason (`email is turned off…`, `the SMTP host
+  is not configured`, `no SMTP password is stored: store an app password as the
+  Secret SMTP_PASSWORD`) and **no connection is attempted**.
+- **`PAT_A_MAT_MAIL_TRANSPORT=jsonl:<absolute path>` — test-only.** It appends
+  one JSON line per email to that file — `{ "at", "from", "to", "subject",
+  "text" }` — and opens no socket. It is selected by that environment variable
+  and by nothing else: not by a setting, not by the API. `none` in the same
+  variable means no transport at all. **No test in this repository ever
+  contacts an SMTP server**; every email test uses the JSONL fake (or an
+  in-process `RecordingMailTransport` through `FactoryOptions.mailTransport`).
+- **Verifying real SMTP by hand** (never in the tests): store the app password
+  as the Secret `SMTP_PASSWORD`, save the SMTP settings (the Settings page's
+  **Gmail preset** fills `smtp.gmail.com`, port 465, implicit TLS and uses the
+  address as the username), leave `PAT_A_MAT_MAIL_TRANSPORT` unset, and read
+  `GET /api/notifications`: each notification's `delivery` says `sent`,
+  `failed` (with the transport's error) or `skipped` (with the reason).
+
+### The Gmail preset and the SMTP password
+
+For Gmail the settings are `host: "smtp.gmail.com"`, `port: 465`,
+`secure: true`, `username` = the full Gmail address, `from` = the same address,
+and an **app password** — a normal account password will not work — stored as
+the named Secret `SMTP_PASSWORD` (`POST /api/secrets` `{ "name":
+"SMTP_PASSWORD", "value": "…" }`, or `PUT /api/secrets/SMTP_PASSWORD`
+`{ "value": "…" }` to replace it). The Settings page's **Use the Gmail preset**
+button fills those fields and shows a write-only password field; the value
+never appears again, in the page or in any response (`smtp.hasPassword` is a
+boolean and nothing more).
+
+### The needs-you inbox
+
+The inbox is the one place that answers "where am I the bottleneck?". An item
+is **derived, never stored**:
+
+```json
+{
+  "items": [
+    {
+      "id": "approval:ses_abc123",
+      "kind": "final_approval_needed",
+      "sessionId": "ses_abc123",
+      "title": "Fix the parser — Final approval needed",
+      "text": "The Session is waiting for your Final approval. ...",
+      "createdAt": "2026-02-02T11:30:00.000Z",
+      "dismissible": false
+    }
+  ],
+  "count": 1
+}
+```
+
+- `approval:<sessionId>` — a Session in `awaiting_final_approval`. The Dashboard
+  offers **Give Final approval** right there.
+- `blocked:<sessionId>` — a **blocked Session**: one the Factory paused
+  (`Session.paused` with a `pauseReason` that is not `operator` — today
+  `disk_guard`, ticket 22 adds `token_budget`). A Session that is awaiting
+  Final approval gets its Final approval item and no blocked item. An Operator's
+  own pause is not a block and is not in the inbox. Ticket 31 can add a
+  "waiting for a human" reason here.
+- `notice:<noticeId>` — an **owner notice** (the disk guard's, a crash's) until
+  the Operator dismisses it. `dismissible: true`.
+
+`count` is the number of items — what the Dashboard's header badge shows.
+
+**Clearing.** Because every item is derived, it clears itself when the
+condition ends: giving Final approval, aborting, deleting or purging the
+Session clears an approval item; resuming the Session clears a blocked one;
+archiving, deleting or purging clears everything about that Session (a Session
+that is over is never an actionable item). Nothing is cached, so **no stale
+item can survive a restart**: a fresh `GET /api/inbox` after a restart lists
+exactly what needs the Operator then.
+
+- `POST /api/inbox/{id}/dismiss` — dismiss an owner notice (`notice:<id>` in
+  the path, URL-encoded). `200` `{ id, dismissed: true, dismissedAt }`;
+  dismissing twice is a no-op and keeps the first `dismissedAt`. A **derived**
+  item cannot be dismissed: `409 invalid_state` ("it clears when the Session is
+  approved, resumed, archived, deleted or purged"). An unknown id is `404
+  not_found`. `POST /api/notices/{id}/read` still works for an owner notice's
+  own id.
+- `GET /api/inbox` is `GET`-only (`405` on anything else), like `/api/notices`.
+
+Nothing about a Session's retention breaks the inbox, and the notification rows
+follow the same rules: **archive** keeps them, **delete** and **purge** remove
+every notification about that Session (`DELETE FROM notifications WHERE
+session_id = ?`), and no owner notice is ever removed.
+
+### A crash notice
+
+The daemon writes a **running marker** (`<data dir>/daemon.running`: its pid,
+the version, when it started) once it is listening, and removes it as the last
+thing a clean shutdown does (a `SIGTERM`/`SIGINT` the CLI handles, or
+`daemon.close()`). A marker that is still there when the next daemon starts
+means the previous run did not finish its shutdown — a `SIGKILL`, an OOM kill, a
+power cut — and that start raises **one** `crash` owner notice (deduplicated by
+the marker's `startedAt`, so restarting twice after one crash raises one
+notice). Because the marker is written only after the port is open, a daemon
+that fails to start leaves none behind:
+
+- a first start in a fresh data directory raises no notice;
+- a clean `SIGTERM` shutdown and the restart after it raise none;
+- a `SIGKILL`ed daemon raises one notice at the next start: an owner notice, an
+  email to the Owner, an inbox item the Operator dismisses, and a browser
+  notification while the Dashboard is open.
+
+### The Dashboard
+
+- A **Needs you** badge in the header (`inbox-badge`, with `inbox-badge-count`)
+  shows the count and opens `#/inbox`; `nav-inbox` in the footer does too.
+- The **needs-you inbox page** (`#/inbox`, `InboxView`) lists the items with
+  **Open the Session**, **Give Final approval** and **Dismiss**, and holds the
+  **Enable browser notifications** control. It refetches `GET /api/inbox`
+  coalesced at 200 ms on `notification`, `notice`, `session` and
+  `session.removed` events, and on a resync — there is no polling.
+- **Browser notifications**: after the Operator clicks **Enable browser
+  notifications** (the browser asks for permission on that gesture, and the
+  choice is kept in `localStorage` under `pat-a-mat.browserNotifications`), the
+  page shows a browser `Notification` for every `notification` event — Final
+  approval needed, Session blocked, Session finished, Session failed, the disk
+  guard's notice and a crash's — and clicking one focuses the window and opens
+  the Session (`#/sessions/{id}`) or the inbox. A browser without the
+  `Notification` API, or one that refused permission, simply shows none: real
+  OS notifications are the browser's job.
+- The **Settings page** has the notification email section: the Operator's
+  address, the Gmail preset button, the server, port, TLS mode, username, From
+  address, a write-only app-password field and the "Send notification email"
+  switch.
+- The **launch form** has an **Email recipients** field (one address per line;
+  its placeholder is the Operator's address) and the Session page shows the
+  Session's recipients and why it is paused (`session-recipients`,
+  `session-recipient`, `session-paused` with `data-reason`).
 
 ## Deliberately not here yet
 
@@ -2247,11 +2563,22 @@ Two `FactoryEvent` kinds join the session and transcript events (ticket 11):
   and **per-Slot / per-agent-definition skills** (tickets 18 and 30): the
   library holds a `bundled` source kind already, but nothing installs or
   attaches one yet; a launch's `skills` apply to the whole Session.
-- **Projects, GitHub** and the rest of the Dashboard (tickets 12–17, 30–34).
+- **Projects, GitHub** and the rest of the Dashboard (tickets 16, 17, 30–34).
   Ticket 11's three levels (`#/`, `#/sessions/{id}`, `#/sessions/{id}/agents/{slot}`)
   and the configuration pages of Environments, Secrets (ticket 09), Skills
-  (ticket 10), Providers and usage and cost (ticket 13) are here; disk usage,
-  retention and the `needs you` inbox are later tickets.
+  (ticket 10), Providers, usage and cost (ticket 13), disk and retention
+  (ticket 14) and the needs-you inbox (ticket 15) are here; the CLI, the service
+  install and the GitHub integration are later tickets.
+- **A "PR ready for review" notification** (ticket 31): the kind
+  (`pr_ready`) and the delivery path are in place; nothing raises one yet.
+- **Project-level recipient defaults** (ticket 30): a Session's recipients are
+  the launch's list or the Operator's address; a Project's defaults join in
+  front of that.
+- **PR links in the email**: the body carries the summary and the accepted
+  result inline today; the pull request links join with tickets 30 and 31.
+- **A browser notification for a Session's pause by the Operator, or for a
+  Session's abort**: those are the Operator's own actions, not events they need
+  to be told about.
 - **Per-Slot Environments** (ticket 18): a launch names one Environment and
   every Agent of the Session runs in it.
 - **Removing Environment images** and measuring them: a deleted Environment's

@@ -18,6 +18,13 @@ export interface DaemonPaths {
   token: string;
   /** The owner-only secrets file: Provider API keys and the named Secrets (ticket 09). */
   secrets: string;
+  /**
+   * The running marker (ticket 15): written when the daemon starts listening
+   * and removed when it shuts down cleanly. A marker that is still there when
+   * the next daemon starts means the previous run did not shut down cleanly —
+   * that is the crash notice's signal, and only that.
+   */
+  running: string;
 }
 
 /** The data directory used when neither the flag nor the environment says otherwise. */
@@ -43,5 +50,6 @@ export function resolvePaths(home: string): DaemonPaths {
     database: path.join(absolute, "factory.db"),
     token: path.join(absolute, "token"),
     secrets: path.join(absolute, "secrets.json"),
+    running: path.join(absolute, "daemon.running"),
   };
 }

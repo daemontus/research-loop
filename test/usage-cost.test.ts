@@ -166,7 +166,11 @@ test("the store records usage, keeps the rates applied and rolls totals up per A
   assert.equal(store.schemaVersion(), SCHEMA_VERSION);
   // Migrations 10 and 11 are ticket 14's: retention (archive, finish time,
   // tombstones) and owner notices.
-  assert.equal(SCHEMA_VERSION, 11, "the usage records are migration 9; retention is 10, notices 11");
+  assert.equal(
+    SCHEMA_VERSION,
+    12,
+    "the usage records are migration 9; retention is 10, notices 11, notifications and recipients 12",
+  );
   assert.deepEqual(store.usageTotals(), emptyUsageTotals(), "no requests yet");
 
   const first = store.recordUsage({

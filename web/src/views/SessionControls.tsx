@@ -75,8 +75,16 @@ export function SessionControls({ token, session, onChange, onError, className }
           {statusLabel(session.status)}
         </span>{" "}
         {session.paused ? (
-          <span className="badge status-paused" data-testid="session-paused">
-            paused
+          <span
+            className="badge status-paused"
+            data-testid="session-paused"
+            data-reason={session.pauseReason ?? ""}
+          >
+            {session.pauseReason === "disk_guard"
+              ? "paused by the disk guard"
+              : session.pauseReason === "token_budget"
+                ? "paused by the token budget"
+                : "paused"}
           </span>
         ) : null}
         <span className="muted session-id">{session.id}</span>
@@ -89,6 +97,20 @@ export function SessionControls({ token, session, onChange, onError, className }
           session.secrets.map((name) => (
             <code key={name} className="secret-name" data-testid="session-secret" data-secret-name={name}>
               {name}
+            </code>
+          ))
+        )}
+      </div>
+      <div className="session-grants" data-testid="session-recipients">
+        <span className="muted">Notification recipients:</span>{" "}
+        {session.recipients.length === 0 ? (
+          <span className="muted" data-testid="session-recipients-none">
+            none — no Operator address is configured
+          </span>
+        ) : (
+          session.recipients.map((address) => (
+            <code key={address} className="secret-name" data-testid="session-recipient">
+              {address}
             </code>
           ))
         )}
