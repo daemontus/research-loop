@@ -2921,6 +2921,12 @@ export class Factory {
     this.#log(`session ${row.id}: cannot be resumed: ${safe}`);
     this.#store.setSessionStatus(row.id, "failed", safe);
     this.#skills.removeSessionSkills(row.id);
+    // A Container the last daemon kept for a running Job (ticket 24) is not
+    // kept for a Session that cannot resume: the Job's process goes with it.
+    this.#interruptSessionJobs(row.id, "its Session could not be resumed");
+    void this.#containers.removeSessionContainers(row.id).catch((error: unknown) => {
+      this.#log(`session ${row.id}: could not remove its Containers: ${errorMessage(error)}`);
+    });
     // A Session that cannot be resumed has failed: its recipients are told
     // (ticket 15), once, like any other failure.
     this.#notifyForTransition(row.id, "session_failed", { reason: safe, lookUpResult: true });

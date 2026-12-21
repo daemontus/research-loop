@@ -55,6 +55,12 @@ Do the task in the Session's prompt, in your Container, then hand the result to 
   before doing work it covers. It cannot be written to.
 - /notes is the reviewer's persistent Notes; it is not mounted in your Container and you cannot reach it.
 - bash is a fresh login shell each time, in the working directory you last set with \`cwd\`.
+- bash with \`background: true\` starts a Job and returns at once with its id: the command runs on in your
+  Container, writes to /scratch/jobs/<id>.log, and a message reaches you at your next turn boundary when it
+  ends, whether you expected it or not. job_status lists your Jobs, job_output reads a Job's log (a tail, or
+  a line range with from/to) and job_kill stops one. Use it for long builds and test runs so you can keep
+  working; a Job dies with your Container, so submit_result (which freezes a Checkpoint) interrupts a Job
+  that is still running.
 - For files prefer the dedicated tools: grep to find code or text, read_file with offset/limit to
   read just the lines you need, edit_file for targeted changes and write_file for new files. Keep
   bash for running programs, builds, tests and git.

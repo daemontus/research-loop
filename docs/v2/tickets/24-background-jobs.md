@@ -10,8 +10,8 @@
 - Jobs are shown on the agent page.
 
 **Acceptance criteria**
-- [ ] End-to-end test: start a Job, do other tool calls, and the completion message arrives with the exit code.
-- [ ] `job_output` shows a tail of the output.
-- [ ] `job_kill` works.
-- [ ] Test: the idle grace period does not stop a Container with a live Job.
+- [x] End-to-end test: start a Job, do other tool calls, and the completion message arrives with the exit code.
+- [x] `job_output` shows a tail of the output.
+- [x] `job_kill` works.
+- [x] Test: the idle grace period does not stop a Container with a live Job.
 
