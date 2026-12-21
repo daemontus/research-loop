@@ -26,14 +26,14 @@
 import { readExitCode } from "./jobs.ts";
 
 /** How often the watcher looks at the exit files of the Jobs it watches. */
-export const JOB_POLL_MS = 200;
+const JOB_POLL_MS = 200;
 /**
  * How often it asks the runtime whether a watched Job's Container still
  * exists, when no exit file has appeared. A Job whose Container is gone is over
  * — its process died with it — and saying so costs one `podman container
  * exists` per Job per interval.
  */
-export const JOB_LIVENESS_MS = 5_000;
+const JOB_LIVENESS_MS = 5_000;
 
 /** One Job the watcher is following. */
 export interface WatchedJob {
@@ -49,7 +49,7 @@ export interface WatchedJob {
 }
 
 /** Options for one watcher. */
-export interface JobWatcherOptions {
+interface JobWatcherOptions {
   pollMs?: number;
   livenessMs?: number;
   /**

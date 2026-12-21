@@ -40,7 +40,7 @@ export interface JobToolAgent {
 }
 
 /** Options for building one Agent's Job tools. */
-export interface JobToolsOptions {
+interface JobToolsOptions {
   agent: JobToolAgent;
   /** The Session's granted Secrets as they are now (ticket 09). */
   redact?: () => Redactor;
