@@ -155,8 +155,19 @@ test("a paused Session stays paused across a crash and completes with no repeate
   assert.equal(sessionOf(paused.body).paused, true);
   const requestsWhilePaused = readTrace(trace).length;
 
-  // The turn in flight finishes, and no new request reaches the provider.
-  await settle(2_500);
+  // The turn in flight finishes — its tool results are in the transcript —
+  // and no new request reaches the provider. (Waiting for the results rather
+  // than for a fixed time keeps this deterministic on a loaded host: the turn
+  // holds a 2 s `bash` beside the write.)
+  await waitFor(
+    "the worker's first turn to finish",
+    async () => {
+      const worker = await transcriptOf(daemon, session.id, "worker");
+      return toolResults(worker, "write_file").length >= 1 ? true : null;
+    },
+    { timeoutMs: 60_000, intervalMs: 50 },
+  );
+  await settle(1_000);
   assert.equal(readTrace(trace).length, requestsWhilePaused, "no new model request while paused");
   const stillPaused = sessionOf((await fetchSession(daemon, session.id)).body);
   assert.equal(stillPaused.status, "worker_working", "the Session is held in its phase");
