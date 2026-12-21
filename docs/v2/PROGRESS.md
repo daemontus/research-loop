@@ -2639,9 +2639,9 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     existing tests create a home directly under `os.tmpdir()`), so the lever that
     covers **all** of them is **`TMPDIR`**: `TMPDIR=/dev/shm/tmp npm test` puts
     every temporary data directory on the 62 GiB tmpfs, which also takes the disk
-    guard out of the picture. The three green full runs reported here (343 tests:
-    **333 s** at load ~3, **154 s** at load ~1.5 and **155 s** after the last
-    wording change) all used that `TMPDIR`; the
+    guard out of the picture. The four green full runs reported here (343 tests:
+    **333 s** at load ~3, then **154 s**, **155 s** and **160 s** at load ~1.5–2,
+    the last after the final change) all used that `TMPDIR`; the
     same suite at load 22–35 flaked on the timing-sensitive files
     (`container-lifecycle`, `idle-monitor`, `dashboard-lazy`,
     `notifications-e2e`) exactly as earlier tickets recorded. Nothing in the
@@ -4972,8 +4972,8 @@ $ node --test test/pat-a-mat-home.test.ts
   XDG_DATA_HOME and the plain default.
 
 $ TMPDIR=/dev/shm/tmp npm test          # the whole suite
-  343 tests, 343 pass, 0 fail, 0 skipped — three times: 333 s at load ~3, 154 s
-  at load ~1.5 and 155 s at load ~1.5 after the last change. (TMPDIR was on
+  343 tests, 343 pass, 0 fail, 0 skipped — four times: 333 s at load ~3, then
+  154 s, 155 s and 160 s at load ~1.5–2 (the last after the final change). (TMPDIR was on
   the 62 GiB tmpfs because this host's root filesystem had under 10 GiB free;
   see the note in "Notes for later tickets" → 17. Earlier runs on the same
   code: 342/343 with the pre-existing test/secrets-redact.test.ts millisecond
