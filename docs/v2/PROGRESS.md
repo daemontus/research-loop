@@ -2384,10 +2384,11 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     record and no transcript content.
     **Measured suite time, `--test-concurrency=2`, same host, same day:**
     before this ticket (commit `2d8287c`, in a `git worktree` with the same
-    `node_modules`) **281 tests in 333 s**; after **301 tests in 309 s and
-    299 s** (two full runs on the submitted code). Host load dominates the wall
-    time (T14 recorded 323–460 s for the same 281 tests); the 20 new tests add
-    about 15 s of test time. `cd v1 && npm test` stays **229** (v1 untouched).
+    `node_modules`) **281 tests in 333 s**; after **301 tests in 309 s, 299 s
+    and 380 s** (three full runs on the submitted code, all green — the third
+    on a busier host). Host load dominates the wall time (T14 recorded
+    323–460 s for the same 281 tests); the 20 new tests add about 15 s of test
+    time. `cd v1 && npm test` stays **229** (v1 untouched).
   - **Gotchas.** (1) A Playwright test that opens an in-process daemon must put
     the daemon's `close()` + `removeTestHome()` + `rmSync(dir)` in ONE `t.after`
     hook: a separate hook removing the temp dir runs before the views are
