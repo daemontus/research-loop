@@ -28,7 +28,16 @@ import { test } from "node:test";
 
 import { getJson, postJson, putJson, removeTestHome, startDaemonProcess, waitFor, type DaemonHandle } from "./helpers/daemon.ts";
 import { containersWithLabel, podman } from "./helpers/podman.ts";
-import { readTrace, sessionOf, textOf, toolResults, transcriptOf, waitForStatus, writeScript } from "./helpers/session.ts";
+import {
+  readTrace,
+  sessionOf,
+  textOf,
+  toolCallsOf,
+  toolResults,
+  transcriptOf,
+  waitForStatus,
+  writeScript,
+} from "./helpers/session.ts";
 import type { Job, TranscriptEntry } from "../src/schema.ts";
 
 function tempDir(t: { after: (fn: () => void) => void }, prefix: string): string {
@@ -184,11 +193,23 @@ test("a background Job returns at once, reports its exit code at the next turn b
   const startText = textOf(startResult);
   assert.match(startText, /Started background job job-1 \(log: \/scratch\/jobs\/job-1\.log\)/, JSON.stringify(startText));
 
-  // The call returned before the command finished: the tool result was
-  // recorded more than a second before the Job's own end.
+  // The call returned before the command finished, and quickly: the tool
+  // result was recorded under a second after the call was made, while the Job
+  // still had its 1.5 s sleep ahead of it — the Job was running at that moment.
+  const startCall = worker.find(
+    (entry) => entry.role === "assistant" && toolCallsOf(entry).some((call) => call.name === "bash") &&
+      JSON.stringify(entry.message).includes('"background":true'),
+  ) as TranscriptEntry;
+  assert.ok(startCall !== undefined, "the assistant turn that started the Job");
+  const callMs = Date.parse(startResult.at) - Date.parse(startCall.at);
+  assert.ok(callMs >= 0 && callMs < 1_000, `the bash call returned ${callMs} ms after it was made`);
   assert.ok(
     Date.parse(job.finishedAt as string) - Date.parse(startResult.at) > 1_000,
     `the bash call returned at ${startResult.at}, the Job ended at ${job.finishedAt}: it must return first`,
+  );
+  assert.ok(
+    Date.parse(job.startedAt) <= Date.parse(startResult.at),
+    "the Job was already recorded as running when the call returned",
   );
 
   // The completion message: exactly one, with the exit code, at the turn
