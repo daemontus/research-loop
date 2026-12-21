@@ -2366,8 +2366,10 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     Operator's address, or none.
   - **Tests and timings.** New files: `test/notifications-value.test.ts` (11
     tests, pure unit + in-process Factory, ~0.6 s),
-    `test/notifications-e2e.test.ts` (5 tests, child daemon + JSONL fake +
-    faux, real Podman, ~6 s of test time),
+    `test/notifications-e2e.test.ts` (6 tests, child daemon + JSONL fake +
+    faux, real Podman, ~11 s of test time: the approval/finish, skipped,
+    no-password, clean-vs-unclean restart, recovery-into-awaiting-Final-approval
+    and crash-mid-Session cases),
     `test/notifications-inbox-api.test.ts` (1 test, ~3.6 s),
     `test/dashboard-notifications.test.ts` (2 Playwright tests on an in-process
     daemon with a fake free-space probe, ~4 s), plus one test in
@@ -2384,11 +2386,11 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     record and no transcript content.
     **Measured suite time, `--test-concurrency=2`, same host, same day:**
     before this ticket (commit `2d8287c`, in a `git worktree` with the same
-    `node_modules`) **281 tests in 333 s**; after **301 tests in 309 s, 299 s
-    and 380 s** (three full runs on the submitted code, all green — the third
-    on a busier host). Host load dominates the wall time (T14 recorded
-    323–460 s for the same 281 tests); the 20 new tests add about 15 s of test
-    time. `cd v1 && npm test` stays **229** (v1 untouched).
+    `node_modules`) **281 tests in 333 s**; after **302 tests in ... s** (the
+    full runs on the submitted code are recorded below). Host load dominates
+    the wall time (T14 recorded 323–460 s for the same 281 tests); the 21 new
+    tests add about 20 s of test time. `cd v1 && npm test` stays **229** (v1
+    untouched).
   - **Gotchas.** (1) A Playwright test that opens an in-process daemon must put
     the daemon's `close()` + `removeTestHome()` + `rmSync(dir)` in ONE `t.after`
     hook: a separate hook removing the temp dir runs before the views are

@@ -608,3 +608,95 @@ test("a crash while a Session waits for Final approval recovers it without a sec
   assert.match(finishMail.text, /Summary: Recovered result/);
   assert.equal(mails(mailFile).filter((mail) => mail.subject.includes("Session finished")).length, 1);
 });
+
+test("a crash mid-Session resumes it and notifies once for the transition it reaches", async (t) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pat-a-mat-ntf-mid-"));
+  const home = path.join(dir, "home");
+  fs.mkdirSync(home, { recursive: true });
+  const mailFile = path.join(dir, "mail.jsonl");
+  const scriptFile = writeScript(dir, "faux-script.json", {
+    agents: {
+      // A slow first turn: the Session is still working when it is paused and
+      // the daemon is killed.
+      worker: [
+        { text: "Thinking about it.", delayMs: 1_500 },
+        {
+          text: "Submitting.",
+          toolCalls: [{ name: "submit_result", arguments: { summary: "Worked across a crash", report: "Done after the crash." } }],
+        },
+      ],
+      reviewer: [
+        { text: "Accepted.", toolCalls: [{ name: "accept_result", arguments: { feedback: "ok", verification: [] } }] },
+      ],
+    },
+  });
+  const env = { PAT_A_MAT_FAUX_SCRIPT: scriptFile, PAT_A_MAT_MAIL_TRANSPORT: `jsonl:${mailFile}` };
+  // One cleanup hook for everything (the daemons, then the data directory with
+  // its views unmounted, then the temp tree): a mounted Sandbox view cannot be
+  // deleted underneath itself.
+  const handles: DaemonHandle[] = [];
+  t.after(async () => {
+    for (const handle of handles) await handle.stop();
+    removeTestHome(home);
+    removeTestHome(dir);
+  });
+  const start = async (): Promise<DaemonHandle> => {
+    const handle = await startDaemonProcess({ home, env });
+    handles.push(handle);
+    return handle;
+  };
+  const daemon = await start();
+  await configureMail(daemon);
+
+  const launched = await postJson(`${daemon.url}/api/sessions`, daemon.token, {
+    prompt: "A Session crashed in the middle",
+    model: "faux/m1",
+    recipients: [CAROL],
+  });
+  assert.equal(launched.status, 201, JSON.stringify(launched.body));
+  const session = sessionOf(launched.body);
+  await waitForStatus(daemon, session.id, ["worker_working"]);
+  // Pause while it works, so nothing moves while the daemon is dead.
+  const paused = await postJson(`${daemon.url}/api/sessions/${session.id}/pause`, daemon.token, {});
+  assert.equal(paused.status, 200, JSON.stringify(paused.body));
+  assert.equal(sessionOf(paused.body).pauseReason, "operator", "the Operator's own pause is recorded as such");
+  await new Promise((resolve) => setTimeout(resolve, 2_000));
+  assert.equal(mails(mailFile).length, 0, "no notification yet: the Session has not reached a transition");
+  assert.equal((await inboxOf(daemon)).count, 0, "an Operator's own pause is not a blocked Session");
+
+  // The daemon dies; the restart recovers the paused Session where it stopped.
+  await daemon.crash();
+  const restarted = await start();
+  await waitFor(
+    "the recovered Session to be back in the store",
+    async () => ((await getJson(`${restarted.url}/api/sessions/${session.id}`, restarted.token)).status === 200 ? true : null),
+    { timeoutMs: 30_000, intervalMs: 100 },
+  );
+  await new Promise((resolve) => setTimeout(resolve, 600));
+  assert.equal(
+    mails(mailFile).filter((mail) => mail.subject.includes("Final approval needed")).length,
+    0,
+    "a recovered paused Session notifies nobody until it reaches a transition",
+  );
+
+  // Resuming carries on to Final approval: exactly one email, to its recipients.
+  const resumed = await postJson(`${restarted.url}/api/sessions/${session.id}/resume`, restarted.token, {});
+  assert.equal(resumed.status, 200, JSON.stringify(resumed.body));
+  const awaiting = await waitForStatus(restarted, session.id, ["awaiting_final_approval", "failed"]);
+  assert.equal(awaiting.status, "awaiting_final_approval", `the resumed Session failed: ${awaiting.error ?? ""}`);
+  const mail = await waitForMail(mailFile, "the Final approval email", (candidate) =>
+    candidate.subject.includes("Final approval needed"),
+  );
+  assert.deepEqual(mail.to, [CAROL], "exactly the Session's recipient");
+  assert.match(mail.text, /Summary: Worked across a crash/);
+  await new Promise((resolve) => setTimeout(resolve, 800));
+  assert.equal(
+    mails(mailFile).filter((candidate) => candidate.subject.includes("Final approval needed")).length,
+    1,
+    "one Final approval email across the crash and the recovery",
+  );
+  const notifications = await notificationsOf(restarted, session.id);
+  assert.deepEqual(notifications.map((entry) => entry.kind), ["final_approval_needed"]);
+  // The crash itself raised its own single owner-only notice.
+  assert.equal(mails(mailFile).filter((candidate) => candidate.subject.includes("stopped unexpectedly")).length, 1);
+});

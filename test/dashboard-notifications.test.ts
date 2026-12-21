@@ -55,16 +55,25 @@ function fakeProbe(freeBytes: number): FreeSpaceProbe & { set(bytes: number): vo
   };
 }
 
-/** The stub the page runs instead of the browser's own `Notification`. */
+/**
+ * The stub the page runs instead of the browser's own `Notification`: it
+ * records every notification (and keeps the instance, so a test can click it
+ * the way a person would) and answers `requestPermission()` as a browser that
+ * was just asked would.
+ */
 const NOTIFICATION_STUB = `
 window.__browserNotifications = [];
+window.__notificationInstances = [];
 class StubNotification {
   constructor(title, options) {
     this.title = title;
     this.options = options || {};
+    this.onclick = null;
+    this.closed = false;
     window.__browserNotifications.push({ title: title, body: this.options.body || "", tag: this.options.tag || "" });
+    window.__notificationInstances.push(this);
   }
-  close() {}
+  close() { this.closed = true; }
 }
 StubNotification.permission = "granted";
 StubNotification.requestPermission = function () { return Promise.resolve("granted"); };
@@ -258,6 +267,27 @@ test("the Gmail preset, the write-only SMTP password, the launch recipients, the
   const approvalNote = await waitForBrowserNotification(page, /^Final approval needed: Dashboard notifications run$/);
   assert.match(approvalNote.body, /waiting for your Final approval/);
   assert.notEqual(approvalNote.tag, "", "the notification's id is the tag, so the browser can replace it");
+
+  // Clicking the notification opens the Session it is about and closes it.
+  const sessionId = (await page.url()).split("/agents/")[0]?.split("/sessions/")[1] ?? "";
+  assert.notEqual(sessionId, "", `the transcript page's URL names the Session (${page.url()})`);
+  await page.evaluate(`window.location.hash = "#/sessions"`);
+  await page.evaluate(
+    `(() => { const instance = window.__notificationInstances.find((entry) => entry.title === ${JSON.stringify(approvalNote.title)});
+       if (instance && typeof instance.onclick === "function") instance.onclick(); })()`,
+  );
+  await until("the notification's click to open its Session", async () =>
+    (await page.url()).includes(`#/sessions/${sessionId}`) ? true : null,
+  );
+  assert.equal(
+    (await page.evaluate(
+      `(() => { const instance = window.__notificationInstances.find((entry) => entry.title === ${JSON.stringify(approvalNote.title)});
+         return instance ? instance.closed === true : false; })()`,
+    )) as boolean,
+    true,
+    "the notification closes itself once it was clicked",
+  );
+  await page.getByTestId("session-status").first().waitFor({ timeout: 20_000 });
 
   // The header badge counts it, and the Session's recipients are shown.
   await until("the inbox badge to show one item", async () =>
