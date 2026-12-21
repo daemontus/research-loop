@@ -33,7 +33,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
 - [x] 18: Agent definitions, Slots and the generic workflow engine  (`18-agent-definitions-slots-and-the-generic-workflow.md`)
 - [x] 19: Planned one-shot  (`19-planned-one-shot.md`)
 - [x] 20: Multi-task, one Subagent at a time  (`20-multi-task-one-subagent-at-a-time.md`)
-- [ ] 21: Parallel Subagents with fast-forward Integration  (`21-parallel-subagents-with-fast-forward-integration.md`)
+- [x] 21: Parallel Subagents with fast-forward Integration  (`21-parallel-subagents-with-fast-forward-integration.md`)
 - [ ] 22: Tree limits and token budget  (`22-tree-limits-and-token-budget.md`)
 - [ ] 23: Parallel tool calls  (`23-parallel-tool-calls.md`)
 - [ ] 24: Background Jobs  (`24-background-jobs.md`)
@@ -2791,6 +2791,22 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
   - **Timings:** `npm test` on the committed tree: **414/414 in 843.4 s** at load 48 and **414/414 in 766.2 s** at load 2.5–16 (the abort-fix run; earlier on ticket 20's first commit: 412/412 in 739.9 s, 411/411 in 615.3 s; this shared host's wall time swings widely, as tickets 18–19 recorded).
   - **Gotchas:** (1) The stored `sessions.subagents` JSON carries `agents: []`; only the API view (`Factory.getSession`/`GET`) fills `agents` from the agents table — a test reading `store.getSession(id).subagents[0].agents` sees `[]` (use `factory.getSession`). (2) A nested Agent's Container name contains a dot (`pat-a-mat-<sessionId>-sa-1.worker`) — Podman accepts it; the cleanup uses the `pat-a-mat.session` label. (3) `session.desiredSlot` in engine tests: `bindControlTools` role/slot messages use the Agent id as `slot`, so nested orchestrator Corrections say `sa-2.orchestrator`. (4) The faux trace's `system` message has no text (assert prompt text on transcripts); the sentinel assertion therefore checks transcript JSON, not trace system lines. (5) A child failure test must script every Slot the child opens (all its Agents open at spawn and resolve their faux turns then). (6) The conflict test uses the in-process Factory's default `PodmanRuntime` (global setup's env image); running that file alone without `--test-global-setup` builds the image and leaves it ([`podman rmi`](https://podman.io) it). (7) `#phase` writes the Session status for the root scope and the Subagent's status for a child scope — do not call `#setStatus` for a child phase.
 
+- **21 (read before 22, 26–29, 32, 31, R2 and anything that touches Subagents, Integration, `.gitignore` or Workflow options; the guide is `docs/v2/workflows.md` → "Parallel Subagents, exclusions and the integration worker (ticket 21)", the API is `docs/v2/api.md` → "Parallel Subagents, Integration exclusions and Workflow options (ticket 21)", the decision is `docs/adr/0009-parallel-subagents-and-deterministic-integration.md`):**
+  - **Where the code is.** `src/sandbox/gitignore.ts` (`parseGitignore`, `isIgnoredByRules`, `ignoreRulesOfLayers`, `ignoreRulesOfDirectory`, `IgnoreMatcher`, `NO_IGNORE`), `src/sandbox/conflicts.ts` (`conflictEntries`, `describeConflictSide`, `renderConflictReport`, `MAX_CONFLICT_PATHS` = 5, `MAX_CONFLICT_CHARS` = 1500), `src/sandbox/format.ts` (`readStackPath`, `copyLayerPaths`, `StackPathVersion`), `src/sandbox/store.ts` (`integrate` now drops excluded changes by writing a filtered copy and takes `exclude(path, isDirectory)`, plus the public `lowersOf(ids)`), `src/workflows/multi-task.ts` (`parseSubagentProposals`, `MAX_SUBAGENTS_PER_BATCH` = 8, `ORCHESTRATOR_WRITES_OPTION`, `MULTI_TASK_OPTIONS`, `INTEGRATION_TIER` / `INTEGRATION_TIER_NAME`, `subagentOutcomesMessage`, `MultiTaskData.lastOutcomes`), `src/workflows/types.ts` (`SlotOverlay`, `SlotSpec.overlayWhen`, `WorkflowOptionSpec`, `WorkflowDefinition.options`, `WorkflowHost.options` / `runSubagents`, `SubagentOutcome.conflictReport`), `src/workflows/engine.ts` (`slotOverlayFor`, `effectiveSlot`, option/`overlayWhen` authoring checks), `src/workflows/registry.ts` (`workflowInfoOf` reports `options`), `src/sessions/manager.ts` (`resolveWorkflowOptions`, `allowedToolsFor`, `#scopeEffects.integrate` now queues a child's Integration, `#integrateOverlay`, `#integrationExclude`, `#writeConflictReport`, `#applyPendingIntegrations`, `#subagentIdOf`, `#runOneSubagent`, `#runSubagents`, `RunningSession.options` / `pendingIntegrations`, `conflictReportFile` / `readConflictReport`, `#childBindings` resolves the implicit `integration` Tier), `src/daemon/store.ts` (migration **16**, `SCHEMA_VERSION` 16, `sessions.options`, `parseOptions`), `src/schema.ts` (`WorkflowOptionInfo`, `WorkflowInfo.options`, `Session.options`, `LaunchSessionRequest.options`), `src/agents/bundled.ts` (the `integration-worker` body now says the other side arrives in the brief), `web/src/api.ts` (`Session.options`, `WorkflowInfo.options` / `WorkflowOptionInfo`, `launchSession` `options`).
+  - **How parallelism works.** `propose_subagent` takes one Subagent (`{workflow, brief, tier?}`) or a batch (`{subagents: [{workflow, brief, tier?}, …]}`, ≤ 8, never both). `parseSubagentProposals` is the single parser (the state's `validate` and its `transition` both call it); per-child checks are still `host.validateSubagentProposal(child)`. The transition allocates keys `data.proposed + 1 …` in proposal order **before** any child starts; one child goes through `host.runSubagent`, a batch through `host.runSubagents(requests)` (`Promise.allSettled`, outcomes in proposal order). The children run their own `runWorkflow` concurrently in the same JS event loop — the tests prove real overlap with the faux trace (`maxInFlight(traceSpans) >= 2`) and, in the e2e, by polling for two live Subagent records and both Containers at once.
+  - **Integration order is proposal order**, not finishing order: a child scope's `host.integrate(slot)` only **queues** `{subagentId: [slotIds]}` (`running.pendingIntegrations`); `#applyPendingIntegrations` walks the batch's ids in proposal order at the end of `#runSubagents`. A batch in which any child rejected (abort/close/error) applies nothing and rethrows. **The hole that created, and its fix:** a child that completed while its sibling was still running has `integration: "none"` with its Checkpoint frozen, so a close/crash before the batch's end used to lose that Integration silently; `#runOneSubagent` now **replays a completed Subagent when its integration is `none` and it has `checkpoints`** (its transcripts answer every phase, so no model is asked, and the Integration is idempotent), which is what makes the batch's Integrations survive a stop half way (tested). A replay of a *failed* or *aborted* child is still skipped. **For 22:** this is where a "drain before the next batch" or a resource cap belongs; a `runSubagents` batch of one behaves exactly like T20's `runSubagent`.
+  - **Exclusions.** One predicate, `#integrationExclude(running, checkpointId, changedPaths)`: `isDerivedPath(path, running.derivedPaths)` OR the `.gitignore` matcher of `ignoreRulesOfLayers(sandbox.lowersOf([...sandbox.stack(), checkpointId].reverse()))` — **`lowersOf` takes ids TOP FIRST and `stack()` is bottom first**: forgetting `.reverse()` silently reads the bottom Layer (that bug shipped for an hour and showed "seed" for both sides of a Conflict). The store drops excluded changes by copying only the kept paths into a new Layer (`copyLayerPaths`; label `… (integrated without N excluded paths)`; a Checkpoint with nothing kept adds no Layer and logs it). `detectChanges`/`checkpoint`/`flatten` still leave Cache paths out as in T08.
+  - **`.gitignore` semantics** are pinned against real `git check-ignore` in `test/gitignore.test.ts` (36 paths + a nested-repo fixture). Rules come from every `.gitignore` in the chain from the **outermost enclosing repository** down (what `git check-ignore` run at that root answers, nested repos included); a `.gitignore` above a repository does not apply inside it; a path in no repo is never ignored; `.git` paths never match; an ignored directory hides everything under it. Not supported (documented): `.git/info/exclude`, `core.excludesFile`, POSIX classes, `\` line continuation, `core.ignoreCase`. **No host `git` runs on Sandbox content anywhere in integration** — the matcher is pure and reads Layer trees; treat that as the T14 hardening answer for ticket 21 (no hardening to add, and do not add a `git check-ignore` call later without it).
+  - **Conflict payload.** Written once per (subagent, checkpoint) at `#writeConflictReport` into `<home>/sessions/<id>/subagents/<subagentId>/conflict-<checkpointId>.md` (0600, Secrets redacted), read back via `readConflictReport` whenever the outcome is handed to the parent — so a replay hands the same text. Both sides are read with `readStackPath` (current stack, and `[...checkpoint.base, checkpointId]`, both reversed). Caps: 5 paths in full (sorted; the rest are named), 1500 chars per side, binaries named never printed. It rides in the orchestrator's `subagent-result` opening, indented 4 spaces.
+  - **The integration worker is the implicit Tier `integration`** (`INTEGRATION_TIER = {name: "integration", bindings: {worker: {definition: "integration-worker"}}}`), resolved in `#childBindings` (a launch Tier of that name wins). An unknown Tier's message now ends with `The Tier `integration` is always available: …` — the deployed assertion in `test/multi-task-tiers.test.ts` matches the old prefix `its Tiers are "cheap", "wrongrole".` and still passes because the extra sentence comes after it.
+  - **`orchestratorWrites`.** `WorkflowDefinition.options` declares boolean switches (default, description); `LaunchSessionRequest.options` is validated by `resolveWorkflowOptions` **before** `#resolveBindings` (so the resolved bindings can carry the option's tool widening) and stored in `sessions.options` (migration 16); `Session.options` is the effective set (defaults filled in). `SlotSpec.overlayWhen = {option, overlay}` switches the orchestrator Slot to `persistent`; `allowedToolsFor` then gives that Agent **every** generic tool (its definition was written for a read-only Slot). The multi-task `accept_result` transition checkpoints `orchestrator` (key `orchestrator:<data.rounds>`) and integrates it **before** `deleteNotes("reviewer")` and before Final approval; the Workflow's reviewer's view is the Sandbox stack, so the orchestrator's own files are not in it while it reviews (asserted in the e2e). A Conflict there throws at the root → the Session fails naming the paths.
+  - **For 22 (tree limits, token budget):** the seams are `#runSubagents` (count non-terminal `running.subagents` for concurrent Agents, `parent.depth + 1` for depth, `running.subagents.length` for total spawned) and `#validateSubagentProposal` (a `Correction:` per child) or a new check in the multi-task `validate` (it already parses the batch, so a batch-level refusal is one line there). `MAX_SUBAGENTS_PER_BATCH` (8) is a per-call bound only; nothing limits concurrent children yet. For the token budget, `PauseReason "token_budget"` and `BLOCKING_PAUSE_REASONS` are ready (T15) and `Factory.recordUsage`/`#recordAssistantUsage` are the hook; a paused Session parks every child at the gate (tested for a parallel batch).
+  - **For 32 (planner):** a multi-task Session's orchestrator sees the batch outcomes in one opening; a planner Workflow can itself be a Subagent or the Session; `WorkflowOptions` are available to any Workflow's transitions via `host.options`.
+  - **For 26–29 (compaction):** nothing here touches conversations; a compacted Agent keeps its transcript, so `inspectPhase` and the replay contract are unchanged.
+  - **For 31 / 16 / R2:** `GET /api/workflows` now carries `options` (the //api/workflows deep-equal in `test/agent-definitions.test.ts` was adapted); the CLI has no `--options`/`--tier` flags and the Dashboard launch form no option control (listed under "Deliberately not here yet" in api.md). `Session.subagents` remains the tree; siblings are nodes with the same `parent`.
+  - **Tests added (23):** `test/gitignore.test.ts` (7: the git-check-ignore comparison, nested repos, rules above a repo, parseGitignore syntax, the ignored-dir rule, Layer-stack resolution, `copyLayerPaths`), `test/parallel-subagents.test.ts` (12: batch parsing, a batch through a fake host, Corrections, `orchestratorWrites` on the state machine, the Conflict report renderer, the integration Tier, two children at once in an in-process Factory with `maxInFlight >= 2` and per-child Overlays, close/resume mid-batch, a child completed before its sibling and its Integration recovered on resume, abort mid-batch, pause/resume mid-batch, Workflow options at launch), `test/parallel-subagents-e2e.test.ts` (3, real daemon + rootless Podman: disjoint parallel children + gitignored `target/` output dropped, same-file Conflict with the conflicting child finishing first + integration worker resolves, `orchestratorWrites`), `test/dashboard-parallel.test.ts` (1 Playwright: two siblings live in the tree), plus two in `test/sandbox-store.test.ts` (one adapted, one new: excluded paths dropped at Integration, dropped deletion never removes a file, a filtered Layer verifies, an all-excluded Checkpoint adds no Layer). Existing tests adapted, honestly and additively: `test/usage-cost.test.ts` `SCHEMA_VERSION` 15 → 16; `test/agent-definitions.test.ts` `/api/workflows` += `options` and the multi-task title; `test/events-hub.test.ts` `sessionOf` += `options: {}`; the fake hosts of `test/multi-task.test.ts`, `test/planned-one-shot.test.ts`, `test/workflow-engine.test.ts` += `options`, `runSubagents`; `test/multi-task.test.ts`'s `outcome()` helper += `conflictReport: null`. No assertion was weakened.
+  - **Gotchas:** (1) `host.integrate` for a child scope inside a batch is *deferred*: it returns before anything is applied, so a Workflow must not expect the stack to have changed on the next line (only the built-in one-shots call it, at their last transition). (2) `Subagent.integration` for a child of a batch is written at the end of the batch, not at the child's acceptance. (3) In tests, `t.after` hooks run in **registration order**: remove a temp dir in the same hook that closes the Factory (or after it), or `rmSync` hits `EBUSY` on a mounted Sandbox view. (4) An in-process Factory test that closes while a faux stream is in flight can trip `appendTrace` (`ENOENT`) if the trace file's directory is removed first — wait for the Sessions to finish, or keep the trace file inside the home you remove last. (5) `read_file` outputs are line-numbered (`     1\tA`); assert on that, not on the raw file text. (6) A Conflict report's lines are indented 4 spaces inside the orchestrator's opening, so regexes must allow `\s*` around the code fences. (7) The e2e for a gitignored `target/` needs a real repository in the Sandbox: a `host-path` source of a fixture `git init`-ed directory (plus `PUT /api/settings {importRoots}`); `host-path` copies `.git` too. (8) The orchestrator's bundled definition has read-only `allowedTools`, so `orchestratorWrites` only works because the Factory widens the tools of a read-only Slot an option turns into a writer — do not "simplify" that away.
+
 ## Decisions for human review
 
 - **01:** Verdict **viable with changes** (see `docs/v2/prototypes/01-overlay.md`).
@@ -5473,6 +5489,119 @@ been run on a Mac.
     `multi-task` from `/api/workflows` but has no Tier editor; `POST
     /api/sessions` accepts `tiers`. `test/dashboard-planned.test.ts`'s
     workflow-select expectation now includes `multi-task`.
+
+- **21:** Parallel Subagents and fast-forward Integration (ADR-0009). Choices the
+  ticket left open, in rough order of how much they would matter to change:
+  - **Batch tool shape:** `propose_subagent` keeps the single form
+    `{ workflow, brief, tier? }` and adds `{ subagents: [{ workflow, brief,
+    tier? }, …] }`; the two forms are mutually exclusive (both → `Correction:`),
+    an empty list or more than **8** children is a `Correction:`, and a
+    malformed item is too. One parser (`parseSubagentProposals`) serves the
+    validator and the transition; per-child checks stay `validateSubagentProposal`.
+  - **When the orchestrator gets the result:** when the whole batch is over,
+    in one opening message that lists every child of the batch in proposal order
+    (`## Subagents sa-1, sa-2 are over …`). A batch of one produces exactly
+    ticket 20's `## Subagent sa-1 is over (…)`. The orchestrator does not act
+    again until every child of its batch has finished.
+  - **Ids:** allocated at proposal time, before any child starts (`sa-1`,
+    `sa-2`, … in proposal order; nested `sa-1-1`), so a replay after a crash or
+    with a different finishing order derives the same ids, transcript paths,
+    Agent rows and Checkpoint keys (tested).
+  - **Integration order is proposal order, not finishing order.** A child's
+    `host.integrate` inside a batch is queued and applied when the whole batch
+    is over, walking the siblings in proposal order. Rationale: acceptance
+    order is not reproducible after a crash (two children resume in whatever
+    order the event loop gives), proposal order is. Consequence: `integrate`
+    inside a batch returns before anything is applied, and `Subagent.integration`
+    is written at the end of the batch. Tested with the conflicting child
+    finishing first: it is still integrated second and still gets the Conflict.
+  - **Concurrency:** no cap on how many children of a batch run at once beyond
+    the 8-per-call bound; tree limits (max concurrent Agents 16, depth 6, total
+    spawned, rejection reasons) are ticket 22's, as the text of this ticket and
+    the goal list say.
+  - **Exclusion predicate, one place:** `#integrationExclude` =
+    `isDerivedPath` (Cache paths) OR the `.gitignore` matcher. The store applies
+    it to the Conflict check **and** to the Layer it adds: excluded changes are
+    dropped by writing a filtered copy of the Checkpoint (`copyLayerPaths`,
+    new Layer kind `checkpoint`, labelled `… (integrated without N excluded
+    paths)`); a Checkpoint whose every change is excluded adds no Layer and logs
+    that it added nothing; a dropped deletion is dropped, so nothing of a
+    Checkpoint can remove a file that is not in the Layer. The Checkpoint itself
+    is never filtered: Review views of it still show the build output.
+  - **`.gitignore` semantics: a pure matcher, no host `git` on Sandbox
+    content.** `src/sandbox/gitignore.ts` parses `.gitignore` files read out of
+    the Layer trees (no view mounted, no `git` binary) and is pinned against
+    real `git check-ignore` output in `test/gitignore.test.ts` (36 paths plus a
+    nested-repository fixture). Supported: comments, escapes, trailing-space
+    rules, `!` negation, trailing `/` (directories only), leading/middle `/`
+    anchoring, `*`, `?`, `[a-z]`/`[!a-z]`, `\`, and `**` in its leading, middle
+    and trailing forms; nested `.gitignore` files (deeper wins); several and
+    nested repositories — rules come from every `.gitignore` between a path's
+    **outermost enclosing repository** and the path's directory, which is what
+    `git check-ignore` at that root answers; a `.gitignore` above a repository
+    does not apply inside it; a path outside every repository is never ignored;
+    `.git` paths never match; a file under an ignored directory is ignored
+    however a later rule reads. **Not supported, documented:** `.git/info/exclude`,
+    `core.excludesFile`/global excludes, POSIX classes (`[[:alpha:]]`), a pattern
+    continued with a trailing `\`, and `core.ignoreCase`. Rules are evaluated
+    against the tree the Checkpoint would leave behind (stack + Checkpoint on
+    top), so a `.gitignore` the Checkpoint adds, changes or deletes counts; a
+    repository a Checkpoint itself creates is not detected (repositories are the
+    stack's).
+  - **Conflict payload:** a Conflict report written to
+    `<home>/sessions/<id>/subagents/<subagentId>/conflict-<checkpointId>.md`
+    (0600, Secret values redacted) and read back for every hand-off of the
+    outcome, so a replay gives the orchestrator the same text. Both versions per
+    path (`The Sandbox as it stands now:` / `The Subagent's version (in its
+    Checkpoint):`), non-file states in words, binaries named by size and never
+    printed, **capped** at 5 paths in full (the rest named) and 1500 characters
+    per side. It is delivered inside the orchestrator's `subagent-result`
+    opening, indented; the Subagent record keeps the existing
+    `integration: "conflict"` + `conflictPaths` (no new API field, so every
+    `session` event stays small).
+  - **Integration worker:** the implicit Tier `integration`
+    (`{ worker: { definition: "integration-worker" } }`), supplied by the
+    multi-task Workflow and resolved in `#childBindings`; a launch's own Tier of
+    that name wins; every other child Slot inherits as usual (so its reviewer is
+    the bundled `reviewer`). An unknown Tier's refusal now ends with a sentence
+    naming `integration` (the earlier `its Tiers are "cheap", "wrongrole".`
+    prefix is unchanged, which is why `test/multi-task-tiers.test.ts` still
+    matches).
+  - **Workflow options:** `WorkflowDefinition.options: Record<name, {type:
+    "boolean", default, description}>`, declared in code, reported by
+    `GET /api/workflows` (name, type, default, description, and the Slots whose
+    overlay the option changes). `LaunchSessionRequest.options` may only name
+    declared options with boolean values; anything else is `400 invalid_request`
+    **before anything exists** (checked by `resolveWorkflowOptions` before
+    `#resolveBindings`, so no Session row, no Sandbox and no Agent is created).
+    `Session.options` is the **effective** set (defaults filled in) and is
+    persisted in `sessions.options` — store schema version **16** — so a resumed
+    Session runs with the options it was launched with.
+  - **`orchestratorWrites` semantics:** true → the orchestrator Slot's overlay is
+    `persistent` (its own Overlay `overlays/orchestrator`), and because its
+    definition (`orchestrator`) lists read tools only, the Factory widens a
+    `read-only` Slot that an option turns into a writer to **every** generic
+    tool (`allowedToolsFor`; `Session.bindings[].allowedTools` reports it). Its
+    Checkpoint is frozen and integrated fast-forward in the reviewer's
+    `accept_result` transition — **before** Final approval, **after** the
+    reviewer has reviewed, so the reviewer's view is the Sandbox stack and does
+    not contain the orchestrator's own files (its opening carries the
+    orchestrator's report). A Conflict there throws at the root: the Session
+    fails with the paths and nothing of the orchestrator's Overlay is applied
+    (it is not handed back for another round — listed under "Deliberately not
+    here yet"). Checkpoint key `orchestrator:<data.rounds>`, so a changes round
+    freezes a new Checkpoint. With the option off (default) nothing about
+    ticket 20's read-only orchestrator changes.
+  - **Faux-script gotcha found while building this:** with `orchestratorWrites`
+    the bundled `orchestrator` definition's `allowedTools` had no write tools,
+    so the first e2e attempt got `Tool write_file not found` and the Overlay
+    stayed empty — the tool widening above is what makes the option work at all.
+  - **Tests and timings:** 438 tests (414 existing + 24 new: 7 gitignore, 12
+    parallel-subagents, 3 parallel-subagents-e2e, 1 dashboard-parallel, 1 store);
+    two full runs on this tree are recorded below and in the notes. Existing
+    tests adapted additively (schema version pin, `/api/workflows` shape,
+    `sessionOf` fixture, fake hosts' `options`/`runSubagents`, the `outcome()`
+    helper's `conflictReport`); no assertion weakened.
 
 ## Milestone summaries
 

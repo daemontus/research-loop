@@ -39,6 +39,11 @@ const slots: readonly SlotSpec[] = [
   current Sandbox stack **read-only** on every phase: the Agent reads the
   Sandbox and cannot change it, whatever its Agent definition's `allowedTools`
   allow (the multi-task orchestrator).
+- **`overlayWhen`** (ticket 21) is an alternative overlay for a Slot when a
+  Workflow option is on: `{ option: "orchestratorWrites", overlay: "persistent" }`.
+  The option must be declared in the Workflow's `options` (see "Workflow
+  options" below); the Slot keeps its declared `overlay` until a Session sets
+  the option to `true`.
 - **`notes`** is the name of the Notes directory the Slot's Agent gets at
   `/notes` (reviewers keep their Notes across rounds; the Workflow decides when
   to delete them).
@@ -53,6 +58,44 @@ defaultBindings: { worker: { definition: "worker" }, reviewer: { definition: "re
 
 A Slot with neither a launch binding nor a default is `400
 missing_slot_binding`.
+
+## Workflow options (ticket 21)
+
+A Workflow may declare named switches a launch can set:
+
+```ts
+options: {
+  orchestratorWrites: {
+    type: "boolean",
+    default: false,
+    description: "give the orchestrator its own Overlay over the Sandbox to write in, ...",
+  },
+},
+```
+
+- `options` is declared on the `WorkflowDefinition`; `GET /api/workflows`
+  reports each option (name, type, default, description) and the Slots whose
+  overlay it changes.
+- `LaunchSessionRequest.options` (`{ "orchestratorWrites": true }`) may only
+  name options the chosen Workflow declares, with boolean values. An unknown
+  option, a wrong type, or an option on a Workflow that declares none is
+  `400 invalid_request` **before anything is created** (no Session, no
+  Sandbox, no Agents).
+- `Session.options` holds the **effective** set: the Workflow's declared
+  defaults with the launch's values applied (`{}` for a Workflow that declares
+  no options). It is stored (schema version 16), so a resumed Session runs with
+  the options it was launched with, and it rides in every `session` event.
+- A transition reads them as `host.options` (a read-only record, always
+  present). A Workflow without options simply gets `{}`.
+- `SlotSpec.overlayWhen` is the only thing the declaration can change by
+  itself: an option may switch a `read-only` Slot to `persistent` (or
+  `scratch`). **A `read-only` Slot that an option turns into a writer gets
+  every generic tool** of the Factory (`AGENT_GENERIC_TOOLS`) instead of its
+  definition's `allowedTools` list: that list was written for a read-only Slot
+  (the bundled `orchestrator` definition names only `list_dir`, `read_file`,
+  `grep`, `read_image`), and a tool list that cannot write would make the
+  option useless. The resolved binding (`Session.bindings[].allowedTools`) is
+  what the Agent really gets.
 
 ## Control tools
 
@@ -217,7 +260,9 @@ Everything that touches the Sandbox store or the Skill library goes through
 | `host.validateSkillProposal(params)` | The Factory's check of a `propose_skill_install` call. |
 | `host.savePlan(plan)` | Saves the Session's Plan (ticket 19), so `Session.plan`, the API and the Dashboard show it. Writing the same Plan twice changes nothing; `null` clears it. |
 | `host.validateSubagentProposal(params)` | The Factory's check of a `propose_subagent` call (ticket 20): the Workflow exists, the brief is not blank, a named Tier exists, and the child's Slots can be bound. Return a reason to refuse, or null. |
-| `host.runSubagent(request)` | Run one **Subagent** (ticket 20): `{ key, workflow, brief, tier? }` — a child Workflow run in the same Session, to a terminal state, returning a `SubagentOutcome` (id, status, result, verdict, integration, conflict paths, error). `key` is the Workflow's own deterministic key (the multi-task Workflow passes the ordinal of its `propose_subagent` handoff); the Factory builds the Subagent id from it. Idempotent by that id: a replay returns the recorded outcome without running a finished Subagent and resumes an interrupted one. An Integration Conflict inside a child does not throw — it comes back in the outcome. |
+| `host.runSubagent(request)` | Run one **Subagent** (ticket 20): `{ key, workflow, brief, tier? }` — a child Workflow run in the same Session, to a terminal state, returning a `SubagentOutcome` (id, status, result, verdict, integration, conflict paths, the Conflict report, error). `key` is the Workflow's own deterministic key (the multi-task Workflow passes the ordinal of its `propose_subagent` handoff); the Factory builds the Subagent id from it. Idempotent by that id: a replay returns the recorded outcome without running a finished Subagent and resumes an interrupted one. An Integration Conflict inside a child does not throw — it comes back in the outcome. |
+| `host.runSubagents(requests)` | Run several **Subagents** of one proposal **in parallel** (ticket 21), returning their outcomes **in proposal order**. Each request needs its own `key`. Their Integrations are applied when the whole batch is over, in proposal order (see "Parallel Subagents" below). |
+| `host.options` | The Session's effective Workflow options (ticket 21), by name. |
 | `host.log(line)` | A daemon log line (the Factory prefixes the Session id). |
 
 **Replay rule:** a transition may run again after a restart, so every effect
@@ -452,7 +497,7 @@ Plan as Markdown for a prompt; its output is pinned in
 
 | Slot | Role | Overlay | Notes |
 | --- | --- | --- | --- |
-| `orchestrator` | `orchestrator` | **`read-only`** | — |
+| `orchestrator` | `orchestrator` | **`read-only`** (`persistent` with the `orchestratorWrites` option) | — |
 | `reviewer` | `reviewer` | `scratch` | `reviewer` |
 
 **The state machine** (both states exist already in `SessionStatus`;
@@ -460,8 +505,8 @@ Plan as Markdown for a prompt; its output is pinned in
 
 | State | Slot | Legal tools | Opening (`purpose`) | Transition |
 | --- | --- | --- | --- | --- |
-| `orchestrator_working` | `orchestrator` | `propose_subagent`, `submit_result` | `task` (the prompt and how to delegate), `subagent-result` (the child's outcome), `changes-requested` (the reviewer's required changes) | `propose_subagent`: `host.runSubagent({ key: "<n>", ... })` with `n = data.proposed + 1`, remember the outcome, → `orchestrator_working`. `submit_result`: remember the submission, → `reviewer_reviewing`. |
-| `reviewer_reviewing` | `reviewer` | `accept_result`, `request_result_changes` | `review` (the prompt, the submission, the Subagents' reports and verdicts), in a fresh **read-only** view | accept: remember the accepted submission and the verdict, `host.deleteNotes("reviewer")`, → `completed` (auto-approve) or `awaiting_final_approval`. request changes: → `orchestrator_working` (fails after `MAX_ORCHESTRATOR_ROUNDS`). |
+| `orchestrator_working` | `orchestrator` | `propose_subagent`, `submit_result` | `task` (the prompt and how to delegate), `subagent-result` (the outcomes of the last proposal), `changes-requested` (the reviewer's required changes) | `propose_subagent`: keys `data.proposed + 1 …` in proposal order; one Subagent through `host.runSubagent`, a batch through `host.runSubagents`; remember the outcomes, → `orchestrator_working`. `submit_result`: remember the submission, → `reviewer_reviewing`. |
+| `reviewer_reviewing` | `reviewer` | `accept_result`, `request_result_changes` | `review` (the prompt, the submission, the Subagents' reports and verdicts), in a fresh **read-only** view | accept: remember the accepted submission and the verdict; with `orchestratorWrites`, `host.checkpoint("orchestrator", { key: "orchestrator:<rounds>" })` and `host.integrate("orchestrator")` first; `host.deleteNotes("reviewer")`; → `completed` (auto-approve) or `awaiting_final_approval`. request changes: `data.rounds += 1`, → `orchestrator_working` (fails after `MAX_ORCHESTRATOR_ROUNDS`). |
 | `awaiting_final_approval` | — | — | — | on approval → `completed`. |
 | `completed` / `failed` / `aborted` | — | — | — | terminal. |
 
@@ -503,14 +548,17 @@ is a Factory effect. The Factory:
 - records the child's outcome on the Session (`Session.subagents`) and returns
   a `SubagentOutcome` to the parent's transition, which puts it in its data
   (so a replay rebuilds it) and in the next opening message;
-- **one Subagent at a time**: the child runs to a terminal state before the
-  orchestrator acts again (ticket 21 adds parallel Subagents, tree limits and
-  the integration worker).
+- **one call may propose several**: `propose_subagent` takes either one
+  Subagent (`workflow`, `brief`, optional `tier`) or a batch
+  (`subagents: [{ workflow, brief, tier? }, …]`, at most 8). A batch runs in
+  parallel — see "Parallel Subagents" below — and tree limits (concurrent
+  Agents, depth, total spawned) are ticket 22's.
 
 **Integration.** A child's own transitions call `host.integrate` on its own
 Slots (one-shot: the reviewer's acceptance; planned one-shot: the last
 approved task); the Factory resolves the Slot against the child's Overlays and
-integrates fast-forward. Inside a child a **Conflict** does not throw: the
+integrates fast-forward. Inside a batch the Integrations are applied when the
+whole batch is over, in proposal order (see "Parallel Subagents" below). Inside a child a **Conflict** does not throw: the
 conflicting Checkpoint (and any after it) is not applied, the Subagent's record
 says `integration: "conflict"` with the paths, and the orchestrator gets them
 in its `subagent-result` opening. At the root a Conflict still fails the
@@ -542,6 +590,133 @@ instance: `agents["sa-1.worker"]` wins over `agents["worker"]` (which still
 serves every Agent of that Slot from its own first turn). Each Agent's
 `consumed` offset is its own transcript's assistant count, so a resumed child
 continues its script, not its parent's.
+
+## Parallel Subagents, exclusions and the integration worker (ticket 21)
+
+**A proposal batch.** One `propose_subagent` call names one Subagent
+(`{ workflow, brief, tier? }`) or several (`{ subagents: [ … ] }`, at most
+`MAX_SUBAGENTS_PER_BATCH` = 8): never both, never an empty batch. Everything
+that is wrong with the batch — neither form, both forms, an empty or oversized
+list, an item that is not an object, a blank `workflow`/`brief`, an unknown
+Workflow or Tier, a Role mismatch — is the state's `validate` returning a
+reason, so the model gets a `Correction:` and **nothing changes**. The
+Workflow's `parseSubagentProposals` reads the call (one parser for the
+validator and the transition), and `host.validateSubagentProposal(child)` is
+still the Factory's per-child check.
+
+**Keys, ids and order.** The transition allocates the batched children's keys
+in proposal order before any child starts: `data.proposed + 1 …`,
+`data.proposed += n`. The Factory builds the ids from them (`sa-1`, `sa-2`;
+`sa-1-1` for the first child of `sa-1`), so a replay — after a crash, or with
+the children finishing in another order — derives the same ids, the same
+transcript paths, the same Agent rows and the same Checkpoint keys. The
+opening that hands the batch back names them in that same order.
+
+**They really run at the same time.** `host.runSubagents(requests)` starts
+every child at once (`Promise.allSettled`): each has its own Overlay over the
+Sandbox as it is at proposal time, its own Agents, Containers, transcripts,
+reviewer and Notes. Nothing of one child's Overlay is visible to another (the
+Overlays are separate views of the same stack), and nothing of a child's
+Overlay is in the Sandbox until it is integrated.
+
+**Integration order is proposal order — never finishing order.** A child's own
+transitions call `host.integrate(slot)` as they always did, but inside a batch
+the Factory **queues** the request against that Subagent (`pendingIntegrations`)
+and applies every queued Integration when the whole batch is over, walking the
+Subagents in **proposal order**. So which of two siblings becomes the Layer
+below the other is the same on every replay, whatever order the children
+resumed or finished in: a child that finishes first and is proposed second is
+still integrated second (and so is the one that conflicts). A batch in which
+one child was aborted, closed or threw applies no queued Integration and
+rethrows: the Session's run is stopping.
+
+**A batch that is cut off.** Closing or crashing the Factory while a batch runs
+leaves every child in flight; the next start replays the parent's transition
+and resumes them. A child that had already **completed** before the stop keeps
+its recorded outcome and runs nothing — unless its Checkpoints were frozen and
+never integrated (the Factory stopped between that child's completion and the
+end of the batch): then its own Workflow is replayed once, its transcripts
+answer every phase without asking a model, and its Integration is queued again.
+
+**Exclusions: Cache paths and `.gitignore`.** The predicate the Factory passes
+to `store.integrate` as `exclude` (one place: `#integrationExclude`) leaves out
+two kinds of path: the Session's **Cache paths** (`isDerivedPath`, which
+`detectChanges` already keeps out of Checkpoints) and every file matched by a
+`.gitignore` of a repository in the Sandbox — a repository's build output. The
+matcher is pure (`src/sandbox/gitignore.ts`): it reads `.gitignore` files out
+of the Layer trees on the host (no `git` binary runs on Sandbox content, so
+ticket 14's hardening rule has nothing to harden) and it is checked against
+real `git check-ignore` output in `test/gitignore.test.ts`.
+
+What the matcher supports, and what it does not:
+
+- comments, blank lines, `\#` and `\!` escapes, trailing-space rules, `!`
+  negation, a trailing `/` for directories only, a leading or middle `/`
+  anchor, `*`, `?`, `[a-z]`/`[!a-z]` classes, `\` escapes, and `**` in its
+  leading, middle and trailing forms;
+- nested `.gitignore` files (deeper rules come after shallower ones, the last
+  match wins) and **nested repositories**: a path is matched against every
+  `.gitignore` from its outermost enclosing repository down to its own
+  directory, which is what `git check-ignore` run at that repository's root
+  answers. A `.gitignore` above a repository does not apply inside it; a path
+  outside every repository is never ignored, and a path inside `.git` never
+  matches;
+- a file under an ignored **directory** is ignored whatever a later rule says
+  (git cannot re-include it either);
+- **not** supported (documented, not silently different): `.git/info/exclude`,
+  `core.excludesFile`/global excludes, POSIX classes such as `[[:alpha:]]`, a
+  pattern continued with a trailing `\`, and `core.ignoreCase` (matching is
+  case-sensitive). Repositories are those of the stack the Checkpoint is being
+  applied to; a `.git` directory a Checkpoint adds does not create one.
+
+The rules are evaluated against the tree the Checkpoint **would leave behind**
+(the Sandbox stack with the Checkpoint on top), so a `.gitignore` the
+Checkpoint adds, changes or deletes counts. Exclusion applies to the Conflict
+check **and** to the Layer that is integrated: the store drops the excluded
+changes — the Layer that becomes the new top is a filtered copy holding only
+the kept changes, a Checkpoint whose every change is excluded adds no Layer at
+all, and a dropped deletion is dropped too, so nothing of a Checkpoint can ever
+remove a file that is not in the Layer. The Checkpoint itself is untouched (a
+Review view of it still shows what its Agent produced).
+
+**A Conflict hands back both versions.** When a Subagent's Checkpoint
+conflicts, nothing of it is applied; the Subagent's record says
+`integration: "conflict"` with `conflictPaths`, and the Factory writes a
+**Conflict report** — the paths, and for each one **both versions**: what the
+Sandbox holds now and what the Subagent produced (`(deleted)`, `(not there)`,
+`(a directory)`, `(a symlink to …)`, `(binary file, N bytes)` — a binary is
+never printed) — as bounded text under
+`<home>/sessions/<id>/subagents/<subagentId>/conflict-<checkpointId>.md`. It
+is written once and read back whenever the outcome is handed to the parent, so
+a replay hands the orchestrator the same text. The caps: at most 5 paths in
+full (then a line naming the rest) and 1500 characters per side (the head of
+the file, with its total size), redacted of Secret values.
+
+**The integration worker.** The report is the orchestrator's cue to propose one:
+`propose_subagent { workflow: "one-shot", brief: <both versions and what the
+combined result must be>, tier: "integration" }`. `integration` is the
+multi-task Workflow's **implicit Tier** (`INTEGRATION_TIER`): it binds the
+child's `worker` Slot to the bundled `integration-worker` definition and leaves
+every other Slot to the Session's bindings (so its reviewer is the bundled
+`reviewer`). A Tier the launch defines under that name wins over the implicit
+one, and every other Slot of the child Workflow inherits as usual. The worker
+runs in its own Overlay **over the current stack** (which holds the side that
+was integrated first), writes the combined result, its own reviewer accepts,
+and its Checkpoint is integrated fast-forward — no Conflict this time, because
+the paths it changed moved before its Overlay was opened.
+
+**`orchestratorWrites`.** With `launch options: { orchestratorWrites: true }`
+the orchestrator's Slot uses `persistent` instead of `read-only`: it has an
+Overlay of its own over the Sandbox, its tools write there and nowhere else,
+and no child sees those writes (each child's Overlay is over the Sandbox
+stack, not over the orchestrator's Overlay). When the Session's reviewer
+accepts the orchestrator's result the transition freezes the orchestrator's
+Overlay into a keyed Checkpoint (`orchestrator:<rounds>`) and integrates it
+fast-forward **before** the Session's Final approval. The Workflow's reviewer
+reviews the Sandbox stack, so it does not see the orchestrator's own files
+while it reviews (its opening carries the orchestrator's report). A Conflict there throws at the root — the Session fails naming the
+paths, and nothing of the orchestrator's Overlay is applied. Off (the
+default), the orchestrator is exactly the read-only one of ticket 20.
 
 ## A compact custom Workflow
 

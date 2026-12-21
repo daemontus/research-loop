@@ -11,8 +11,8 @@
 - A Workflow option, `orchestratorWrites`, gives the orchestrator its own Overlay.
 
 **Acceptance criteria**
-- [ ] End-to-end test: two parallel children touch disjoint files and both are integrated automatically.
-- [ ] End-to-end test: two children edit the same tracked file. The second gives a Conflict, an integration worker resolves it, and it is integrated.
-- [ ] Test: both children produce different gitignored build output (such as a `target/` dir), and no Conflict arises.
-- [ ] Test: `orchestratorWrites` works when enabled.
+- [x] End-to-end test: two parallel children touch disjoint files and both are integrated automatically.
+- [x] End-to-end test: two children edit the same tracked file. The second gives a Conflict, an integration worker resolves it, and it is integrated.
+- [x] Test: both children produce different gitignored build output (such as a `target/` dir), and no Conflict arises.
+- [x] Test: `orchestratorWrites` works when enabled.
 

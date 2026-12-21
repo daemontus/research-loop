@@ -112,6 +112,7 @@ Body `LaunchSessionRequest`:
 | `workflow` | `"one-shot"` (optional) | the Workflow to run (`one-shot`, `planned-one-shot`, `multi-task`); `GET /api/workflows` lists the built-ins |
 | `bindings` | object, one `SlotBinding` per Slot (optional) | which Agent definition fills each Slot, with optional per-Slot `model`, `environment` and `skills` (ticket 18, below). A Slot without a binding falls back to the Workflow's `defaultBindings`; a Slot with neither is `400 missing_slot_binding` |
 | `tiers` | array of `Tier` (optional, max 20) | named alternative Slot binding sets (ticket 20, below): `{ name, bindings: { <slotId>: { definition?, model?, environment?, skills? } } }` an orchestrator picks by name for a Subagent |
+| `options` | object, `{ <name>: boolean }` (optional) | **Workflow options** (ticket 21): a named switch the chosen Workflow declares (`GET /api/workflows` lists them; the multi-task Workflow's is `orchestratorWrites`). An option the Workflow does not declare, a value that is not a boolean, or any option on a Workflow that declares none is `400 invalid_request` before anything is created. `Session.options` holds the effective set (declared defaults with the launch's values applied) |
 | `autoApproveFinal` | boolean (optional, default `false`) | `true` skips waiting for Final approval |
 | `source` | `SandboxSourceSpec` (optional, default `{ "kind": "empty" }`) | where the new Sandbox's bottom Layer comes from (below) |
 | `environment` | string (optional, default `"default"`) | the id of the **Environment** the Session runs in when a Slot binding and its definition name none (ticket 08; per-Slot since ticket 18, below) |
@@ -3033,7 +3034,7 @@ own record: `Subagent.plan`).
 
 | Tool | Role | Arguments |
 | --- | --- | --- |
-| `propose_subagent` | orchestrator | `{ workflow, brief, tier? }` — a child Workflow (`one-shot`, `planned-one-shot`, `multi-task`, recursively), what it must do, and optionally a Tier's name. Runs the Subagent to a terminal state (one at a time in this ticket) |
+| `propose_subagent` | orchestrator | `{ workflow, brief, tier? }` for one Subagent, or `{ subagents: [{ workflow, brief, tier? }, …] }` for several at once (ticket 21, below) — a child Workflow (`one-shot`, `planned-one-shot`, `multi-task`, recursively), what it must do, and optionally a Tier's name |
 | `submit_result` | orchestrator | `{ summary, report, artifacts?: [string] }` — hands the Session's overall result to the reviewer. `summary` and `report` must not be blank |
 | `accept_result` | reviewer | `{ feedback, verification?: [string] }` — accepts; the verdict is `feedback` |
 | `request_result_changes` | reviewer | `{ feedback, required: [string] }` — sends the orchestrator back (at most 25 rounds) |
@@ -3042,7 +3043,9 @@ A legal call ends the Agent's turn. `propose_subagent`'s outcome comes back to
 the orchestrator in the opening message of its next turn (transcript purpose
 **`subagent-result`**): the child's id, Workflow, depth, Tier, status, its
 summary, report and artifacts, its own reviewer's verdict, its integration
-outcome and any Conflict paths or failure reason. The orchestrator's read-only
+outcome and any Conflict paths (with both versions of every conflicting path,
+ticket 21) or failure reason. A batch's opening names every child of the batch,
+in the order they were proposed. The orchestrator's read-only
 Slot mounts a fresh throw-away view of the current Sandbox stack **read-only**
 on every phase (`/sandbox` bound `ro`), whatever its Agent definition allows:
 `write_file`, `edit_file` and `bash` writes fail (`Read-only file system`) and
@@ -3185,7 +3188,10 @@ A Subagent works in its own Overlays over the current Sandbox stack
 (`overlays/<subagentId>.<slot>`); its Checkpoints are frozen from them with
 its Workflow's own keys and, on acceptance, integrated fast-forward by the
 child's own transitions (the one-shot's reviewer accept, the planned
-one-shot's last task approval). Integration is per Checkpoint in order: a
+one-shot's last task approval). A Subagent's Integration is applied when the
+batch it was proposed in is over, in proposal order, and Cache paths and
+`.gitignore`-matched files are excluded from it and dropped at it (ticket 21:
+below). Integration is per Checkpoint in order: a
 **Conflict** leaves the conflicting Checkpoint (and any Checkpoint after it)
 unapplied, records `integration: "conflict"` and the `conflictPaths` on the
 Subagent, and is reported to the orchestrator; Checkpoints before it that
@@ -3212,15 +3218,182 @@ Workflow from the transcripts: the deterministic Subagent id finds the
 recorded Subagent, its Agents are reopened by Agent id, its Overlays by
 `<subagentId>.<slot>` name and its Checkpoints by their keys, so no turn is
 repeated and no Checkpoint is frozen twice. Store schema version **15** adds
-`sessions.tiers`, `sessions.subagents` and `agents.subagent_id`.
+`sessions.tiers`, `sessions.subagents` and `agents.subagent_id`; version **16**
+adds `sessions.options` (ticket 21).
 
 Tests script a nested Agent's turns by its Agent id; `PAT_A_MAT_FAUX_SCRIPT`
 looks up `agents["<agentId>"]` first and falls back to `agents["<slot>"]`
 (backwards compatible: a script keyed by Slot id serves every Agent of that
 Slot, each from its own first turn). The faux trace's `slot` is the Agent id.
 
+## Parallel Subagents, Integration exclusions and Workflow options (ticket 21)
+
+`docs/v2/workflows.md` → "Parallel Subagents, exclusions and the integration
+worker (ticket 21)" is the author's view; `docs/adr/0009-parallel-subagents-and-deterministic-integration.md`
+is the decision.
+
+### `propose_subagent` takes a batch
+
+| Tool | Role | Arguments |
+| --- | --- | --- |
+| `propose_subagent` | orchestrator | one Subagent: `{ workflow, brief, tier? }`; several at once: `{ subagents: [{ workflow, brief, tier? }, …] }` (at most 8) — never both |
+
+Nothing else changed in the tool's contract: a legal call is still the only
+tool call in its turn, a refusal is still a `Correction:` tool result that
+changes nothing, and the outcome still comes back in the orchestrator's next
+opening (purpose `subagent-result`). Refusals a batch adds: neither form, both
+forms, an empty list, more than `MAX_SUBAGENTS_PER_BATCH` (8), an item that is
+not an object, a blank `workflow` or `brief` in an item, a blank `tier`. A
+batch of one is a batch: its Subagent is `sa-<n>` as usual.
+
+**Parallel.** The children of one batch run **at the same time**, each in its
+own Overlay over the Sandbox as it is at proposal time
+(`overlays/<subagentId>.<slot>`), each with its own Agents, Containers,
+transcripts, reviewer and Notes — the same isolation two consecutive Subagents
+had, now at once. A child's Overlay is not visible to a sibling, and nothing of
+a child is in the Sandbox until it is integrated. The **ids** are allocated
+from the proposal before any child starts (`sa-1`, `sa-2`, … in proposal
+order), so a replay derives the same ids, transcript paths, Agent rows and
+Checkpoint keys. A child that fails still does not fail the Session; aborting
+marks every non-terminal Subagent `aborted`, and closing or crashing the
+Factory resumes them all on the next start.
+
+**Integration order is proposal order.** The Integration a Subagent's own
+transitions ask for is queued and applied when the whole batch is over,
+walking the Subagents in proposal order — so which sibling becomes the Layer
+below the other is the same on every replay, whatever order the children
+resume or finish in. (A batch of one is unchanged: it integrates before its
+outcome comes back.) A child that completed before the Factory stopped but
+whose Checkpoints were never integrated (`integration: "none"` with
+`checkpoints` non-empty) has its own Workflow replayed once on the next start
+— its transcripts answer every phase, so no model is asked — and its
+Integration is applied then.
+
+### What Integration excludes, and what it drops
+
+The predicate the Factory passes to `store.integrate` (`#integrationExclude`)
+leaves out, for every Integration in a Session (a Subagent's and the Session's
+own):
+
+- the Session's **Cache paths** (already outside every Checkpoint), and
+- every file matched by a **`.gitignore` of a repository in the Sandbox**.
+
+An excluded path can neither cause a Conflict nor be named by one, and it is
+**dropped** from the Layer that is integrated: the new top Layer is a filtered
+copy of the Checkpoint holding only the kept changes (logged as `integrated
+Checkpoint L0002 as L0005 without 2 excluded paths (1 kept)`), a Checkpoint
+whose every change is excluded adds no Layer at all (`applied`, the stack
+unchanged), and a dropped **deletion** is dropped too — never does an
+Integration remove a file that is not in the Layer it adds. The Checkpoint is
+untouched: a Review view of it still shows what its Agent produced, and so does
+the Subagent's own Sandbox while it works.
+
+The `.gitignore` rules are read out of the Layer trees on the host by a **pure
+matcher** (`src/sandbox/gitignore.ts`); no `git` binary runs on Sandbox content,
+so ticket 14's host-side hardening has nothing to harden here. What it supports
+(and what it does not) is listed in `docs/v2/workflows.md`; the semantics are
+pinned against real `git check-ignore` output in `test/gitignore.test.ts`. The
+rules are evaluated against the tree the Checkpoint would leave behind (the
+Sandbox stack with the Checkpoint on top), so a `.gitignore` the Checkpoint
+adds, changes or deletes counts.
+
+### A Conflict hands the orchestrator both versions
+
+When a Subagent's Checkpoint conflicts, `Subagent.integration` is `"conflict"`
+with `conflictPaths` as before, and the Factory writes a **Conflict report**:
+
+- path: `<data dir>/sessions/<sessionId>/subagents/<subagentId>/conflict-<checkpointId>.md`
+  (written once, when the Conflict happens, and read back whenever the outcome
+  is handed to the parent — so a replay hands the same text);
+- content: for each conflicting path, **both versions** — `The Sandbox as it
+  stands now:` and `The Subagent's version (in its Checkpoint):` — each as a
+  code block, or in words: `(deleted)`, `(not there)`, `(a directory)`,
+  `(a symlink to <target>)`, `(binary file, N bytes)` (a binary is never
+  printed);
+- **bounded**: at most 5 paths are rendered in full (then a line naming the
+  rest) and at most 1500 characters per side (the head of the file, with its
+  total size). Secret values are redacted;
+- it rides in the orchestrator's `subagent-result` opening, indented under the
+  child's outcome lines (`SubagentOutcome.conflictReport`).
+
+### The integration worker's Tier
+
+The multi-task Workflow supplies one **implicit Tier**, `integration`
+(`INTEGRATION_TIER`): `{ name: "integration", bindings: { worker: { definition:
+"integration-worker" } } }`. `propose_subagent { workflow: "one-shot", brief,
+tier: "integration" }` therefore binds the child's `worker` Slot to the bundled
+`integration-worker` definition (ticket 18's; it allows every generic tool) and
+resolves every other Slot by the usual precedence — the `reviewer` Slot falls
+to the child Workflow's default binding, the bundled `reviewer`. A Tier the
+launch defines under the name `integration` wins over the implicit one. An
+unknown Tier's refusal names the implicit one:
+
+```
+Correction: this Session has no Tier "gold": its Tiers are "cheap", "wrongrole".
+The Tier `integration` is always available: it binds a child's worker Slot to the bundled integration worker
+```
+
+The worker runs in its own Overlay over the current stack (the side that was
+integrated first is in `/sandbox`; the other side is in its brief), writes the
+combined result, its own reviewer accepts, and its Checkpoint integrates
+fast-forward. Nothing is ever combined automatically: the orchestrator decides
+what the combined result is.
+
+### Workflow options and `orchestratorWrites`
+
+- `WorkflowInfo.options` (`GET /api/workflows`) lists a Workflow's options:
+  `{ name, type: "boolean", default, description, slots }` — `slots` names the
+  Slots whose Overlay the option changes (empty when it changes none).
+  `multi-task` declares one: `orchestratorWrites` (default `false`,
+  `slots: ["orchestrator"]`).
+- `LaunchSessionRequest.options` sets them; `Session.options` returns the
+  **effective** set (defaults with the launch's values), stored in
+  `sessions.options` (schema version **16**) so a resumed Session runs with the
+  same options. It is part of every `Session` body and every `session` event.
+- **`orchestratorWrites: true`** gives the multi-task orchestrator its own
+  persistent Overlay (`overlays/orchestrator`) instead of a read-only view:
+  `write_file`, `edit_file` and `bash` change that Overlay and nothing else,
+  and no child of the Session sees those writes (each child's Overlay is over
+  the Sandbox stack). The orchestrator's Agent gets **every** generic tool with
+  the option on — its Slot was `read-only`, so its definition's `allowedTools`
+  list is the read-only one — and `Session.bindings[0].allowedTools` reports
+  what it really has. When the Session's reviewer accepts the orchestrator's
+  result, the Orchestrator's Overlay is frozen into a keyed Checkpoint
+  (`orchestrator:<rounds>`) and integrated fast-forward **before** the
+  Session's Final approval; the reviewer reviewed the Sandbox stack, so the
+  orchestrator's own files were not in its view. If that Integration is a
+  **Conflict** (a Subagent changed a path the orchestrator also changed) the
+  Session fails with `Integration Conflict: the Checkpoint L0004 changes paths
+  that moved in the Sandbox since its base: …` and nothing of the orchestrator's
+  Overlay is applied. With the option off (the default) the orchestrator is the
+  read-only one of ticket 20.
+
+### Schema, files and tests
+
+- Store schema version **16**: `sessions.options` (JSON, `{}` by default).
+- New on disk: `<home>/sessions/<id>/subagents/<subagentId>/conflict-<checkpointId>.md`
+  (the Conflict report). `archive` keeps it (it is small metadata); `delete`
+  and `purge` remove it with the Session's directory.
+- New `Session` field: `options`. New `WorkflowInfo` field: `options`. New
+  `SubagentOutcome` field: `conflictReport`.
+- The Dashboard's Subagent tree (ticket 20) shows siblings as they are: nodes
+  with the same `parent` (`""` for the orchestrator's children), each with its
+  `data-status`, `data-tier`, `data-integration` and conflict paths, live over
+  the page's `session` events.
+
 ## Deliberately not here yet
 
+- **Tree limits** (ticket 22): a Session has no cap on how many Subagents run at
+  once, how deep they nest or how many it spawns in all — the orchestrator's
+  `propose_subagent` batch limit of 8 is the only bound, and the Session's
+  token budget is not enforced yet.
+- **CLI and Dashboard controls for Tiers and Workflow options**: `pat-a-mat
+  launch` has no `--tier`, `--options` or `--orchestrator-writes` flag yet, and
+  the Dashboard's launch form has no control for either; the API accepts both
+  today (`tiers`, `options`).
+- **An orchestrator that resolves a Conflict itself**: a Conflict on the
+  orchestrator's own Checkpoint (`orchestratorWrites`) fails the Session; the
+  orchestrator is not sent back to fix it.
 - **Clone credentials** (ticket 30): a `clone` source names a URL and a branch;
   the Git identity that makes a private clone work is ticket 30's, plugged into
   `SourceOptions.credentials` in `src/sandbox/sources.ts`.
