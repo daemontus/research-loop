@@ -1,36 +1,35 @@
 /**
  * The `pat-a-mat` command line.
  *
- * For now it has one subcommand, `serve`, which starts the Factory daemon.
- * Ticket 16 adds the thin client commands (`launch`, `ls`, `pause`, ...) that
- * talk to a running daemon.
+ * `serve` starts the Factory daemon; every other command (`launch`, `ls`,
+ * `pause`, `resume`, `abort`, `message`, `export`) is a thin client of the
+ * daemon's REST API (`docs/v2/api.md`) — it never calls a model, Podman or the
+ * store itself. The command table in `src/cli/spec.ts` is the single source of
+ * both the parser and `--help`.
+ *
+ * Exit codes: 0 success, 1 an API or other error, 2 a wrong command line.
  */
+import { runClientCommand } from "./cli/commands.ts";
+import { CliError, ApiRequestError, UsageError } from "./cli/errors.ts";
+import { resolveConnection, DaemonClient } from "./cli/client.ts";
+import { commandHelp, parseArgs, topLevelHelp } from "./cli/parse.ts";
+import { COMMANDS, CONNECTION_OPTIONS, findCommand, SERVE_OPTIONS, type CliCommandSpec } from "./cli/spec.ts";
 import { DEFAULT_HOST, DEFAULT_PORT, startDaemon } from "./daemon/server.ts";
 import { resolveHome } from "./daemon/paths.ts";
+import { errorMessage } from "./errors.ts";
 import { PACKAGE_NAME, VERSION } from "./version.ts";
 
-const USAGE = `${PACKAGE_NAME} ${VERSION}
+/** The exit code of a successful command. */
+export const EXIT_OK = 0;
+/** The exit code of a command that failed: an API error, an unreachable Factory, a file. */
+export const EXIT_ERROR = 1;
+/** The exit code of a wrong command line: an unknown option, a missing or conflicting argument. */
+export const EXIT_USAGE = 2;
 
-Usage:
-  pat-a-mat serve [options]      Run the Factory daemon (default command)
-  pat-a-mat --version            Print the version
-  pat-a-mat --help               Print this help
+const HEADER = `${PACKAGE_NAME} ${VERSION}`;
 
-serve options:
-  --home <dir>    Data directory (default: $PAT_A_MAT_HOME, else ~/.local/share/pat-a-mat)
-  --port <n>      TCP port (default: $PAT_A_MAT_PORT, else ${DEFAULT_PORT}; 0 picks a free port)
-  --host <addr>   Bind address (default: $PAT_A_MAT_BIND, else ${DEFAULT_HOST})
-
-Environment:
-  PAT_A_MAT_HOME    Data directory, holding factory.db and the API token file
-  PAT_A_MAT_PORT    TCP port
-  PAT_A_MAT_BIND    Bind address (loopback by default; opt in to LAN or Tailscale)
-  PAT_A_MAT_TOKEN   Use this API token instead of the one in the data directory
-
-The API token is created on first run in <data dir>/token (mode 0600). Every API
-request, the health check included, needs it:
-  curl -H "Authorization: Bearer $(cat <data dir>/token)" http://${DEFAULT_HOST}:${DEFAULT_PORT}/api/health
-`;
+/** `pat-a-mat --help`: every command, the `serve` options, the connection options and the exit codes. */
+export const USAGE = `${topLevelHelp(COMMANDS, SERVE_OPTIONS, CONNECTION_OPTIONS, HEADER)}\n`;
 
 /** What `serve` was asked to do. */
 export interface ServeArgs {
@@ -38,8 +37,6 @@ export interface ServeArgs {
   port?: number;
   host?: string;
 }
-
-class UsageError extends Error {}
 
 function parsePort(raw: string): number {
   const port = Number.parseInt(raw, 10);
@@ -98,33 +95,118 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
 
   const [command, ...rest] = argv;
 
-  if (command === "--help" || command === "-h" || command === "help") {
+  if (command === "--help" || command === "-h") {
     out(USAGE);
-    return 0;
+    return EXIT_OK;
+  }
+  if (command === "help") {
+    const wanted = rest.find((arg) => !arg.startsWith("-"));
+    if (wanted === undefined) {
+      // `pat-a-mat help [--help]`: the whole command set.
+      out(rest.some((arg) => arg === "--help" || arg === "-h") ? commandHelp(findCommand("help") as CliCommandSpec) : USAGE);
+      return EXIT_OK;
+    }
+    const spec = findCommand(wanted);
+    if (spec === undefined) {
+      err(`pat-a-mat: unknown command: ${wanted}`);
+      err(USAGE);
+      return EXIT_USAGE;
+    }
+    out(commandHelp(spec));
+    return EXIT_OK;
   }
   if (command === "--version" || command === "-v" || command === "version") {
     out(VERSION);
-    return 0;
+    return EXIT_OK;
   }
-  if (command !== undefined && command !== "serve") {
+  if (command === "serve" || command === undefined) {
+    if (rest.includes("--help") || rest.includes("-h")) {
+      out(commandHelp(findCommand("serve") as CliCommandSpec));
+      return EXIT_OK;
+    }
+    return await serve(rest, env, out, err);
+  }
+
+  const spec = findCommand(command);
+  if (spec === undefined) {
     err(`pat-a-mat: unknown command: ${command}`);
     err(USAGE);
-    return 2;
+    return EXIT_USAGE;
   }
-
   if (rest.includes("--help") || rest.includes("-h")) {
-    out(USAGE);
-    return 0;
+    out(commandHelp(spec));
+    return EXIT_OK;
   }
+  return await clientCommand(spec, rest, env, out, err);
+}
 
+/** Run one of the client commands (`launch`, `ls`, `pause`, …) against a running Factory. */
+async function clientCommand(
+  spec: CliCommandSpec,
+  argv: string[],
+  env: NodeJS.ProcessEnv,
+  out: (line: string) => void,
+  err: (line: string) => void,
+): Promise<number> {
+  let json = false;
+  try {
+    const parsed = parseArgs(spec, argv);
+    json = parsed.flags.has("--json");
+    // The connection — and with it the API token — is resolved when the
+    // command first needs it, so a wrong command line is refused before that.
+    let client: DaemonClient | null = null;
+    await runClientCommand({
+      spec,
+      parsed,
+      client: () => {
+        client ??= new DaemonClient(
+          resolveConnection(
+            { url: parsed.values.get("--url")?.[0], home: parsed.values.get("--home")?.[0] },
+            env,
+          ),
+        );
+        return client;
+      },
+      json,
+      io: { out, err },
+      cwd: process.cwd(),
+    });
+    return EXIT_OK;
+  } catch (error) {
+    if (error instanceof UsageError) {
+      err(`pat-a-mat: ${error.message}`);
+      err(`Usage: ${spec.usage}`);
+      return EXIT_USAGE;
+    }
+    if (error instanceof ApiRequestError) {
+      if (json) out(JSON.stringify(error.body ?? { error: { code: error.code, message: error.message } }));
+      err(`pat-a-mat: ${error.message}`);
+      return EXIT_ERROR;
+    }
+    if (error instanceof CliError) {
+      err(`pat-a-mat: ${error.message}`);
+      return error.exitCode;
+    }
+    err(`pat-a-mat: ${errorMessage(error)}`);
+    return EXIT_ERROR;
+  }
+}
+
+/** `pat-a-mat serve`: run the Factory daemon until SIGINT or SIGTERM. */
+async function serve(
+  rest: string[],
+  env: NodeJS.ProcessEnv,
+  out: (line: string) => void,
+  err: (line: string) => void,
+): Promise<number> {
   let args: ServeArgs;
   try {
     args = parseServeArgs(rest);
   } catch (error) {
     if (error instanceof UsageError) {
       err(`pat-a-mat: ${error.message}`);
-      err(USAGE);
-      return 2;
+      err(commandHelp(findCommand("serve") as CliCommandSpec));
+      return EXIT_USAGE;
     }
     throw error;
   }
@@ -142,13 +224,15 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
     log: out,
   });
   if (!loopback) {
-    out(`warning: bound to ${host}, not loopback: anyone who can reach this address and has the token can drive the Factory`);
+    out(
+      `warning: bound to ${host}, not loopback: anyone who can reach this address and has the token can drive the Factory`,
+    );
   }
 
   return await new Promise<number>((resolve) => {
     const stop = (signal: string): void => {
       out(`\n${signal}: stopping the Factory`);
-      void daemon.close().then(() => resolve(0));
+      void daemon.close().then(() => resolve(EXIT_OK));
     };
     process.once("SIGINT", () => stop("SIGINT"));
     process.once("SIGTERM", () => stop("SIGTERM"));

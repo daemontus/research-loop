@@ -133,6 +133,140 @@ needs only bash and coreutils. The built-in `default` **Environment** (a small D
 image) is built on the first launch that needs it and reused after that. See
 [`docs/v2/api.md`](docs/v2/api.md).
 
+## The command line
+
+`pat-a-mat` is both the daemon and its client. `serve` starts the **Factory**; every
+other command is a thin client of that same **REST API** (`docs/v2/api.md`) — it never
+calls a model, Podman or the store itself.
+
+```bash
+pat-a-mat --help                  # every command, the options and the exit codes
+pat-a-mat <command> --help        # one command's arguments and options
+pat-a-mat help <command>          # the same
+```
+
+| Command | What it does |
+|---|---|
+| `serve [options]` | Run the Factory daemon (the default when no command is given) |
+| `launch` | Launch a Session: prompt or prompt file, model, Workflow, Environment, Sandbox source |
+| `ls` | List Sessions: id, status, paused, model, cost, tokens, prompt |
+| `pause <session>` | Pause a Session: no Agent of it starts a new model request |
+| `resume <session>` | Resume a paused Session; its Agents carry on where they stopped |
+| `abort <session>` | Abort a Session for good |
+| `message <session> <agent> <text>` | Send the Operator's message to one Agent of a Session |
+| `export <session> [--out <file>]` | Download a Session's Sandbox as a tar archive |
+
+### Connecting to the Factory
+
+Every client command takes three **connection options**:
+
+| Flag | Environment | Default | Meaning |
+|---|---|---|---|
+| `--url <url>` | `PAT_A_MAT_URL` | `http://127.0.0.1:$PAT_A_MAT_PORT`, else `http://127.0.0.1:8787` | where the Factory is listening |
+| `--home <dir>` | `PAT_A_MAT_HOME` | `~/.local/share/pat-a-mat` | the data directory, to find the API token |
+| `--json` | — | off | print one JSON document on stdout instead of the human lines |
+
+The **API token** comes from `PAT_A_MAT_TOKEN`, or from `<data dir>/token` (the
+owner-only file the daemon writes on its first run). There is deliberately **no
+`--token` option**: an argument is readable by every process of the machine (`ps`), so
+the token is never passed on a command line, never put in a URL, and never printed. The
+client sends it as `Authorization: Bearer` and keeps it out of its output — even the
+CLI's own error lines name the path, never a value.
+
+### Using the CLI
+
+```bash
+# a faux Session needs no key: its turns come from a JSON script (docs/v2/api.md)
+echo '{"agents":{"worker":["Done."],"reviewer":[]}}' > /tmp/turns.json
+PAT_A_MAT_FAUX_SCRIPT=/tmp/turns.json pat-a-mat serve &
+pat-a-mat ls
+```
+
+```bash
+# launch: a prompt, or a prompt file, and a model (a configured Provider is required)
+pat-a-mat launch --prompt "Write notes.txt" --model faux/m1
+pat-a-mat launch --prompt-file task.md --model faux/m1 --auto-approve
+launched ses_512c3c1f4410: status=worker_working paused=no
+
+# the Sandbox sources, an Environment, skills, Secret grants and recipients
+pat-a-mat launch --prompt "Fix the tests" --model anthropic/claude-sonnet-4-6 \
+    --source clone --clone-url https://github.com/you/project.git --clone-branch main
+pat-a-mat launch --prompt "Work on it" --model faux/m1 --source host-path --host-path ~/projects/thing
+pat-a-mat launch --prompt "Continue" --model faux/m1 --source archive --archive export.tar
+pat-a-mat launch --prompt "Read the paper" --model faux/m1 --environment research \
+    --skill pdf-reading --secret OPENALEX_KEY --recipient me@example.com
+
+# look at what is running
+pat-a-mat ls
+ID                STATUS             PAUSED  MODEL    COST  TOKENS  PROMPT
+ses_512c3c1f4410  worker_working     no      faux/m1  -     7795    Write notes.txt
+pat-a-mat ls --json          # {"sessions":[Session, ...]} — the body of GET /api/sessions
+
+# pause, resume, abort
+pat-a-mat pause ses_512c              # `ses_512c` is a prefix of ses_512c3c1f4410
+paused ses_512c3c1f4410: status=worker_working paused=yes
+pat-a-mat resume ses_512c
+resumed ses_512c3c1f4410: status=worker_working paused=no
+pat-a-mat abort ses_512c
+aborted ses_512c3c1f4410: status=aborted paused=no
+
+# a message from the Operator to one Agent: the Slot names the Agent
+pat-a-mat message ses_512c worker "Please also check the tests"
+sent hmsg_3f9a1c02b7d4 to ses_512c3c1f4410/worker: delivered=no
+
+# download the Sandbox
+pat-a-mat export ses_512c --out sandbox.tar
+exported /home/me/sandbox.tar: 20480 bytes, sha256 9f2c...
+```
+
+- **`launch`** stores the Session and returns at once: it prints the new Session's id and
+  status and exits. `--prompt <text>` or `--prompt-file <file>` (exactly one), `--model
+  <provider/model>` (required), `--workflow <name>` (default `one-shot`, the only Workflow
+  this build has), `--environment <id>` (default the built-in `default`), `--source
+  empty|clone|host-path|archive` with `--clone-url`/`--clone-branch`, `--host-path` or
+  `--archive`, repeatable `--skill`, `--secret` and `--recipient`, and `--auto-approve`.
+  The archive of an `--archive` launch is uploaded through `POST /api/uploads` first, and
+  the CLI reports the upload id on stderr.
+- **`ls`** prints a table; a cost reads `-` for no requests, `unpriced` when the model has
+  no price, and `$0.000123 (+2 unpriced)` when some requests were priced and some were
+  not. An archived Session shows `(archived)` beside its status. With no Sessions it
+  prints `no Sessions`.
+- **`<session>`** is an exact Session id or a prefix of one that matches exactly one
+  Session. A prefix that matches several is a usage error (exit 2) that lists the
+  candidates; something that matches nothing is answered by the daemon's `404 not_found`.
+- **`message <session> <agent> <text>`** — the Slot comes before the text (`worker`,
+  `reviewer`); every argument after the Slot is joined with spaces, so quoting is
+  optional. The message is stored first and delivered when the Agent can take it: an
+  Agent waiting at `awaiting_final_approval` wakes at once, one in a phase gets it at its
+  next turn boundary, and a paused Session delivers nothing until it is resumed.
+  `delivered=no` in the answer means the message is still pending.
+- **`export`** streams the archive's bytes straight to the file (never decoded as text),
+  checks their SHA-256 against the daemon's `X-Export-Sha256` header, and writes
+  `pat-a-mat-<session id>.tar` in the current directory unless `--out` names a file.
+
+### `--json`
+
+With `--json`, **stdout is exactly one JSON document** and diagnostics stay on stderr:
+
+| Command | The document |
+|---|---|
+| `launch`, `pause`, `resume`, `abort` | the `Session` record the API answered with |
+| `ls` | `{"sessions": [Session, ...]}` |
+| `message` | the `HumanMessage` record |
+| `export` | `{"sessionId", "file", "bytes", "sha256"}` |
+
+When the daemon answers a request with an `ApiError`, the error document itself is the
+one JSON document on stdout (`{"error":{"code","message"}}`), the human line goes to
+stderr, and the exit code is 1.
+
+### Exit codes
+
+| Code | Meaning |
+|---|---|
+| `0` | success |
+| `1` | an API or other error: the daemon's error code and message on stderr (e.g. `pat-a-mat: not_found: … (HTTP 404)`, `unauthorized`, `invalid_state`), an unreachable Factory, a missing API token, a prompt file or archive that cannot be read, an export that cannot be written |
+| `2` | a wrong command line: an unknown command or option, a missing or conflicting argument, a Workflow this build does not have, or an ambiguous Session id prefix — the message and the usage line go to stderr |
+
 ## Test
 
 One command per suite:
@@ -167,8 +301,10 @@ npm run dev:web          # Vite dev server for the Dashboard, proxying /api to p
 ## Layout
 
 ```
-bin/pat-a-mat.ts         the pat-a-mat command (serve)
-src/cli.ts               argument parsing, help, serve
+bin/pat-a-mat.ts         the pat-a-mat command (serve and the client commands)
+src/cli.ts               the command dispatch, help and serve
+src/cli/                 the command table (spec.ts), the parser and help (parse.ts), the API client
+                         (client.ts), the client commands (commands.ts) and their errors (errors.ts)
 src/schema.ts            shared typebox schemas (health, API errors, Sessions, Agents, transcripts)
 src/version.ts           package name and version
 src/daemon/              the Factory daemon: HTTP API, WebSocket events, token auth, SQLite store, static Dashboard

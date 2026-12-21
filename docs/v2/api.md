@@ -12,7 +12,10 @@ Dashboard's three levels load lazily; ticket 13 added usage records, the
 estimated cost and `GET /api/usage`; ticket 14 added free space, per-Session
 and per-Layer disk use, the disk guard, the retention actions (archive, delete,
 purge), the git hazard scan, Tombstones and owner notices; ticket 16 wraps this
-API for the CLI.
+API for the CLI (`pat-a-mat launch`, `ls`, `pause`, `resume`, `abort`,
+`message`, `export` — its commands, connection and exit codes are in
+[`README.md`](../../README.md#the-command-line), and it uses no route that is
+not on this page).
 Nothing in this document is a promise about later tickets beyond what it
 already says.
 

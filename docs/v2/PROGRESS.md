@@ -19,7 +19,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
 - [x] 13: Usage and cost  (`13-usage-and-cost.md`)
 - [x] 14: Disk and retention  (`14-disk-and-retention.md`)
 - [x] 15: Notifications  (`15-notifications.md`)
-- [ ] 16: CLI  (`16-cli.md`)
+- [x] 16: CLI  (`16-cli.md`)
 - [ ] 17: Service install and first-run setup  (`17-service-install-and-first-run-setup.md`)
 - [ ] 18: Agent definitions, Slots and the generic workflow engine  (`18-agent-definitions-slots-and-the-generic-workflow.md`)
 - [ ] 19: Planned one-shot  (`19-planned-one-shot.md`)
@@ -2415,6 +2415,86 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     (bounded), so a daemon that is shut down right after raising a notification
     still sends its email.
 
+- **16 (read before 17, 19, 20, 21, 22, 30, 31, 32, R1; the commands are in
+  `README.md` → "The command line"):** the `pat-a-mat` command now has, beside
+  `serve`, the seven client commands `launch`, `ls`, `pause`, `resume`, `abort`,
+  `message`, `export` (and `help [command]`). `npm test` = **317 tests** (15 new:
+  11 in `test/cli.test.ts`, 4 in the new `test/cli-e2e.test.ts`); `cd v1 && npm
+  test` still 229. No existing test was weakened; the five ticket 02 CLI tests
+  are unchanged and still pass.
+  - **Where the code is:** `src/cli.ts` (dispatch, `EXIT_*`, `serve`),
+    `src/cli/spec.ts` (the command table: one `CliCommandSpec` per command with
+    its `synopsis`, `usage`, `arguments`, `options`, `notes` and a `daemon`
+    flag; plus `CONNECTION_OPTIONS` and `SERVE_OPTIONS`), `src/cli/parse.ts`
+    (`parseArgs`, `positionalArgs`, `commandHelp`, `topLevelHelp`),
+    `src/cli/client.ts` (`resolveBaseUrl`, `resolveToken`, `resolveConnection`,
+    `DaemonClient`), `src/cli/commands.ts` (`runClientCommand` and the seven
+    commands, `formatCost`, `promptExcerpt`, `exportFileName`),
+    `src/cli/errors.ts` (`UsageError`, `CliError`, `ApiRequestError`),
+    `src/schema.ts` (`WORKFLOW_NAMES`, derived from the `WorkflowName` union).
+    Tests: `test/cli.test.ts` (help, the command table, argument parsing, exit
+    code 2, URL/token resolution, formatting — no daemon) and
+    `test/cli-e2e.test.ts` (the CLI against a real daemon and rootless Podman);
+    helper `test/helpers/cli.ts` (`runCli`, `cliEnv`, `CliRunner`).
+  - **The table is the single source of truth.** The parser reads a command's
+    options from `spec.ts`, `--help` is printed from it, and the tests iterate
+    it: a new option cannot be parsed and undocumented, or documented and
+    unparsed. `test/cli.test.ts` also pins the **documented command list**
+    (`DOCUMENTED_COMMANDS`) — adding a command means adding its spec, its help
+    assertions come for free, and the test fails until the list is updated.
+  - **For 19, 20, 21, 32 (new Workflow names):** add the literal to the
+    `WorkflowName` union in `src/schema.ts`. `WORKFLOW_NAMES` (exported right
+    below it) is derived from that union, and the CLI's `--workflow` check
+    reads it, so `--workflow <new name>` starts working with no CLI change.
+    `pat-a-mat launch --workflow x` with an unknown name is a usage error
+    (exit 2, before any request); the CLI never sends a name the schema does
+    not have.
+  - **For 17 (service install):** `pat-a-mat serve` is untouched — same flags,
+    same startup lines, same SIGTERM/SIGINT path; `serve --help` is now printed
+    from the command table (it still contains `serve options:` and the three
+    flags, and the top-level `--help` still documents `--home`/`--port`/`--host`,
+    `PAT_A_MAT_HOME` and the `Authorization: Bearer` curl line, which is what
+    ticket 02's tests assert). A systemd unit or launchd agent keeps invoking
+    `pat-a-mat serve`; the client commands read `PAT_A_MAT_URL`/`PAT_A_MAT_TOKEN`
+    and are unaffected by the unit.
+  - **For 22 (tree limits and token budget) and 30/31 (Projects, GitHub):** a
+    new launch option is one `CliOption` entry in `launch.options` in
+    `src/cli/spec.ts`, one line in `runLaunch` (which already builds a
+    `LaunchSessionRequest` and omits what was not given) and one test. The
+    `--json` output is the `Session` record, so a new `Session` field shows up
+    there with no CLI change. `--recipient` is repeatable and already maps to
+    `recipients`; 30's Project defaults will be the daemon's job, so the CLI
+    needs no change unless it gains a `--project` flag.
+  - **For R1:** the CLI is REST-only (no WebSocket, no transcript command, no
+    polling command: `launch` prints the new Session and exits, `ls` is one GET).
+    It has no `--token` option on purpose (a token in argv is in `ps`) — do not
+    add one. `test/helpers/cli.ts`'s `CliRunner` fails a test that passes the
+    token in argv and `assertTokenNeverLeaked()` checks argv, stdout and stderr
+    of every run.
+  - **Canonical session id resolution** (`resolveSessionId`): exact id, else a
+    prefix that matches exactly one Session; several matches are a usage error
+    (exit 2) naming the candidates; no match is sent to the API as given, so the
+    daemon answers `404 not_found` and the CLI exits 1. Every client command
+    resolves its `<session>` this way (one extra `GET /api/sessions`).
+  - **Exit codes** (documented in `--help`, in each client command's help and in
+    the README): `0` success, `1` an API or other error (the daemon's
+    `ApiError` printed as `pat-a-mat: <code>: <message> (HTTP <status>)`, an
+    unreachable Factory, a missing token, an unreadable prompt file or archive,
+    an unwritable export), `2` a wrong command line. Argument validation happens
+    **before** the token is read or a connection is resolved (the client is
+    created lazily), so a usage error is exit 2 even with no daemon and no token
+    file.
+  - **`--json`** puts exactly one JSON document on stdout and keeps diagnostics
+    on stderr (`JSON.parse(stdout)` is asserted). On an API error with `--json`,
+    the `ApiError` document itself is the document on stdout and the human line
+    goes to stderr (exit 1). A local error (usage, unreachable, missing token)
+    writes nothing to stdout.
+  - **Getting started cheaply:** a Session whose faux turns only call control
+    tools (`submit_result` / `accept_result`, `--auto-approve`) starts no
+    Container and completes in under a second, so launch-flag tests are cheap
+    (`test/cli-e2e.test.ts` launches nine such Sessions in ~5 s). One faux script
+    file serves several Sessions: `consumed` starts at 0 per Agent transcript.
+
 ## Decisions for human review
 
 - **01:** Verdict **viable with changes** (see `docs/v2/prototypes/01-overlay.md`).
@@ -4393,5 +4473,88 @@ podman inspect --format '{{json .Mounts}}' pat-a-mat-<id>-worker -> same Destina
   - **No new ADR.** Nothing in `docs/adr/` is contradicted: ADR-0005's hub
     carries one more event kind unchanged, and the store/secrets/notification
     choices follow ADR-0003 and ticket 09's Secret model.
+
+- **16:** the CLI's shape and every decision the ticket left open (the commands
+  are documented in `README.md` → "The command line" and in `--help`).
+  - **Parser: hand-rolled, no new dependency.** `src/cli/parse.ts` reads the
+    options of a command from the table in `src/cli/spec.ts`
+    (`--flag value` and `--flag=value`, `--` ends the options, repeatable
+    options keep every value in order, single-dash short options do not exist
+    except `-h`). `node:util`'s `parseArgs` was not used: its errors and its
+    handling of repeatables and positionals are not ours to word, and the
+    table-driven help needed the option list anyway. **No package was added.**
+  - **Connection resolution.** Base URL: `--url`, then `PAT_A_MAT_URL`, then
+    `http://127.0.0.1:$PAT_A_MAT_PORT`, then `http://127.0.0.1:8787`; a URL
+    without a scheme gets `http://`, a trailing slash is dropped, anything but
+    http/https is refused (exit 1). Token: `PAT_A_MAT_TOKEN` when it is set and
+    not blank, else `<data dir>/token` (the same home resolution as the daemon:
+    `--home`, `PAT_A_MAT_HOME`, XDG default). **There is no `--token` option** —
+    an argument is readable by every process of the machine, which is exactly
+    what the token file with mode 0600 exists to avoid; the CLI says where a
+    token comes from instead. The token is only ever an `Authorization: Bearer`
+    header: never in a URL, never printed, never logged (asserted for argv,
+    stdout and stderr of every CLI run in the e2e tests). One request waits at
+    most 300 s (`REQUEST_TIMEOUT_MS`) so a hung daemon cannot hang the CLI
+    forever; a real launch of a cold Environment can legitimately take minutes.
+  - **`--model` is required, with no default.** The API requires it and the
+    CLI invented no Provider: `launch` without `--model` is a usage error (2).
+    `--workflow` defaults to `one-shot` (the only name in `WORKFLOW_NAMES`,
+    derived from the `WorkflowName` union in `src/schema.ts`); an unknown name
+    is refused by the CLI (exit 2) before anything is sent. `--environment`
+    defaults to the daemon's `default` (the field is omitted when the flag is
+    absent). `launch` does **not** wait: it prints `launched <id>:
+    status=<status> paused=<yes|no>` (or the whole Session with `--json`) and
+    exits — a `--wait`/follow mode is not in this ticket and would need the
+    WebSocket or polling.
+  - **`--source` flags.** `--source empty|clone|host-path|archive` names the
+    kind; the kind's own flag supplies the value (`--clone-url` `[--clone-branch]`,
+    `--host-path`, `--archive <file>`). Without `--source` the kind is inferred
+    from the flag given (and is `empty` when none is), a flag that belongs to
+    another kind is a usage error, and a missing value flag is a usage error.
+    `--archive <file>` uploads the file through `POST /api/uploads?name=<basename>`
+    and launches with `source.upload`; the upload id is reported on **stderr**
+    (`uploaded N bytes as upl_…`) so stdout stays one parseable line.
+  - **`message` argument order: `pat-a-mat message <session> <agent> <text>`**
+    — the ticket writes `message <agent> "..."`, but a message must name a
+    Session, so the Session comes first, then the Slot (`worker`, `reviewer`,
+    or any Slot a later Workflow has), then the text. The text is variadic:
+    every argument after the Slot is joined with single spaces, so
+    `pat-a-mat message ses_x worker please check the tests` and the quoted form
+    are equivalent. An unknown Slot is the daemon's `404 not_found`, a message
+    to a Session that is over is `409 invalid_state` (both exit 1).
+  - **Session id matching: exact id, else an unambiguous prefix** (documented in
+    each command's help, in the top-level help's exit-code list and in the
+    README). A prefix matching several Sessions is a usage error (exit 2) that
+    lists the candidates; one matching none is passed to the API so the daemon's
+    `404 not_found` is what the Operator sees (exit 1). Every client command
+    resolves its id this way, which costs one extra `GET /api/sessions`.
+  - **Output formats** (all asserted in the tests). Human lines are one line,
+    `<verb> <session id>: status=<status> paused=<yes|no>` for `launch`, `pause`,
+    `resume` and `abort`; `sent <message id> to <session id>/<slot>:
+    delivered=<yes|no>` for `message` (`no` while the message is pending — the
+    201 answer comes before delivery); `exported <file>: <bytes> bytes, sha256
+    <hex>` for `export`; a padded table with a header line for `ls`
+    (`ID STATUS PAUSED MODEL COST TOKENS PROMPT`), `no Sessions` when there are
+    none, and `unpriced` / `$0.000123 (+2 unpriced)` for costs (ticket 13's
+    wording). `--json` prints the API's own record (Session, HumanMessage,
+    `{sessions: […]}`) or `{sessionId, file, bytes, sha256}` for `export`.
+  - **Export:** the default file is `pat-a-mat-<session id>.tar` in the current
+    directory, the id sanitised to `[A-Za-z0-9._-]` (a UUID-style id is
+    unchanged) so a future id format can never steer the path; `--out <file>`
+    overrides. The bytes are piped from the response stream into a hash
+    transform and a write stream (`Readable.fromWeb` + `pipeline`), never
+    decoded as text; the CLI compares its own SHA-256 with the daemon's
+    `X-Export-Sha256` header and, if they differ, deletes the file and exits 1.
+    A failed export leaves no file behind. `-` (stdout) is not supported.
+  - **Help is generated from the command table.** `pat-a-mat --help` lists every
+    command with its synopsis and one-line description, the `serve` options, the
+    connection options, the environment and the exit codes;
+    `pat-a-mat <command> --help` (and `pat-a-mat help <command>`, the same text)
+    lists the command's arguments, options, connection options and notes. The
+    command table now includes `help` itself. Ticket 02's help assertions still
+    pass unchanged, and `serve --help` is generated from the same table.
+  - **No new ADR.** ADR-0001…0006 are untouched: the CLI is a client of the
+    documented REST API (SPEC's "The CLI uses the same API"), introduces no
+    state, no route and no service.
 
 ## Milestone summaries

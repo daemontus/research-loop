@@ -178,9 +178,23 @@ export type UsageReport = Static<typeof UsageReport>;
 // Sessions and Agents
 // ---------------------------------------------------------------------------
 
-/** The Workflows this build can run. Ticket 18 adds more. */
+/**
+ * The Workflow names this build can run. Ticket 18 adds the generic engine's
+ * Workflows here and tickets 19, 20, 21 and 32 add their names to this union;
+ * everything that has to know them — the API schema, and the CLI's
+ * `--workflow` check (`WORKFLOW_NAMES`, below) — reads it from here.
+ */
 export const WorkflowName = Type.Union([Type.Literal("one-shot")], { $id: "WorkflowName" });
 export type WorkflowName = Static<typeof WorkflowName>;
+
+/**
+ * Every Workflow name of `WorkflowName`, as plain strings, for the client that
+ * has to check a name before it sends it (the CLI's `--workflow`): the same
+ * union the API validates against, so the two cannot disagree.
+ */
+export const WORKFLOW_NAMES: readonly WorkflowName[] = WorkflowName.anyOf.map(
+  (member) => member.const as WorkflowName,
+);
 
 /**
  * A Session's status. For a one-shot Session it is also the Workflow's state:

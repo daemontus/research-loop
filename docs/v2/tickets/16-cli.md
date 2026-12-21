@@ -12,6 +12,6 @@
 - `export`.
 
 **Acceptance criteria**
-- [ ] End-to-end test that drives a faux Session entirely through the CLI.
-- [ ] `--help` documents every command.
+- [x] End-to-end test that drives a faux Session entirely through the CLI.
+- [x] `--help` documents every command.
 
