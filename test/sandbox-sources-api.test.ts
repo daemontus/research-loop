@@ -25,7 +25,7 @@ import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 
 import { manifestOf } from "../src/sandbox/format.ts";
-import { DEFAULT_IDLE_GRACE_SECONDS } from "../src/schema.ts";
+import { DEFAULT_DISK_GUARD_FREE_BYTES, DEFAULT_IDLE_GRACE_SECONDS } from "../src/schema.ts";
 import { openSandbox, sandboxStoreRoot } from "../src/sandbox/store.ts";
 import { ARCHIVE_LIMITS, extractTarFile, writeTarFile } from "../src/sandbox/tar.ts";
 import {
@@ -158,8 +158,13 @@ test("Import roots are settings, and a host-path source inside one reaches the w
   // No Import root is configured to begin with.
   const initial = await getJson(`${daemon.url}/api/settings`, daemon.token);
   assert.equal(initial.status, 200);
-  // The Settings shape grew in ticket 12: the idle grace period is a Setting too.
-  assert.deepEqual(initial.body, { importRoots: [], idleGraceSeconds: DEFAULT_IDLE_GRACE_SECONDS });
+  // The Settings shape grew in ticket 12 (the idle grace period) and again in
+  // ticket 14 (the disk guard's free-space threshold): the defaults are reported.
+  assert.deepEqual(initial.body, {
+    importRoots: [],
+    idleGraceSeconds: DEFAULT_IDLE_GRACE_SECONDS,
+    diskGuardFreeBytes: DEFAULT_DISK_GUARD_FREE_BYTES,
+  });
   const launchBody = {
     prompt: "Read seed.txt.",
     model: "faux/m1",
@@ -185,6 +190,7 @@ test("Import roots are settings, and a host-path source inside one reaches the w
     assert.deepEqual((await getJson(`${daemon.url}/api/settings`, daemon.token)).body, {
       importRoots: [],
       idleGraceSeconds: DEFAULT_IDLE_GRACE_SECONDS,
+      diskGuardFreeBytes: DEFAULT_DISK_GUARD_FREE_BYTES,
     });
   }
 
@@ -194,10 +200,12 @@ test("Import roots are settings, and a host-path source inside one reaches the w
   assert.deepEqual(saved.body, {
     importRoots: [fs.realpathSync(roots)],
     idleGraceSeconds: DEFAULT_IDLE_GRACE_SECONDS,
+    diskGuardFreeBytes: DEFAULT_DISK_GUARD_FREE_BYTES,
   });
   assert.deepEqual((await getJson(`${daemon.url}/api/settings`, daemon.token)).body, {
     importRoots: [fs.realpathSync(roots)],
     idleGraceSeconds: DEFAULT_IDLE_GRACE_SECONDS,
+    diskGuardFreeBytes: DEFAULT_DISK_GUARD_FREE_BYTES,
   });
   assert.equal((await sendMethod(`${daemon.url}/api/settings`, daemon.token, "DELETE")).status, 405);
 

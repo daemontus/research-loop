@@ -164,7 +164,9 @@ test("addToUsageTotals sums requests, counts unpriced ones and adds the stored c
 test("the store records usage, keeps the rates applied and rolls totals up per Agent, Session, Provider and day", (t) => {
   const store = tempStore(t);
   assert.equal(store.schemaVersion(), SCHEMA_VERSION);
-  assert.equal(SCHEMA_VERSION, 9, "the usage records are migration 9");
+  // Migrations 10 and 11 are ticket 14's: retention (archive, finish time,
+  // tombstones) and owner notices.
+  assert.equal(SCHEMA_VERSION, 11, "the usage records are migration 9; retention is 10, notices 11");
   assert.deepEqual(store.usageTotals(), emptyUsageTotals(), "no requests yet");
 
   const first = store.recordUsage({

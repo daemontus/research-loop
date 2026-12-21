@@ -18,6 +18,7 @@ import { FactoryStore } from "../src/daemon/store.ts";
 import { startDaemon } from "../src/daemon/server.ts";
 import { FactoryError } from "../src/errors.ts";
 import {
+  DEFAULT_DISK_GUARD_FREE_BYTES,
   DEFAULT_IDLE_GRACE_SECONDS,
   MAX_IDLE_GRACE_SECONDS,
   MIN_IDLE_GRACE_SECONDS,
@@ -193,13 +194,20 @@ test("the idle grace Setting defaults to 10 minutes, is validated, and absent fi
       },
     });
     assert.equal(DEFAULT_IDLE_GRACE_SECONDS, 600, "ten minutes by default");
-    assert.deepEqual(settings.get(), { importRoots: [], idleGraceSeconds: 600 });
+    // The Settings shape grew again in ticket 14: the disk guard's free-space
+    // threshold is a Setting too, and its default is 10 GiB.
+    const defaults = { importRoots: [], idleGraceSeconds: 600, diskGuardFreeBytes: DEFAULT_DISK_GUARD_FREE_BYTES };
+    assert.deepEqual(settings.get(), defaults);
     assert.equal(settings.idleGraceMs(), 600_000);
-    assert.deepEqual(settings.update({}), { importRoots: [], idleGraceSeconds: 600 });
+    assert.deepEqual(settings.update({}), defaults);
     assert.equal(changes, 0, "an empty update writes nothing");
 
     // A fraction is fine: tests need a fraction of a second.
-    assert.deepEqual(settings.update({ idleGraceSeconds: 0.5 }), { importRoots: [], idleGraceSeconds: 0.5 });
+    assert.deepEqual(settings.update({ idleGraceSeconds: 0.5 }), {
+      importRoots: [],
+      idleGraceSeconds: 0.5,
+      diskGuardFreeBytes: DEFAULT_DISK_GUARD_FREE_BYTES,
+    });
     assert.equal(settings.idleGraceMs(), 500);
     assert.equal(changes, 1);
     assert.equal(store.getSetting(IDLE_GRACE_SETTING)?.value, "0.5", "stored as the JSON number of seconds");

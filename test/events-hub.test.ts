@@ -74,6 +74,11 @@ function sessionOf(id: string, status = "worker_working"): Session {
     autoApproveFinal: false,
     status: status as Session["status"],
     paused: false,
+    // Archived, its archive time and its finish time are ticket 14's fields;
+    // the hub only carries them along.
+    archived: false,
+    archivedAt: null,
+    finishedAt: null,
     environment: "default",
     image: null,
     secrets: [],
@@ -399,4 +404,55 @@ test("a client frame larger than the schema or garbage never crashes the hub", (
   connection.receive(JSON.stringify({ type: "unknown" }));
   assert.equal(sink.last()?.code, "invalid_request");
   assert.equal(connection.authenticated, true);
+});
+
+test("an owner notice reaches every subscription, and a removed Session only its own views (ticket 14)", () => {
+  const hub = makeHub();
+  const overview = connected(hub);
+  const sessionA = connected(hub);
+  const sessionB = connected(hub);
+  const transcriptA = connected(hub);
+  overview.connection.receive(JSON.stringify({ type: "subscribe", view: { kind: "overview" } }));
+  sessionA.connection.receive(JSON.stringify({ type: "subscribe", view: { kind: "session", sessionId: "ses_a" } }));
+  sessionB.connection.receive(JSON.stringify({ type: "subscribe", view: { kind: "session", sessionId: "ses_b" } }));
+  transcriptA.connection.receive(
+    JSON.stringify({ type: "subscribe", view: { kind: "transcript", sessionId: "ses_a", slot: "worker" } }),
+  );
+
+  const notice = {
+    id: "ntc_000000000001",
+    kind: "disk_guard" as const,
+    title: "Free disk space is below the threshold",
+    message: "Free space is low.",
+    sessionId: null,
+    createdAt: "2026-01-01T00:00:00.000Z",
+    readAt: null,
+  };
+  hub.notice(notice);
+  // A notice is about the Factory, not one view: every subscription gets it.
+  for (const client of [overview, sessionA, sessionB, transcriptA]) {
+    assert.equal(client.sink.events().length, 1, "the notice reached every subscription");
+    assert.deepEqual(client.sink.events()[0]?.event, { kind: "notice", notice });
+  }
+  // A connection with no subscription at all gets nothing.
+  const idle = connected(hub);
+  hub.notice({ ...notice, id: "ntc_000000000002" });
+  assert.deepEqual(idle.sink.events(), []);
+
+  // A removed Session is dropped by the overview, by its own Session view and
+  // by its Agents' transcripts — and by nobody else.
+  const seqBefore = (client: { sink: FakeSink }): number => client.sink.events().length;
+  const before = {
+    overview: seqBefore(overview),
+    sessionA: seqBefore(sessionA),
+    sessionB: seqBefore(sessionB),
+    transcriptA: seqBefore(transcriptA),
+  };
+  hub.sessionRemoved("ses_a");
+  assert.equal(seqBefore(overview), before.overview + 1);
+  assert.equal(seqBefore(sessionA), before.sessionA + 1);
+  assert.equal(seqBefore(transcriptA), before.transcriptA + 1);
+  assert.equal(seqBefore(sessionB), before.sessionB, "another Session's view is not told");
+  assert.deepEqual(sessionA.sink.events().at(-1)?.event, { kind: "session.removed", sessionId: "ses_a" });
+  assert.deepEqual(transcriptA.sink.events().at(-1)?.event, { kind: "session.removed", sessionId: "ses_a" });
 });

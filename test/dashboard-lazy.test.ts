@@ -15,6 +15,15 @@ import { chromium, type Page } from "playwright";
 import { getJson, postJson, removeTestHome, startDaemonProcess, waitFor } from "./helpers/daemon.ts";
 import { writeScript } from "./helpers/session.ts";
 
+/** A size as the Dashboard prints it ("12.3 kB", "1.5 GB") agrees with its byte count. */
+function assertSizeText(text: string, bytes: number): void {
+  const match = /^([\d.]+) (B|kB|MB|GB|TB)$/.exec(text.trim());
+  assert.ok(match !== null, `a size is printed: ${JSON.stringify(text)}`);
+  const units: Record<string, number> = { B: 1, kB: 1024, MB: 1024 ** 2, GB: 1024 ** 3, TB: 1024 ** 4 };
+  const shown = Number(match[1]) * (units[match[2] as string] as number);
+  assert.ok(shown >= bytes - 1 && shown <= bytes + (units[match[2] as string] as number) * 0.06, `${text} matches ${bytes} bytes`);
+}
+
 async function unlock(page: Page, url: string, token: string): Promise<void> {
   await page.goto(url, { waitUntil: "domcontentloaded" });
   await page.getByLabel("API token").fill(token);
@@ -94,7 +103,19 @@ test("a one-shot Session skips the Session page; the overview shows progress, ac
   assert.equal((await row.getByTestId("session-cost").textContent())?.trim(), "—");
   assert.equal((await row.getByTestId("session-cost-note").textContent())?.trim(), "unpriced");
   assert.match((await row.getByTestId("session-tokens").textContent()) ?? "", /^[\d,]+ tokens$/);
-  assert.equal((await row.getByTestId("session-disk").textContent())?.trim(), "—");
+  // The disk cell is real now (ticket 14): the daemon measured this Session's
+  // directory, so the cell shows its bytes and the number it prints agrees with
+  // the byte count it carries.
+  const diskCell = row.getByTestId("session-disk");
+  await waitFor("the overview to show the Session's disk use", async () => {
+    const raw = await diskCell.getAttribute("data-bytes");
+    return raw !== null && raw !== "" && Number(raw) > 0 ? Number(raw) : null;
+  });
+  const diskBytes = Number(await diskCell.getAttribute("data-bytes"));
+  assert.ok(diskBytes > 1024, `a real Sandbox takes real room (${String(diskBytes)} bytes)`);
+  assertSizeText((await diskCell.textContent()) ?? "", diskBytes);
+  assert.match((await row.getByTestId("session-layers-count").textContent()) ?? "", /^(\d+ Layers?|no Layers)$/);
+  assert.match((await page.getByTestId("storage-free").textContent()) ?? "", /^[\d.]+ (B|kB|MB|GB|TB) free$/);
 
   // Opening the one-shot Session from the overview goes straight to its
   // Agent's transcript — no Session page in between.
