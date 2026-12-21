@@ -75,6 +75,8 @@ Responses also carry `Cache-Control: no-store`.
 | 400 | `role_mismatch` | a Slot binding named an Agent definition whose Role is not the Role the Slot requires (ticket 18) |
 | 400 | `missing_slot_binding` | a Slot has neither a binding at launch nor a default binding in its Workflow (ticket 18) |
 | 400 | `not_bundled` | resetting an Agent definition that is not a bundled one (ticket 18) |
+| 400 | `unknown_compaction_strategy` | a Slot binding named a Compaction strategy nothing registered; the message lists what is (ticket 26) |
+| 400 | `compaction_model_required` | a Slot bound a Compaction strategy that compacts with a model of its own and named no compaction model (ticket 26) |
 | 400 | `invalid_skill` | a local skill folder, or what the `skills` CLI installed, is not a usable skill: no `SKILL.md`, a missing or invalid name or description, a symbolic link or special file, or over the caps (ticket 10) |
 | 401 | `unauthorized` | no valid bearer token |
 | 404 | `not_found` | no such Session, Agent Slot, Secret, Skill or API route |
@@ -144,7 +146,7 @@ reported); each Agent's own `model` is its Slot's effective model.
 
 #### Per-Slot bindings (ticket 18)
 
-A Slot binding is `{ definition, model?, environment?, skills? }`:
+A Slot binding is `{ definition, model?, environment?, skills?, compaction? }`:
 
 - **`definition`** is the id of an Agent definition (`GET /api/agent-definitions`)
   whose Role must be the Slot's Role (`400 role_mismatch` otherwise; the
@@ -161,6 +163,11 @@ A Slot binding is `{ definition, model?, environment?, skills? }`:
 - The definition's **`allowedTools`** filters the generic tools the Slot's
   Agent is offered; the Workflow's control tools are always added by the
   engine.
+- **`compaction`** (ticket 26) is `{ strategy?, model? }`: how this Slot
+  compacts its context before a model request — the Compaction strategy and
+  the compaction model (a model of any configured Provider). Omitted fields
+  mean `truncation` and no compaction model. See "Context compaction (ticket
+  26)" below.
 
 The Agent's system prompt is `definition.body` + the `## Environment` section
 of the Slot's Environment + the `## Skills` section of the Slot's skills, and

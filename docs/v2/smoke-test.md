@@ -199,7 +199,10 @@ In the launch form:
 - **Model**: `faux/m1` (the combobox takes a `<provider>/<model>` string; the
   faux Provider is listed with its model `m1`)
 - **Environment**: `default`, **Source**: `empty` (the defaults)
-- leave Secrets, skills, recipients and advanced options alone
+- leave Secrets, skills, recipients and advanced options alone (the Slot
+  bindings section also offers each Slot's **compaction strategy** and
+  **compaction model** — ticket 26; both default to nothing, which is
+  `truncation` with no compaction model)
 - press **Launch**
 
 Success: the page does **not** show a Session page — a one-shot Session skips
@@ -913,6 +916,31 @@ Session's Containers.
   `GET /api/tombstones`); **Purge** removes everything, usage records included.
 - **Nested rootless Podman** — an Environment with the nested-Podman flag set,
   exercised by `test/nested-podman.test.ts` (it needs the nested base image).
+
+## The run recorded for ticket 26
+
+Ticket 26 (the compaction framework) changed the launch form visibly — each
+Slot's binding gained a **Compaction strategy** select and a **Compaction
+model** field, and the agent page gained a **Context compaction** panel — so
+the scripted smoke run (`node scripts/v2/smoke-run.mjs`) was run again on the
+submitted tree, unchanged:
+
+```
+$ TMPDIR=/dev/shm/tmp node scripts/v2/smoke-run.mjs        # exit 0, ~2 min at load 16
+… (the same three Sessions as R2: overview, planned, multi-task)
+  - planned: tasks: both tasks are done (2 of 2 tasks done); the Session waits for the Final approval
+  - multi-task: tree: sa-1 completed/applied, sa-2 completed/conflict (… integration: conflict (shared.txt)), sa-3 completed/applied (Tier integration)
+  - overview: all Sessions: 3 Sessions listed (one archived)
+```
+
+Nothing in the scripted run needed changing: the two new launch-form controls
+sit inside the Slot binding section the run already fills in, and they default
+to empty (the daemon's `truncation`, no compaction model). The compaction path
+itself is covered by `test/compaction-e2e.test.ts` and
+`test/dashboard-compaction.test.ts`, which pin the faux model's context window
+(`PUT /api/providers/faux/models/m1 {contextWindow, maxTokens}`) to make a
+Session cross its threshold deterministically — see `docs/v2/api.md` → "Context
+compaction (ticket 26)".
 
 ## The run recorded for R2
 

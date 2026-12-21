@@ -5731,6 +5731,10 @@ export class Factory {
   }): CompactionProvider {
     const { running, agentRow, slot, binding, model } = input;
     const sessionId = running.id;
+    // A Session launched with a strategy this Factory does not have (a test's
+    // own strategy, or a Session recovered by a build that lost it) truncates
+    // rather than failing a request: the launch validated the name, and a
+    // compaction must never break a recovered Session.
     const entry = this.#compactionStrategies.get(binding.compaction.strategy) ?? truncationEntry();
     const budget = contextBudgetFor(model.model);
     const spec = binding.compaction.model;
