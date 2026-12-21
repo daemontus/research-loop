@@ -2144,9 +2144,9 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     byte count to ±1 byte, which the printed unit's one-decimal rounding can
     exceed; it now allows half a tenth of the unit and reads the text and
     `data-bytes` in one DOM read) 279 tests in **371.4 s** and again in the
-    next run; then after the two hardening refusals 281 tests in **341.3 s**
-    and **460.0 s** (two green runs; the host was clearly busier on the
-    second). The host was shared, so wall time tracks load; the
+    next run; then after the two hardening refusals 281 tests in **341.3 s**,
+    **460.0 s** and **322.8 s** (three green runs; the host was clearly busier
+    on the second). The host was shared, so wall time tracks load; the
     added tests are ~14 s of test time. v1 stays 229.
   - **Gotchas.** (1) `Factory.recover()` (which `startDaemon` always runs)
     removes the shared **caches**, the `/skills` views and the non-integrated
