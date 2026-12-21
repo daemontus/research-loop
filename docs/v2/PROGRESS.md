@@ -2814,7 +2814,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
   - **Two authoring rules are now checked at start-up** by `validateWorkflowDefinition`: a `legal` tool listed twice in one state, and a legal tool shared by two states of the same Slot (recovery counts a state's handoffs by tool in the Slot's whole transcript). Reuse across two *different* Slots is fine. **For 32/33 and any new Workflow:** give each state of a Slot its own legal tool names.
   - **The guide and its compiled example.** `docs/v2/workflows.md` gained an authoring-API table and an "Author checklist"; every snippet imports from `./index.ts`. Its "A compact custom Workflow" block is mirrored in `test/workflow-author-api.test.ts`, which runs it on the engine, compares the mirror with the guide's block, checks that every export of `index.ts` is named in the guide, and that every `host.<name>` the guide writes is a `WorkflowHost` member (and every member is in the Effects table). **Add an export to `index.ts` → name it in the guide; the test will fail otherwise.**
   - **The smoke run covers M2.** `node scripts/v2/smoke-run.mjs` (~31 s) runs three Sessions in one daemon: the R1 one-shot, a **planned one-shot** (Plan tasks `in progress` → `done`, an approved amendment to version 2, Final approval) and a **multi-task** from a temp git repository whose Import root is saved through the Settings page (two parallel Subagents conflicting on `shared.txt`, the Conflict report on disk, the integration worker's `Tier integration` node, the flattened `shared.txt` is `one\ntwo\n`). It rewrites the same script file before each launch (the faux Provider reads the script at every launch), and cleans up in `finally` even on a failure (exit 1). `docs/v2/smoke-test.md` steps 13–14 are the by-hand version with both scripts and what success looks like.
-  - **Test count and timings:** 475 tests (467 + 8 in `test/workflow-author-api.test.ts`); no existing assertion changed — the fakes' `savePlan` became `async` and their `reviewRejectionLimit` key became `blockForReviewRejectionLimit`. Baseline before the review: 467/467 in 211.4 s at load 2.1–2.8 (`TMPDIR=/dev/shm/tmp`); after the change 475/475 in 207.3 s at load 1.1–2.9; the final two runs are recorded below. `cd v1 && npm test` 229; glossary, `--noUnusedLocals` (both projects) and the export scan clean.
+  - **Test count and timings:** 475 tests (467 + 8 in `test/workflow-author-api.test.ts`); no existing assertion changed — the fakes' `savePlan` became `async` and their `reviewRejectionLimit` key became `blockForReviewRejectionLimit`. Baseline before the review: 467/467 in 211.4 s at load 2.1–2.8 (`TMPDIR=/dev/shm/tmp`); after the change 475/475 in 207.3 s at load 1.1–2.9; all seven later full runs were green (204.8–211.6 s); the final two on the submitted tree are in the R2 acceptance demo. `cd v1 && npm test` 229; glossary, `--noUnusedLocals` (both projects) and the export scan clean.
   - **Gotchas:** (1) `test/slot-bindings-e2e.test.ts`'s unusable-model fixture is `nowhere/m1` now (`400 provider_not_configured`, message `no Provider "nowhere" is configured`) — no catalog Provider name in that test. (2) The smoke run needs `git` on `PATH` (it makes a temp repository under its temp dir; `--keep` keeps it with the screenshots). (3) Unused exports removed in R2: `SubagentProposalParse`, `amendmentOf`, `reviewerAmendmentMessage`, `reviewerPlanMessage`, `INTEGRATION_TIER_NAME`, `skillProposalOf` — the message builders named in `workflows.md` and `INTEGRATION_TIER` stay exported. (4) The engine's own host (`WorkflowEngineHost`) is not the author's `WorkflowHost`: `blockForReviewRejectionLimit`, `runPhase`, `setStatus`, `awaitFinalApproval`, `subagentId`, `data()` live on the former.
 
 ## Decisions for human review
@@ -5913,13 +5913,15 @@ $ TMPDIR=/dev/shm/tmp npm test           # 475 tests in 89 files
   before the review (3eed90a): 467 pass, 0 fail — 211.4 s at load 2.1–2.8
   after the refactor:          475 pass, 0 fail — 207.3 s at load 1.1–2.9
 
-  the submitted tree (three consecutive full runs on the same code; the
-  commits after bee2246 only edit this file):
-  run A: 475 pass, 0 fail — 204.8 s at load 1.0–2.5 (exit 0)
-  run B: 475 pass, 0 fail — 207.9 s at load ~2.4 (the wrapper shell was cut
-         off by the harness tool timeout just after it started; the test
-         process itself ran to the end with "pass 475, fail 0")
-  run C: 475 pass, 0 fail — 208.1 s at load 2.0–3.1 (exit 0)
+  earlier in R2, five more full green runs of the 475 tests:
+  load 1.0–2.5  204.8 s (exit 0)
+  load ~2.4     207.9 s (the wrapper shell was cut off by the harness tool
+                timeout just after it started; the test process itself ran
+                to the end with "pass 475, fail 0")
+  load 2.0–3.1  208.1 s (exit 0)
+  on the submitted tree (ff6a1b4, two consecutive full runs):
+  run D: 475 pass, 0 fail — 211.6 s at load 1.7–2.6 (exit 0)
+  run E: 475 pass, 0 fail — 206.0 s at load 2.4–2.9 (exit 0)
 
 $ cd v1 && npm test                      # 229 pass, 0 fail — 1.9 s
 
@@ -6394,12 +6396,12 @@ LLM, no GitHub.
 - **Runs** (`--test-concurrency=2`, `TMPDIR=/dev/shm/tmp`): ticket 22's last
   runs were 467/467 in 203–212 s at load ~1; R2's baseline before any change
   was 467/467 in **211.4 s** at load 2.1–2.8; after the refactor 475/475 in
-  **207.3 s** at load 1.1–2.9; on the submitted tree three consecutive full
-  green runs — **204.8 s** at load 1.0–2.5, **207.9 s** at load ~2.4 (its
-  wrapper shell was cut off by the harness tool timeout just after it
-  started; the test process itself finished with `pass 475, fail 0`), and
-  **208.1 s** at load 2.0–3.1 (exit 0). The smoke run passed twice: 31 s and
-  30 s.
+  **207.3 s** at load 1.1–2.9; then seven more full green runs on the code as
+  it settled — 204.8 s, 207.9 s (its wrapper shell was cut off by the harness
+  tool timeout just after it started; the test process itself finished with
+  `pass 475, fail 0`), 208.1 s, and on the submitted tree (ff6a1b4) the last
+  two consecutive runs: **211.6 s** at load 1.7–2.6 and **206.0 s** at load
+  2.4–2.9 (both exit 0). The smoke run passed twice: 31 s and 30 s.
 - **Flakiness**: the tests' known failure mode is Podman being slow on a loaded
   shared host (the timing-sensitive files listed under earlier tickets), not
   assertions racing; no test flaked in R2 and no wait, timeout or assertion
