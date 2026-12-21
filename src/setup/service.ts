@@ -22,7 +22,7 @@
  *   podman        the Podman check (`src/setup/podman-check.ts`);
  *   provider      the first Provider with an API key (`POST /api/providers`);
  *   environment   the first built Environment (`POST /api/environments/{id}/build`);
- *   git-identity  a **placeholder** until ticket 30: the Git identity (a bot
+ *   git-identity  **not built yet** — it arrives with ticket 30: the Git identity (a bot
  *                 account and its token, stored as a Secret) arrives with the
  *                 GitHub integration and Projects, so the step is optional and
  *                 cannot be done yet.
@@ -69,10 +69,10 @@ const STEP_TITLES: Record<SetupStepId, string> = {
   "git-identity": "Add a Git identity (optional)",
 };
 
-/** The honest note of the Git identity placeholder (ticket 30 makes it real). */
-export const GIT_IDENTITY_PLACEHOLDER =
-  "Placeholder until ticket 30: the Git identity — a bot account and its token, stored as a Secret — arrives with " +
-  "the GitHub integration and Projects. There is nothing to configure yet; you can skip it.";
+/** The honest note of the Git identity step: it cannot be done yet (ticket 30 builds it). */
+export const GIT_IDENTITY_NOTE =
+  "Not built yet: the Git identity — a bot account and its token, stored as a Secret — arrives with the GitHub " +
+  "integration and Projects (ticket 30). There is nothing to configure yet; you can skip it.";
 
 /** The Factory's first-run setup state. */
 export class SetupService {
@@ -194,7 +194,7 @@ export class SetupService {
         title: STEP_TITLES["git-identity"],
         done: false,
         optional: true,
-        detail: GIT_IDENTITY_PLACEHOLDER,
+        detail: GIT_IDENTITY_NOTE,
       },
     ];
 

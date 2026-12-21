@@ -46,8 +46,9 @@ test("a fresh data directory needs setup: the Podman check runs, and the steps s
   const byId = new Map(status.steps.map((step) => [step.id, step]));
   assert.equal(byId.get("provider")?.done, false, "the built-in faux Provider does not count as configured");
   assert.equal(byId.get("environment")?.done, false, "nothing is built yet");
-  assert.equal(byId.get("git-identity")?.done, false, "the Git identity is a placeholder");
-  assert.match(byId.get("git-identity")?.detail ?? "", /Placeholder until ticket 30/);
+  assert.equal(byId.get("git-identity")?.done, false, "the Git identity cannot be done yet");
+  assert.match(byId.get("git-identity")?.detail ?? "", /Not built yet/);
+  assert.match(byId.get("git-identity")?.detail ?? "", /ticket 30/);
   assert.match(byId.get("git-identity")?.detail ?? "", /Git identity/);
 
   // The Podman check on this host: rootless Podman is here, so every check passes.

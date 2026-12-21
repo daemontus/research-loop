@@ -2567,7 +2567,7 @@ through the setup flow.
     { "id": "podman", "title": "Podman", "done": true, "optional": false, "detail": "Podman 4.9.3 is ready (podman)" },
     { "id": "provider", "title": "Add the first Provider", "done": false, "optional": false, "detail": "No Provider has an API key yet: Sessions need one to have a model to run on." },
     { "id": "environment", "title": "Build the first Environment", "done": false, "optional": false, "detail": "No Environment is built yet: the built-in `default` Environment has to be built before a Session can run." },
-    { "id": "git-identity", "title": "Add a Git identity (optional)", "done": false, "optional": true, "detail": "Placeholder until ticket 30: …" }
+    { "id": "git-identity", "title": "Add a Git identity (optional)", "done": false, "optional": true, "detail": "Not built yet: … (ticket 30)" }
   ],
   "missing": ["provider", "environment"]
 }
@@ -2593,7 +2593,7 @@ The four **steps**, in the order the Dashboard shows them:
 | `podman` | the Podman check passed | the checks are listed below |
 | `provider` | some Provider other than the built-in `faux` one has `hasKey: true` | the built-in faux Provider needs no key and does not count |
 | `environment` | at least one Environment has `built: true` | the built-in `default` Environment is the one the Dashboard builds here |
-| `git-identity` | never | `optional: true`; a **placeholder until ticket 30** |
+| `git-identity` | never | `optional: true`; **not built yet** — the Git identity arrives with ticket 30 |
 
 `missing` lists the ids of the steps that are not done and not optional. The
 `git-identity` step is the **Git identity** — a bot account and its token,
@@ -2658,8 +2658,8 @@ Linux or the launchd agent on macOS) is a CLI command, not an API route: see
 - **Clone credentials** (ticket 30): a `clone` source names a URL and a branch;
   the Git identity that makes a private clone work is ticket 30's, plugged into
   `SourceOptions.credentials` in `src/sandbox/sources.ts`.
-  The setup flow's `git-identity` step is a placeholder until then: it is
-  optional, stores nothing and cannot be configured yet (ticket 17).
+  The setup flow's `git-identity` step says so plainly: it is optional,
+  stores nothing and cannot be configured yet (ticket 17).
 - **A `source` on the Session record** and in `Session` responses: the Sandbox
   store holds the Layers a Session was created from, and the Session shape is
   unchanged by ticket 07.

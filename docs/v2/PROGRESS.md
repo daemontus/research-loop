@@ -2520,7 +2520,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     (`installService`, `runCommand`), `src/cli/service.ts` (`installServiceCommand`,
     `defaultPlatform`, `parsePlatform`), `src/setup/podman-check.ts` (`checkPodman`,
     `PodmanProbeOptions`), `src/setup/service.ts` (`SetupService`, `SETUP_STATE_SETTING =
-    "setup.state"`, `GIT_IDENTITY_PLACEHOLDER`), `Factory.setup`, routes in
+    "setup.state"`, `GIT_IDENTITY_NOTE`), `Factory.setup`, routes in
     `src/daemon/server.ts` (`/api/setup`, `/api/setup/check`, `/api/setup/complete`),
     `web/src/views/SetupView.tsx`, `web/src/App.tsx` (`#/setup` + the redirect),
     `web/src/views/SettingsView.tsx` (`open-setup-wizard`).
@@ -2560,15 +2560,15 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     table. `missing` = the ids of the non-optional steps that are not done. The
     `git-identity` step is `optional: true`, `done: false` forever and stores
     nothing.
-  - **For 30 (Git identity):** the placeholder lives in
-    `GIT_IDENTITY_PLACEHOLDER` (`src/setup/service.ts`) and is rendered by
-    `SetupView`'s `setup-git-identity-placeholder` panel; the step is computed in
+  - **For 30 (Git identity):** the step that is not built yet lives in
+    `GIT_IDENTITY_NOTE` (`src/setup/service.ts`) and is rendered by
+    `SetupView`'s `setup-git-identity-step` panel; the step is computed in
     `SetupService.#statusFrom`. Making it real means: a Settings block (bot
     account + a token as a **Secret**, like `SMTP_PASSWORD`), `done` from whether
     one is stored, the wizard form in place of the note, and the credential helper
     / `SourceOptions.credentials` wiring from tickets 07/09. The README's
     "First-run setup" and `docs/v2/api.md`'s `git-identity` row both say
-    "placeholder until ticket 30" and must change with it.
+    "Not built yet … (ticket 30)" and must change with it.
   - **For R1 (first-run + smoke tests):** the steps a fresh Factory needs are
     now explicit in `GET /api/setup` — R1's smoke test can assert `needed: false`
     and `missing: []` after configuring a Provider with a key and building the
@@ -4897,10 +4897,11 @@ $ pat-a-mat ls --json
     and **Skip for now** stay enabled; the outcome is recorded (`podmanOk:
     false`). Covered by `test/setup-api.test.ts` (the API) and
     `test/setup-browser.test.ts` (the page).
-  - **The Git identity step is a placeholder** (`optional: true`, `done: false`,
+  - **The Git identity step cannot be done yet** (`optional: true`, `done: false`,
     nothing stored): its text says the bot account and its token (a Secret)
     arrive with the GitHub integration and Projects (ticket 30). Skipping it
-    does not block completion.
+    does not block completion. The word "placeholder" is avoided on purpose:
+    the glossary reserves it for a **Slot**.
   - **`install-service` is not an API route** and there is no setup step for it:
     the ticket calls for a CLI command, and the Dashboard's Settings page links
     to the README's section instead.
@@ -4956,7 +4957,8 @@ $ node --test test/setup-browser.test.ts
   2 tests (~5.9 s, Chromium): a fresh data directory lands on #/setup, shows
   the Podman checks, adds a catalog Provider with a fake key (masked, the key
   nowhere in the page), builds the default Environment with its log streaming,
-  shows the Git identity placeholder, and Finish setup opens the overview;
+  shows the Git identity step ("Not built yet … ticket 30"), and Finish setup
+  opens the overview;
   reload, Settings' "Open the setup flow" and a second daemon on the same
   data directory all behave; a failing Podman check shows the install
   remediation and Skip for now still finishes (skipped: true, podmanOk: false).

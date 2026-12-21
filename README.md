@@ -126,9 +126,9 @@ A fresh data directory has nothing configured, so the Dashboard opens the **setu
    goes to the owner-only secrets file and the page only ever shows it masked.
 3. **The first Environment** — the built-in `default` Environment is built here, with its
    build log streamed into the page.
-4. **A Git identity** — a placeholder until ticket 30, when the GitHub integration and
-   **Projects** bring the bot account and its token (a **Secret**). It is optional and
-   there is nothing to fill in yet.
+4. **A Git identity** — not built yet: the GitHub integration and **Projects** (ticket 30)
+   bring the bot account and its token (a **Secret**). The step is optional and there is
+   nothing to fill in yet.
 
 **Finish setup** records the completion (`POST /api/setup/complete`) and opens the overview.
 A data directory that already has a Provider with a key and a built Environment skips the

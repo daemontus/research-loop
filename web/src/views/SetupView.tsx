@@ -35,7 +35,7 @@ interface Props {
  * 3. **The first Environment** — the built-in `default` Environment is built
  *    here (the build's log streams into the page). Any other Environment the
  *    Operator made on the Environments page counts too.
- * 4. **A Git identity** — a placeholder until ticket 30: the bot account and
+ * 4. **A Git identity** — not built yet (ticket 30): the bot account and
  *    its token, stored as a Secret, arrive with the GitHub integration and
  *    Projects. The step is optional and there is nothing to fill in yet.
  *
@@ -348,11 +348,11 @@ export function SetupView({ token, onDone }: Props): JSX.Element {
         ) : null}
       </section>
 
-      <section className="panel" data-testid="setup-git-identity-placeholder">
+      <section className="panel" data-testid="setup-git-identity-step">
         <h3>Add a Git identity (optional)</h3>
         <p className="muted" data-testid="setup-git-identity-note">
-          Placeholder until ticket 30: the Git identity — a bot account and its token, stored as a Secret — arrives
-          with the GitHub integration and Projects. There is nothing to configure yet; you can skip it.
+          Not built yet: the Git identity — a bot account and its token, stored as a Secret — arrives with the
+          GitHub integration and Projects (ticket 30). There is nothing to configure yet; you can skip it.
         </p>
       </section>
 

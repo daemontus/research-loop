@@ -2146,8 +2146,8 @@ export const SetupStep = Type.Object(
     id: SetupStepId,
     title: Type.String(),
     done: Type.Boolean(),
-    optional: Type.Boolean({ description: "true for a step that need not be done (git-identity, a placeholder)" }),
-    detail: Type.String({ description: "what the step found, or what the placeholder says" }),
+    optional: Type.Boolean({ description: "true for a step that need not be done (git-identity, not built yet)" }),
+    detail: Type.String({ description: "what the step found, or why it cannot be done yet" }),
   },
   { $id: "SetupStep", additionalProperties: false },
 );

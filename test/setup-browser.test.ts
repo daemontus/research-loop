@@ -2,7 +2,7 @@
  * The first-run setup flow in a real browser (ticket 17).
  *
  * A fresh data directory leads to the setup flow: the Podman check, the first
- * Provider, the first Environment, the Git identity placeholder and a finish
+ * Provider, the first Environment, the Git identity step (not built yet) and a finish
  * button. Finishing it opens the overview; a reload and a second daemon on the
  * same data directory go straight to the overview. A data directory whose
  * Podman check fails shows the remediation and still lets the Operator finish
@@ -64,8 +64,10 @@ test("a fresh data directory leads to the setup flow, and finishing it opens the
   assert.equal(await page.getByTestId("setup-podman-check").count(), 5, "every check is listed");
   assert.equal(await page.getByTestId("setup-podman-error").count(), 0, "and no failure is reported");
 
-  // The Git identity step is an honest placeholder.
-  assert.match((await page.getByTestId("setup-git-identity-note").textContent()) ?? "", /Placeholder until ticket 30/);
+  // The Git identity step says honestly that it cannot be done yet.
+  assert.match((await page.getByTestId("setup-git-identity-note").textContent()) ?? "", /Not built yet/);
+  assert.match((await page.getByTestId("setup-git-identity-note").textContent()) ?? "", /ticket 30/);
+  assert.equal(await page.getByTestId("setup-git-identity-step").count(), 1);
 
   // Step 2: add the first Provider — a catalog Provider with its API key.
   await page.getByTestId("setup-provider-id").selectOption("anthropic");
