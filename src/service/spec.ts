@@ -20,7 +20,7 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { homeDirectory, resolveHome } from "../daemon/paths.ts";
+import { resolveHome } from "../daemon/paths.ts";
 
 /**
  * The absolute path of the `pat-a-mat` command: `bin/pat-a-mat.ts`, two levels
