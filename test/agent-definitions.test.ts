@@ -431,6 +431,16 @@ test("the API lists, edits, resets and deletes definitions, and serves the Workf
         ],
         defaultBindings: { worker: "worker", reviewer: "reviewer" },
       },
+      {
+        name: "multi-task",
+        title:
+          "Multi-task: a read-only orchestrator delegates to Subagents one at a time, and a reviewer accepts its overall result.",
+        slots: [
+          { id: "orchestrator", role: "orchestrator", name: "Orchestrator" },
+          { id: "reviewer", role: "reviewer", name: "Reviewer" },
+        ],
+        defaultBindings: { orchestrator: "orchestrator", reviewer: "reviewer" },
+      },
     ],
   });
   await expectError(await postJson(`${daemon.url}/api/workflows`, daemon.token, {}), 405, "method_not_allowed");

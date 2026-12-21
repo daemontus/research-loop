@@ -146,6 +146,10 @@ function fakeHost(options: {
         effects.push({ effect: "validateSkillProposal", args: [params] });
         return null;
       },
+      validateSubagentProposal: () => null,
+      runSubagent: async () => {
+        throw new Error("this test's fake host has no Subagents");
+      },
       savePlan: (plan) => {
         effects.push({ effect: "savePlan", args: [plan === null ? null : plan.status] });
         // A snapshot: the Workflow mutates its own data as it goes.

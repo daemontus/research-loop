@@ -91,6 +91,10 @@ function sessionOf(id: string, status = "worker_working"): Session {
     // the hub only carries them along.
     bindings: [],
     plan: null,
+    // The Tiers and the Subagent tree are ticket 20's fields; the hub only
+    // carries them along.
+    tiers: [],
+    subagents: [],
     error: null,
     usage: NO_USAGE,
     createdAt: "2026-01-01T00:00:00.000Z",
