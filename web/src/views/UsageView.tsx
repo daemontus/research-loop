@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type JSX } from "react";
 
 import {
+  fetchTombstones,
   fetchUsage,
   type UsageReport,
   type UsageTotals,
@@ -20,18 +21,24 @@ function UsageRow({
   data,
   label,
   usage,
+  suffix,
 }: {
   testId: string;
   data: Record<string, string>;
   label: JSX.Element | string;
   usage: UsageTotals;
+  /** Extra markup after the label (a tombstoned Session's marker, ticket 14). */
+  suffix?: JSX.Element;
 }): JSX.Element {
   const label_ = costLabel(usage);
   const dataAttributes: Record<string, string> = {};
   for (const [key, value] of Object.entries(data)) dataAttributes[`data-${key}`] = value;
   return (
     <tr data-testid={testId} {...dataAttributes}>
-      <th scope="row">{label}</th>
+      <th scope="row">
+        {label}
+        {suffix}
+      </th>
       <td data-testid={`${testId}-requests`}>{requestsLabel(usage)}</td>
       <td data-testid={`${testId}-tokens`} title={tokenBreakdown(usage.tokens)}>
         {tokensLabel(usage)}
@@ -54,10 +61,17 @@ function UsageRow({
  * or a Session changed, so the report is fetched again (coalesced, at most a
  * few times a second, and again after a reconnect or a dropped burst). There
  * is no polling interval.
+ *
+ * **Usage history includes Tombstones** (ticket 14): a deleted Session's usage
+ * records stay, so its row is still here — marked `tombstoned`, from
+ * `GET /api/tombstones` — and a purge, which removes those records, makes the
+ * row disappear.
  */
 export function UsageView({ token, events }: Props): JSX.Element {
   const [report, setReport] = useState<UsageReport | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /** The Session ids a delete left a Tombstone for (ticket 14). */
+  const [tombstoned, setTombstoned] = useState<Set<string>>(new Set());
   const refreshTimer = useRef<number | null>(null);
 
   const refresh = useCallback(
@@ -75,15 +89,29 @@ export function UsageView({ token, events }: Props): JSX.Element {
     [token],
   );
 
+  const refreshTombstones = useCallback(
+    (signal?: AbortSignal) => {
+      fetchTombstones(token, signal)
+        .then((list) => {
+          setTombstoned(new Set(list.map((tombstone) => tombstone.sessionId)));
+        })
+        .catch(() => {
+          // The markers are informational: the totals are what the page is for.
+        });
+    },
+    [token],
+  );
+
   useEffect(() => {
     const controller = new AbortController();
     refresh(controller.signal);
+    refreshTombstones(controller.signal);
     return () => {
       controller.abort();
       if (refreshTimer.current !== null) window.clearTimeout(refreshTimer.current);
       refreshTimer.current = null;
     };
-  }, [refresh]);
+  }, [refresh, refreshTombstones]);
 
   /** Fetch the report again, at most once per 150 ms however many events arrive. */
   const scheduleRefresh = useCallback(() => {
@@ -91,19 +119,22 @@ export function UsageView({ token, events }: Props): JSX.Element {
     refreshTimer.current = window.setTimeout(() => {
       refreshTimer.current = null;
       refresh();
+      refreshTombstones();
     }, 150);
-  }, [refresh]);
+  }, [refresh, refreshTombstones]);
 
   useEventView(
     events,
     { kind: "overview" },
     (event) => {
       // Every recorded request publishes its Session, which carries the new
-      // usage totals; a change of status can also mean a Session finished.
-      if (event.kind === "session") scheduleRefresh();
+      // usage totals; a change of status can also mean a Session finished. A
+      // removed Session was deleted (its records stay) or purged (they go).
+      if (event.kind === "session" || event.kind === "session.removed") scheduleRefresh();
     },
     () => {
       refresh();
+      refreshTombstones();
     },
   );
 
@@ -220,9 +251,25 @@ export function UsageView({ token, events }: Props): JSX.Element {
                   <UsageRow
                     key={entry.sessionId}
                     testId="usage-session"
-                    data={{ session: entry.sessionId }}
+                    data={{ session: entry.sessionId, tombstoned: tombstoned.has(entry.sessionId) ? "true" : "false" }}
                     label={<code>{entry.sessionId}</code>}
                     usage={entry}
+                    suffix={
+                      tombstoned.has(entry.sessionId) ? (
+                        <>
+                          {" "}
+                          <span
+                            className="badge status-tombstone"
+                            data-testid="usage-session-tombstone"
+                            title="This Session was deleted: usage history keeps its records"
+                          >
+                            tombstoned
+                          </span>
+                        </>
+                      ) : (
+                        <></>
+                      )
+                    }
                   />
                 ))}
               </tbody>

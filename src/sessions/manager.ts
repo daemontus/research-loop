@@ -51,10 +51,18 @@ import {
   EnvironmentService,
   sandboxRelativeCachePath,
 } from "../environments/service.ts";
-import { isDerivedPath } from "../sandbox/format.ts";
+import { isDerivedPath, measureDir } from "../sandbox/format.ts";
 import { SessionCaches, derivedPathsOf, ensureCacheMountPoints } from "./caches.ts";
 import { systemPromptFor } from "./environment-prompt.ts";
-import type { AgentRow, FactoryStore, HumanMessageRow, SessionRow, UsageRow } from "../daemon/store.ts";
+import type {
+  AgentRow,
+  FactoryStore,
+  HumanMessageRow,
+  OwnerNoticeRow,
+  SessionRow,
+  TombstoneRow,
+  UsageRow,
+} from "../daemon/store.ts";
 import { conflict, errorMessage, notFound, FactoryError } from "../errors.ts";
 import { resolveModel } from "../models/model.ts";
 import type { AgentHooks } from "../providers/limits.ts";
@@ -65,7 +73,7 @@ import { SecretFile } from "../secrets/secrets-file.ts";
 import { SecretsService } from "../secrets/service.ts";
 import { PiAgentRuntime } from "../runtime/pi-agent-runtime.ts";
 import type { AgentConversation, AgentRuntime, ResolvedModel } from "../runtime/types.ts";
-import { removeTree } from "../sandbox/fuse.ts";
+import { removeTree, unmountViewsUnder } from "../sandbox/fuse.ts";
 import { cleanupOrphanViews } from "../sandbox/orphans.ts";
 import {
   createSandbox,
@@ -77,21 +85,30 @@ import {
 import { SandboxError, type Checkpoint, type ExportResult, type Overlay, type ReviewView } from "../sandbox/types.ts";
 import type { SandboxSource } from "../sandbox/types.ts";
 import { SettingsService } from "../settings.ts";
+import { DiskGuard, DEFAULT_DISK_GUARD_INTERVAL_MS, statfsProbe, type FreeSpaceProbe } from "../storage/disk.ts";
+import { StorageService } from "../storage/service.ts";
 import { SkillsService, sessionSkillsDir, sweepSessionSkillDirs } from "../skills/service.ts";
+import { sessionCachesRoot } from "./caches.ts";
 import { isValidSkillName, type SkillListing } from "../skills/skill-files.ts";
 import { UploadStore } from "../uploads.ts";
 import {
   TERMINAL_SESSION_STATUSES,
+  UsageTotals as UsageTotalsSchema,
   type AgentRole,
   type AgentStatus,
   type AgentSummary,
   type ContainerState,
   type Environment,
+  type GitHazardReport,
   type HumanMessage,
   type LaunchSessionRequest,
+  type OwnerNotice,
+  type PurgeResponse,
   type SandboxSourceSpec,
   type Session,
   type SessionStatus,
+  type StorageReport,
+  type Tombstone,
   type TranscriptEntry,
   type TranscriptPage,
   type TranscriptPurpose,
@@ -99,6 +116,7 @@ import {
   type UsageTotals,
   type WorkflowName,
 } from "../schema.ts";
+import { Value } from "typebox/value";
 import {
   effectiveRates,
   emptyUsageTotals,
@@ -291,6 +309,16 @@ export interface FactoryOptions {
    * tests that do not care; the Factory then publishes nothing.
    */
   events?: FactoryEventSink;
+  /**
+   * Where free space is read from (ticket 14). The daemon passes nothing and
+   * the Factory measures the data directory's filesystem with `statfs`; a test
+   * hands it a **fake probe** to move free space up and down and watch the disk
+   * guard react. The seam is this constructor option only — it is not a
+   * setting, not an environment variable and not an API field.
+   */
+  freeSpace?: FreeSpaceProbe;
+  /** How often the disk guard looks at free space once started (default 30 s). */
+  diskGuardIntervalMs?: number;
   log?: (line: string) => void;
 }
 
@@ -305,6 +333,89 @@ function newAgentId(): string {
 /** True when a Session is over: it never runs again. */
 export function isTerminalStatus(status: string): boolean {
   return (TERMINAL_SESSION_STATUSES as readonly string[]).includes(status);
+}
+
+/**
+ * A Session's **title** (ticket 14): the first non-blank line of its prompt,
+ * its runs of whitespace squashed to one space, at most 120 characters. There
+ * is no title field on a Session yet, so this is what a Tombstone reports and
+ * what the Dashboard shows for a Session that has no prompt to show.
+ */
+export function sessionTitleOf(prompt: string): string {
+  const line = prompt.split(/\r?\n/).find((candidate) => candidate.trim() !== "") ?? "";
+  const squashed = line.replace(/\s+/g, " ").trim();
+  if (squashed === "") return "(no prompt)";
+  return squashed.length <= 120 ? squashed : `${squashed.slice(0, 119)}…`;
+}
+
+function toTombstone(row: TombstoneRow): Tombstone {
+  let usage: unknown;
+  try {
+    usage = JSON.parse(row.usage);
+  } catch (error) {
+    throw new Error(`the Tombstone of ${row.sessionId} holds unreadable usage: ${errorMessage(error)}`);
+  }
+  if (!Value.Check(UsageTotalsSchema, usage)) {
+    throw new Error(`the Tombstone of ${row.sessionId} holds usage that does not match the UsageTotals schema`);
+  }
+  let prLinks: unknown = [];
+  try {
+    prLinks = JSON.parse(row.prLinks);
+  } catch (error) {
+    void error;
+  }
+  return {
+    sessionId: row.sessionId,
+    workflow: row.workflow as WorkflowName,
+    model: row.model,
+    title: row.title,
+    project: row.project,
+    createdAt: row.createdAt,
+    finishedAt: row.finishedAt,
+    archivedAt: row.archivedAt,
+    deletedAt: row.deletedAt,
+    outcome: { status: row.outcomeStatus as SessionStatus, error: row.outcomeError },
+    usage,
+    prLinks: Array.isArray(prLinks) ? prLinks.filter((link): link is string => typeof link === "string") : [],
+  };
+}
+
+/** "12.3 GB", "512 MB", "0 B": bytes for a log line or a notice message. */
+export function formatBytesForLog(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "kB", "MB", "GB", "TB", "PB"];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return unit === 0 ? `${value} B` : `${value.toFixed(1)} ${units[unit] as string}`;
+}
+
+/** The hazard scan of one store, turning its errors into the API's answers. */
+function scanHazardsOf(store: SandboxStore): GitHazardReport {
+  try {
+    return store.scanGitHazards();
+  } catch (error) {
+    if (error instanceof SandboxError) {
+      if (error.code === "git_unavailable") throw new FactoryError(503, "git_unavailable", error.message);
+      throw new FactoryError(500, "internal_error", `the Sandbox could not be scanned: ${error.message}`);
+    }
+    throw error;
+  }
+}
+
+function toOwnerNotice(row: OwnerNoticeRow): OwnerNotice {
+  return {
+    id: row.id,
+    kind: row.kind as OwnerNotice["kind"],
+    title: row.title,
+    message: row.message,
+    sessionId: row.sessionId,
+    createdAt: row.createdAt,
+    readAt: row.readAt,
+  };
 }
 
 /**
@@ -370,6 +481,9 @@ function toSession(row: SessionRow, agents: AgentSummary[], usage: UsageTotals):
     autoApproveFinal: row.autoApproveFinal,
     status: row.status as SessionStatus,
     paused: row.paused,
+    archived: row.archived,
+    archivedAt: row.archivedAt,
+    finishedAt: row.finishedAt,
     environment: row.environment,
     image: row.image,
     secrets: row.secrets,
@@ -576,6 +690,10 @@ export class Factory {
   #nestedConfig: string | null = null;
   #events: FactoryEventSink | undefined;
   #idle: IdleMonitor;
+  #freeSpace: FreeSpaceProbe;
+  #diskGuardIntervalMs: number;
+  #diskGuard: DiskGuard;
+  #storage: StorageService;
 
   constructor(options: FactoryOptions) {
     this.#home = path.resolve(options.home);
@@ -609,8 +727,27 @@ export class Factory {
       log: this.#log,
     });
     // A settings change re-plans the idle timer at once, so a shorter grace
-    // period applies to Agents that are already idle.
-    this.#settings = new SettingsService(this.#store, { onChange: () => this.#idle.reconfigure() });
+    // period applies to Agents that are already idle; and the disk guard takes
+    // one check right away, so a raised threshold acts at once (ticket 14).
+    this.#settings = new SettingsService(this.#store, {
+      onChange: () => {
+        this.#idle.reconfigure();
+        if (this.#diskGuard.armed) this.#diskGuard.check();
+      },
+    });
+    this.#freeSpace = options.freeSpace ?? statfsProbe(this.#home);
+    this.#diskGuardIntervalMs = options.diskGuardIntervalMs ?? DEFAULT_DISK_GUARD_INTERVAL_MS;
+    // The disk guard (ticket 14): when free space on the data filesystem drops
+    // below the Operator's threshold, every Session that is not finished is
+    // paused and the owner is notified; new launches are refused while it is
+    // active. Nothing resumes on its own when free space recovers.
+    this.#diskGuard = new DiskGuard({
+      probe: this.#freeSpace,
+      thresholdBytes: () => this.#settings.diskGuardFreeBytes(),
+      onBelow: () => this.#pauseAllForDiskGuard(),
+      log: this.#log,
+    });
+    this.#storage = new StorageService({ home: this.#home, store: this.#store, log: this.#log });
     this.#uploads = new UploadStore(this.#home);
     this.#environments =
       options.environments ??
@@ -716,6 +853,22 @@ export class Factory {
     return row;
   }
 
+  /**
+   * An archived Session is read-only (ticket 14): it keeps its transcripts,
+   * Plans, reports and statistics and nothing else, so pausing, resuming,
+   * aborting, approving, messaging or exporting it is a `409 invalid_state`.
+   * Archiving it again is fine (it changes nothing), and its transcript stays
+   * readable.
+   */
+  #requireNotArchived(row: SessionRow, action: string): void {
+    if (!row.archived) return;
+    throw conflict(
+      "invalid_state",
+      `the Session ${row.id} is archived, so it cannot be ${action}: an archived Session keeps only its ` +
+        "transcripts, Plans, reports and statistics, and its record is read-only",
+    );
+  }
+
   // -- usage and cost (ticket 13) -----------------------------------------
 
   /**
@@ -777,6 +930,365 @@ export class Factory {
     return this.#store.usageReport();
   }
 
+  // -- disk and retention (ticket 14) --------------------------------------
+
+  /** The disk guard: free space, its threshold and its one timer. */
+  get diskGuard(): DiskGuard {
+    return this.#diskGuard;
+  }
+
+  /**
+   * Start the disk guard: one check right away, then one every `intervalMs`.
+   * The daemon calls it once the unfinished Sessions of the previous run are
+   * recovered, so a Factory that starts on a full disk pauses them at once.
+   * Arming a guard that is already armed never starts a second loop, and
+   * `close()` stops the timer.
+   */
+  startDiskGuard(intervalMs: number = this.#diskGuardIntervalMs): void {
+    this.#diskGuard.check();
+    this.#diskGuard.arm(intervalMs);
+  }
+
+  /** `GET /api/storage`: free space, the guard, the data directory and every Session with its Layers. */
+  storageReport(): StorageReport {
+    let freeBytes = this.#diskGuard.freeBytes ?? 0;
+    let totalBytes = this.#diskGuard.totalBytes ?? 0;
+    try {
+      freeBytes = this.#freeSpace.freeBytes();
+      totalBytes = this.#freeSpace.totalBytes();
+    } catch (error) {
+      this.#log(`storage: free space could not be read: ${errorMessage(error)}`);
+    }
+    return this.#storage.report({
+      freeBytes,
+      totalBytes,
+      guard: {
+        active: this.#diskGuard.active,
+        activatedAt: this.#diskGuard.activatedAt,
+        thresholdBytes: this.#settings.diskGuardFreeBytes(),
+      },
+    });
+  }
+
+  /**
+   * The disk guard became active: free space crossed below the threshold.
+   * Every Session that is not finished is paused — a Session that is already
+   * paused keeps its pause, an `awaiting_final_approval` one is paused too, a
+   * completed, failed or aborted one is left alone — and the owner is
+   * notified. New launches are refused while the guard is active.
+   */
+  #pauseAllForDiskGuard(): void {
+    const paused: string[] = [];
+    let alreadyPaused = 0;
+    let finished = 0;
+    for (const row of this.#store.listSessions()) {
+      if (isTerminalStatus(row.status)) {
+        finished += 1;
+        continue;
+      }
+      // A live run's gate is closed too: a Session whose row says paused but
+      // whose run was not yet told must not make another model request.
+      this.#running.get(row.id)?.gate.pause();
+      if (row.paused) {
+        alreadyPaused += 1;
+        continue;
+      }
+      this.#store.setSessionPaused(row.id, true);
+      paused.push(row.id);
+    }
+    this.#log(
+      `disk guard: paused ${paused.length} Session(s)${alreadyPaused === 0 ? "" : ` (${alreadyPaused} were paused already)`}` +
+        `${finished === 0 ? "" : `; ${finished} finished Session(s) untouched`}` +
+        `${paused.length === 0 ? "" : `: ${paused.join(", ")}`}`,
+    );
+    const freeBytes = this.#diskGuard.freeBytes ?? 0;
+    const thresholdBytes = this.#diskGuard.thresholdBytes;
+    this.#notify({
+      kind: "disk_guard",
+      title: "Free disk space is below the threshold",
+      message:
+        `The Factory's data filesystem has ${formatBytesForLog(freeBytes)} free, below the threshold of ` +
+        `${formatBytesForLog(thresholdBytes)}. Every Session that was not finished was paused and new launches ` +
+        "are refused until free space recovers. Nothing resumes on its own: free some space, then resume the " +
+        "Sessions you want to continue.",
+      sessionId: null,
+    });
+  }
+
+  /**
+   * Raise an owner notice (ticket 14): stored durably in SQLite, published to
+   * every Dashboard subscription as a `notice` event, and listed by
+   * `GET /api/notices` until the Operator dismisses it. Ticket 15 extends
+   * these into the needs-you inbox, browser notifications and email.
+   */
+  #notify(notice: { kind: OwnerNotice["kind"]; title: string; message: string; sessionId?: string | null }): OwnerNotice {
+    const row = this.#store.createNotice({
+      kind: notice.kind,
+      title: notice.title,
+      message: notice.message,
+      sessionId: notice.sessionId ?? null,
+    });
+    const published = toOwnerNotice(row);
+    this.#log(`notice: ${published.kind}: ${published.title}`);
+    try {
+      this.#events?.notice(published);
+    } catch (error) {
+      this.#log(`notice ${published.id}: the live event could not be published: ${errorMessage(error)}`);
+    }
+    return published;
+  }
+
+  /** `GET /api/notices`: every owner notice, newest first (`unreadOnly` leaves out the dismissed ones). */
+  notices(options: { unreadOnly?: boolean } = {}): OwnerNotice[] {
+    return this.#store.listNotices(options).map(toOwnerNotice);
+  }
+
+  /** `POST /api/notices/{id}/read`: the Operator dismissed a notice. Idempotent. */
+  markNoticeRead(id: string): OwnerNotice {
+    const row = this.#store.markNoticeRead(id);
+    if (row === null) throw notFound(`no owner notice ${id}`);
+    return toOwnerNotice(row);
+  }
+
+  /** `GET /api/tombstones`: every Tombstone, most recently deleted first. */
+  tombstones(): Tombstone[] {
+    return this.#store.listTombstones().map(toTombstone);
+  }
+
+  /**
+   * `GET /api/sessions/{id}/hazards`: the git hazard scan of every repository
+   * in a Session's Sandbox — uncommitted changes, commits not pushed to any
+   * remote, local-only branches and stashes, per repository. It is a
+   * **warning** the Dashboard shows before an archive or a delete; neither
+   * action is blocked by a hazard.
+   *
+   * The scan runs host `git` against a throw-away read-only view mounted over
+   * the Sandbox's current Layer stack (the store's `scanGitHazards`), so
+   * nothing a scan does reaches the Sandbox: no Layer, Checkpoint or index file
+   * changes. A running Session's worker Overlay is not part of the stack, so
+   * hazards that exist only in the worker's unsubmitted work are not seen — a
+   * finished Session's work is in its Layers. An archived Session has no Layers
+   * to scan and reports nothing; a Session with no Sandbox either.
+   */
+  sessionHazards(sessionId: string): GitHazardReport {
+    const row = this.#requireSession(sessionId);
+    const live = this.#running.get(sessionId)?.store ?? null;
+    if (live !== null) return scanHazardsOf(live);
+    const root = sandboxStoreRoot(this.#home, sessionId);
+    if (!fs.existsSync(storeFilePath(root))) return { repos: [], hasHazards: false };
+    if (row.archived) return { repos: [], hasHazards: false };
+    const store = openSandbox({ root }, { log: this.#log, garbageCollect: false });
+    try {
+      return scanHazardsOf(store);
+    } finally {
+      store.close();
+    }
+  }
+
+  /**
+   * `POST /api/sessions/{id}/archive`: reclaim a finished Session's disk space
+   * and keep its record. Removes the Sandbox's Layers, Overlays, views, Notes,
+   * exports and scratch, the Session's Cache path directories, its Agents'
+   * scratch and its `/skills` view; keeps the transcripts, Plans, reports and
+   * statistics (the Session row, its usage records and its transcript files),
+   * so `GET /api/sessions/{id}` and its transcript stay readable and the
+   * Session shows as archived (`archived: true`).
+   *
+   * A Session that is not finished cannot be archived (`409 invalid_state`):
+   * abort it first. Archiving is idempotent — an archived Session comes back
+   * unchanged, with the `archivedAt` it had. An archived Session is read-only:
+   * pause, resume, abort, Final approval, a human message and an export are all
+   * `409 invalid_state`.
+   */
+  archiveSession(sessionId: string): Session {
+    const row = this.#requireSession(sessionId);
+    if (row.archived) return this.getSession(sessionId);
+    this.#requireRetirable(row, "archived");
+    this.#dropSandbox(sessionId);
+    this.#store.setSessionArchived(sessionId, true);
+    this.#log(`session ${sessionId}: archived (Layers, caches and scratch removed; transcripts, Plans and statistics kept)`);
+    return this.getSession(sessionId);
+  }
+
+  /**
+   * `POST /api/sessions/{id}/delete`: like an archive, but the transcripts and
+   * Plans go too, and a **Tombstone** keeps the Session's identity and its
+   * numbers — title, Project (null until ticket 30), dates, usage and cost,
+   * outcome and PR links (empty until tickets 30 and 31).
+   *
+   * Deletes the Session's whole directory, removes its Session row (its Agents
+   * and human messages go with it) and stores the Tombstone. **Usage records
+   * are kept**: `GET /api/usage` totals do not move, and the deleted Session
+   * still appears in usage history, marked as tombstoned. Deleting is
+   * idempotent: the same call again returns the Tombstone the first one stored.
+   * A Session that is not finished cannot be deleted (`409 invalid_state`).
+   */
+  deleteSession(sessionId: string): Tombstone {
+    const existing = this.#store.getTombstone(sessionId);
+    const row = this.#store.getSession(sessionId);
+    if (existing !== null) {
+      // A delete whose Session row a crash left behind: finish the job.
+      if (row !== null) {
+        if (!isTerminalStatus(row.status)) this.#requireRetirable(row, "deleted");
+        this.#removeSessionDir(sessionId);
+        this.#store.deleteSession(sessionId);
+      }
+      return toTombstone(existing);
+    }
+    if (row === null) throw notFound(`no Session ${sessionId}`);
+    this.#requireRetirable(row, "deleted");
+    this.#removeSessionDir(sessionId);
+    const stored = this.#store.putTombstone({
+      sessionId: row.id,
+      workflow: row.workflow,
+      model: row.model,
+      title: sessionTitleOf(row.prompt),
+      // The Project a Session belongs to is ticket 30's; today there are none.
+      project: null,
+      createdAt: row.createdAt,
+      finishedAt: row.finishedAt,
+      archivedAt: row.archivedAt,
+      deletedAt: new Date().toISOString(),
+      outcomeStatus: row.status,
+      outcomeError: row.error,
+      usage: this.#store.usageTotalsForSession(row.id),
+      // Pull request links are tickets 30 and 31's; there are none today.
+      prLinks: [],
+    });
+    this.#store.deleteSession(row.id);
+    this.#log(
+      `session ${sessionId}: deleted (files, transcripts and Plans removed; a Tombstone keeps title, dates, ` +
+        "outcome and usage; the usage records stay)",
+    );
+    this.#sessionRemoved(sessionId);
+    return toTombstone(stored);
+  }
+
+  /**
+   * `POST /api/sessions/{id}/purge`: remove **everything** the Session left —
+   * its directory (transcripts and Plans included), its Session row, its
+   * Tombstone if it was deleted and its usage records, so its totals leave
+   * `GET /api/usage` for good. It is the one action that undoes usage history,
+   * and it cannot be undone: there is nothing left to archive, delete, export
+   * or look up afterwards, and a second purge is `404 not_found`.
+   *
+   * Purge also finishes a **delete**: the id of a deleted Session can be purged
+   * to drop its Tombstone and its usage records. A Session that is not
+   * finished cannot be purged (`409 invalid_state`): abort it first.
+   */
+  purgeSession(sessionId: string): PurgeResponse {
+    const row = this.#store.getSession(sessionId);
+    if (row !== null) this.#requireRetirable(row, "purged");
+    const tombstone = this.#store.getTombstone(sessionId);
+    const dir = path.join(this.#home, "sessions", sessionId);
+    const hadDir = fs.existsSync(dir);
+    const usageRecords = this.#store.countUsageForSession(sessionId);
+    if (row === null && tombstone === null && usageRecords === 0 && !hadDir) {
+      throw notFound(`no Session ${sessionId}`);
+    }
+    const removed: string[] = [];
+    const bytesFreed = hadDir ? this.#removeSessionDir(sessionId) : 0;
+    if (hadDir) removed.push("files");
+    if (tombstone !== null) {
+      this.#store.deleteTombstone(sessionId);
+      removed.push("tombstone");
+    }
+    if (row !== null) {
+      this.#store.deleteSession(sessionId);
+      removed.push("session");
+    }
+    const usageRecordsRemoved = this.#store.deleteUsageForSession(sessionId);
+    if (usageRecordsRemoved > 0) removed.push("usageRecords");
+    this.#log(
+      `session ${sessionId}: purged (removed ${removed.join(", ") || "nothing"}; ` +
+        `${usageRecordsRemoved} usage record(s) deleted, so its totals leave the usage history)`,
+    );
+    if (row !== null) this.#sessionRemoved(sessionId);
+    return { sessionId, removed, usageRecordsRemoved, bytesFreed };
+  }
+
+  /** Archive, delete and purge take a Session that is over: a live one is a `409`. */
+  #requireRetirable(row: SessionRow, what: string): void {
+    if (!isTerminalStatus(row.status) || this.#running.has(row.id)) {
+      throw conflict(
+        "invalid_state",
+        `the Session ${row.id} is ${row.status}, so it cannot be ${what}: a Session can be archived, deleted or ` +
+          "purged only once it is over (completed, failed or aborted). Abort it first",
+      );
+    }
+  }
+
+  /** Publish that a Session's record is gone (`session.removed`, ticket 14). */
+  #sessionRemoved(sessionId: string): void {
+    try {
+      this.#events?.sessionRemoved(sessionId);
+    } catch (error) {
+      this.#log(`session ${sessionId}: the removal event could not be published: ${errorMessage(error)}`);
+    }
+  }
+
+  /**
+   * Take a Session's Sandbox away (an archive): archive the store — its Layers,
+   * Overlays, views, Notes, exports and scratch go — and remove everything else
+   * that is neither a transcript nor a Plan: the Session's Cache path
+   * directories, its Agents' scratch spaces and its `/skills` view. A Session
+   * with no store (one that never got to run) is fine; nothing here throws.
+   */
+  #dropSandbox(sessionId: string): void {
+    const root = sandboxStoreRoot(this.#home, sessionId);
+    try {
+      if (fs.existsSync(storeFilePath(root))) {
+        const live = this.#running.get(sessionId)?.store ?? null;
+        const store = live ?? openSandbox({ root }, { log: this.#log, garbageCollect: false });
+        try {
+          store.archive();
+        } finally {
+          if (live === null) store.close();
+        }
+      }
+    } catch (error) {
+      this.#log(`session ${sessionId}: could not archive its Sandbox store: ${errorMessage(error)}`);
+    }
+    for (const dir of [sessionCachesRoot(this.#home, sessionId), sessionSkillsDir(this.#home, sessionId)]) {
+      this.#removeDir(dir);
+    }
+    const agentsDir = path.join(this.#home, "sessions", sessionId, "agents");
+    let slots: string[] = [];
+    try {
+      slots = fs.readdirSync(agentsDir);
+    } catch {
+      slots = [];
+    }
+    for (const slot of slots) this.#removeDir(path.join(agentsDir, slot, "scratch"));
+  }
+
+  /** Remove a Session's whole directory and report the bytes it freed. */
+  #removeSessionDir(sessionId: string): number {
+    const dir = path.join(this.#home, "sessions", sessionId);
+    let bytes = 0;
+    try {
+      bytes = measureDir(dir).bytes;
+    } catch {
+      bytes = 0;
+    }
+    this.#removeDir(dir);
+    return bytes;
+  }
+
+  /** Remove one directory of a Session, unmounting any view a crash left mounted inside it. */
+  #removeDir(dir: string): void {
+    try {
+      unmountViewsUnder(dir, this.#log);
+    } catch (error) {
+      this.#log(`could not unmount a view under ${dir}: ${errorMessage(error)}`);
+    }
+    try {
+      removeTree(dir);
+    } catch (error) {
+      this.#log(`could not remove ${dir}: ${errorMessage(error)}`);
+    }
+  }
+
   /**
    * One page of an Agent's transcript (ticket 11). `after` returns the entries
    * newer than that `seq`; `before` returns the page just older than it;
@@ -827,6 +1339,7 @@ export class Factory {
    */
   sendHumanMessage(sessionId: string, slot: string, text: string): HumanMessage {
     const row = this.#requireSession(sessionId);
+    this.#requireNotArchived(row, "sent a human message");
     if (this.#store.getAgent(sessionId, slot) === null) {
       throw notFound(`the Session ${sessionId} has no Agent in Slot ${JSON.stringify(slot)}`);
     }
@@ -881,6 +1394,20 @@ export class Factory {
    */
   async launch(request: LaunchSessionRequest): Promise<Session> {
     if (this.#closed) throw conflict("shutting_down", "the Factory is shutting down and cannot launch a Session");
+    // The disk guard (ticket 14): while free space is below the threshold the
+    // guard has paused every Session and a new launch is refused, so a Factory
+    // that is out of disk cannot be asked to fill it up again. Checked here —
+    // and re-read once, as launching is a cheap moment to look — so the answer
+    // is `409 disk_guard_active` rather than a Session that cannot run.
+    if (this.#diskGuard.armed) this.#diskGuard.check();
+    if (this.#diskGuard.active) {
+      throw conflict(
+        "disk_guard_active",
+        `free disk space is below the disk guard's threshold (${this.#settings.diskGuardFreeBytes()} bytes), so ` +
+          "the guard has paused every Session and refuses new launches. Free some space; the guard clears itself " +
+          "when free space recovers, and Sessions you want to continue are resumed by the Operator",
+      );
+    }
     const workflow: WorkflowName = request.workflow ?? ONE_SHOT_WORKFLOW;
     if (workflow !== ONE_SHOT_WORKFLOW) {
       throw invalid(`this build runs only the ${ONE_SHOT_WORKFLOW} Workflow (got ${JSON.stringify(workflow)})`);
@@ -1005,7 +1532,8 @@ export class Factory {
    * nothing to export (`409 invalid_state`).
    */
   exportSession(sessionId: string): ExportResult & { filename: string } {
-    this.#requireSession(sessionId);
+    const row = this.#requireSession(sessionId);
+    this.#requireNotArchived(row, "exported");
     const root = sandboxStoreRoot(this.#home, sessionId);
     const filename = `pat-a-mat-${sessionId}.tar`;
     const live = this.#running.get(sessionId)?.store ?? null;
@@ -1155,6 +1683,7 @@ export class Factory {
    */
   async pause(sessionId: string): Promise<Session> {
     const row = this.#requireSession(sessionId);
+    this.#requireNotArchived(row, "paused");
     if (isTerminalStatus(row.status)) {
       throw conflict("invalid_state", `the Session ${sessionId} is ${row.status}, so it cannot be paused`);
     }
@@ -1172,6 +1701,7 @@ export class Factory {
    */
   async resume(sessionId: string): Promise<Session> {
     const row = this.#requireSession(sessionId);
+    this.#requireNotArchived(row, "resumed");
     if (isTerminalStatus(row.status)) {
       throw conflict("invalid_state", `the Session ${sessionId} is ${row.status}, so it cannot be resumed`);
     }
@@ -1194,6 +1724,7 @@ export class Factory {
    */
   async abort(sessionId: string): Promise<Session> {
     const row = this.#requireSession(sessionId);
+    this.#requireNotArchived(row, "aborted");
     if (isTerminalStatus(row.status)) {
       if (row.status === "aborted") return this.getSession(sessionId);
       throw conflict("invalid_state", `the Session ${sessionId} is ${row.status}, so it cannot be aborted`);
@@ -1233,6 +1764,7 @@ export class Factory {
    */
   async giveFinalApproval(sessionId: string, note?: string): Promise<Session> {
     const row = this.#requireSession(sessionId);
+    this.#requireNotArchived(row, "given Final approval");
     if (row.status !== "awaiting_final_approval") {
       throw conflict(
         "invalid_state",
@@ -1268,6 +1800,9 @@ export class Factory {
     // No idle timer may fire while the Factory stops: every Container goes with
     // its run, and the next start recovers the Sessions from their transcripts.
     this.#idle.close();
+    // Nor the disk guard's timer (ticket 14): a loop that is still armed would
+    // keep the daemon alive after it stopped its Sessions.
+    this.#diskGuard.close();
     const running = [...this.#running.values()];
     for (const session of running) {
       session.closed = true;

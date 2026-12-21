@@ -15,11 +15,19 @@ interface Props {
  *   without restarting the daemon;
  * - the **Container idle grace period** (ticket 12): how long an Agent must be
  *   idle before its Container is stopped (default 600 s, ten minutes). A
- *   shorter period applies at once, also to Agents that are already idle.
+ *   shorter period applies at once, also to Agents that are already idle;
+ * - the **disk guard's free-space threshold** (ticket 14): when the data
+ *   filesystem has less free space than this, every Session that is not
+ *   finished is paused and new launches are refused. Entered in gigabytes
+ *   (1 GB = 1024³ bytes, the unit `df -h` prints); default 10 GB.
  */
+/** 1 GB here is 1 GiB: 1024³ bytes, the unit `df -h` prints (the stored setting is bytes). */
+const BYTES_PER_GB = 1024 ** 3;
+
 export function SettingsView({ token }: Props): JSX.Element {
   const [draft, setDraft] = useState<string>("");
   const [grace, setGrace] = useState<string>("");
+  const [guardGb, setGuardGb] = useState<string>("");
   const [stored, setStored] = useState<Settings | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [saved, setSaved] = useState(false);
@@ -36,6 +44,7 @@ export function SettingsView({ token }: Props): JSX.Element {
           if (!edited.current) {
             setDraft(settings.importRoots.join("\n"));
             setGrace(String(settings.idleGraceSeconds));
+            setGuardGb(String(Math.round((settings.diskGuardFreeBytes / BYTES_PER_GB) * 1000) / 1000));
           }
           setError(null);
         })
@@ -61,17 +70,22 @@ export function SettingsView({ token }: Props): JSX.Element {
         .map((line) => line.trim())
         .filter((line) => line !== "");
       const idleGraceSeconds = Number(grace.trim());
+      const gigabytes = Number(guardGb.trim());
       setBusy(true);
       setSaved(false);
       saveSettings(token, {
         importRoots,
         ...(grace.trim() === "" || !Number.isFinite(idleGraceSeconds) ? {} : { idleGraceSeconds }),
+        ...(guardGb.trim() === "" || !Number.isFinite(gigabytes) || gigabytes < 0
+          ? {}
+          : { diskGuardFreeBytes: Math.round(gigabytes * BYTES_PER_GB) }),
       })
         .then((settings) => {
           edited.current = false;
           setStored(settings);
           setDraft(settings.importRoots.join("\n"));
           setGrace(String(settings.idleGraceSeconds));
+          setGuardGb(String(Math.round((settings.diskGuardFreeBytes / BYTES_PER_GB) * 1000) / 1000));
           setError(null);
           setSaved(true);
         })
@@ -81,7 +95,7 @@ export function SettingsView({ token }: Props): JSX.Element {
         })
         .finally(() => setBusy(false));
     },
-    [draft, grace, token],
+    [draft, grace, guardGb, token],
   );
 
   return (
@@ -126,6 +140,26 @@ export function SettingsView({ token }: Props): JSX.Element {
             onChange={(event) => {
               edited.current = true;
               setGrace(event.target.value);
+              setSaved(false);
+            }}
+          />
+          <label htmlFor="disk-guard-gb">Disk guard threshold (GB of free space)</label>
+          <p className="muted">
+            When the data filesystem has less free space than this, the disk guard pauses every Session that is not
+            finished, notifies you and refuses new launches. Free space above it clears the guard; nothing resumes
+            by itself. 1 GB = 1024³ bytes; default 10 GB; 0 turns the guard off.
+          </p>
+          <input
+            id="disk-guard-gb"
+            data-testid="disk-guard-gb"
+            name="diskGuardGb"
+            type="number"
+            min="0"
+            step="any"
+            value={guardGb}
+            onChange={(event) => {
+              edited.current = true;
+              setGuardGb(event.target.value);
               setSaved(false);
             }}
           />

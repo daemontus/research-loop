@@ -309,6 +309,20 @@ export const Session = Type.Object(
     paused: Type.Boolean({
       description: "true while the Session is paused: no Agent of it makes a new model request until it is resumed",
     }),
+    archived: Type.Boolean({
+      description:
+        "true once the Session was archived (ticket 14): its Layers, caches and scratch are gone, while its " +
+        "transcripts, Plans, reports and statistics stay. An archived Session is read-only: it takes no pause, " +
+        "resume, abort, Final approval, human message or export, and the retention actions themselves are idempotent",
+    }),
+    archivedAt: Type.Union([Type.String({ format: "date-time" }), Type.Null()], {
+      description: "when the Session was archived; null while it has not been (or after a delete)",
+    }),
+    finishedAt: Type.Union([Type.String({ format: "date-time" }), Type.Null()], {
+      description:
+        "when the Session reached its terminal status (completed, failed or aborted); null while it is still going. " +
+        "A finished Session never changes status again, so this is the time it was over",
+    }),
     environment: Type.String({ description: "the id of the Environment the Session runs in" }),
     image: Type.Union([Type.String(), Type.Null()], {
       description: "the Environment image reference the Session runs in (null only for a Session recorded before ticket 08)",
@@ -751,13 +765,28 @@ export const MIN_IDLE_GRACE_SECONDS = 0.1;
 export const MAX_IDLE_GRACE_SECONDS = 86_400;
 
 /**
+ * The default free-space threshold of the disk guard, in bytes: 10 GB read as
+ * 10 GiB (10 × 1024³ = 10 737 418 240 bytes), the unit `df -h` and `du -h`
+ * print. When the data directory's filesystem has less free space than this,
+ * the guard pauses every Session that is not yet terminal.
+ */
+export const DEFAULT_DISK_GUARD_FREE_BYTES = 10 * 1024 ** 3;
+/** The lowest the threshold may be configured to: 0 disables the guard (free space is never below 0). */
+export const MIN_DISK_GUARD_FREE_BYTES = 0;
+/** The highest the threshold may be configured to: 1 PiB (1024⁵ bytes). */
+export const MAX_DISK_GUARD_FREE_BYTES = 1024 ** 5;
+
+/**
  * `GET /api/settings` and `PUT /api/settings`: the Operator's settings.
  *
  * - `importRoots`: the **Import roots** — host directories allowed to seed new
  *   Sandboxes, each an absolute path to an existing directory (ticket 07);
  * - `idleGraceSeconds`: how long an Agent must be idle before its Container is
  *   stopped (ticket 12). Default 600 (10 minutes); at least 0.1 and at most
- *   86400. Fractions are allowed, so a test can use a fraction of a second.
+ *   86400. Fractions are allowed, so a test can use a fraction of a second;
+ * - `diskGuardFreeBytes`: the disk guard's free-space threshold, in bytes
+ *   (ticket 14). Default 10 GB read as 10 GiB (10 737 418 240 bytes); 0
+ *   disables the guard, and it may not be set above 1 PiB.
  */
 export const Settings = Type.Object(
   {
@@ -771,6 +800,13 @@ export const Settings = Type.Object(
       description:
         "how long an Agent must be idle before its Container is stopped (default 600 s: 10 minutes; " +
         "0.1 s to 86400 s, fractions allowed)",
+    }),
+    diskGuardFreeBytes: Type.Integer({
+      minimum: MIN_DISK_GUARD_FREE_BYTES,
+      maximum: MAX_DISK_GUARD_FREE_BYTES,
+      description:
+        "the disk guard's threshold: when the data filesystem has less free space than this, every non-terminal " +
+        "Session is paused (default 10 GiB = 10737418240 bytes; 0 disables the guard)",
     }),
   },
   { $id: "Settings", additionalProperties: false },
@@ -794,6 +830,13 @@ export const UpdateSettingsRequest = Type.Object(
         minimum: MIN_IDLE_GRACE_SECONDS,
         maximum: MAX_IDLE_GRACE_SECONDS,
         description: "the idle grace period of a Container, in seconds (0.1 to 86400)",
+      }),
+    ),
+    diskGuardFreeBytes: Type.Optional(
+      Type.Integer({
+        minimum: MIN_DISK_GUARD_FREE_BYTES,
+        maximum: MAX_DISK_GUARD_FREE_BYTES,
+        description: "the disk guard's free-space threshold, in bytes (0 to 1 PiB)",
       }),
     ),
   },
@@ -1100,10 +1143,69 @@ export const TranscriptDeltaEvent = Type.Object(
 );
 export type TranscriptDeltaEvent = Static<typeof TranscriptDeltaEvent>;
 
-/** What a subscribed view can receive. */
-export const FactoryEvent = Type.Union([SessionEvent, TranscriptEntryEvent, TranscriptDeltaEvent], {
-  $id: "FactoryEvent",
-});
+/**
+ * An **owner notice** (ticket 14): a durable message for the Operator's eyes
+ * only. The disk guard raises one when it pauses the factory; ticket 15
+ * extends these into the needs-you inbox, browser notifications and email.
+ * `kind` names what happened; `sessionId` is null for a notice that is not
+ * about one Session (the disk guard's, a crash's).
+ */
+export const OwnerNotice = Type.Object(
+  {
+    id: Type.String({ description: "`ntc_` and twelve hex characters" }),
+    kind: Type.Union([Type.Literal("disk_guard")], { $id: "OwnerNoticeKind" }),
+    title: Type.String(),
+    message: Type.String(),
+    sessionId: Type.Union([Type.String(), Type.Null()], {
+      description: "the Session the notice is about; null when it is about the Factory itself",
+    }),
+    createdAt: Type.String({ format: "date-time" }),
+    readAt: Type.Union([Type.String({ format: "date-time" }), Type.Null()], {
+      description: "when the Operator dismissed it; null while it is unread",
+    }),
+  },
+  { $id: "OwnerNotice", additionalProperties: false },
+);
+export type OwnerNotice = Static<typeof OwnerNotice>;
+
+/** `GET /api/notices`: every owner notice, newest first. */
+export const NoticeListResponse = Type.Object(
+  { notices: Type.Array(OwnerNotice) },
+  { $id: "NoticeListResponse", additionalProperties: false },
+);
+export type NoticeListResponse = Static<typeof NoticeListResponse>;
+
+/**
+ * An owner notice was raised (ticket 14). It is delivered to every
+ * subscription — a notice is about the Factory, not about one view.
+ */
+export const NoticeEvent = Type.Object(
+  { kind: Type.Literal("notice"), notice: OwnerNotice },
+  { $id: "NoticeEvent", additionalProperties: false },
+);
+export type NoticeEvent = Static<typeof NoticeEvent>;
+
+/**
+ * A Session's record is gone (ticket 14): it was **deleted** or **purged**, so
+ * `GET /api/sessions` no longer lists it and a client drops it from its list.
+ * Sent for an `overview` subscription, that Session's `session` subscription
+ * and the `transcript` subscriptions of its Agents.
+ */
+export const SessionRemovedEvent = Type.Object(
+  { kind: Type.Literal("session.removed"), sessionId: Type.String() },
+  { $id: "SessionRemovedEvent", additionalProperties: false },
+);
+export type SessionRemovedEvent = Static<typeof SessionRemovedEvent>;
+
+/**
+ * What a subscribed view can receive. `notice` and `session.removed` are
+ * ticket 14's: an owner notice (delivered to every subscription) and the end
+ * of a Session's record (a delete or a purge).
+ */
+export const FactoryEvent = Type.Union(
+  [SessionEvent, TranscriptEntryEvent, TranscriptDeltaEvent, NoticeEvent, SessionRemovedEvent],
+  { $id: "FactoryEvent" },
+);
 export type FactoryEvent = Static<typeof FactoryEvent>;
 
 /** The server accepted the token; subscribe frames may follow. */
@@ -1493,3 +1595,209 @@ export const DiscoverModelsResponse = Type.Object(
   { $id: "DiscoverModelsResponse", additionalProperties: false },
 );
 export type DiscoverModelsResponse = Static<typeof DiscoverModelsResponse>;
+
+// ---------------------------------------------------------------------------
+// Disk and retention (ticket 14)
+// ---------------------------------------------------------------------------
+
+
+
+/** One category of disk use: its name and what it holds right now. */
+export const StorageBreakdown = Type.Object(
+  {
+    name: Type.String({ description: "the category, e.g. `layers`, `transcripts`, `caches`, `uploads`" }),
+    bytes: Type.Integer({ minimum: 0, description: "apparent bytes of file contents and symlink targets" }),
+    diskBytes: Type.Integer({ minimum: 0, description: "allocated bytes (st_blocks × 512), directories included" }),
+  },
+  { $id: "StorageBreakdown", additionalProperties: false },
+);
+export type StorageBreakdown = Static<typeof StorageBreakdown>;
+
+/** One Layer of a Session's Sandbox store, measured on disk now. */
+export const LayerStorage = Type.Object(
+  {
+    id: Type.String({ description: "the Layer id, e.g. `L0002`" }),
+    kind: Type.Union([Type.Literal("base"), Type.Literal("checkpoint"), Type.Literal("flattened")]),
+    inStack: Type.Boolean({ description: "true when the Layer is part of the Sandbox stack now (else a Checkpoint not integrated)" }),
+    bytes: Type.Integer({ minimum: 0 }),
+    diskBytes: Type.Integer({ minimum: 0 }),
+    entries: Type.Integer({ minimum: 0, description: "files and directories in the Layer's tree" }),
+  },
+  { $id: "LayerStorage", additionalProperties: false },
+);
+export type LayerStorage = Static<typeof LayerStorage>;
+
+/**
+ * What one Session uses on disk right now: every category under
+ * `<data dir>/sessions/<sessionId>/` and each of its Sandbox Layers. A Session
+ * with no directory any more (never ran, or purged) is all zeros.
+ */
+export const SessionStorage = Type.Object(
+  {
+    sessionId: Type.String(),
+    archived: Type.Boolean({ description: "true when the Session is archived: its Layers, caches and scratch are gone" }),
+    totalBytes: Type.Integer({ minimum: 0, description: "apparent bytes of the whole Session directory" }),
+    totalDiskBytes: Type.Integer({ minimum: 0, description: "allocated bytes of the whole Session directory" }),
+    categories: Type.Array(StorageBreakdown, {
+      description: "one entry per category, in a fixed order, zeros included",
+    }),
+    layers: Type.Array(LayerStorage, { description: "each Layer of the Sandbox store, by Layer id" }),
+  },
+  { $id: "SessionStorage", additionalProperties: false },
+);
+export type SessionStorage = Static<typeof SessionStorage>;
+
+/**
+ * `GET /api/storage`: free space on the data filesystem, the disk guard's
+ * state, what the Factory's data directory holds and what each Session and its
+ * Layers use (ticket 14).
+ *
+ * `filesystem` is the filesystem the data directory lives on: `freeBytes` is
+ * what is available to this user and `totalBytes` its whole size.
+ */
+export const StorageReport = Type.Object(
+  {
+    filesystem: Type.Object(
+      {
+        path: Type.String({ description: "the path measured: the data directory" }),
+        freeBytes: Type.Integer({ minimum: 0 }),
+        totalBytes: Type.Integer({ minimum: 0 }),
+        usedBytes: Type.Integer({ minimum: 0, description: "totalBytes - freeBytes" }),
+      },
+      { additionalProperties: false },
+    ),
+    guard: Type.Object(
+      {
+        active: Type.Boolean({
+          description:
+            "true while the disk guard is active: free space crossed below the threshold and every non-terminal " +
+            "Session was paused. Cleared when free space recovers; nothing is resumed by the guard",
+        }),
+        thresholdBytes: Type.Integer({ minimum: 0, description: "the threshold in force (`diskGuardFreeBytes`)" }),
+        activatedAt: Type.Union([Type.String({ format: "date-time" }), Type.Null()], {
+          description: "when the guard became active; null while it is not",
+        }),
+      },
+      { additionalProperties: false },
+    ),
+    factory: Type.Object(
+      {
+        totalBytes: Type.Integer({ minimum: 0 }),
+        totalDiskBytes: Type.Integer({ minimum: 0 }),
+        categories: Type.Array(StorageBreakdown, {
+          description: "every Session directory, the Skill library, helper copies, uploads, Environments and the database",
+        }),
+      },
+      { additionalProperties: false },
+    ),
+    sessions: Type.Array(SessionStorage, {
+      description: "every Session the Factory knows (archived ones included), newest first, and any leftover directory",
+    }),
+  },
+  { $id: "StorageReport", additionalProperties: false },
+);
+export type StorageReport = Static<typeof StorageReport>;
+
+/**
+ * One git repository inside a Sandbox and the hazards it holds (ticket 14):
+ *
+ * - `uncommitted`: `git status --porcelain` lines (modified, staged and untracked paths);
+ * - `unpushedCommits`: hashes of commits no remote has;
+ * - `localOnlyBranches`: local branches with no remote branch of the same name;
+ * - `stashes`: `git stash list` entries.
+ */
+export const GitRepoHazards = Type.Object(
+  {
+    path: Type.String({ description: "the repository's path inside the Sandbox; `\"\"` for the Sandbox root" }),
+    uncommitted: Type.Array(Type.String()),
+    unpushedCommits: Type.Array(Type.String()),
+    localOnlyBranches: Type.Array(Type.String()),
+    stashes: Type.Array(Type.String()),
+    hasHazards: Type.Boolean(),
+  },
+  { $id: "GitRepoHazards", additionalProperties: false },
+);
+export type GitRepoHazards = Static<typeof GitRepoHazards>;
+
+/** `GET /api/sessions/{id}/hazards`: the git hazard scan of every repository in the Session's Sandbox. */
+export const GitHazardReport = Type.Object(
+  {
+    repos: Type.Array(GitRepoHazards, { description: "every repository found, sorted by path (empty when there is nothing to scan)" }),
+    hasHazards: Type.Boolean(),
+  },
+  { $id: "GitHazardReport", additionalProperties: false },
+);
+export type GitHazardReport = Static<typeof GitHazardReport>;
+
+/**
+ * `POST /api/sessions/{id}/archive`, `/delete` and `/purge` take no fields
+ * (like `/pause`, `/resume` and `/abort`): an empty body is fine.
+ */
+
+/**
+ * A **Tombstone** (ticket 14): the small record a **delete** keeps of a
+ * Session — what it was, when, how it ended, what it used and its PR links.
+ * The Session's transcripts and Plans are gone; its usage records stay, so
+ * `GET /api/usage` still counts them.
+ *
+ * `project` and `prLinks` are placeholders until Projects and GitHub land
+ * (tickets 30 and 31): `project` is null and `prLinks` is empty today.
+ */
+export const Tombstone = Type.Object(
+  {
+    sessionId: Type.String({ description: "the id the Session had" }),
+    workflow: WorkflowName,
+    model: Type.String(),
+    title: Type.String({
+      description: "the Session's title: the first line of its prompt, at most 120 characters",
+    }),
+    project: Type.Union([Type.String(), Type.Null()], {
+      description: "the Project the Session belonged to; null today (tickets 30 and 31)",
+    }),
+    createdAt: Type.String({ format: "date-time", description: "when the Session was launched" }),
+    finishedAt: Type.Union([Type.String({ format: "date-time" }), Type.Null()], {
+      description: "when the Session reached its terminal status",
+    }),
+    archivedAt: Type.Union([Type.String({ format: "date-time" }), Type.Null()], {
+      description: "when the Session was archived before it was deleted; null when it never was",
+    }),
+    deletedAt: Type.String({ format: "date-time", description: "when the Session was deleted" }),
+    outcome: Type.Object(
+      {
+        status: SessionStatus,
+        error: Type.Union([Type.String(), Type.Null()], {
+          description: "the Session's error text when it failed; null otherwise",
+        }),
+      },
+      { additionalProperties: false },
+    ),
+    usage: UsageTotals,
+    prLinks: Type.Array(Type.String(), {
+      description: "pull request URLs the Session opened; empty today (tickets 30 and 31)",
+    }),
+  },
+  { $id: "Tombstone", additionalProperties: false },
+);
+export type Tombstone = Static<typeof Tombstone>;
+
+/** `GET /api/tombstones`: every Tombstone, most recently deleted first. */
+export const TombstoneListResponse = Type.Object(
+  { tombstones: Type.Array(Tombstone) },
+  { $id: "TombstoneListResponse", additionalProperties: false },
+);
+export type TombstoneListResponse = Static<typeof TombstoneListResponse>;
+
+/** `POST /api/sessions/{id}/purge`: what purging a Session removed (ticket 14). */
+export const PurgeResponse = Type.Object(
+  {
+    sessionId: Type.String(),
+    /** The things that were found and removed, e.g. `session`, `tombstone`, `files`, `usageRecords`. */
+    removed: Type.Array(Type.String()),
+    usageRecordsRemoved: Type.Integer({ minimum: 0, description: "usage records deleted: they leave `GET /api/usage`" }),
+    bytesFreed: Type.Integer({ minimum: 0, description: "apparent bytes of the Session directory that was removed" }),
+  },
+  { $id: "PurgeResponse", additionalProperties: false },
+);
+export type PurgeResponse = Static<typeof PurgeResponse>;
+
+

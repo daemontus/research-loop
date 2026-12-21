@@ -2,10 +2,13 @@ import { useCallback, useEffect, useState, type FormEvent, type JSX } from "reac
 
 import {
   fetchHealth,
+  fetchNotices,
   forgetToken,
+  markNoticeRead,
   storeToken,
   storedToken,
   type Health,
+  type OwnerNotice,
   type Session,
 } from "./api.ts";
 import { EventClient, type ConnectionStatus } from "./events.ts";
@@ -93,6 +96,10 @@ export function App(): JSX.Element {
   const [route, setRoute] = useState<Route>(() => parseHash(window.location.hash));
   const [events, setEvents] = useState<EventClient | null>(null);
   const [connection, setConnection] = useState<ConnectionStatus>("connecting");
+  /** Unread owner notices (ticket 14: the disk guard's), shown as a banner on every page. */
+  const [notices, setNotices] = useState<OwnerNotice[]>([]);
+  /** What the Session page reported about a Session that is gone (a delete or a purge). */
+  const [removedNotice, setRemovedNotice] = useState<string | null>(null);
 
   useEffect(() => {
     const onHashChange = (): void => setRoute(parseHash(window.location.hash));
@@ -104,6 +111,10 @@ export function App(): JSX.Element {
     const hash = routeHash(next);
     if (window.location.hash !== hash) window.location.hash = hash;
     setRoute(next);
+    // A notice about the page the Operator just left does not follow them.
+    // (The Session page's own removal notice is set right after this call, so
+    // it is not lost.)
+    setRemovedNotice(null);
   }, []);
 
   useEffect(() => {
@@ -142,6 +153,64 @@ export function App(): JSX.Element {
       setEvents((current) => (current === client ? null : current));
     };
   }, [token, health]);
+
+  // Unread owner notices come from REST when the page unlocks, then from the
+  // page's one WebSocket: a `notice` event is delivered to every subscription
+  // (ticket 14), and a resync refetches the list.
+  useEffect(() => {
+    if (token === "" || health === null) {
+      setNotices([]);
+      return;
+    }
+    const controller = new AbortController();
+    const load = (): void => {
+      fetchNotices(token, controller.signal)
+        .then((list) => {
+          if (controller.signal.aborted) return;
+          setNotices(list.filter((notice) => notice.readAt === null));
+        })
+        .catch(() => {
+          // A notice the Operator cannot load must not break the page.
+        });
+    };
+    load();
+    return () => controller.abort();
+  }, [token, health]);
+
+  useEffect(() => {
+    if (events === null) return;
+    const offEvent = events.onEvent((event) => {
+      if (event.kind !== "notice") return;
+      const notice = event.notice;
+      setNotices((current) =>
+        current.some((entry) => entry.id === notice.id)
+          ? current.map((entry) => (entry.id === notice.id ? notice : entry))
+          : [notice, ...current],
+      );
+    });
+    const offResync = events.onResync(() => {
+      fetchNotices(token)
+        .then((list) => setNotices(list.filter((notice) => notice.readAt === null)))
+        .catch(() => {
+          // ignore: the banner simply keeps what it has
+        });
+    });
+    return () => {
+      offEvent();
+      offResync();
+    };
+  }, [events, token]);
+
+  /** Dismiss one notice: it is marked read in the daemon and leaves the banner. */
+  const dismissNotice = useCallback(
+    (id: string) => {
+      setNotices((current) => current.filter((notice) => notice.id !== id));
+      void markNoticeRead(token, id).catch(() => {
+        // The notice stays dismissed in this page view; a reload shows it again.
+      });
+    },
+    [token],
+  );
 
   /**
    * Open a Session from the overview or after a launch. A one-shot Session
@@ -196,6 +265,36 @@ export function App(): JSX.Element {
         </p>
       </header>
 
+      {health === null || removedNotice === null ? null : (
+        <section className="notice-banner" data-testid="removed-banner" role="status">
+          <div className="notice">
+            <span data-testid="removed-message">{removedNotice}</span>{" "}
+            <button type="button" className="link" data-testid="removed-dismiss" onClick={() => setRemovedNotice(null)}>
+              Dismiss
+            </button>
+          </div>
+        </section>
+      )}
+
+      {health === null || notices.length === 0 ? null : (
+        <section className="notice-banner" data-testid="notice-banner" role="status">
+          {notices.map((notice) => (
+            <div key={notice.id} className="notice" data-testid="notice" data-kind={notice.kind} data-notice-id={notice.id}>
+              <strong data-testid="notice-title">{notice.title}</strong>{" "}
+              <span data-testid="notice-message">{notice.message}</span>{" "}
+              <button
+                type="button"
+                className="link"
+                data-testid="notice-dismiss"
+                onClick={() => dismissNotice(notice.id)}
+              >
+                Dismiss
+              </button>
+            </div>
+          ))}
+        </section>
+      )}
+
       <main className="main">
         {health === null ? (
           <section className="panel">
@@ -247,6 +346,7 @@ export function App(): JSX.Element {
             events={events}
             onOpenTranscript={(sessionId, slot) => navigate({ view: "transcript", sessionId, slot })}
             onBack={() => navigate({ view: "sessions" })}
+            onNotice={(message) => setRemovedNotice(message)}
           />
         ) : (
           <TranscriptView

@@ -35,7 +35,14 @@
  * WebSocket to it.
  */
 import { Value } from "typebox/value";
-import type { EventView, FactoryEvent, Session, TranscriptDeltaEvent, TranscriptEntry } from "../schema.ts";
+import type {
+  EventView,
+  FactoryEvent,
+  OwnerNotice,
+  Session,
+  TranscriptDeltaEvent,
+  TranscriptEntry,
+} from "../schema.ts";
 import { EventClientMessage } from "../schema.ts";
 import { tokenMatches } from "./token.ts";
 
@@ -94,6 +101,18 @@ export interface FactoryEventSink {
   transcriptEntry(entry: TranscriptEntry): void;
   /** Partial tokens of the assistant message that is streaming now. */
   transcriptDelta(delta: Omit<TranscriptDeltaEvent, "kind">): void;
+  /**
+   * A Session's record is gone — it was deleted or purged (ticket 14). Sent to
+   * the `overview` view, that Session's `session` view and its Agents'
+   * `transcript` views, so a client drops it from its list.
+   */
+  sessionRemoved(sessionId: string): void;
+  /**
+   * An owner notice was raised (ticket 14): a durable message for the
+   * Operator. It is delivered to every subscription — a notice is about the
+   * Factory, not about one view.
+   */
+  notice(notice: OwnerNotice): void;
 }
 
 /** Which views name something that exists: the hub asks before subscribing. */
@@ -313,10 +332,19 @@ export class EventConnection {
   }
 
   #matches(event: FactoryEvent): boolean {
+    // A notice is about the Factory, not about one view: every subscription
+    // (of any kind) receives it, so the Operator sees a disk guard's notice
+    // wherever they are in the Dashboard (ticket 14).
+    if (event.kind === "notice") return this.#subscriptions.size > 0;
     for (const view of this.#subscriptions.values()) {
       if (event.kind === "session") {
         if (view.kind === "overview") return true;
         if (view.sessionId === event.session.id) return true;
+        continue;
+      }
+      if (event.kind === "session.removed") {
+        if (view.kind === "overview") return true;
+        if (view.sessionId === event.sessionId) return true;
         continue;
       }
       if (view.kind === "transcript" && view.sessionId === event.sessionId && view.slot === event.slot) return true;
@@ -448,5 +476,13 @@ export class EventHub implements FactoryEventSink {
 
   transcriptDelta(delta: Omit<TranscriptDeltaEvent, "kind">): void {
     this.publish({ kind: "transcript.delta", ...delta });
+  }
+
+  sessionRemoved(sessionId: string): void {
+    this.publish({ kind: "session.removed", sessionId });
+  }
+
+  notice(notice: OwnerNotice): void {
+    this.publish({ kind: "notice", notice });
   }
 }

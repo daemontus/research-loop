@@ -249,6 +249,13 @@ export interface SandboxStoreOptions {
    * all leave them out.
    */
   derivedPaths?: DerivedPaths;
+  /**
+   * Whether opening the store removes Layer directories that `store.json` does
+   * not record (the leftovers of a crash). Default true. A read-only caller —
+   * the storage report (ticket 14) — passes false, so measuring a Sandbox never
+   * changes it.
+   */
+  garbageCollect?: boolean;
 }
 
 /** Open the store at an existing Sandbox root. */
@@ -376,7 +383,7 @@ export class SandboxStore {
     parsed.nextView ??= 1;
     parsed.nextExport ??= 1;
     const store = new SandboxStore(resolved, parsed, options);
-    store.#collectGarbage();
+    if (options.garbageCollect !== false) store.#collectGarbage();
     return store;
   }
 
@@ -1040,7 +1047,14 @@ export class SandboxStore {
     try {
       mountView(trees, path.join(tmpDir, "upper"), path.join(tmpDir, "work"), view);
       try {
-        const repos = findRepos(view).map((rel) => scanRepo(view, rel));
+        const found = findRepos(view);
+        for (const rel of found.skipped) {
+          this.#log(
+            `sandbox ${this.root}: the repository at ${rel === "." ? "the Sandbox root" : rel} has a .git entry ` +
+              "whose git directory is outside the Sandbox; it is not scanned",
+          );
+        }
+        const repos = found.repos.map((rel) => scanRepo(view, rel));
         return { repos, hasHazards: repos.some((repo) => repo.hasHazards) };
       } finally {
         unmountView(view);
@@ -1055,11 +1069,17 @@ export class SandboxStore {
   // -------------------------------------------------------------------------
 
   /**
-   * Archive this Sandbox: remove every Layer, Overlay, view, Notes directory
-   * and temporary file, and keep a small record of what was removed. The
+   * Archive this Sandbox: remove every Layer, Overlay, view, Notes directory,
+   * exported archive and temporary file, and keep a small record of what was
+   * removed (`store.json`, which is a few hundred bytes — it says when the
+   * Sandbox was archived, which Layers went and how many bytes that freed).
+   *
+   * **Exports go with the Layers** (ticket 14): an export is a full copy of the
+   * Sandbox's content, so keeping it would keep the very bytes archiving is
+   * meant to reclaim. Download what you want to keep before archiving. The
    * Session's transcripts, Plans, reports and statistics live outside the
-   * Sandbox store and are untouched. Ticket 14 adds the retention actions
-   * (delete, purge, caches, scratch, the hazard warning) around this.
+   * Sandbox store and are untouched; the Factory's `delete` and `purge`
+   * actions build on this.
    */
   archive(): ArchiveResult {
     this.#assertOpen();
@@ -1085,6 +1105,7 @@ export class SandboxStore {
     removeTree(path.join(this.root, "overlays"));
     removeTree(path.join(this.root, "views"));
     removeTree(path.join(this.root, "notes"));
+    removeTree(path.join(this.root, "exports"));
     removeTree(path.join(this.root, "tmp"));
     this.#state.stack = [];
     this.#state.layers = {};
@@ -1186,9 +1207,46 @@ function measureReviewViews(root: string): { bytes: number; diskBytes: number } 
   return { bytes, diskBytes };
 }
 
-/** Every directory in a view that holds a `.git` entry (directory or linked-checkout file). */
-function findRepos(root: string): string[] {
+/**
+ * Every directory in a view that holds a `.git` entry (directory, or a
+ * linked-checkout / submodule file).
+ *
+ * A `.git` **file** carries `gitdir: <path>`. Only repositories whose git
+ * directory resolves **inside the view** are returned: a `.git` file may name
+ * any path on the host, and the scan runs host `git` — a Sandbox must not be
+ * able to point the scanner at a repository outside itself. A repository whose
+ * git directory lives outside the Sandbox is not a repository in the Sandbox.
+ */
+function findRepos(root: string): { repos: string[]; skipped: string[] } {
   const repos: string[] = [];
+  const skipped: string[] = [];
+  const inside = (candidate: string): boolean => {
+    const resolved = path.resolve(candidate);
+    const base = path.resolve(root);
+    return resolved === base || resolved.startsWith(`${base}${path.sep}`);
+  };
+  const gitDirInside = (repoDir: string): boolean => {
+    const dotGit = path.join(repoDir, ".git");
+    let stats: fs.Stats;
+    try {
+      stats = fs.lstatSync(dotGit);
+    } catch {
+      return false;
+    }
+    if (stats.isDirectory()) return true;
+    if (!stats.isFile()) return false;
+    let text: string;
+    try {
+      text = fs.readFileSync(dotGit, "utf8");
+    } catch {
+      return false;
+    }
+    const match = /^gitdir:\s*(.+)$/m.exec(text);
+    if (match?.[1] === undefined) return false;
+    const target = match[1].trim();
+    if (target === "" || target.startsWith("-")) return false;
+    return inside(path.resolve(repoDir, target));
+  };
   const walk = (dir: string, prefix: string): void => {
     let names: string[];
     try {
@@ -1196,7 +1254,10 @@ function findRepos(root: string): string[] {
     } catch {
       return;
     }
-    if (names.includes(".git")) repos.push(prefix);
+    if (names.includes(".git")) {
+      if (gitDirInside(dir)) repos.push(prefix);
+      else skipped.push(prefix === "" ? "." : prefix);
+    }
     for (const name of names) {
       if (name === ".git") continue;
       const abs = path.join(dir, name);
@@ -1212,14 +1273,28 @@ function findRepos(root: string): string[] {
     }
   };
   walk(root, "");
-  return repos;
+  return { repos, skipped };
 }
 
+/**
+ * The environment host `git` runs in during a scan: **nothing of the host's
+ * configuration** and no way to prompt, page or fetch. `GIT_CONFIG_NOSYSTEM`
+ * and `GIT_CONFIG_GLOBAL=/dev/null` drop the system, global and XDG configs;
+ * the `-c` overrides in `runGit` then beat anything the repository's own
+ * `.git/config` sets (see there).
+ */
 function gitEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     GIT_CONFIG_NOSYSTEM: "1",
+    GIT_CONFIG_GLOBAL: "/dev/null",
+    GIT_CONFIG_SYSTEM: "/dev/null",
+    GIT_ATTR_NOSYSTEM: "1",
     GIT_TERMINAL_PROMPT: "0",
     GIT_OPTIONAL_LOCKS: "0",
+    GIT_ASKPASS: "false",
+    SSH_ASKPASS: "false",
+    GIT_SSH_COMMAND: "false",
+    GIT_PAGER: "cat",
     LC_ALL: "C",
   };
   if (process.env.PATH !== undefined) env.PATH = process.env.PATH;
@@ -1227,12 +1302,63 @@ function gitEnv(): NodeJS.ProcessEnv {
   return env;
 }
 
+/**
+ * The `git` command line of a scan. Every option here is a defence against a
+ * Sandbox repository's own configuration, because a Sandbox may hold a
+ * repository whose `.git/config` an Agent wrote:
+ *
+ * - `--no-optional-locks` and `GIT_OPTIONAL_LOCKS=0`: git writes nothing (no
+ *   index refresh) — the scan reads and nothing else;
+ * - `-c core.hooksPath=/dev/null`: no hook of the repository can run;
+ * - `-c core.fsmonitor=false`: no fsmonitor program of the repository runs;
+ * - `-c log.showSignature=false` and `-c gpg.program=false`: no gpg for
+ *   signed commits;
+ * - `-c core.pager=cat` with `--no-pager` and `GIT_PAGER=cat`: nothing is piped
+ *   to a pager;
+ * - `-c core.sshCommand=false`, `-c credential.helper=` and
+ *   `-c protocol.allow=never`: no transport, no credential helper, no network —
+ *   the scan never fetches;
+ * - `-c core.editor=false`: nothing opens an editor;
+ * - `-c status.showUntrackedFiles=normal` and
+ *   `-c status.submoduleSummary=false`: the report cannot be shortened by the
+ *   repository's own status config;
+ * - `-c safe.directory=*`: a repository owned by another uid still gets read
+ *   rather than silently reported clean.
+ *
+ * `-c` beats the repository's `.git/config`, and the environment drops the
+ * system and global configs, so a hostile repository cannot reach any of them.
+ */
+export const GIT_SCAN_CONFIG: readonly string[] = [
+  "core.hooksPath=/dev/null",
+  "core.fsmonitor=false",
+  "core.pager=cat",
+  "core.sshCommand=false",
+  "core.editor=false",
+  "credential.helper=",
+  "protocol.allow=never",
+  "log.showSignature=false",
+  "gpg.program=false",
+  "status.showUntrackedFiles=normal",
+  "status.submoduleSummary=false",
+  "safe.directory=*",
+];
+
+function gitArgs(args: readonly string[]): string[] {
+  const out = ["--no-optional-locks", "--no-pager"];
+  for (const entry of GIT_SCAN_CONFIG) out.push("-c", entry);
+  out.push(...args);
+  return out;
+}
+
 function runGit(cwd: string, args: string[]): { ok: boolean; stdout: string; stderr: string } {
-  const result = spawnSync("git", ["-c", "core.fsmonitor=false", ...args], {
+  const result = spawnSync("git", gitArgs(args), {
     cwd,
     encoding: "utf8",
     env: gitEnv(),
     maxBuffer: 16 * 1024 * 1024,
+    // Nothing the scan starts may outlive it or reach a terminal.
+    stdio: ["ignore", "pipe", "pipe"],
+    timeout: 60_000,
   });
   if (result.error !== undefined) {
     const code = (result.error as NodeJS.ErrnoException).code;
@@ -1251,9 +1377,16 @@ function lines(text: string): string[] {
     .filter((line) => line.trim() !== "");
 }
 
+/**
+ * Scan one repository for hazards. A repository with **no commits** is not an
+ * error: `git status` lists its untracked files, `git log` fails (its output is
+ * treated as no unpushed commits), `for-each-ref refs/heads` is empty and the
+ * stash list is empty. A repository whose config makes a command fail simply
+ * reports nothing for that command — the scan never throws.
+ */
 function scanRepo(view: string, rel: string): GitRepoHazards {
   const cwd = rel === "" ? view : path.join(view, rel);
-  const status = runGit(cwd, ["status", "--porcelain"]);
+  const status = runGit(cwd, ["status", "--porcelain", "--ignore-submodules=all"]);
   const uncommitted = status.ok ? lines(status.stdout) : [];
   // --branches --tags, not --all: `--all` includes refs/stash, whose internal
   // commits are reported as the stash itself, not as unpushed commits.

@@ -159,3 +159,19 @@ export function entryRoleTitle(role: string): string {
       return role;
   }
 }
+
+/**
+ * A byte count for a page: "0 B", "512 B", "12.3 kB", "1.5 GB" (ticket 14).
+ * Binary units, like `du -h` and `df -h`.
+ */
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return "0 B";
+  const units = ["B", "kB", "MB", "GB", "TB", "PB"];
+  let value = bytes;
+  let unit = 0;
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024;
+    unit += 1;
+  }
+  return unit === 0 ? `${value} B` : `${value.toFixed(1)} ${units[unit] as string}`;
+}

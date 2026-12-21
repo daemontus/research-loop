@@ -50,6 +50,7 @@ import { resolvePaths, type DaemonPaths } from "./paths.ts";
 import { FactoryStore } from "./store.ts";
 import { bearerToken, loadOrCreateToken, tokenMatches, type ResolvedToken } from "./token.ts";
 import { wsSink } from "./ws-sink.ts";
+import type { FreeSpaceProbe } from "../storage/disk.ts";
 
 /** Default TCP port of the Dashboard and API. */
 export const DEFAULT_PORT = 8787;
@@ -76,6 +77,14 @@ export interface DaemonOptions {
    * defaults to 5 s. Tests start in-process daemons with a short timeout.
    */
   wsAuthTimeoutMs?: number;
+  /**
+   * Where free space is read from (ticket 14). Absent in production — the
+   * Factory measures the data directory's filesystem with `statfs` — and set
+   * by a test that wants a **fake free-space probe** to drive the disk guard.
+   */
+  freeSpace?: FreeSpaceProbe;
+  /** How often the disk guard looks at free space (default 30 s); a test passes a short interval. */
+  diskGuardIntervalMs?: number;
 }
 
 /** A running daemon. */
@@ -492,6 +501,47 @@ async function handleApi(
     return;
   }
 
+  // /api/storage: free space, the disk guard, what the Factory's data
+  // directory holds, and what each Session and each of its Layers uses (ticket 14).
+  if (parts[1] === "storage") {
+    if (parts.length !== 2) {
+      sendApiError(res, 404, "not_found", `no API route ${method} ${pathname}`);
+      return;
+    }
+    if (!READ_METHODS.has(method)) return methodNotAllowed(res, req, pathname);
+    sendJson(res, 200, factory.storageReport());
+    return;
+  }
+
+  // /api/tombstones: the Tombstones a delete left (ticket 14).
+  if (parts[1] === "tombstones") {
+    if (parts.length !== 2) {
+      sendApiError(res, 404, "not_found", `no API route ${method} ${pathname}`);
+      return;
+    }
+    if (!READ_METHODS.has(method)) return methodNotAllowed(res, req, pathname);
+    sendJson(res, 200, { tombstones: factory.tombstones() });
+    return;
+  }
+
+  // /api/notices: durable messages for the Operator's eyes only (ticket 14).
+  if (parts[1] === "notices") {
+    if (parts.length === 2) {
+      if (!READ_METHODS.has(method)) return methodNotAllowed(res, req, pathname);
+      const unreadOnly = url.searchParams.get("unread") === "true" || url.searchParams.get("unread") === "1";
+      sendJson(res, 200, { notices: factory.notices(unreadOnly ? { unreadOnly: true } : {}) });
+      return;
+    }
+    if (parts.length === 4 && parts[3] === "read") {
+      if (method !== "POST") return methodNotAllowed(res, req, pathname);
+      validateBody(SessionControlRequest, await readJsonBody(req));
+      sendJson(res, 200, factory.markNoticeRead(decodeSegment(parts[2] ?? "")));
+      return;
+    }
+    sendApiError(res, 404, "not_found", `no API route ${method} ${pathname}`);
+    return;
+  }
+
   if (parts[1] === "settings") {
     if (parts.length !== 2) {
       sendApiError(res, 404, "not_found", `no API route ${method} ${pathname}`);
@@ -591,6 +641,29 @@ async function handleApi(
         res.on("close", () => resolve());
         stream.pipe(res);
       });
+      return;
+    }
+
+    // /api/sessions/{id}/hazards: the git hazard scan of the Session's Sandbox
+    // (ticket 14) — a warning the Dashboard shows before an archive or delete.
+    if (parts.length === 4 && parts[3] === "hazards") {
+      if (!READ_METHODS.has(method)) return methodNotAllowed(res, req, pathname);
+      sendJson(res, 200, factory.sessionHazards(sessionId));
+      return;
+    }
+
+    // /api/sessions/{id}/archive, /delete, /purge: the retention actions (ticket 14).
+    if (parts.length === 4 && (parts[3] === "archive" || parts[3] === "delete" || parts[3] === "purge")) {
+      if (method !== "POST") return methodNotAllowed(res, req, pathname);
+      validateBody(SessionControlRequest, await readJsonBody(req));
+      const action = parts[3];
+      const body =
+        action === "archive"
+          ? await factory.archiveSession(sessionId)
+          : action === "delete"
+            ? factory.deleteSession(sessionId)
+            : factory.purgeSession(sessionId);
+      sendJson(res, 200, body);
       return;
     }
 
@@ -698,7 +771,16 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
     ...(options.wsAuthTimeoutMs === undefined ? {} : { authTimeoutMs: options.wsAuthTimeoutMs }),
     log,
   });
-  const factory = new SessionFactory({ home: paths.home, store, env, log, secrets, events: hub });
+  const factory = new SessionFactory({
+    home: paths.home,
+    store,
+    env,
+    log,
+    secrets,
+    events: hub,
+    ...(options.freeSpace === undefined ? {} : { freeSpace: options.freeSpace }),
+    ...(options.diskGuardIntervalMs === undefined ? {} : { diskGuardIntervalMs: options.diskGuardIntervalMs }),
+  });
   factoryRef = factory;
   redact = (text: string): string => factory.redactAll(text);
   // The built-in faux Provider of tests and demos is a real record, so its
@@ -708,6 +790,10 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   // Pick up every Session the last run of the daemon left unfinished. This
   // runs before the port opens, so no request can race the recovery.
   await factory.recover();
+  // Then start the disk guard (ticket 14): one check right away — a Factory
+  // that starts on a full disk pauses its recovered Sessions at once — and one
+  // every interval after that. `factory.close()` clears its one timer.
+  factory.startDiskGuard();
 
   const server = http.createServer((req, res) => {
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);

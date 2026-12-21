@@ -120,6 +120,16 @@ export interface Session {
   status: SessionStatus;
   /** True while the Session is paused: no new model requests until it is resumed. */
   paused: boolean;
+  /**
+   * True once the Session was archived (ticket 14): its Layers, caches and
+   * scratch are gone; its transcripts, Plans, reports and statistics stay and
+   * its record is read-only.
+   */
+  archived: boolean;
+  /** When it was archived; null while it has not been. */
+  archivedAt: string | null;
+  /** When it reached its terminal status (completed, failed or aborted); null while it runs. */
+  finishedAt: string | null;
   /** The Environment the Session runs in. */
   environment: string;
   /** The image reference the Session runs in. */
@@ -219,7 +229,24 @@ export interface TranscriptDeltaEvent {
   text?: string;
 }
 
-export type FactoryEvent = SessionEvent | TranscriptEntryEvent | TranscriptDeltaEvent;
+/** An owner notice was raised (ticket 14). Delivered to every subscription. */
+export interface NoticeEvent {
+  kind: "notice";
+  notice: OwnerNotice;
+}
+
+/** A Session's record is gone: it was deleted or purged (ticket 14). */
+export interface SessionRemovedEvent {
+  kind: "session.removed";
+  sessionId: string;
+}
+
+export type FactoryEvent =
+  | SessionEvent
+  | TranscriptEntryEvent
+  | TranscriptDeltaEvent
+  | NoticeEvent
+  | SessionRemovedEvent;
 
 /** A frame the server sends on `/api/events`. */
 export type EventServerFrame =
@@ -430,11 +457,100 @@ export interface EnvironmentChange {
   nestedPodman?: boolean;
 }
 
-/** The Operator's settings: the Import roots and the Container idle grace period (ticket 12). */
+/** The Operator's settings: the Import roots, the idle grace period and the disk guard threshold. */
 export interface Settings {
   importRoots: string[];
   /** How long an Agent must be idle before its Container is stopped (default 600 s). */
   idleGraceSeconds: number;
+  /** The disk guard's free-space threshold in bytes (default 10 GiB = 10737418240; 0 disables it). */
+  diskGuardFreeBytes: number;
+}
+
+/** One category of disk use (ticket 14). */
+export interface StorageBreakdown {
+  name: string;
+  bytes: number;
+  diskBytes: number;
+}
+
+/** One Layer of a Session's Sandbox store, measured now (ticket 14). */
+export interface LayerStorage {
+  id: string;
+  kind: "base" | "checkpoint" | "flattened";
+  /** True when the Layer is part of the Sandbox stack now (else a Checkpoint not integrated). */
+  inStack: boolean;
+  bytes: number;
+  diskBytes: number;
+  entries: number;
+}
+
+/** What one Session uses on disk right now (ticket 14). */
+export interface SessionStorage {
+  sessionId: string;
+  archived: boolean;
+  totalBytes: number;
+  totalDiskBytes: number;
+  categories: StorageBreakdown[];
+  layers: LayerStorage[];
+}
+
+/** `GET /api/storage`: free space, the disk guard, the data directory and every Session (ticket 14). */
+export interface StorageReport {
+  filesystem: { path: string; freeBytes: number; totalBytes: number; usedBytes: number };
+  guard: { active: boolean; thresholdBytes: number; activatedAt: string | null };
+  factory: { totalBytes: number; totalDiskBytes: number; categories: StorageBreakdown[] };
+  sessions: SessionStorage[];
+}
+
+/** One git repository inside a Sandbox and the hazards it holds (ticket 14). */
+export interface GitRepoHazards {
+  path: string;
+  uncommitted: string[];
+  unpushedCommits: string[];
+  localOnlyBranches: string[];
+  stashes: string[];
+  hasHazards: boolean;
+}
+
+/** `GET /api/sessions/{id}/hazards`: the git hazard scan of a Session's Sandbox (ticket 14). */
+export interface GitHazardReport {
+  repos: GitRepoHazards[];
+  hasHazards: boolean;
+}
+
+/** A Tombstone: what a deleted Session leaves behind (ticket 14). */
+export interface Tombstone {
+  sessionId: string;
+  workflow: string;
+  model: string;
+  title: string;
+  project: string | null;
+  createdAt: string;
+  finishedAt: string | null;
+  archivedAt: string | null;
+  deletedAt: string;
+  outcome: { status: SessionStatus; error: string | null };
+  usage: UsageTotals;
+  prLinks: string[];
+}
+
+/** `POST /api/sessions/{id}/purge`: what purging removed (ticket 14). */
+export interface PurgeResponse {
+  sessionId: string;
+  removed: string[];
+  usageRecordsRemoved: number;
+  bytesFreed: number;
+}
+
+/** An owner notice: a durable message for the Operator only (ticket 14). */
+export interface OwnerNotice {
+  id: string;
+  kind: "disk_guard";
+  title: string;
+  message: string;
+  sessionId: string | null;
+  createdAt: string;
+  readAt: string | null;
 }
 
 /** A human message the Operator sent to one Agent of a Session (ticket 12). */
@@ -873,4 +989,70 @@ export async function fetchTranscript(
     `/api/sessions/${encodeURIComponent(id)}/agents/${encodeURIComponent(slot)}/transcript${suffix === "" ? "" : `?${suffix}`}`,
     signal === undefined ? {} : { signal },
   );
+}
+
+// ---------------------------------------------------------------------------
+// Disk and retention (ticket 14)
+// ---------------------------------------------------------------------------
+
+/** `GET /api/storage`: free space, the guard, the data directory and every Session's disk use. */
+export async function fetchStorage(token: string, signal?: AbortSignal): Promise<StorageReport> {
+  return await request<StorageReport>(token, "/api/storage", signal === undefined ? {} : { signal });
+}
+
+/** `GET /api/tombstones`: every Tombstone a delete left, most recent first. */
+export async function fetchTombstones(token: string, signal?: AbortSignal): Promise<Tombstone[]> {
+  const body = await request<{ tombstones: Tombstone[] }>(
+    token,
+    "/api/tombstones",
+    signal === undefined ? {} : { signal },
+  );
+  return body.tombstones;
+}
+
+/** `GET /api/notices`: the owner notices, newest first. */
+export async function fetchNotices(token: string, signal?: AbortSignal): Promise<OwnerNotice[]> {
+  const body = await request<{ notices: OwnerNotice[] }>(token, "/api/notices", signal === undefined ? {} : { signal });
+  return body.notices;
+}
+
+/** `POST /api/notices/{id}/read`: the Operator dismissed a notice. */
+export async function markNoticeRead(token: string, id: string): Promise<OwnerNotice> {
+  return await request<OwnerNotice>(token, `/api/notices/${encodeURIComponent(id)}/read`, {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+}
+
+/** `GET /api/sessions/{id}/hazards`: the git hazard scan of a Session's Sandbox (a warning, not a block). */
+export async function fetchSessionHazards(token: string, id: string, signal?: AbortSignal): Promise<GitHazardReport> {
+  return await request<GitHazardReport>(
+    token,
+    `/api/sessions/${encodeURIComponent(id)}/hazards`,
+    signal === undefined ? {} : { signal },
+  );
+}
+
+/** `POST /api/sessions/{id}/archive`: remove the Layers, caches and scratch, keep transcripts, Plans and stats. */
+export async function archiveSession(token: string, id: string): Promise<Session> {
+  return await request<Session>(token, `/api/sessions/${encodeURIComponent(id)}/archive`, {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+}
+
+/** `POST /api/sessions/{id}/delete`: also remove transcripts and Plans, keeping a Tombstone. */
+export async function deleteSession(token: string, id: string): Promise<Tombstone> {
+  return await request<Tombstone>(token, `/api/sessions/${encodeURIComponent(id)}/delete`, {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+}
+
+/** `POST /api/sessions/{id}/purge`: remove everything, usage records included. Cannot be undone. */
+export async function purgeSession(token: string, id: string): Promise<PurgeResponse> {
+  return await request<PurgeResponse>(token, `/api/sessions/${encodeURIComponent(id)}/purge`, {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
 }

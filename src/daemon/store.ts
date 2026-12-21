@@ -19,6 +19,7 @@ import { Value } from "typebox/value";
 
 import {
   ConfigRecord,
+  TERMINAL_SESSION_STATUSES,
   UsageReport as UsageReportSchema,
   type ModelPricing,
   type UsageAgentTotal,
@@ -31,7 +32,7 @@ import {
 import { utcDayOf } from "../usage/cost.ts";
 
 /** Schema version written by this build. */
-export const SCHEMA_VERSION = 9;
+export const SCHEMA_VERSION = 11;
 
 const MIGRATIONS: string[] = [
   // 1: the configuration records and the Factory's own metadata.
@@ -205,6 +206,49 @@ const MIGRATIONS: string[] = [
   CREATE INDEX usage_records_provider ON usage_records(provider_id);
   CREATE INDEX usage_records_day ON usage_records(day);
   `,
+  // 10: retention (ticket 14). A Session can be archived (`archived`, plus when)
+  // and records when it first reached a terminal status (`finished_at`); a
+  // deleted Session leaves a **Tombstone** row here instead of its Session row.
+  // Tombstones carry no foreign key to `sessions`: the Session row is deleted
+  // and the Tombstone stays, and the `prompt` is not copied — only the title
+  // derived from its first line.
+  `
+  ALTER TABLE sessions ADD COLUMN archived INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE sessions ADD COLUMN archived_at TEXT;
+  ALTER TABLE sessions ADD COLUMN finished_at TEXT;
+  CREATE TABLE tombstones (
+    session_id TEXT PRIMARY KEY,
+    workflow TEXT NOT NULL,
+    model TEXT NOT NULL,
+    title TEXT NOT NULL,
+    project TEXT,
+    created_at TEXT NOT NULL,
+    finished_at TEXT,
+    archived_at TEXT,
+    deleted_at TEXT NOT NULL,
+    outcome_status TEXT NOT NULL,
+    outcome_error TEXT,
+    usage TEXT NOT NULL,
+    pr_links TEXT NOT NULL DEFAULT '[]'
+  );
+  CREATE INDEX tombstones_deleted ON tombstones(deleted_at);
+  `,
+  // 11: owner notices (ticket 14). A durable message for the Operator's eyes
+  // only: the disk guard raises one when it pauses the factory. Ticket 15
+  // extends these into the needs-you inbox, browser notifications and email;
+  // `session_id` is null for a notice that is not about one Session.
+  `
+  CREATE TABLE owner_notices (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,
+    title TEXT NOT NULL,
+    message TEXT NOT NULL,
+    session_id TEXT,
+    created_at TEXT NOT NULL,
+    read_at TEXT
+  );
+  CREATE INDEX owner_notices_created ON owner_notices(created_at);
+  `,
 ];
 
 /** A Session as stored. */
@@ -225,8 +269,72 @@ export interface SessionRow {
   /** The skills installed into the Session's /skills view, with their content hashes. */
   skills: SessionSkillRow[];
   error: string | null;
+  /** True once the Session was archived (ticket 14): its Layers, caches and scratch are gone. */
+  archived: boolean;
+  /** When it was archived; null while it has not been. */
+  archivedAt: string | null;
+  /** When it first reached a terminal status (completed, failed or aborted); null while it runs. */
+  finishedAt: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+/** A **Tombstone** as stored (ticket 14): what a deleted Session leaves behind. */
+export interface TombstoneRow {
+  sessionId: string;
+  workflow: string;
+  model: string;
+  /** The first line of the Session's prompt, at most 120 characters. */
+  title: string;
+  /** The Project the Session belonged to; null until tickets 30 and 31. */
+  project: string | null;
+  createdAt: string;
+  finishedAt: string | null;
+  archivedAt: string | null;
+  deletedAt: string;
+  /** The Session's final status: completed, failed or aborted. */
+  outcomeStatus: string;
+  outcomeError: string | null;
+  /** The usage totals the Session had when it was deleted, as JSON (UsageTotals). */
+  usage: string;
+  /** The Session's pull request links, as JSON; empty until tickets 30 and 31. */
+  prLinks: string;
+}
+
+/** A Tombstone to store: everything but the database's own encoding. */
+export interface NewTombstone {
+  sessionId: string;
+  workflow: string;
+  model: string;
+  title: string;
+  project: string | null;
+  createdAt: string;
+  finishedAt: string | null;
+  archivedAt: string | null;
+  deletedAt: string;
+  outcomeStatus: string;
+  outcomeError: string | null;
+  usage: UsageTotals;
+  prLinks: readonly string[];
+}
+
+/** An **owner notice** as stored (ticket 14): a durable message for the Operator only. */
+export interface OwnerNoticeRow {
+  id: string;
+  kind: string;
+  title: string;
+  message: string;
+  sessionId: string | null;
+  createdAt: string;
+  readAt: string | null;
+}
+
+/** An owner notice to store. */
+export interface NewOwnerNotice {
+  kind: string;
+  title: string;
+  message: string;
+  sessionId?: string | null;
 }
 
 /** One skill installed into a Session's `/skills` view, as stored. */
@@ -438,8 +546,37 @@ interface RawSession {
   secrets: string;
   skills: string;
   error: string | null;
+  archived: number;
+  archived_at: string | null;
+  finished_at: string | null;
   created_at: string;
   updated_at: string;
+}
+
+interface RawTombstone {
+  session_id: string;
+  workflow: string;
+  model: string;
+  title: string;
+  project: string | null;
+  created_at: string;
+  finished_at: string | null;
+  archived_at: string | null;
+  deleted_at: string;
+  outcome_status: string;
+  outcome_error: string | null;
+  usage: string;
+  pr_links: string;
+}
+
+interface RawOwnerNotice {
+  id: string;
+  kind: string;
+  title: string;
+  message: string;
+  session_id: string | null;
+  created_at: string;
+  read_at: string | null;
 }
 
 interface RawSkill {
@@ -697,7 +834,10 @@ function toProviderModelRow(row: RawProviderModel): ProviderModelRow {
 }
 
 const SESSION_COLUMNS =
-  "SELECT id, workflow, prompt, model, auto_approve_final, status, paused, environment, image, secrets, skills, error, created_at, updated_at";
+  "SELECT id, workflow, prompt, model, auto_approve_final, status, paused, environment, image, secrets, skills, error, archived, archived_at, finished_at, created_at, updated_at";
+const TOMBSTONE_COLUMNS =
+  "SELECT session_id, workflow, model, title, project, created_at, finished_at, archived_at, deleted_at, outcome_status, outcome_error, usage, pr_links";
+const NOTICE_COLUMNS = "SELECT id, kind, title, message, session_id, created_at, read_at";
 const SKILL_COLUMNS =
   "SELECT name, description, source_kind, source_ref, source_skill, version, content_hash, pinned, installed_at, updated_at";
 const ENVIRONMENT_COLUMNS =
@@ -763,10 +903,44 @@ function toSessionRow(row: RawSession): SessionRow {
     secrets: parseSecretNames(row.secrets),
     skills: parseSessionSkills(row.skills),
     error: row.error,
+    archived: row.archived === 1,
+    archivedAt: row.archived_at ?? null,
+    finishedAt: row.finished_at ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
 }
+
+function toTombstoneRow(row: RawTombstone): TombstoneRow {
+  return {
+    sessionId: row.session_id,
+    workflow: row.workflow,
+    model: row.model,
+    title: row.title,
+    project: row.project,
+    createdAt: row.created_at,
+    finishedAt: row.finished_at,
+    archivedAt: row.archived_at,
+    deletedAt: row.deleted_at,
+    outcomeStatus: row.outcome_status,
+    outcomeError: row.outcome_error,
+    usage: row.usage,
+    prLinks: row.pr_links,
+  };
+}
+
+function toOwnerNoticeRow(row: RawOwnerNotice): OwnerNoticeRow {
+  return {
+    id: row.id,
+    kind: row.kind,
+    title: row.title,
+    message: row.message,
+    sessionId: row.session_id,
+    createdAt: row.created_at,
+    readAt: row.read_at,
+  };
+}
+
 
 function toEnvironmentRow(row: RawEnvironment): EnvironmentRow {
   return {
@@ -962,15 +1136,20 @@ export class FactoryStore {
 
   // -- Sessions -----------------------------------------------------------
 
-  /** Record a new Session. */
+  /**
+   * Record a new Session. A Session created straight into a terminal status
+   * (a seeded fixture; production always launches into `worker_working`) is
+   * finished at once, so its `finished_at` is its creation time.
+   */
   createSession(session: NewSession): SessionRow {
     const now = new Date().toISOString();
+    const finished = (TERMINAL_SESSION_STATUSES as readonly string[]).includes(session.status) ? now : null;
     this.#db
       .prepare(
         `INSERT INTO sessions
            (id, workflow, prompt, model, auto_approve_final, status, paused, environment, image, secrets, skills,
-            error, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?)`,
+            error, archived, archived_at, finished_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, 0, NULL, ?, ?, ?)`,
       )
       .run(
         session.id,
@@ -984,6 +1163,7 @@ export class FactoryStore {
         session.image ?? null,
         JSON.stringify([...(session.secrets ?? [])]),
         JSON.stringify([...(session.skills ?? [])]),
+        finished,
         now,
         now,
       );
@@ -1007,12 +1187,149 @@ export class FactoryStore {
     return rows.map(toSessionRow);
   }
 
-  /** Set a Session's status (and its error text, null when there is none). */
+  /**
+   * Set a Session's status (and its error text, null when there is none).
+   *
+   * The first time a Session reaches a terminal status its `finished_at` is
+   * recorded (ticket 14): a finished Session never changes status again, so
+   * that is when it was over, and the Tombstone a delete keeps reports it.
+   */
   setSessionStatus(id: string, status: string, error: string | null = null): void {
+    const now = new Date().toISOString();
     this.#db
       .prepare("UPDATE sessions SET status = ?, error = ?, updated_at = ? WHERE id = ?")
-      .run(status, error, new Date().toISOString(), id);
+      .run(status, error, now, id);
+    if ((TERMINAL_SESSION_STATUSES as readonly string[]).includes(status)) {
+      this.#db
+        .prepare("UPDATE sessions SET finished_at = COALESCE(finished_at, ?) WHERE id = ?")
+        .run(now, id);
+    }
     this.#changed(id);
+  }
+
+  /**
+   * Mark a Session archived (ticket 14): `archived_at` is set once and kept, so
+   * archiving an already archived Session changes nothing.
+   */
+  setSessionArchived(id: string, archived: boolean): void {
+    const now = new Date().toISOString();
+    if (archived) {
+      this.#db
+        .prepare(
+          "UPDATE sessions SET archived = 1, archived_at = COALESCE(archived_at, ?), updated_at = ? WHERE id = ?",
+        )
+        .run(now, now, id);
+    } else {
+      this.#db
+        .prepare("UPDATE sessions SET archived = 0, archived_at = NULL, updated_at = ? WHERE id = ?")
+        .run(now, id);
+    }
+    this.#changed(id);
+  }
+
+  /**
+   * Delete a Session's record: its Agents and human messages go with it
+   * (`ON DELETE CASCADE`). Usage records are kept — they carry no foreign key —
+   * and so is any Tombstone. Returns true when a row was there to delete.
+   */
+  deleteSession(id: string): boolean {
+    const result = this.#db.prepare("DELETE FROM sessions WHERE id = ?").run(id);
+    return Number(result.changes) > 0;
+  }
+
+  // -- Tombstones (ticket 14) ---------------------------------------------
+
+  /** Store a Tombstone; the same Session id twice keeps the first one (idempotent). */
+  putTombstone(tombstone: NewTombstone): TombstoneRow {
+    this.#db
+      .prepare(
+        `INSERT INTO tombstones (
+           session_id, workflow, model, title, project, created_at, finished_at, archived_at,
+           deleted_at, outcome_status, outcome_error, usage, pr_links
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(session_id) DO NOTHING`,
+      )
+      .run(
+        tombstone.sessionId,
+        tombstone.workflow,
+        tombstone.model,
+        tombstone.title,
+        tombstone.project,
+        tombstone.createdAt,
+        tombstone.finishedAt,
+        tombstone.archivedAt,
+        tombstone.deletedAt,
+        tombstone.outcomeStatus,
+        tombstone.outcomeError,
+        JSON.stringify(tombstone.usage),
+        JSON.stringify([...tombstone.prLinks]),
+      );
+    const row = this.getTombstone(tombstone.sessionId);
+    if (row === null) throw new Error(`the Tombstone of ${tombstone.sessionId} was not stored`);
+    return row;
+  }
+
+  /** One Tombstone by the Session id it keeps, or null. */
+  getTombstone(sessionId: string): TombstoneRow | null {
+    const row = this.#db.prepare(`${TOMBSTONE_COLUMNS} FROM tombstones WHERE session_id = ?`).get(sessionId) as unknown as
+      | RawTombstone
+      | undefined;
+    return row === undefined ? null : toTombstoneRow(row);
+  }
+
+  /** Every Tombstone, most recently deleted first. */
+  listTombstones(): TombstoneRow[] {
+    const rows = this.#db
+      .prepare(`${TOMBSTONE_COLUMNS} FROM tombstones ORDER BY deleted_at DESC, session_id DESC`)
+      .all() as unknown as RawTombstone[];
+    return rows.map(toTombstoneRow);
+  }
+
+  /** Delete a Tombstone (a purge of an already deleted Session). Returns true when there was one. */
+  deleteTombstone(sessionId: string): boolean {
+    const result = this.#db.prepare("DELETE FROM tombstones WHERE session_id = ?").run(sessionId);
+    return Number(result.changes) > 0;
+  }
+
+  // -- Owner notices (ticket 14) ------------------------------------------
+
+  /** Store an owner notice. Notices are never about one Session only, and never deleted. */
+  createNotice(notice: NewOwnerNotice): OwnerNoticeRow {
+    const id = `ntc_${crypto.randomBytes(6).toString("hex")}`;
+    const createdAt = new Date().toISOString();
+    this.#db
+      .prepare(
+        "INSERT INTO owner_notices (id, kind, title, message, session_id, created_at, read_at) VALUES (?, ?, ?, ?, ?, ?, NULL)",
+      )
+      .run(id, notice.kind, notice.title, notice.message, notice.sessionId ?? null, createdAt);
+    const row = this.getNotice(id);
+    if (row === null) throw new Error(`the owner notice ${id} was not stored`);
+    return row;
+  }
+
+  /** One owner notice, or null. */
+  getNotice(id: string): OwnerNoticeRow | null {
+    const row = this.#db.prepare(`${NOTICE_COLUMNS} FROM owner_notices WHERE id = ?`).get(id) as unknown as
+      | RawOwnerNotice
+      | undefined;
+    return row === undefined ? null : toOwnerNoticeRow(row);
+  }
+
+  /** Every owner notice, newest first. `unreadOnly` leaves out the dismissed ones. */
+  listNotices(options: { unreadOnly?: boolean } = {}): OwnerNoticeRow[] {
+    const where = options.unreadOnly === true ? " WHERE read_at IS NULL" : "";
+    const rows = this.#db
+      .prepare(`${NOTICE_COLUMNS} FROM owner_notices${where} ORDER BY created_at DESC, id DESC`)
+      .all() as unknown as RawOwnerNotice[];
+    return rows.map(toOwnerNoticeRow);
+  }
+
+  /** Mark an owner notice read (dismissed); reading it twice keeps the first time. Returns the row or null. */
+  markNoticeRead(id: string): OwnerNoticeRow | null {
+    this.#db
+      .prepare("UPDATE owner_notices SET read_at = COALESCE(read_at, ?) WHERE id = ?")
+      .run(new Date().toISOString(), id);
+    return this.getNotice(id);
   }
 
   /** Pause or resume a Session. The flag is durable: it survives a restart. */
@@ -1482,6 +1799,24 @@ export class FactoryStore {
       | RawUsageRecord
       | undefined;
     return row === undefined ? null : toUsageRow(row);
+  }
+
+  /**
+   * Delete every usage record of one Session — what a **purge** does (ticket
+   * 14): the Session's usage leaves `GET /api/usage` for good. Returns how many
+   * rows went.
+   */
+  deleteUsageForSession(sessionId: string): number {
+    const result = this.#db.prepare("DELETE FROM usage_records WHERE session_id = ?").run(sessionId);
+    return Number(result.changes);
+  }
+
+  /** How many usage records one Session has. */
+  countUsageForSession(sessionId: string): number {
+    const row = this.#db
+      .prepare("SELECT COUNT(*) AS n FROM usage_records WHERE session_id = ?")
+      .get(sessionId) as { n: number } | undefined;
+    return Number(row?.n ?? 0);
   }
 
   /** Every usage record, oldest first (tests and the CLI read them). */

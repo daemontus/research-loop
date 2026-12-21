@@ -1,10 +1,17 @@
-import { useCallback, useEffect, useState, type JSX } from "react";
+import { useCallback, useEffect, useRef, useState, type JSX } from "react";
 
-import { fetchSession, type Session } from "../api.ts";
+import {
+  fetchSession,
+  fetchStorage,
+  type Session,
+  type SessionStorage,
+  type StorageReport,
+} from "../api.ts";
 import { costLabel, requestsLabel, tokenBreakdown, tokensLabel } from "../cost.ts";
 import { useEventView, type EventClient, type ResyncInfo } from "../events.ts";
-import { reviewSummary, skipsSessionPage, timeLabel } from "../format.ts";
+import { formatBytes, reviewSummary, skipsSessionPage, timeLabel } from "../format.ts";
 import { SessionControls } from "./SessionControls.tsx";
+import { SessionRetention } from "./SessionRetention.tsx";
 import { TaskTree } from "./TaskTree.tsx";
 
 interface Props {
@@ -16,6 +23,8 @@ interface Props {
   onOpenTranscript: (sessionId: string, slot: string) => void;
   /** Go back to the factory overview. */
   onBack: () => void;
+  /** Notices (a delete, a purge) that the page cannot show for a Session that is gone. */
+  onNotice?: (message: string) => void;
 }
 
 /**
@@ -34,9 +43,12 @@ interface Props {
  * Session record, so it moves live with the `session` events and needs no
  * other request.
  */
-export function SessionView({ token, sessionId, events, onOpenTranscript, onBack }: Props): JSX.Element {
+export function SessionView({ token, sessionId, events, onOpenTranscript, onBack, onNotice }: Props): JSX.Element {
   const [session, setSession] = useState<Session | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /** What this Session and each of its Layers uses on disk (ticket 14), from `GET /api/storage`. */
+  const [storage, setStorage] = useState<SessionStorage | null>(null);
+  const storageTimer = useRef<number | null>(null);
 
   const refresh = useCallback(
     (signal?: AbortSignal) => {
@@ -53,26 +65,63 @@ export function SessionView({ token, sessionId, events, onOpenTranscript, onBack
     [sessionId, token],
   );
 
+  /** Fetch the Session's disk breakdown again, at most once per 200 ms. */
+  const scheduleStorageRefresh = useCallback(() => {
+    if (storageTimer.current !== null) return;
+    storageTimer.current = window.setTimeout(() => {
+      storageTimer.current = null;
+      fetchStorage(token)
+        .then((report: StorageReport) => {
+          setStorage(report.sessions.find((entry) => entry.sessionId === sessionId) ?? null);
+        })
+        .catch(() => {
+          // Disk numbers that cannot be read leave the last ones in place.
+        });
+    }, 200);
+  }, [sessionId, token]);
+
   // The Session record comes from REST on open and after a resync; everything
-  // else arrives as `session` events for the subscribed view.
+  // else arrives as `session` events for the subscribed view. The disk
+  // breakdown is measured by the daemon, so it is fetched with the record and
+  // refetched when the Session changes.
   useEffect(() => {
     const controller = new AbortController();
     setSession(null);
     setError(null);
+    setStorage(null);
     refresh(controller.signal);
-    return () => controller.abort();
-  }, [refresh]);
+    fetchStorage(token, controller.signal)
+      .then((report) => {
+        if (controller.signal.aborted) return;
+        setStorage(report.sessions.find((entry) => entry.sessionId === sessionId) ?? null);
+      })
+      .catch(() => {
+        // The page works without the disk breakdown.
+      });
+    return () => {
+      controller.abort();
+      if (storageTimer.current !== null) window.clearTimeout(storageTimer.current);
+      storageTimer.current = null;
+    };
+  }, [refresh, sessionId, token]);
 
   useEventView(
     events,
     { kind: "session", sessionId },
     (event) => {
+      if (event.kind === "session.removed") {
+        // The Session was deleted or purged (ticket 14): its record is gone.
+        if (event.sessionId === sessionId) onNotice?.("This Session was deleted or purged; its record is gone.");
+        return;
+      }
       if (event.kind !== "session" || event.session.id !== sessionId) return;
       setSession(event.session);
       setError(null);
+      scheduleStorageRefresh();
     },
     (_info: ResyncInfo) => {
       refresh();
+      scheduleStorageRefresh();
     },
   );
 
@@ -97,12 +146,20 @@ export function SessionView({ token, sessionId, events, onOpenTranscript, onBack
                 A {session.workflow} Session opens straight to its Agent&apos;s transcript; this is its Session page.
               </p>
             ) : null}
-            <SessionControls
-              token={token}
-              session={session}
-              onChange={(next) => setSession(next)}
-              onError={(message) => setError(message)}
-            />
+            {session.archived ? (
+              <p className="muted" data-testid="session-archived-note">
+                This Session is archived{session.archivedAt === null ? "" : ` (${session.archivedAt})`}: its Layers,
+                caches and scratch are gone, and its record is read-only. Its transcripts, Plans, reports and
+                statistics stay.
+              </p>
+            ) : (
+              <SessionControls
+                token={token}
+                session={session}
+                onChange={(next) => setSession(next)}
+                onError={(message) => setError(message)}
+              />
+            )}
             <dl className="facts">
               <dt>Workflow</dt>
               <dd>{session.workflow}</dd>
@@ -165,6 +222,58 @@ export function SessionView({ token, sessionId, events, onOpenTranscript, onBack
               </p>
             </section>
 
+            <h3>Disk</h3>
+            <section className="storage" data-testid="session-storage">
+              <p>
+                <span data-testid="session-storage-total">
+                  {storage === null ? "…" : formatBytes(storage.totalBytes)}
+                </span>{" "}
+                <span className="muted">
+                  in {session.id}: Layers, Overlays, Notes, transcripts, caches and scratch
+                </span>
+              </p>
+              {storage === null ? null : storage.layers.length === 0 ? (
+                <p className="muted" data-testid="session-storage-no-layers">
+                  No Layers: this Sandbox is archived or has no store yet.
+                </p>
+              ) : (
+                <table className="usage-table" data-testid="session-layers">
+                  <thead>
+                    <tr>
+                      <th scope="col">Layer</th>
+                      <th scope="col">Kind</th>
+                      <th scope="col">Size</th>
+                      <th scope="col">Entries</th>
+                      <th scope="col">In the stack</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {storage.layers.map((layer) => (
+                      <tr key={layer.id} data-testid="layer-usage" data-layer-id={layer.id} data-kind={layer.kind}>
+                        <th scope="row">
+                          <code>{layer.id}</code>
+                        </th>
+                        <td data-testid="layer-kind">{layer.kind}</td>
+                        <td data-testid="layer-bytes" data-bytes={String(layer.bytes)}>
+                          {formatBytes(layer.bytes)}
+                        </td>
+                        <td data-testid="layer-entries">{layer.entries}</td>
+                        <td data-testid="layer-in-stack">{layer.inStack ? "in the stack" : "not integrated"}</td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              )}
+              {storage === null ? null : (
+                <p className="muted" data-testid="session-storage-categories">
+                  {storage.categories
+                    .filter((category) => category.bytes > 0)
+                    .map((category) => `${category.name} ${formatBytes(category.bytes)}`)
+                    .join(" · ") || "nothing on disk"}
+                </p>
+              )}
+            </section>
+
             <h3>Task tree</h3>
             <TaskTree session={session} onOpenTranscript={onOpenTranscript} />
 
@@ -183,6 +292,27 @@ export function SessionView({ token, sessionId, events, onOpenTranscript, onBack
                 transcript content, so open the reviewer&apos;s transcript from the task tree.
               </p>
             </section>
+
+            <h3>Retention</h3>
+            <SessionRetention
+              token={token}
+              session={session}
+              onArchived={(next) => {
+                setSession(next);
+                scheduleStorageRefresh();
+              }}
+              onRemoved={(action, tombstone) => {
+                // Leave the page first, then say what happened: the shell clears
+                // a message when the route changes.
+                onBack();
+                onNotice?.(
+                  action === "delete" && tombstone !== null
+                    ? `Deleted ${tombstone.title}: a Tombstone keeps its title, dates, outcome and usage, and its usage records stay.`
+                    : "Purged: everything the Session left is gone, usage records included.",
+                );
+              }}
+              onError={(message) => setError(message)}
+            />
           </>
         )}
       </section>

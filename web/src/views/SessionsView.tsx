@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState, type ChangeEvent, type FormEvent, type JSX } from "react";
+import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent, type JSX } from "react";
 
 import {
   fetchEnvironments,
@@ -6,6 +6,8 @@ import {
   fetchSecrets,
   fetchSessions,
   fetchSkills,
+  fetchStorage,
+  fetchTombstones,
   launchSession,
   uploadArchive,
   type Environment,
@@ -13,11 +15,14 @@ import {
   type SandboxSourceSpec,
   type Secret,
   type Session,
+  type SessionStorage,
   type Skill,
+  type StorageReport,
+  type Tombstone,
 } from "../api.ts";
 import { costLabel, sumUsage, tokensLabel } from "../cost.ts";
 import { useEventView, type EventClient } from "../events.ts";
-import { activeAgentsLabel, progressLabel, statusLabel, timeLabel } from "../format.ts";
+import { activeAgentsLabel, formatBytes, progressLabel, statusLabel, timeLabel } from "../format.ts";
 
 /** The four Sandbox sources the launch form offers (ticket 07). */
 export type SourceKind = "empty" | "clone" | "host-path" | "archive";
@@ -55,10 +60,16 @@ function upsertSession(current: Session[] | null, next: Session): Session[] {
 /**
  * The factory overview (ticket 11): launch a Session, and every Session with
  * its status, rough progress, active Agents, its token usage and estimated
- * cost (ticket 13) and the disk placeholder ticket 14 fills in. It updates
- * live from the `overview` view of the page's one WebSocket — there is no
- * polling — and a Session's cost moves as its requests complete, because the
- * Session event carries its usage totals.
+ * cost (ticket 13) and what it uses on disk (ticket 14, with the free space of
+ * the data filesystem beside it and the disk guard's banner when it is active).
+ * The Tombstones a delete left are listed below the Sessions.
+ *
+ * It updates live from the `overview` view of the page's one WebSocket — there
+ * is no polling — and a Session's cost moves as its requests complete, because
+ * the Session event carries its usage totals. Disk use is measured by the
+ * daemon, not carried by events: the overview refetches `GET /api/storage`
+ * (coalesced, at most every 200 ms) when a Session event arrives, when a
+ * Session is removed (a delete or a purge) and after a resync.
  */
 export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
   const [sessions, setSessions] = useState<Session[] | null>(null);
@@ -81,6 +92,11 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
   const [chosenSkills, setChosenSkills] = useState<string[]>([]);
   const [busy, setBusy] = useState(false);
   const [launchError, setLaunchError] = useState<string | null>(null);
+  /** `GET /api/storage`: free space, the disk guard and every Session's disk use (ticket 14). */
+  const [storage, setStorage] = useState<StorageReport | null>(null);
+  /** The Tombstones a delete left (ticket 14). */
+  const [tombstones, setTombstones] = useState<Tombstone[] | null>(null);
+  const storageTimer = useRef<number | null>(null);
 
   const refresh = useCallback(
     (signal?: AbortSignal) => {
@@ -97,24 +113,70 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
     [token],
   );
 
+  const refreshStorage = useCallback(
+    (signal?: AbortSignal) => {
+      fetchStorage(token, signal)
+        .then((report) => {
+          setStorage(report);
+        })
+        .catch(() => {
+          // Disk numbers that cannot be read leave the last ones in place.
+        });
+      fetchTombstones(token, signal)
+        .then((list) => {
+          setTombstones(list);
+        })
+        .catch(() => {
+          // The tombstone list is informational.
+        });
+    },
+    [token],
+  );
+
+  /** Refetch the disk numbers and the tombstones, at most once per 200 ms. */
+  const scheduleStorageRefresh = useCallback(() => {
+    if (storageTimer.current !== null) return;
+    storageTimer.current = window.setTimeout(() => {
+      storageTimer.current = null;
+      refreshStorage();
+    }, 200);
+  }, [refreshStorage]);
+
   // The initial list comes from REST; after that only the WebSocket's events
-  // update it (a reconnect or a dropped burst refetches it).
+  // update it (a reconnect or a dropped burst refetches it). The disk numbers
+  // and the Tombstones are fetched with it and refetched on the same signals.
   useEffect(() => {
     const controller = new AbortController();
     refresh(controller.signal);
-    return () => controller.abort();
-  }, [refresh]);
+    refreshStorage(controller.signal);
+    return () => {
+      controller.abort();
+      if (storageTimer.current !== null) window.clearTimeout(storageTimer.current);
+      storageTimer.current = null;
+    };
+  }, [refresh, refreshStorage]);
 
   useEventView(
     events,
     { kind: "overview" },
     (event) => {
-      if (event.kind !== "session") return;
-      setSessions((current) => upsertSession(current, event.session));
-      setError(null);
+      if (event.kind === "session") {
+        setSessions((current) => upsertSession(current, event.session));
+        setError(null);
+        scheduleStorageRefresh();
+        return;
+      }
+      if (event.kind === "session.removed") {
+        // A Session was deleted or purged: it leaves the list at once, and the
+        // disk numbers and the Tombstones are refetched.
+        setSessions((current) => (current === null ? current : current.filter((item) => item.id !== event.sessionId)));
+        setTombstones((current) => (current === null ? current : current.filter((item) => item.sessionId !== event.sessionId)));
+        scheduleStorageRefresh();
+      }
     },
     () => {
       refresh();
+      refreshStorage();
     },
   );
 
@@ -186,6 +248,12 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
       });
     return () => controller.abort();
   }, [token]);
+
+  /** What one Session uses on disk, from the storage report; null until it has loaded. */
+  const storageOf = useCallback(
+    (sessionId: string): SessionStorage | null => storage?.sessions.find((entry) => entry.sessionId === sessionId) ?? null,
+    [storage],
+  );
 
   const selectedProvider = providers.find((provider) => provider.id === providerId) ?? null;
   // The cost of the Sessions listed here: each Session's usage totals come
@@ -522,6 +590,26 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
 
       <section className="panel">
         <h2>Sessions</h2>
+        {storage === null ? null : (
+          <p className="muted" data-testid="storage-summary">
+            <span data-testid="storage-free">{formatBytes(storage.filesystem.freeBytes)} free</span> of{" "}
+            <span data-testid="storage-total">{formatBytes(storage.filesystem.totalBytes)}</span>
+            {" · "}
+            <span data-testid="storage-factory">{formatBytes(storage.factory.totalBytes)}</span> used by the Factory
+            {" · "}
+            <span data-testid="storage-threshold">
+              disk guard threshold {formatBytes(storage.guard.thresholdBytes)}
+            </span>
+          </p>
+        )}
+        {storage !== null && storage.guard.active ? (
+          <p className="warning" role="alert" data-testid="disk-guard-banner">
+            <strong>The disk guard is active.</strong> Free space ({formatBytes(storage.filesystem.freeBytes)}) is
+            below the threshold of {formatBytes(storage.guard.thresholdBytes)}: every Session that was not finished
+            was paused and new launches are refused. Free some space; the guard clears itself, and Sessions stay
+            paused until you resume them.
+          </p>
+        ) : null}
         {totalUsage === null || totalUsage.requests === 0 ? null : (
           <p className="muted" data-testid="sessions-usage-total">
             <span data-testid="sessions-total-tokens">{tokensLabel(totalUsage)}</span> in{" "}
@@ -565,6 +653,15 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
                       paused
                     </span>
                   ) : null}
+                  {session.archived ? (
+                    <span
+                      className="badge status-archived"
+                      data-testid="session-archived"
+                      title="Archived: its Layers, caches and scratch are gone; transcripts, Plans and statistics stay"
+                    >
+                      archived
+                    </span>
+                  ) : null}
                 </div>
                 <dl className="session-row-facts">
                   <dt>Progress</dt>
@@ -593,10 +690,19 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
                   </dd>
                   <dt>Disk</dt>
                   <dd>
-                    <span data-testid="session-disk" title="Disk usage arrives with ticket 14">
-                      —
+                    <span
+                      data-testid="session-disk"
+                      data-bytes={storageOf(session.id) === null ? "" : String(storageOf(session.id)?.totalBytes ?? 0)}
+                      title="What this Session's directory uses on the data filesystem"
+                    >
+                      {storage === null ? "…" : formatBytes(storageOf(session.id)?.totalBytes ?? 0)}
                     </span>{" "}
-                    <span className="muted">not tracked yet</span>
+                    <span className="muted" data-testid="session-layers-count">
+                      {(() => {
+                        const layers = storageOf(session.id)?.layers.length ?? 0;
+                        return layers === 0 ? "no Layers" : `${layers} Layer${layers === 1 ? "" : "s"}`;
+                      })()}
+                    </span>
                   </dd>
                   <dt>Launched</dt>
                   <dd className="muted">
@@ -608,6 +714,44 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
           </ul>
         )}
       </section>
+
+      {tombstones === null || tombstones.length === 0 ? null : (
+        <section className="panel" data-testid="tombstones">
+          <h2>Tombstones</h2>
+          <p className="muted">
+            What a deleted Session left behind: its title, its dates, how it ended and what it used. Its transcripts
+            and Plans are gone, and its usage records stay — the Usage page still counts them.
+          </p>
+          <ul className="tombstone-list">
+            {tombstones.map((tombstone) => (
+              <li key={tombstone.sessionId} data-testid="tombstone" data-session-id={tombstone.sessionId}>
+                <span data-testid="tombstone-title">{tombstone.title}</span>{" "}
+                <span className={`badge status-${tombstone.outcome.status}`} data-testid="tombstone-outcome">
+                  {statusLabel(tombstone.outcome.status)}
+                </span>
+                <dl className="session-row-facts">
+                  <dt>Deleted</dt>
+                  <dd className="muted" data-testid="tombstone-deleted">
+                    {tombstone.deletedAt}
+                  </dd>
+                  <dt>Cost</dt>
+                  <dd>
+                    <span data-testid="tombstone-cost">{costLabel(tombstone.usage).text}</span>{" "}
+                    <span className="muted" data-testid="tombstone-tokens">
+                      {tokensLabel(tombstone.usage)}
+                    </span>
+                  </dd>
+                  <dt>Session</dt>
+                  <dd className="muted">
+                    {tombstone.sessionId} · {tombstone.model}
+                    {tombstone.project === null ? "" : ` · ${tombstone.project}`}
+                  </dd>
+                </dl>
+              </li>
+            ))}
+          </ul>
+        </section>
+      )}
     </div>
   );
 }

@@ -760,3 +760,56 @@ code.secret-name {
   color: var(--muted);
   font-weight: 500;
 }
+
+/* Retention, disk and owner notices (ticket 14) */
+
+.badge.status-archived {
+  background: color-mix(in srgb, var(--muted) 25%, transparent);
+  color: var(--muted);
+}
+
+.badge.status-tombstone {
+  background: color-mix(in srgb, var(--muted) 25%, transparent);
+  color: var(--muted);
+}
+
+.notice-banner {
+  margin: 0 0 0.75rem;
+  padding: 0.6rem 0.9rem;
+  border: 1px solid color-mix(in srgb, #d97706 55%, transparent);
+  border-radius: 0.4rem;
+  background: color-mix(in srgb, #d97706 12%, transparent);
+  display: grid;
+  gap: 0.35rem;
+}
+
+.retention-actions {
+  display: flex;
+  gap: 0.5rem;
+  flex-wrap: wrap;
+  margin: 0.4rem 0;
+}
+
+.retention-confirm {
+  margin-top: 0.6rem;
+  padding: 0.6rem 0.9rem;
+  border: 1px solid color-mix(in srgb, var(--fg) 15%, transparent);
+  border-radius: 0.4rem;
+}
+
+.hazard-list,
+.tombstone-list {
+  list-style: none;
+  margin: 0.4rem 0;
+  padding: 0;
+  display: grid;
+  gap: 0.5rem;
+}
+
+.hazard-list p {
+  margin: 0.2rem 0;
+}
+
+.tombstone-list dt {
+  color: var(--muted);
+}
