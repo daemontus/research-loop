@@ -2534,11 +2534,132 @@ that fails to start leaves none behind:
   Session's recipients and why it is paused (`session-recipients`,
   `session-recipient`, `session-paused` with `data-reason`).
 
+## First-run setup (ticket 17)
+
+A fresh data directory has nothing configured: no **Provider** with an API key
+and no built **Environment**, so no Session could run. Three routes say what is
+still missing, run the **Podman check**, and record that the Operator has been
+through the setup flow.
+
+### `GET /api/setup`
+
+`200` `SetupStatus`:
+
+```json
+{
+  "needed": true,
+  "completedAt": null,
+  "skipped": false,
+  "podmanOk": null,
+  "podman": {
+    "ok": true,
+    "binary": "podman",
+    "version": "4.9.3",
+    "checks": [
+      { "name": "podman", "ok": true, "detail": "podman 4.9.3", "remediation": "" },
+      { "name": "rootless", "ok": true, "detail": "the Factory runs as uid 1005, not root", "remediation": "" },
+      { "name": "subuid", "ok": true, "detail": "/etc/subuid and /etc/subgid give worker a subordinate id range", "remediation": "" },
+      { "name": "fuse", "ok": true, "detail": "/dev/fuse is present and fuse-overlayfs is at /usr/bin/fuse-overlayfs", "remediation": "" },
+      { "name": "storage", "ok": true, "detail": "Podman's rootless storage at /home/op/.local/share/containers/storage is writable", "remediation": "" }
+    ]
+  },
+  "steps": [
+    { "id": "podman", "title": "Podman", "done": true, "optional": false, "detail": "Podman 4.9.3 is ready (podman)" },
+    { "id": "provider", "title": "Add the first Provider", "done": false, "optional": false, "detail": "No Provider has an API key yet: Sessions need one to have a model to run on." },
+    { "id": "environment", "title": "Build the first Environment", "done": false, "optional": false, "detail": "No Environment is built yet: the built-in `default` Environment has to be built before a Session can run." },
+    { "id": "git-identity", "title": "Add a Git identity (optional)", "done": false, "optional": true, "detail": "Placeholder until ticket 30: …" }
+  ],
+  "missing": ["provider", "environment"]
+}
+```
+
+**`needed` is derived, never only remembered:**
+
+```
+needed = no completion record (`setup.state` in the settings table)
+         AND NOT (a Provider other than the built-in faux one has an API key
+                  AND at least one Environment is built)
+```
+
+So a fresh data directory always shows the setup flow; a data directory that was
+configured another way (the API, the CLI) never shows it; and finishing or
+skipping the flow writes the completion record, after which the flow stays away
+even if the Podman check fails.
+
+The four **steps**, in the order the Dashboard shows them:
+
+| id | done when | notes |
+| --- | --- | --- |
+| `podman` | the Podman check passed | the checks are listed below |
+| `provider` | some Provider other than the built-in `faux` one has `hasKey: true` | the built-in faux Provider needs no key and does not count |
+| `environment` | at least one Environment has `built: true` | the built-in `default` Environment is the one the Dashboard builds here |
+| `git-identity` | never | `optional: true`; a **placeholder until ticket 30** |
+
+`missing` lists the ids of the steps that are not done and not optional. The
+`git-identity` step is the **Git identity** — a bot account and its token,
+stored as a **Secret** — which arrives with the GitHub integration and
+**Projects** (ticket 30). Nothing is stored or configurable for it today.
+
+#### The Podman check
+
+`podman` is a `PodmanCheckReport`: `ok` (every check passed), `binary` (the
+binary that was run: `podman`, or `$PAT_A_MAT_PODMAN` when it is set — the same
+rule the Container runtime uses), `version` (what `--version` reported, or null)
+and `checks`. Each check is `{ name, ok, detail, remediation }`: `detail` says
+what was found, `remediation` says what to do about it and is **empty when the
+check passed**. Every check with `ok: false` carries a non-empty remediation.
+
+| name | passes when | remediation covers |
+| --- | --- | --- |
+| `podman` | `<binary> --version` answers | installing Podman on Debian/Ubuntu, Fedora and macOS (`podman machine init`/`start`) |
+| `rootless` | the Factory's uid is not 0 | run the Factory as your own user, never with sudo |
+| `subuid` | `/etc/subuid` and `/etc/subgid` have a range for the user (Linux; on macOS the Podman machine maps ids) | `usermod --add-subuids/--add-subgids`, then `podman system migrate` |
+| `fuse` | `/dev/fuse` exists and `fuse-overlayfs` is on `PATH` (Linux) | installing `fuse-overlayfs`, `--device /dev/fuse` in a container |
+| `storage` | Podman's rootless storage directory (`$XDG_DATA_HOME/containers/storage`, else `~/.local/share/containers/storage`) is writable | fixing the permissions, or `podman system reset --force` |
+
+The check is deliberately cheap: it does not run `podman info` (which takes the
+better part of a second on a loaded machine and this route is read on every
+Dashboard load). **A failing check does not block anything** — the Dashboard
+shows the remediation, offers a retry, and lets the Operator finish or skip the
+setup flow; the outcome is recorded with the completion (`podmanOk`).
+
+### `POST /api/setup/check`
+
+Body `{}` (an empty `SessionControlRequest`). `200` `PodmanCheckReport`: the
+Podman check run again, without recomputing anything else. `405` on `GET`.
+
+### `POST /api/setup/complete`
+
+Body `CompleteSetupRequest`:
+
+| Field | Type | Notes |
+| --- | --- | --- |
+| `skipped` | boolean (optional, default `false`) | `true` when the Operator skipped the flow instead of finishing it |
+
+`200` `SetupStatus`. It runs the Podman check once more, stores
+`{ completedAt, skipped, podmanOk }` under the settings key `setup.state`, and
+answers the new state (`needed: false`). `completedAt` is the time of the most
+recent completion. `405` on `GET`; `400 invalid_request` for a body that is not
+`{ skipped?: boolean }`.
+
+The step **actions** are the existing routes: `POST /api/providers` (a catalog
+Provider with its API key, or a custom endpoint),
+`POST /api/environments/{id}/build` (which streams the build log), and — for a
+`host-path` Sandbox source — the Import roots in `PUT /api/settings`. The
+**Dashboard**'s first-run flow (`#/setup`) drives exactly those, and the
+Settings page has a button to open it again.
+
+The **service install** (`pat-a-mat install-service`, the systemd user unit on
+Linux or the launchd agent on macOS) is a CLI command, not an API route: see
+`README.md` → "Install the service".
+
 ## Deliberately not here yet
 
 - **Clone credentials** (ticket 30): a `clone` source names a URL and a branch;
   the Git identity that makes a private clone work is ticket 30's, plugged into
   `SourceOptions.credentials` in `src/sandbox/sources.ts`.
+  The setup flow's `git-identity` step is a placeholder until then: it is
+  optional, stores nothing and cannot be configured yet (ticket 17).
 - **A `source` on the Session record** and in `Session` responses: the Sandbox
   store holds the Layers a Session was created from, and the Session shape is
   unchanged by ticket 07.

@@ -62,6 +62,79 @@ pat-a-mat serve                       # or: node bin/pat-a-mat.ts serve
 Startup prints the data directory, the token file path and the Dashboard URL. The daemon
 never prints the token value.
 
+### The data directory: `PAT_A_MAT_HOME`
+
+One rule resolves the data directory everywhere — the daemon, the CLI's token lookup, the
+setup state and the service file `install-service` writes:
+
+1. `--home <dir>`;
+2. `PAT_A_MAT_HOME`;
+3. `$XDG_DATA_HOME/pat-a-mat`;
+4. `~/.local/share/pat-a-mat`.
+
+The daemon writes only inside it: `factory.db`, `token` and `secrets.json` (both mode
+`0600`), `environments/`, `helpers/`, `sessions/`, `skills/`, `uploads/`, `exports/`,
+`logs/` and `tmp/`. The only things that live elsewhere are Podman's own storage and one
+short-lived build lock file in the system temp folder.
+
+### Install the service
+
+`pat-a-mat install-service` writes the service file that runs `pat-a-mat serve`, in a
+per-user location — no root is needed, and the command never runs as root.
+
+| Platform | File | Then |
+|---|---|---|
+| Linux | `$XDG_CONFIG_HOME/systemd/user/pat-a-mat.service` (default `~/.config/systemd/user/pat-a-mat.service`) | `systemctl --user daemon-reload` and `systemctl --user enable --now pat-a-mat.service` |
+| macOS | `~/Library/LaunchAgents/dev.pat-a-mat.daemon.plist` | `launchctl bootstrap gui/<uid> ~/Library/LaunchAgents/dev.pat-a-mat.daemon.plist` |
+
+```bash
+pat-a-mat install-service                 # write the file and enable + start the service
+pat-a-mat install-service --no-enable     # write it, enable nothing
+pat-a-mat install-service --print         # print the unit or plist, write nothing
+pat-a-mat install-service --target-dir /tmp/x   # write it somewhere else; never enables
+pat-a-mat install-service --platform darwin     # generate the launchd agent anywhere
+```
+
+- The **systemd user unit** runs `ExecStart=<node> <bin/pat-a-mat.ts> serve` with
+  `Environment=PAT_A_MAT_HOME=<data dir>`, `Restart=on-failure`, `RestartSec=5` and
+  `WantedBy=default.target`. The **launchd agent** runs the same arguments with
+  `PAT_A_MAT_HOME` in `EnvironmentVariables`, `RunAtLoad`, `KeepAlive` with
+  `SuccessfulExit: false` (restart on failure, not after a clean shutdown) and its output
+  in `<data dir>/logs/daemon.log`.
+- The data directory is resolved with the rule above and written into the file as an
+  absolute path, so the service serves the data directory the command was given
+  (`--home` or `PAT_A_MAT_HOME`).
+- Neither file holds a credential: the API token stays in `<data dir>/token` and every
+  **Secret** in `<data dir>/secrets.json`. The unit names paths only.
+- If the service manager cannot be reached (a container without a systemd user session,
+  for example) the file stays written and the exact commands to enable it are printed;
+  the command still exits 0. `--target-dir`, `--print` and `--no-enable` never enable
+  anything.
+- After the file is in place, open the Dashboard and follow the **first-run setup** (below).
+
+### First-run setup
+
+A fresh data directory has nothing configured, so the Dashboard opens the **setup flow**
+(`#/setup`) instead of the overview. It walks through the four things a **Factory** needs:
+
+1. **Podman** — the Factory checks the host and lists every failure with what to do about
+   it (installing Podman per distro or `podman machine init`/`start` on macOS, subordinate
+   id ranges, `/dev/fuse` and `fuse-overlayfs`, the rootless storage directory). A failure
+   does not block anything: retry the check, or finish setup and fix it before the first
+   Session.
+2. **The first Provider** — a catalog Provider and its API key. The key is write-only: it
+   goes to the owner-only secrets file and the page only ever shows it masked.
+3. **The first Environment** — the built-in `default` Environment is built here, with its
+   build log streamed into the page.
+4. **A Git identity** — a placeholder until ticket 30, when the GitHub integration and
+   **Projects** bring the bot account and its token (a **Secret**). It is optional and
+   there is nothing to fill in yet.
+
+**Finish setup** records the completion (`POST /api/setup/complete`) and opens the overview.
+A data directory that already has a Provider with a key and a built Environment skips the
+flow without needing that record, and a reload or a restarted daemon goes straight to the
+overview. The Settings page has a button to open the flow again.
+
 ### The API token
 
 The first run creates a random token in `<data dir>/token`, readable only by its owner
@@ -155,6 +228,7 @@ pat-a-mat help <command>          # the same
 | `abort <session>` | Abort a Session for good |
 | `message <session> <agent> <text>` | Send the Operator's message to one Agent of a Session |
 | `export <session> [--out <file>]` | Download a Session's Sandbox as a tar archive |
+| `install-service [options]` | Write (and enable) the systemd user unit on Linux or the launchd agent on macOS |
 
 ### Connecting to the Factory
 
@@ -314,7 +388,9 @@ src/models/              model strings, the faux Provider and its scripted turns
 src/providers/           Provider catalog, records, model discovery and Provider limits
 src/secrets/             the owner-only secrets file (mode 0600)
 src/sandbox/             the layered Sandbox store, its sources and the deterministic tar
-src/settings.ts          the Operator's settings (the Import roots)
+src/settings.ts          the Operator's settings (the Import roots, the idle grace, the disk guard, SMTP)
+src/service/             the service file: the systemd user unit, the launchd agent and install-service's install step
+src/setup/               the first-run setup: the Podman check and what a fresh data directory still needs
 src/uploads.ts           uploaded archives waiting for the launch that consumes them
 src/container/           the ContainerRuntime seam and its rootless Podman implementation
 src/environments/        Environments: records, image builds, harness helpers, the default Environment

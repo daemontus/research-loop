@@ -12,6 +12,6 @@
   - optionally add a Git identity (a placeholder until ticket 30).
 
 **Acceptance criteria**
-- [ ] Test: the generated systemd unit and launchd plist are valid, by snapshot and with `systemd-analyze verify` where available.
-- [ ] Test: a fresh `PAT_A_MAT_HOME` leads to the setup flow, and a configured home skips it.
+- [x] Test: the generated systemd unit and launchd plist are valid, by snapshot and with `systemd-analyze verify` where available.  (`test/service-unit.test.ts`)
+- [x] Test: a fresh `PAT_A_MAT_HOME` leads to the setup flow, and a configured home skips it.  (`test/setup-api.test.ts`, `test/setup-browser.test.ts`)
 

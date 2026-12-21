@@ -20,7 +20,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
 - [x] 14: Disk and retention  (`14-disk-and-retention.md`)
 - [x] 15: Notifications  (`15-notifications.md`)
 - [x] 16: CLI  (`16-cli.md`)
-- [ ] 17: Service install and first-run setup  (`17-service-install-and-first-run-setup.md`)
+- [x] 17: Service install and first-run setup  (`17-service-install-and-first-run-setup.md`)
 - [ ] 18: Agent definitions, Slots and the generic workflow engine  (`18-agent-definitions-slots-and-the-generic-workflow.md`)
 - [ ] 19: Planned one-shot  (`19-planned-one-shot.md`)
 - [ ] 20: Multi-task, one Subagent at a time  (`20-multi-task-one-subagent-at-a-time.md`)
@@ -2509,6 +2509,126 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     302 tests in 299–380 s, so the new tests add ~30 s and the rest of the
     spread is the shared host.
 
+- **17 (read before 30, 11/R1, and anything that adds a CLI command or a
+  Dashboard page; the user-facing docs are `README.md` → "Install the service"
+  and "First-run setup" and `docs/v2/api.md` → "First-run setup (ticket 17)"):**
+  - **Where the code is:** `src/service/spec.ts` (`ServiceSpec`, `serviceSpec`,
+    `BIN_PATH` = `bin/pat-a-mat.ts`), `src/service/systemd.ts` (`systemdUnit`,
+    `systemdUnitDir`/`systemdUnitPath`, `systemdQuote`, `SYSTEMD_ENABLE_COMMANDS`),
+    `src/service/launchd.ts` (`launchdPlist`, `LAUNCHD_LABEL = "dev.pat-a-mat.daemon"`,
+    `launchdAgentDir`/`launchdAgentPath`, `xmlEscape`), `src/service/install.ts`
+    (`installService`, `runCommand`), `src/cli/service.ts` (`installServiceCommand`,
+    `defaultPlatform`, `parsePlatform`), `src/setup/podman-check.ts` (`checkPodman`,
+    `PodmanProbeOptions`), `src/setup/service.ts` (`SetupService`, `SETUP_STATE_SETTING =
+    "setup.state"`, `GIT_IDENTITY_PLACEHOLDER`), `Factory.setup`, routes in
+    `src/daemon/server.ts` (`/api/setup`, `/api/setup/check`, `/api/setup/complete`),
+    `web/src/views/SetupView.tsx`, `web/src/App.tsx` (`#/setup` + the redirect),
+    `web/src/views/SettingsView.tsx` (`open-setup-wizard`).
+  - **The data directory rule is one function** (`resolveHome` in
+    `src/daemon/paths.ts`: `--home`, `PAT_A_MAT_HOME`, `$XDG_DATA_HOME/pat-a-mat`,
+    `~/.local/share/pat-a-mat`) and `defaultHome`/`homeDirectory` now read `HOME`
+    from the `env` they are given (before, `os.homedir()` read `process.env` even
+    when a synthetic env was passed — a test passing `{ HOME: "/home/operator" }`
+    got the runner's home). The daemon, the CLI's token lookup, the setup state
+    and the generated service file all go through it. `test/pat-a-mat-home.test.ts`
+    asserts a daemon on a temp home writes only inside it (`factory.db`, `token`,
+    `secrets.json`, `environments/`, …), that the CLI finds its token through
+    `PAT_A_MAT_HOME`, that the default data directory and the real service
+    directories are untouched, and that the unit/plist carry the resolved home.
+  - **The first-run redirect and the existing Dashboard tests.** `App.tsx` fetches
+    `GET /api/setup` once per unlock and, when `needed` is true **and the page
+    landed on the overview** (`window.location.hash` empty — a deep link such as
+    `#/sessions/<id>` or `#/providers` is left alone), navigates to `#/setup`. So
+    every test that opens `daemon.url` on a fresh temp home and waits for the
+    overview would have landed on the wizard. **14 tests in 13 files were adapted**
+    and no assertion was weakened: each calls the new
+    `test/helpers/daemon.ts` `completeSetup(daemon)` (a `POST /api/setup/complete
+    { skipped: true }` — exactly what the wizard's "Skip for now" does) before the
+    first `page.goto`: `dashboard-control`, `dashboard-environments`,
+    `dashboard-lazy`, `dashboard-lifecycle`, `dashboard-notifications`,
+    `dashboard-providers`, `dashboard-retention`, `dashboard-secrets`,
+    `dashboard-session`, `dashboard-skills`, `dashboard-sources`,
+    `dashboard-usage`, `disk-guard-e2e`. (The five files with a shared
+    `unlock(page, url, token)` helper call it inside that helper; the rest call it
+    once before the first goto. `dashboard.test.ts` needs nothing: it only checks
+    the header.) `test/setup-browser.test.ts` is the test that exercises the
+    redirect itself. **A new Dashboard test on a fresh home must do the same.**
+  - **`needed` is derived, not only remembered:**
+    `needed = (no setup.state record) && !(a Provider other than the built-in faux
+    one has hasKey && at least one Environment has built)`. Finishing or skipping
+    writes `setup.state` = `{ completedAt, skipped, podmanOk }` in the settings
+    table. `missing` = the ids of the non-optional steps that are not done. The
+    `git-identity` step is `optional: true`, `done: false` forever and stores
+    nothing.
+  - **For 30 (Git identity):** the placeholder lives in
+    `GIT_IDENTITY_PLACEHOLDER` (`src/setup/service.ts`) and is rendered by
+    `SetupView`'s `setup-git-identity-placeholder` panel; the step is computed in
+    `SetupService.#statusFrom`. Making it real means: a Settings block (bot
+    account + a token as a **Secret**, like `SMTP_PASSWORD`), `done` from whether
+    one is stored, the wizard form in place of the note, and the credential helper
+    / `SourceOptions.credentials` wiring from tickets 07/09. The README's
+    "First-run setup" and `docs/v2/api.md`'s `git-identity` row both say
+    "placeholder until ticket 30" and must change with it.
+  - **For R1 (first-run + smoke tests):** the steps a fresh Factory needs are
+    now explicit in `GET /api/setup` — R1's smoke test can assert `needed: false`
+    and `missing: []` after configuring a Provider with a key and building the
+    default Environment. A Podman check that fails is *reported*, never blocking:
+    `test/setup-api.test.ts` and `test/setup-browser.test.ts` cover the failing
+    probe with `PAT_A_MAT_PODMAN=/nonexistent/…` (no new env var was needed).
+  - **For 16 / a new CLI command:** `install-service` is in the command table with
+    `daemon: false` (so it takes no connection options and no `--json`) and is
+    dispatched in `src/cli.ts` **before** `clientCommand`; `test/cli.test.ts`'s
+    `DOCUMENTED_COMMANDS` gained it (the help/table tests then cover it). A local
+    command of its own needs the same two edits. Its options are `--home`,
+    `--platform <linux|darwin>`, `--target-dir <dir>`, `--print`, `--no-enable`;
+    `test/service-install.test.ts` exercises every one of them with a recording
+    `systemctl`/`launchctl` stub first on `PATH`.
+  - **The service file never carries a credential** (`test/service-unit.test.ts`
+    writes a sentinel token and a sentinel Secret into the data directory and
+    asserts neither appears in the unit or the plist — and that the words "token"
+    and "secret" do not appear at all). Keep it that way: the unit names paths.
+  - **The real service directories are guarded by the suite itself:**
+    `test/helpers/service-dirs.ts` snapshots `~/.config/systemd/user` and
+    `~/Library/LaunchAgents` at the start of the run (`test/global-setup.ts`) and
+    the teardown fails the run if they changed. Every `install-service` test runs
+    in a temp directory (`--target-dir`, or `XDG_CONFIG_HOME` / `HOME` in the
+    child's environment, so even the *default* path lands in a temp directory).
+  - **`systemd-analyze` and `python3` on this host (honest record):**
+    `systemd-analyze` **was already installed** (systemd 255,
+    `/usr/bin/systemd-analyze`; nothing was apt-installed for it). `verify` on a
+    unit generated into a temp dir exits 0 with **no output at all** (asserted
+    empty). It does check that the `ExecStart` binary exists, so the test
+    generates the unit with `process.execPath` and the real `bin/pat-a-mat.ts`.
+    Both `systemd-analyze` and `python3` (3.12, `plistlib`) are probed first and
+    the test `t.skip`s with a `t.diagnostic` line when they are missing — on this
+    host nothing was skipped. There is no `launchctl` or `plutil` on Linux: the
+    plist is validated by `plistlib` (which round-trips paths with spaces, `&`
+    and `'`) and by the exact-text snapshot.
+  - **Gotchas:** (1) `install-service` prints the unit with `--print` and writes
+    *nothing* else (not even `<data dir>/logs`); with `--platform darwin` it
+    creates `<data dir>/logs` because the agent's `StandardOutPath` points there
+    and launchd does not create it. (2) When `systemctl --user` cannot reach a
+    user manager (this container has no systemd user session) the file stays
+    written, the two commands go to **stderr** and the command still exits 0.
+    (3) `--target-dir` never enables anything, whatever else is passed. (4) The
+    Podman check does **not** run `podman info` (0.84 s on this host, and
+    `GET /api/setup` is read on every Dashboard load): it runs `podman --version`
+    (7 ms) plus filesystem checks for `/etc/subuid`+`/etc/subgid`, `/dev/fuse` +
+    `fuse-overlayfs` on `PATH`, and Podman's rootless storage directory. If a
+    later ticket wants the storage *driver* reported, add it to
+    `POST /api/setup/check` only. (5) `GET /api/setup` is called once per unlock
+    by the Dashboard — keep it cheap. (6) `SetupView` reads `GET /api/providers/catalog`
+    and `GET /api/environments` itself; it builds the Environment whose id is
+    `default` (else the first one). (7) The wizard's provider form only adds a
+    **catalog** Provider — a custom endpoint is still the Providers page's.
+  - **Timings (honest record).** New test files: `test/service-unit.test.ts` 7
+    tests (~0.15 s), `test/service-install.test.ts` 9 tests (~2.7 s: 14 CLI
+    subprocess runs at ~200 ms), `test/setup-api.test.ts` 4 tests (~6.7 s, one
+    default-Environment build), `test/setup-browser.test.ts` 2 tests (~5.9 s: two
+    daemons, Chromium, one Environment build), `test/pat-a-mat-home.test.ts` 3
+    tests (~2.3 s) — 25 new tests, ~18 s of test time, and the adapted Dashboard
+    tests add one cheap `POST /api/setup/complete` each.
+
 ## Decisions for human review
 
 - **01:** Verdict **viable with changes** (see `docs/v2/prototypes/01-overlay.md`).
@@ -4670,5 +4790,161 @@ $ pat-a-mat ls --json
   (exit 0)
 ```
 
+
+- **17:** the service file, the data directory rule and the first-run setup —
+  every choice the ticket left open:
+  - **The unit's and the plist's fields.** systemd user unit
+    (`~/.config/systemd/user/pat-a-mat.service`, or
+    `$XDG_CONFIG_HOME/systemd/user/…`): `[Unit] Description=…`, `[Service]
+    Type=simple`, `ExecStart=<node> <bin/pat-a-mat.ts> serve`,
+    `Environment=PAT_A_MAT_HOME=<resolved data dir>`, `Restart=on-failure`,
+    `RestartSec=5`, `[Install] WantedBy=default.target`, plus two `#` comment
+    lines saying what wrote the file. launchd agent
+    (`~/Library/LaunchAgents/dev.pat-a-mat.daemon.plist`, label
+    `dev.pat-a-mat.daemon`): `ProgramArguments` `[node, bin, serve]`,
+    `EnvironmentVariables { PAT_A_MAT_HOME }`, `RunAtLoad` true, `KeepAlive
+    { SuccessfulExit: false }` (restart on failure, not after a clean
+    shutdown — the same rule as `Restart=on-failure`),
+    `StandardOutPath`/`StandardErrorPath` = `<data dir>/logs/daemon.log`.
+    No `WorkingDirectory`, no `Documentation=`, no `After=`/`Wants=` in the
+    user unit (a user manager has no `network-online.target`, and
+    `systemd-analyze verify` would warn).
+  - **`PAT_A_MAT_HOME` is always written into the file, resolved absolute** —
+    even when it came from the XDG default — rather than only when the variable
+    was set. Reason: the service must serve the data directory the command was
+    given; a user manager's environment is not the shell's. A path with a space
+    or a quote is quoted for systemd (`systemdQuote`) and XML-escaped for
+    launchd (`xmlEscape`).
+  - **Enabling is narrow and never needs root.** `systemctl --user daemon-reload`
+    then `systemctl --user enable --now pat-a-mat.service` on Linux;
+    `launchctl bootstrap gui/<uid> <plist>` on macOS. Only when the file was
+    written to the platform's own service directory: `--target-dir`, `--print`
+    and `--no-enable` never enable anything. **When the service manager cannot
+    be reached** (no systemd user session, as in this container) the file stays
+    written, the two commands go to stderr, and the command **still exits 0** —
+    its job (write the file) succeeded. Exit 2 is a wrong command line, exit 1 a
+    file that could not be written.
+  - **`install-service` flags:** `--home <dir>`, `--platform <linux|darwin>`,
+    `--target-dir <dir>`, `--print`, `--no-enable`. `--platform` exists so a
+    Linux host can generate the plist (the snapshot test needs it) and a script
+    can target the other platform. `--print` writes the exact file text to
+    stdout and touches nothing at all (not even `<data dir>/logs`); the darwin
+    path creates `<data dir>/logs` because launchd will not. The command takes
+    no connection options and no `--json` (`daemon: false` in the table).
+  - **The data directory rule was already one function** (`resolveHome`); the
+    audit found **one real gap**: `defaultHome` used `os.homedir()`, which reads
+    `process.env.HOME` and ignored the `env` it was handed. It now reads `HOME`
+    from that env (`homeDirectory`), so `resolveHome(undefined, { HOME })` is
+    deterministic and the service file, the daemon and the CLI agree in a test
+    that passes a synthetic environment. Nothing else in the code base wrote
+    outside the data directory (the only exceptions remain Podman's own storage
+    and the `pat-a-mat-env-build-*.lock` file in the system temp folder).
+  - **`needed` is derived, and a completion marker is the second half.**
+    `needed = (no setup.state record) && !(a Provider other than the built-in
+    faux one has hasKey && at least one Environment has built)`. A configured
+    data directory therefore skips the flow without any record (an Operator who
+    configured it through the API or CLI never sees the wizard), and a fresh one
+    always shows it. Finishing or skipping writes `setup.state` =
+    `{ completedAt, skipped, podmanOk }` into the settings table — `podmanOk`
+    records whether the Podman check passed at that moment. The completion is
+    recorded through `POST /api/setup/complete` (`{ skipped?: boolean }`).
+  - **The Dashboard redirect happens once per unlock and only from the
+    overview**: `GET /api/setup` is fetched after the token is accepted, and
+    the page goes to `#/setup` when `needed` is true **and** the URL fragment is
+    empty. A deep link (`#/sessions/<id>`, `#/providers`) is left alone. 14
+    existing Dashboard tests in 13 files were adapted with one
+    `completeSetup(daemon)` call each (no assertion changed, nothing weakened);
+    `test/setup-browser.test.ts` covers the redirect itself.
+  - **The Podman check: five checks, no `podman info`.** `podman` (`<binary>
+    --version`, the binary being `PAT_A_MAT_PODMAN` or `podman`), `rootless`
+    (the Factory's uid is not 0), `subuid` (`/etc/subuid` and `/etc/subgid` have
+    a range for the user; on macOS "not needed — the Podman machine maps ids"),
+    `fuse` (`/dev/fuse` + `fuse-overlayfs` on PATH; on macOS likewise),
+    `storage` (Podman's rootless storage directory is writable). Each failed
+    check carries a remediation naming the fix (install commands per distro and
+    for macOS, `usermod --add-subuids/--add-subgids` + `podman system migrate`,
+    installing `fuse-overlayfs` / `--device /dev/fuse`, fixing permissions or
+    `podman system reset --force`). `podman info` was deliberately not run: it
+    takes 0.84 s on this host and `GET /api/setup` is read on every Dashboard
+    load; the storage *driver* is therefore not reported (a later ticket can add
+    it to `POST /api/setup/check`). Every failing check has non-empty
+    remediation and every passing one an empty remediation (asserted).
+  - **A failing Podman check does not block the Operator** — the recommendation
+    in the ticket. The wizard shows every failed check with its remediation,
+    offers **Check Podman again** (`POST /api/setup/check`), and **Finish setup**
+    and **Skip for now** stay enabled; the outcome is recorded (`podmanOk:
+    false`). Covered by `test/setup-api.test.ts` (the API) and
+    `test/setup-browser.test.ts` (the page).
+  - **The Git identity step is a placeholder** (`optional: true`, `done: false`,
+    nothing stored): its text says the bot account and its token (a Secret)
+    arrive with the GitHub integration and Projects (ticket 30). Skipping it
+    does not block completion.
+  - **`install-service` is not an API route** and there is no setup step for it:
+    the ticket calls for a CLI command, and the Dashboard's Settings page links
+    to the README's section instead.
+  - **The wizard's Provider form adds a catalog Provider only** (the catalog
+    select + a write-only key field); a custom OpenAI-compatible endpoint stays
+    on the Providers page. The Environment step builds the Environment with id
+    `default` (else the first one it finds) and streams the build log.
+  - **No new ADR.** Nothing in `docs/adr/` is contradicted: the service file is
+    a deployment detail, the setup state is one settings record (like tickets
+    12/14/15's settings), and no route or service seam changed shape.
+
+### 17 acceptance demo
+
+Run by `npm test`, and by hand on this host (Pop!_OS 24.04, Node 26.15.1,
+rootless Podman 4.9.3, `systemd-analyze` 255, Python 3.12, no `launchctl`):
+
+```
+$ node --test test/service-unit.test.ts
+  7 tests (~0.15 s): the systemd unit and the launchd plist match their exact
+  text; a path with a space/&/quote is quoted for systemd and escaped for
+  launchd; python3's plistlib reads both plists back to the exact paths;
+  `systemd-analyze verify` on a unit generated into a temp dir exits 0 with no
+  output; the service paths and the PAT_A_MAT_HOME resolution; no token or
+  Secret value (and not even the words "token"/"secret") in the generated text
+
+$ node --test test/service-install.test.ts
+  9 tests (~2.7 s): --print writes nothing (not even the unit directory) and
+  never calls systemctl; --target-dir writes <dir>/pat-a-mat.service (mode
+  0644, idempotent) and never calls systemctl; the default path under a temp
+  XDG_CONFIG_HOME writes $XDG_CONFIG_HOME/systemd/user/pat-a-mat.service and
+  calls `systemctl --user daemon-reload` then `--user enable --now
+  pat-a-mat.service` (recording stub on PATH); a failing systemctl leaves the
+  file, prints the two commands on stderr and exits 0; --no-enable calls
+  nothing; --platform darwin with HOME=<tmp> writes
+  <tmp>/Library/LaunchAgents/dev.pat-a-mat.daemon.plist, creates <data
+  dir>/logs and calls `launchctl bootstrap gui/<uid> <plist>`; --target-dir
+  --no-enable never calls launchctl; wrong command lines are exit 2 and write
+  nothing; --help documents every option. The real ~/.config/systemd/user and
+  ~/Library/LaunchAgents are snapshotted before and after and unchanged (the
+  suite's global teardown also fails the run if they ever change).
+
+$ node --test test/setup-api.test.ts
+  4 tests (~6.7 s): a fresh data directory reports needed: true, the four
+  steps, missing: ["provider","environment"] and the Podman check (5 checks,
+  podman 4.9.3); a configured data directory (a catalog Provider with a fake
+  key + a built default Environment) reports needed: false with no completion
+  record, and completing the flow records completedAt/skipped/podmanOk and
+  survives a restart; a daemon with PAT_A_MAT_PODMAN=/nonexistent/… reports
+  podman.ok false with a remediation on every failed check and still lets the
+  Operator complete; 405/404/400/401 on the routes.
+
+$ node --test test/setup-browser.test.ts
+  2 tests (~5.9 s, Chromium): a fresh data directory lands on #/setup, shows
+  the Podman checks, adds a catalog Provider with a fake key (masked, the key
+  nowhere in the page), builds the default Environment with its log streaming,
+  shows the Git identity placeholder, and Finish setup opens the overview;
+  reload, Settings' "Open the setup flow" and a second daemon on the same
+  data directory all behave; a failing Podman check shows the install
+  remediation and Skip for now still finishes (skipped: true, podmanOk: false).
+
+$ node --test test/pat-a-mat-home.test.ts
+  3 tests (~2.3 s): one resolution rule; a daemon on a temp PAT_A_MAT_HOME
+  writes only inside it (factory.db, token 0600, secrets.json 0600,
+  environments/) and the CLI finds its token through PAT_A_MAT_HOME; the
+  unit and plist carry the resolved directory for PAT_A_MAT_HOME, --home, an
+  XDG_DATA_HOME and the plain default.
+```
 
 ## Milestone summaries
