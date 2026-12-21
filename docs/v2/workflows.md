@@ -11,15 +11,53 @@ move it from state to state, and what the Factory does at every handoff. It is
   `--workflow` check both read that union);
 - the Agents that fill its Slots are **Agent definitions** — Markdown files
   with frontmatter, edited in the Dashboard (`#/agents`) and bound to the
-  Slots at launch.
+  Slots at launch;
+- it is written against **one module**, `src/workflows/index.ts`: the
+  authoring API (the definition and state types, the `WorkflowHost` effects,
+  the engine and its helpers, `stringParam`/`stringListParam`) a Workflow
+  imports everything from. Every name that module exports is documented here,
+  and `test/workflow-author-api.test.ts` checks that and compiles and runs the
+  example below.
 
 `src/workflows/one-shot.ts` is the worked example: the whole one-shot flow in
 one file.
 
+## The authoring API (`src/workflows/index.ts`)
+
+Everything a Workflow imports is exported by `src/workflows/index.ts`. The
+table names every export and where this guide explains it; the built-ins
+(`one-shot.ts`, `planned-one-shot.ts`, `multi-task.ts`) import from it too.
+
+| Export | What it is |
+| --- | --- |
+| `WorkflowDefinition<D>` | a Workflow: `name`, `title`, `slots`, `controlTools`, `options?`, `defaultBindings?`, `initialState`, `initialData`, `states`, `result?`, `verdict?` |
+| `SlotSpec` | one Slot: `id`, `role`, `name`, `overlay`, `overlayWhen?`, `notes?` |
+| `SlotOverlay` | `"persistent"` \| `"scratch"` \| `"read-only"` |
+| `SlotOverlayWhen` | `{ option, overlay }`: the overlay a Slot uses while an option is on |
+| `WorkflowOptionSpec` | one option a launch may set: `type` (`"boolean"`), `default`, `description` |
+| `ControlToolSpec` | one control tool (declared in `src/sessions/control-tools.ts`): `name`, `label`, `description`, `roles`, `parameters`, `accepted`, `reviewRejection?` |
+| `Handoff` | the accepted call a transition is handed: `tool`, `params`, `at` |
+| `AgentState<D>` | an Agent's turn: `slot`, `legal`, `view?`, `opening`, `validate?`, `transition` |
+| `FinalApprovalState<D>` | the Operator's Final approval: `log`, `onApproved` |
+| `TerminalState<D>` | a terminal state: `outcome`, `message?`, `log?` |
+| `WorkflowState<D>` | `AgentState<D> \| FinalApprovalState<D> \| TerminalState<D>` |
+| `OpeningMessage`, `OpeningPurpose` | what `opening()` returns (`purpose`, `text`), and the purposes an opening may carry |
+| `ViewRequest` | the Sandbox view a state asks for: `{ kind: "slot" }`, `scratch`, `review`, `read-only` |
+| `OpeningContext<D>`, `TransitionContext<D>`, `ValidateContext<D>`, `FinalApprovalContext<D>`, `TerminalLogContext<D>` | the contexts the state callbacks run in (`data`, `prompt`, `visit`, `handoff`, `host`, …) |
+| `WorkflowHost` | the Factory's effects — the table under "Effects" |
+| `SkillProposal`, `SkillInstallOutcome`, `SkillProposalContext` | what a skill proposal is, what installing it produced, and what the Factory knows about it |
+| `SubagentRequest`, `SubagentOutcome`, `SubagentProposalContext` | what a Subagent is spawned from, what it hands back, and where a proposal sits in its batch (`{ index, batchSize }`) |
+| `runWorkflow`, `WorkflowEngineHost<D>`, `PhaseRequest`, `WorkflowRunResult<D>` | the engine loop the Factory drives, the host it drives it through, and the result a run ends in |
+| `validateWorkflowDefinition`, `WorkflowDefinitionError` | the authoring check `WorkflowRegistry` runs on every definition at start-up |
+| `effectiveSlot`, `slotOverlayFor` | a Slot with its effective overlay for a Session's options |
+| `validateSubagentProposals` | the Factory's check of one `propose_subagent` call's children, counted as the batch it is |
+| `nudgeMessage`, `MAX_NUDGES` | the message a turn without a control tool gets, and how many of those in a row fail the phase |
+| `stringParam`, `stringListParam` | read a handoff's arguments: a trimmed string or a fallback, a list as strings |
+
 ## Slots and Roles
 
 ```ts
-import type { SlotSpec } from "./types.ts";
+import type { SlotSpec } from "./index.ts";
 
 const slots: readonly SlotSpec[] = [
   { id: "worker", role: "worker", name: "Worker", overlay: "persistent" },
@@ -105,7 +143,7 @@ sees):
 
 ```ts
 import { Type } from "typebox";
-import type { ControlToolSpec } from "../sessions/control-tools.ts";
+import type { ControlToolSpec } from "./index.ts";
 
 const tools: readonly ControlToolSpec[] = [
   {
@@ -163,7 +201,7 @@ Dashboard's status badge is the Workflow's state.
 There are three kinds of state:
 
 ```ts
-import type { WorkflowDefinition } from "./types.ts";
+import type { WorkflowDefinition } from "./index.ts";
 
 const workflow: WorkflowDefinition<MyData> = {
   name: "my-workflow",
@@ -205,11 +243,15 @@ const workflow: WorkflowDefinition<MyData> = {
   `skill-approved`, `skill-rejected`, `plan`, `plan-review`, `task-review`,
   `amendment-review`, `human`) and is what transcript recovery looks for.
   `visit` is 1-based: the nth time this state is entered in the run.
+  `OpeningMessage.purpose` is an `OpeningPurpose` — a `TranscriptPurpose`
+  without `nudge` (the engine's) and `human` (the Operator's).
   **A state's purpose must be the same on every visit** (recovery matches the
   purpose of the opening it is about to send), and **two states of the same
   Slot must not share a legal tool**: recovery counts the handoffs of the
   state's legal tools in the Slot's whole transcript, so the nth visit of a
-  state is the nth accepted call of its legal tools.
+  state is the nth accepted call of its legal tools. `validateWorkflowDefinition`
+  refuses a definition that lists a tool twice in one state or shares one
+  between two states of a Slot, so both rules fail at start-up.
 - **`view(data)`** (optional) picks the Sandbox view the Agent acts in:
   - `{ kind: "slot" }` (the default) — the Slot's own Overlay: its persistent
     one, or a throw-away scratch view for a `scratch` Slot;
@@ -255,7 +297,10 @@ transcripts.
 ## Effects: what a transition may ask the Factory to do
 
 Everything that touches the Sandbox store or the Skill library goes through
-`host` (the `WorkflowHost` in `src/workflows/types.ts`):
+`host` (the `WorkflowHost` in `src/workflows/types.ts`, re-exported from
+`src/workflows/index.ts`). **Every effect returns a Promise — await it in the
+transition** — except `log`, which is a synchronous daemon log line and not an
+effect:
 
 | Effect | What it does |
 | --- | --- |
@@ -264,9 +309,9 @@ Everything that touches the Sandbox store or the Skill library goes through
 | `host.deleteNotes(name)` | Deletes a Notes directory (the Slot's `notes` name). |
 | `host.installSkill(proposal)` | Installs a skill the reviewer approved into the Session's `/skills` view. Never throws; returns `{ ok, ... }`. Repeating it is a no-op. |
 | `host.skillLookup(name)` | What the Factory knows about a skill for this Session (library record, already installed) — for a decision message. |
-| `host.validateSkillProposal(params)` | The Factory's check of a `propose_skill_install` call. |
-| `host.savePlan(plan)` | Saves the Session's Plan (ticket 19), so `Session.plan`, the API and the Dashboard show it. Writing the same Plan twice changes nothing; `null` clears it. |
-| `host.validateSubagentProposal(params, context?)` | The Factory's check of a `propose_subagent` call (ticket 20): the Workflow exists, the brief is not blank, a named Tier exists, the Session's tree limits allow the proposal (ticket 22), and the child's Slots can be bound. Return a reason to refuse, or null. `context` is `{ index, batchSize }`: the limits count the whole proposal, so they are checked once, on the child at `index: 0`, with `batchSize` Subagents proposed. |
+| `host.validateSkillProposal(params)` | The Factory's check of a `propose_skill_install` call (`params` are the call's raw arguments). |
+| `host.savePlan(plan)` | Saves the Session's Plan (ticket 19), so `Session.plan`, the API and the Dashboard show it. `null` clears it. Writing the same Plan twice changes nothing. |
+| `host.validateSubagentProposal(params, context?)` | The Factory's check of **one** `propose_subagent` child (ticket 20): the Workflow exists, the brief is not blank, a named Tier exists, the Session's tree limits allow the proposal (ticket 22), and the child's Slots can be bound. Return a reason to refuse, or null. `context` is `{ index, batchSize }`: the limits count the whole proposal, so they are checked once, on the child at `index: 0`, with `batchSize` Subagents proposed. For a call that names one Subagent or a batch, call `validateSubagentProposals(host, children)` instead — it loops with that context. |
 | `host.runSubagent(request)` | Run one **Subagent** (ticket 20): `{ key, workflow, brief, tier? }` — a child Workflow run in the same Session, to a terminal state, returning a `SubagentOutcome` (id, status, result, verdict, integration, conflict paths, the Conflict report, error). `key` is the Workflow's own deterministic key (the multi-task Workflow passes the ordinal of its `propose_subagent` handoff); the Factory builds the Subagent id from it. Idempotent by that id: a replay returns the recorded outcome without running a finished Subagent and resumes an interrupted one. An Integration Conflict inside a child does not throw — it comes back in the outcome. |
 | `host.runSubagents(requests)` | Run several **Subagents** of one proposal **in parallel** (ticket 21), returning their outcomes **in proposal order**. Each request needs its own `key`. Their Integrations are applied when the whole batch is over, in proposal order (see "Parallel Subagents" below). |
 | `host.options` | The Session's effective Workflow options (ticket 21), by name. |
@@ -357,12 +402,46 @@ definition afterwards changes later Sessions only: a running Session keeps the
 prompt it launched with (and a recovered Session replays it from the
 transcript).
 
+## Author checklist
+
+What a new Workflow must get right — the sections above explain each. The
+first four are enforced by `validateWorkflowDefinition` when the registry is
+built, so a mistake is a start-up error and not a Session that misbehaves:
+
+1. **State ids are Session statuses.** A new state id is a new `SessionStatus`
+   (`src/schema.ts`); `initialState` exists; there is a terminal state and it
+   is called `completed` (`outcome: "completed"`).
+2. **Slots, Roles and legal tools line up.** Every `agent` state names a
+   declared Slot, its `legal` tools are declared in `controlTools` with a Role
+   the Slot has, each is listed once, and **no legal tool is shared by two
+   states of the same Slot**.
+3. **Options and names are declared.** `overlayWhen.option` is declared in
+   `options`; a Slot's `notes` name is `[A-Za-z0-9][A-Za-z0-9_-]{0,63}`; Slot
+   ids, option names and control tool names are unique.
+4. **A state's `opening().purpose` is the same on every visit** (it is an
+   `OpeningPurpose`).
+5. **`data` is the only run state.** `initialData()` returns a fresh value,
+   transitions mutate `data` and nothing else, and the same transitions rebuild
+   it on a replay.
+6. **Every effect is awaited and idempotent** when a replay calls it again
+   (`checkpoint` is keyed, `integrate` of an integrated Checkpoint is a no-op,
+   `installSkill` is a no-op for a skill already in `/skills`, `savePlan` of the
+   same Plan changes nothing, `runSubagent(s)` is idempotent by the key).
+7. **Spawning Subagents** validates the whole proposal with
+   `validateSubagentProposals(host, children)` in the state's `validate`, so a
+   tree limit is a `Correction:` and nothing is created.
+8. **A review loop** marks its rejecting tools `reviewRejection: true` (the
+   engine counts and caps them) and its own round guard defers to a Session's
+   limit: only throw when `host.limits.maxReviewRejections === null`.
+9. **`result(data)` and `verdict(data)`** read from `data` what a notification
+   carries inline and what a Subagent's parent orchestrator is told.
+
 ## Adding a Workflow to the build
 
 1. Write the module under `src/workflows/` (definition, control tools,
-   messages). Import paths: types from `./types.ts`, control tool types from
-   `../sessions/control-tools.ts`, schemas from `../schema.ts`, content helpers
-   from `../notifications/content.ts`.
+   messages). Every authoring name comes from `./index.ts`; only schemas
+   (`../schema.ts`) and content helpers (`../notifications/content.ts`) are
+   imported from elsewhere.
 2. Add names the state machine uses to `SessionStatus` in `src/schema.ts` when
    they are new statuses.
 3. Add the Workflow's name to the `WorkflowName` union in `src/schema.ts`.
@@ -376,8 +455,10 @@ transcript).
 
    `WorkflowRegistry` validates every definition when it is built
    (`validateWorkflowDefinition`): a state naming an unknown Slot, a legal tool
-   whose Role the Slot does not have, a missing `completed` terminal state and
-   a name the schema does not list all throw at start-up (and in tests). The
+   whose Role the Slot does not have, a legal tool listed twice or shared by
+   two states of one Slot, an `overlayWhen` naming an undeclared option, a
+   missing `completed` terminal state and a name the schema does not list all
+   throw at start-up (and in tests). The
    registry throws too if the schema's `WorkflowName` union and the built-ins
    ever disagree.
 5. For a new control tool, nothing else changes: the engine binds every
@@ -388,8 +469,9 @@ transcript).
 Two seams, both without Podman:
 
 - **The engine with a fake host** (`test/workflow-engine.test.ts`): call
-  `runWorkflow(workflow, host)` with a `WorkflowEngineHost` that records
-  `runPhase` requests and effects and returns scripted handoffs. That tests the
+  `runWorkflow(workflow, host)` with a `WorkflowEngineHost` whose `effects` is
+  a fake `WorkflowHost`; the fake records the `runPhase` requests and the
+  effects and returns scripted handoffs. That tests the
   state machine, the openings, the transitions, the effects and a recovery
   replay (run it twice with the same handoffs and compare the data and
   effects). `bindControlTools` can be called directly to test every illegal
@@ -747,18 +829,16 @@ instead. Nothing is created for a refused call. A Workflow whose
 count the batch as the batch it is:
 
 ```ts
-for (let index = 0; index < parsed.children.length; index += 1) {
-  const reason = context.host.validateSubagentProposal({ ...parsed.children[index] }, {
-    index,
-    batchSize: parsed.children.length,
-  });
-  if (reason !== null) return reason;
-}
+const parsed = parseSubagentProposals(params);
+if (!parsed.ok) return parsed.reason;
+return validateSubagentProposals(context.host, parsed.children);
 ```
 
-A new Workflow that spawns Subagents should follow that shape, so an Operator's
-limit is a `Correction:` the orchestrator can act on rather than a failed
-Session. There is a second line: the Factory's own check in `#runSubagents`
+`validateSubagentProposals(host, children)` (exported from
+`src/workflows/index.ts`) calls `host.validateSubagentProposal(child, { index,
+batchSize })` for each child of the one call and returns the first refusal, so
+an Operator's limit is a `Correction:` the orchestrator can act on rather than
+a failed Session. There is a second line: the Factory's own check in `#runSubagents`
 refuses a Subagent that does not exist yet when the limits do not allow it
 (`400 limit_exceeded`, which fails that Session) — that catches a Workflow
 calling `host.runSubagent`/`runSubagents` without validating first. The built-in
@@ -774,8 +854,9 @@ A Workflow does not implement `maxReviewRejections`. The engine counts the
 accepted handoffs of the Workflow's `reviewRejection` control tools for the run
 it is driving, and at the cap:
 
-- **the Session's own run** gets `host.reviewRejectionLimit({ rejections, limit,
-  tool })`: the Factory blocks the Session (`pauseReason: "review_limit"`, a
+- **the Session's own run** gets `blockForReviewRejectionLimit({ rejections,
+  limit, tool })` — a callback on the engine's own host (`WorkflowEngineHost`,
+  not the author's `WorkflowHost`): the Factory blocks the Session (`pauseReason: "review_limit"`, a
   needs-you inbox item, a `session_blocked` notification) and the run's next
   phase parks at the pause gate. The transition that took the rejection has
   already run, so the worker has the reviewer's required changes when the
@@ -842,8 +923,7 @@ review-rejection block is not re-applied on a replay
 ```ts
 // src/workflows/probe.ts
 import { Type } from "typebox";
-import type { ControlToolSpec } from "../sessions/control-tools.ts";
-import type { WorkflowDefinition } from "./types.ts";
+import { stringParam, type ControlToolSpec, type WorkflowDefinition } from "./index.ts";
 
 interface ProbeData {
   built: string | null;
@@ -888,7 +968,7 @@ export const PROBE_WORKFLOW: WorkflowDefinition<ProbeData> = {
       opening: ({ prompt }) => ({ purpose: "task", text: `Build this: ${prompt}` }),
       transition: async ({ data, handoff, host }) => {
         const checkpoint = await host.checkpoint("builder", { key: "build:1", label: "the build" });
-        data.built = `${String(handoff.params.note)}@${checkpoint.id}`;
+        data.built = `${stringParam(handoff.params.note, "(no note)")}@${checkpoint.id}`;
         return "checker_checking";
       },
     },
@@ -900,7 +980,7 @@ export const PROBE_WORKFLOW: WorkflowDefinition<ProbeData> = {
       opening: ({ prompt }) => ({ purpose: "review", text: `Check the build of: ${prompt}` }),
       transition: async ({ data, handoff, host }) => {
         await host.deleteNotes("checker");
-        data.checked = String(handoff.params.verdict);
+        data.checked = stringParam(handoff.params.verdict, "(no verdict)");
         return "completed";
       },
     },
