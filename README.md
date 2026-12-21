@@ -389,6 +389,11 @@ instead. See `docs/v2/api.md` → "The disk guard".
 for the words `GLOSSARY.md` says to avoid; it exits non-zero and names the file, line and
 term when it finds one. `npm test` runs it (`test/glossary-check.test.ts`).
 
+`docs/v2/smoke-test.md` is a manual smoke run of the whole Dashboard with the faux
+Provider — first-run setup, a Session, pause and resume, Final approval, export, archive
+— with no API key, no GitHub and no SMTP. `node scripts/v2/smoke-run.mjs` performs it
+against a real daemon and Chromium in about two minutes and cleans up after itself.
+
 The Dashboard browser test needs Playwright's Chromium once:
 
 ```bash
@@ -430,7 +435,7 @@ src/transcripts/         append-only JSONL transcripts per Agent
 src/util/                small shared helpers (child processes)
 web/                     the Dashboard (React + Vite), built to dist/web
 test/                    node --test suites over TypeScript
-scripts/v2/              v2 tooling: the ticket 01 Overlay prototype and the glossary check
+scripts/v2/              v2 tooling: the ticket 01 Overlay prototype, the glossary check, the smoke run
 docs/                    specification, ADRs, the API reference, protocol, tickets, progress log
 v1/                      frozen previous implementation
 ```
