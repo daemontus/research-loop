@@ -2918,6 +2918,11 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
   - **A pre-existing flake fixed** (out of scope, small): `#killJob` untracks the Job before signalling so the Job watcher cannot record a kill as `failed`; it re-tracks if the kill fails.
 
 
+- **Flakes to fix in R3** (seen while running ticket 26's full suite on a host at load 4–74; all of them in tests ticket 26 did not touch, all green when their file is run alone):
+  - `test/jobs-e2e.test.ts` → "the idle grace period does not stop a Container with a live Job": the assertion `daemon.output().includes("was stopped after") === false` is global over the daemon log, and the daemon legitimately logs `the worker Container was stopped after 1 s of idleness` for the idle period **before** the Operator's human message (the test sets a 0.5 s idle grace; the gap between `awaiting_final_approval` and the human message is longer than that under load). A focused repro fails 4/4 on this tree and 3/3 on ticket 25's tree (`3e1a531`), so it predates ticket 26. The fix is to assert on the state after the Job started (the test already checks the Agent's `container: "running"`): e.g. compare the daemon log's `was stopped after` count before and after the Job, rather than over the whole log. **No assertion was changed in ticket 26** (it would look like weakening an existing test without a reviewer's eye on it).
+  - `test/multi-task-e2e.test.ts` → "the orchestrator is read-only …": occasionally the `write_file` tool result reads `could not write hack.txt: exit code 1` instead of the shell's `Read-only file system` message (the exec returned 1 with an empty stderr). Reproduced 0/6 rounds in isolation and twice in full runs; the assertion itself is right, so R3 should look at `PodmanContainer.exec` under contention (an exec that fails with empty stderr) rather than at the test.
+  - `test/parallel-tools-e2e.test.ts` (the overlap/span assertions), `test/parallel-subagents-e2e.test.ts` ("both children's Containers exist"), `test/provider-limits.test.ts` (the 30 s request-budget window) and `test/recovery.test.ts` (the 120 s daemon-start wait): timing assertions that fail only when the host is heavily loaded. All four passed in ticket 26's green run and in isolation.
+
 - **24:** Background Jobs. The ticket named the shape; every choice below was the smallest sensible one. **No new ADR**: no architectural decision changed (the spec's own "background jobs that always report completion", "a container stops … once its agent is waiting and has no running jobs", and "`steer` and `continue` inject job results" are all implemented as written; Jobs reuse the existing exec, transcript, event and redaction seams).
   - **Job id and storage.** `job-1`, `job-2`, … **per Agent** (the Agent's key: `worker`, or `sa-1.worker` for a Subagent's Agent), derived from the Agent's existing rows so an id is never reused; the log files are named after it. One `jobs` table (migration 18, so `SCHEMA_VERSION` is 18), keyed `(session_id, agent_slot, job_id)`, with `command`, `cwd`, `status`, `exit_code`, `started_at`, `finished_at`, `notice_at`, `mount_paths` and `slot_overlay`. Rows go with the Session (`ON DELETE CASCADE`); archiving keeps them.
   - **Status enum.** `running`, `exited` (0), `failed` (≠0), `killed`, `interrupted`. Chosen over a `done`-style name and over separate `lost`/`aborted` values: `exited`/`failed` say which exit code to expect, and `interrupted` covers every "the process went away first" (no exit code).
@@ -6228,6 +6233,55 @@ After every run: `podman ps -a` and `podman images` empty, no `pat-a-mat-*` dire
 | Test: the idle grace period does not stop a Container with a live Job | `test/jobs-e2e.test.ts` tests 3 and 4 (grace 0.5 s, asserted past it): (3) a Job started in a human turn at `awaiting_final_approval` — 1.5 s past the grace the Container is still `running` and the daemon logged no stop; once the Job ends the grace runs out and the Container is stopped; a second human message then delivers the pending completion message before the Operator's message, once. (4) a **paused** Session — its parked Agent's Container survives 3 s past the grace with its Job running, and stops once the Job ends. Test 6 adds the recovery case: the restarted daemon does not stop a kept Container with a live Job. |
 | `npm test` (v2) and the v1 suite pass; at least one commit starting `T24: ` on branch `v2`; working tree clean | Four green full runs above (499/499 each); v1 229/229; commits `20fe23d`, `44edfec`, `6154e59`, `d1d6901`, `92faf8d` (code) and the docs commits after them all start `T24: ` on `v2`; tree clean, no Container, image, FUSE mount, temp directory or daemon left behind. |
 
+
+### 26 acceptance demo
+
+The acceptance criteria measured on the submitted tree (branch `v2`, `TMPDIR=/dev/shm/tmp`, host Pop!_OS 24.04, Node 26.15.1, rootless Podman 4.9.3, `/dev/shm` 62 GiB; the host was shared and its load average swung between 1.7 and **74** while this ticket ran):
+
+```
+$ npm run typecheck                                       # clean
+$ npx tsc -p tsconfig.json --noEmit --noUnusedLocals      # clean
+$ npx tsc -p web/tsconfig.json --noEmit --noUnusedLocals  # clean
+$ bash scripts/v2/check-glossary.sh                       # 268 files checked, no avoided term found
+$ cd v1 && npm test                                       # 229 pass, 0 fail (~2 s)
+$ TMPDIR=/dev/shm/tmp node scripts/v2/smoke-run.mjs       # exit 0, the three Sessions of R2 unchanged
+
+$ TMPDIR=/dev/shm/tmp node --test test/compaction-truncation.test.ts   # 17 pass, 0.1 s
+$ TMPDIR=/dev/shm/tmp node --test test/compaction-provider.test.ts     # 7 pass, 0.1 s
+$ TMPDIR=/dev/shm/tmp node --test test/events-hub.test.ts              # 12 pass, 0.05 s (one new)
+$ TMPDIR=/dev/shm/tmp node --test test/compaction-factory.test.ts      # 5 pass, 1-35 s depending on load (in-process, no Container)
+$ TMPDIR=/dev/shm/tmp node --test --test-global-setup=test/global-setup.ts test/compaction-e2e.test.ts
+  # 2 pass, 8-11 s (real daemon, one rootless Podman Container, the faux Provider)
+$ TMPDIR=/dev/shm/tmp node --test --test-global-setup=test/global-setup.ts test/dashboard-compaction.test.ts
+  # 1 pass, ~10 s (Chromium, one Container)
+
+$ TMPDIR=/dev/shm/tmp npm test                            # 558 tests, --test-concurrency=2
+  run 1: 554 pass, 4 fail — 738.8 s at load 16-48   (jobs-e2e grace, multi-task-e2e read-only, parallel-subagents-e2e, provider-limits)
+  run 2: 556 pass, 2 fail — ~700 s at load 11-19    (jobs-e2e grace, parallel-tools-e2e)
+  run 3: 557 pass, 1 fail — 244.2 s at load 3.2     (multi-task-e2e read-only)
+  run 4: **558 pass, 0 fail — 331.3 s at load 4-14** (green, on the tree of 2fc29c5)
+  run 5: 556 pass, 2 fail — 810.8 s at load 4-17    (jobs-e2e grace, parallel-tools-e2e)
+  run 6: 554 pass, 4 fail — 1112.6 s at load 10-25  (jobs-e2e grace, parallel-subagents-e2e, recovery crash, import roots; two hit the 120 s wait)
+  (the 558 tests are the 525 of ticket 25 plus 33: 17 + 7 + 5 + 2 + 1 new files = 32, plus the routing test in
+   test/events-hub.test.ts; the suite has no test of its own that flakes)
+```
+
+**The failures are all in tests this ticket did not touch, and they are host-load flakes.** Evidence:
+
+- Every one of them passes when its file is run alone at load ~4 (`test/jobs-e2e.test.ts`,
+  `test/multi-task-e2e.test.ts` ×2, `test/parallel-subagents-e2e.test.ts`, `test/provider-limits.test.ts`
+  were re-run alone and green); the failing assertion moves between runs, and the same files were
+  green in runs 3 and 4.
+- The most frequent one, `test/jobs-e2e.test.ts`'s "the idle grace period does not stop a Container
+  with a live Job", asserts `daemon.output().includes("was stopped after") === false` over the whole
+  daemon log. The daemon legitimately logs `the worker Container was stopped after 1 s of idleness`
+  for the *earlier* idle period (the test's idle grace is 0.5 s and the gap between
+  `awaiting_final_approval` and the Operator's human message is longer than that under load), and the
+  line stays in the log. A focused repro of that sequence fails **4/4 rounds on this tree and 3/3 on
+  the tree of ticket 25** (`3e1a531`, a worktree, no compaction code), so the mechanism predates this
+  ticket. It is listed under "Flakes to fix in R3" below rather than papered over here.
+- Nothing in the ticket touches Container, Job or idle-grace code: the only runtime-path change is a
+  pure function call inside `streamFn` before the model request.
 
 ### 25 acceptance demo
 
