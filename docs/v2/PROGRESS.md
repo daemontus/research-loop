@@ -2095,10 +2095,15 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     `test/helpers/gitfixtures.ts` (`gitIn`, `makeCleanRepo`, `makeHazardRepo`,
     `makeRepoWithNoCommits`, `makeHostileRepo`, `fingerprintTree`). One test
     was added to `test/events-hub.test.ts` (the two new event kinds' scoping),
-    so the suite is **279 tests** (259 before this ticket + 20). Two full
-    `--test-concurrency=2` runs were green: 278 tests, **389.7 s** and **416.5 s**
-    wall (the host was shared; wall time tracks load, the added tests are ~14 s
-    of test time). v1 stays 229.
+    so the suite is **279 tests** (259 before this ticket + 20). Four full
+    `--test-concurrency=2` runs: 278 tests in **389.7 s** and **416.5 s**, then
+    279 tests in **371.4 s** (green) after a third run caught a bug in *this
+    ticket's own* new overview assertion — `assertSizeText` compared the
+    printed size with the byte count to ±1 byte, which a one-decimal rounding
+    of the printed unit can exceed; it now allows half a tenth of the unit and
+    reads the text and `data-bytes` in one DOM read — and 279 tests again in
+    the fourth run. The host was shared, so wall time tracks load; the added
+    tests are ~14 s of test time. v1 stays 229.
   - **Gotchas.** (1) `Factory.recover()` (which `startDaemon` always runs)
     removes the shared **caches**, the `/skills` views and the non-integrated
     Checkpoints of every Session it does not resume, so a **seeded daemon**
