@@ -184,7 +184,10 @@ export type UsageReport = Static<typeof UsageReport>;
  * everything that has to know them — the API schema, and the CLI's
  * `--workflow` check (`WORKFLOW_NAMES`, below) — reads it from here.
  */
-export const WorkflowName = Type.Union([Type.Literal("one-shot")], { $id: "WorkflowName" });
+export const WorkflowName = Type.Union(
+  [Type.Literal("one-shot"), Type.Literal("planned-one-shot")],
+  { $id: "WorkflowName" },
+);
 export type WorkflowName = Static<typeof WorkflowName>;
 
 /**
@@ -197,11 +200,19 @@ export const WORKFLOW_NAMES: readonly WorkflowName[] = WorkflowName.anyOf.map(
 );
 
 /**
- * A Session's status. For a one-shot Session it is also the Workflow's state:
- * the worker is working, the reviewer is reviewing the result, the reviewer
- * is deciding a skill proposal (`reviewer_skill_review`, ticket 10), the
- * Session waits for the Operator's Final approval, or it has ended —
+ * A Session's status. It is also the id of the Workflow state the Session is
+ * in: the worker is working (`worker_working`), the reviewer is reviewing the
+ * result, the reviewer is deciding a skill proposal (`reviewer_skill_review`),
+ * the Session waits for the Operator's Final approval, or it has ended —
  * completed, failed or `aborted` (the Operator stopped it).
+ *
+ * The planned one-shot Workflow (ticket 19) adds its own states: the worker is
+ * collecting its Plan (`worker_planning`), the reviewer is reviewing the Plan
+ * (`reviewer_plan_review`), the worker is working on the task it is on
+ * (`worker_task`), the reviewer is reviewing that task's completion
+ * (`reviewer_task_review`), and the reviewer is deciding a proposed Plan
+ * amendment (`reviewer_amendment_review`). It shares `awaiting_final_approval`
+ * and the three terminal states with the one-shot.
  *
  * `completed`, `failed` and `aborted` are terminal: a Session in one of them
  * never runs again. Pausing is not a status but the `paused` flag of a
@@ -212,6 +223,11 @@ export const SessionStatus = Type.Union(
     Type.Literal("worker_working"),
     Type.Literal("reviewer_reviewing"),
     Type.Literal("reviewer_skill_review"),
+    Type.Literal("worker_planning"),
+    Type.Literal("reviewer_plan_review"),
+    Type.Literal("worker_task"),
+    Type.Literal("reviewer_task_review"),
+    Type.Literal("reviewer_amendment_review"),
     Type.Literal("awaiting_final_approval"),
     Type.Literal("completed"),
     Type.Literal("failed"),
@@ -390,6 +406,93 @@ export const ResolvedSlotBinding = Type.Object(
 );
 export type ResolvedSlotBinding = Static<typeof ResolvedSlotBinding>;
 
+// ---------------------------------------------------------------------------
+// Plans (ticket 19)
+// ---------------------------------------------------------------------------
+
+/**
+ * The status of one task of a Plan (ticket 19):
+ *
+ * - `pending`: not started yet;
+ * - `in_progress`: the task the worker is on;
+ * - `done`: the reviewer approved the task's completion;
+ * - `removed`: an approved Plan amendment removed it (it stays in the list, so
+ *   the Session page shows what happened to the Plan).
+ *
+ * The worker's own `complete_task` call does not mark a task `done`: the task
+ * stays `in_progress` until the reviewer approves it.
+ */
+export const PlanTaskStatus = Type.Union(
+  [
+    Type.Literal("pending"),
+    Type.Literal("in_progress"),
+    Type.Literal("done"),
+    Type.Literal("removed"),
+  ],
+  { $id: "PlanTaskStatus" },
+);
+export type PlanTaskStatus = Static<typeof PlanTaskStatus>;
+
+/**
+ * The status of a Plan as a whole (ticket 19): `draft` while the worker is
+ * collecting its tasks, `in_review` while the reviewer decides it,
+ * `changes_requested` when the reviewer sent it back, `approved` once the
+ * worker carries its tasks out.
+ */
+export const PlanStatus = Type.Union(
+  [
+    Type.Literal("draft"),
+    Type.Literal("in_review"),
+    Type.Literal("changes_requested"),
+    Type.Literal("approved"),
+  ],
+  { $id: "PlanStatus" },
+);
+export type PlanStatus = Static<typeof PlanStatus>;
+
+/** A task's id: one short, safe token (`t1`, `scaffold-store`), unique within its Plan. */
+export const PlanTaskId = Type.String({
+  pattern: "^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$",
+  maxLength: 32,
+  description: "the task's id: letters, digits, dashes and underscores, at most 32 characters",
+  $id: "PlanTaskId",
+});
+
+/** One task of a Plan (ticket 19): what to do, how it is judged, and where it stands. */
+export const PlanTask = Type.Object(
+  {
+    id: PlanTaskId,
+    title: Type.String({ minLength: 1, maxLength: 200, description: "one line: what the task is" }),
+    description: Type.String({ minLength: 1, maxLength: 4000, description: "what the worker must do" }),
+    acceptanceCriteria: Type.Array(Type.String(), {
+      description: "what must be true when the task is done, one line each",
+    }),
+    status: PlanTaskStatus,
+  },
+  { $id: "PlanTask", additionalProperties: false },
+);
+export type PlanTask = Static<typeof PlanTask>;
+
+/**
+ * A Plan (ticket 19): the ordered list of tasks a worker proposes and a
+ * reviewer approves, with a status per task. It is the Session's Plan
+ * (`Session.plan`) for a planned one-shot Session: the worker collects it in
+ * chunks, the reviewer approves it, the worker carries the tasks out in order
+ * and the reviewer approves each one. `version` is 1 from `begin_plan` and
+ * goes up by one for every approved Plan amendment.
+ */
+export const Plan = Type.Object(
+  {
+    version: Type.Integer({ minimum: 1, description: "1 from begin_plan; one more for each approved Plan amendment" }),
+    status: PlanStatus,
+    title: Type.String({ maxLength: 200, description: "the Plan's title, from `begin_plan`" }),
+    summary: Type.String({ maxLength: 2000, description: "what the Plan is for, from `begin_plan`" }),
+    tasks: Type.Array(PlanTask, { description: "the Plan's tasks, in the order the worker carries them out" }),
+  },
+  { $id: "Plan", additionalProperties: false },
+);
+export type Plan = Static<typeof Plan>;
+
 /** A Session: one unit of requested work. */
 export const Session = Type.Object(
   {
@@ -448,6 +551,11 @@ export const Session = Type.Object(
       description:
         "the resolved per-Slot bindings of this Session (ticket 18), in Slot order: which Agent definition fills " +
         "each Slot and the model, Environment and skills that Slot was launched with",
+    }),
+    plan: Type.Union([Plan, Type.Null()], {
+      description:
+        "the Plan of a planned one-shot Session (ticket 19), with a status per task; null for a Workflow that has " +
+        "no Plan (one-shot) and until the worker's first `begin_plan`",
     }),
     agents: Type.Array(AgentSummary, { description: "every Agent of the Session, in Slot order" }),
   },
@@ -1275,7 +1383,14 @@ export const TranscriptSource = Type.Union(
 );
 export type TranscriptSource = Static<typeof TranscriptSource>;
 
-/** Why the Factory sent a message into a conversation. `human` is a message the Operator sent (ticket 12). */
+/**
+ * Why the Factory sent a message into a conversation. `human` is a message the
+ * Operator sent (ticket 12). Ticket 19's planned one-shot adds `plan` (the
+ * worker's Plan phase), `plan-review` (the reviewer decides the Plan),
+ * `task-review` (the reviewer decides one task's completion) and
+ * `amendment-review` (the reviewer decides a proposed Plan amendment); its
+ * worker task phase reuses `task`.
+ */
 export const TranscriptPurpose = Type.Union(
   [
     Type.Literal("task"),
@@ -1285,6 +1400,10 @@ export const TranscriptPurpose = Type.Union(
     Type.Literal("skill-review"),
     Type.Literal("skill-approved"),
     Type.Literal("skill-rejected"),
+    Type.Literal("plan"),
+    Type.Literal("plan-review"),
+    Type.Literal("task-review"),
+    Type.Literal("amendment-review"),
     Type.Literal("human"),
   ],
   { $id: "TranscriptPurpose" },

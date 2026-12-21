@@ -129,16 +129,21 @@ export function resultFromHandoff(params: Record<string, unknown>): AcceptedResu
   };
 }
 
-/** `submit_result`'s name: the worker's accepted result is its last call. */
-const SUBMIT_RESULT_TOOL = "submit_result";
+/**
+ * The control tools that carry a Session's accepted result: `submit_result`
+ * for the one-shot, and `complete_task` for the planned one-shot (ticket 19),
+ * whose accepted result is the last task the reviewer approved.
+ */
+const ACCEPTED_RESULT_TOOLS: readonly string[] = ["submit_result", "complete_task"];
 
 /**
  * The worker's accepted result, read back from its transcript. This is the
  * fallback for a transition the Factory did not watch happen in this process
  * (a Final approval given to a Session whose run is gone, a Session recovered
- * straight into `awaiting_final_approval`): the last `submit_result` tool call
- * of the `worker` Slot's transcript. Returns null when there is none, when the
- * transcript cannot be read, or when the call carried no usable text.
+ * straight into `awaiting_final_approval`): the last `submit_result` or
+ * `complete_task` tool call of the `worker` Slot's transcript. Returns null
+ * when there is none, when the transcript cannot be read, or when the call
+ * carried no usable text.
  */
 export function acceptedResultFromTranscript(file: string): AcceptedResult | null {
   let entries: TranscriptEntry[];
@@ -147,12 +152,22 @@ export function acceptedResultFromTranscript(file: string): AcceptedResult | nul
   } catch {
     return null;
   }
+  // A control tool call the Workflow refused got a `Correction:` result: it is
+  // not a submission, and the worker's next call is the one that counts.
+  const refused = new Set<string>();
+  for (const entry of entries) {
+    if (entry.role !== "toolResult") continue;
+    const message = entry.message as { toolCallId?: unknown; isError?: unknown };
+    if (message.isError === true && typeof message.toolCallId === "string") refused.add(message.toolCallId);
+  }
   for (let index = entries.length - 1; index >= 0; index -= 1) {
     const entry = entries[index] as TranscriptEntry;
     const message = entry.message as { content?: unknown };
     if (!Array.isArray(message.content)) continue;
-    for (const block of message.content as Array<{ type?: string; name?: string; arguments?: unknown }>) {
-      if (block.type !== "toolCall" || block.name !== SUBMIT_RESULT_TOOL) continue;
+    for (const block of message.content as Array<{ type?: string; name?: string; id?: unknown; arguments?: unknown }>) {
+      if (block.type !== "toolCall" || block.name === undefined) continue;
+      if (!ACCEPTED_RESULT_TOOLS.includes(block.name)) continue;
+      if (typeof block.id === "string" && refused.has(block.id)) continue;
       const args = block.arguments;
       if (typeof args !== "object" || args === null) continue;
       return resultFromHandoff(args as Record<string, unknown>);

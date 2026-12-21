@@ -11,6 +11,6 @@
 - The session page shows the Plan with a status per task.
 
 **Acceptance criteria**
-- [ ] End-to-end test with a faux script: a Plan submitted in three chunks, approval, two tasks completed, one amendment, completion.
-- [ ] Tests: completing a task out of order and amending a finished task are both rejected.
+- [x] End-to-end test with a faux script: a Plan submitted in three chunks, approval, two tasks completed, one amendment, completion.
+- [x] Tests: completing a task out of order and amending a finished task are both rejected.
 

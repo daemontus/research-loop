@@ -1,7 +1,7 @@
 /**
  * Turning what the API returns into what the Dashboard shows.
  */
-import type { Session, TranscriptEntry } from "./api.ts";
+import type { Plan, PlanStatus, PlanTaskStatus, Session, TranscriptEntry } from "./api.ts";
 
 /** `awaiting_final_approval` reads as "awaiting final approval". */
 export function statusLabel(status: string): string {
@@ -102,6 +102,16 @@ export function progressLabel(session: Session): string {
       return "reviewer reviewing the worker's result";
     case "reviewer_skill_review":
       return "reviewer deciding a skill install";
+    case "worker_planning":
+      return "worker writing the Plan";
+    case "reviewer_plan_review":
+      return "reviewer reviewing the Plan";
+    case "worker_task":
+      return "worker on a Plan task";
+    case "reviewer_task_review":
+      return "reviewer reviewing a Plan task";
+    case "reviewer_amendment_review":
+      return "reviewer deciding a Plan amendment";
     case "awaiting_final_approval":
       return "waiting for your Final approval";
     case "completed":
@@ -131,6 +141,16 @@ export function reviewSummary(session: Session): string {
       return "The reviewer is reviewing the worker's result.";
     case "reviewer_skill_review":
       return "The reviewer is deciding a skill install proposal.";
+    case "worker_planning":
+      return "The reviewer reviews the Plan once the worker submits it.";
+    case "reviewer_plan_review":
+      return "The reviewer is reviewing the Plan.";
+    case "worker_task":
+      return "The reviewer reviews each task's completion, in the Plan's order.";
+    case "reviewer_task_review":
+      return "The reviewer is reviewing the task the worker just completed.";
+    case "reviewer_amendment_review":
+      return "The reviewer is deciding a Plan amendment the worker proposed.";
     case "awaiting_final_approval":
       return "The reviewer accepted the result; the Session waits for your Final approval.";
     case "completed":
@@ -174,4 +194,22 @@ export function formatBytes(bytes: number): string {
     unit += 1;
   }
   return unit === 0 ? `${value} B` : `${value.toFixed(1)} ${units[unit] as string}`;
+}
+
+/** A task's status in words (ticket 19): `in_progress` reads as "in progress". */
+export function planTaskStatusLabel(status: PlanTaskStatus): string {
+  return status.replace(/_/g, " ");
+}
+
+/** A Plan's status in words (ticket 19). */
+export function planStatusLabel(status: PlanStatus): string {
+  return status.replace(/_/g, " ");
+}
+
+/** "2 of 3 tasks done" for a Plan, with removed tasks left out of the count. */
+export function planProgressLabel(plan: Plan): string {
+  const counted = plan.tasks.filter((task) => task.status !== "removed");
+  const done = counted.filter((task) => task.status === "done").length;
+  const removed = plan.tasks.length - counted.length;
+  return `${done} of ${counted.length} task${counted.length === 1 ? "" : "s"} done${removed === 0 ? "" : `, ${removed} removed`}`;
 }

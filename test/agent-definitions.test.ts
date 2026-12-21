@@ -406,7 +406,7 @@ test("the API lists, edits, resets and deletes definitions, and serves the Workf
   assert.equal(deleted.status, 204);
   await expectError(await getJson(`${daemon.url}/api/agent-definitions/rust-reviewer`, daemon.token), 404, "not_found");
 
-  // GET /api/workflows: the built-in Workflow, its Slots and their Roles.
+  // GET /api/workflows: the built-in Workflows, their Slots and their Roles.
   const workflows = await getJson(`${daemon.url}/api/workflows`, daemon.token);
   assert.equal(workflows.status, 200);
   assert.ok(Value.Check(WorkflowListSchema, workflows.body), JSON.stringify(workflows.body));
@@ -415,6 +415,16 @@ test("the API lists, edits, resets and deletes definitions, and serves the Workf
       {
         name: "one-shot",
         title: "One-shot: a worker carries out the task, and a reviewer accepts it or asks for changes.",
+        slots: [
+          { id: "worker", role: "worker", name: "Worker" },
+          { id: "reviewer", role: "reviewer", name: "Reviewer" },
+        ],
+        defaultBindings: { worker: "worker", reviewer: "reviewer" },
+      },
+      {
+        name: "planned-one-shot",
+        title:
+          "Planned one-shot: the worker submits a Plan, the reviewer approves it, and the worker completes its tasks in order.",
         slots: [
           { id: "worker", role: "worker", name: "Worker" },
           { id: "reviewer", role: "reviewer", name: "Reviewer" },

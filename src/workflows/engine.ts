@@ -212,6 +212,17 @@ export function validateWorkflowDefinition<D>(workflow: WorkflowDefinition<D>): 
   for (const [id, state] of states) {
     if (id.trim() === "") fail("has a state with an empty id");
     if (state.kind === "terminal") {
+      // The Factory writes the Session's status from the state the engine
+      // ended in, and a Session's terminal statuses are the schema's own three
+      // (`completed`, `failed`, `aborted`): a Workflow's completed terminal
+      // state must be `completed` itself, or the Session would end in a
+      // status no client knows.
+      if (state.outcome === "completed" && id !== "completed") {
+        fail(
+          `has a terminal state ${JSON.stringify(id)} with the outcome completed: the state a Session completes ` +
+            "in must be called `completed`",
+        );
+      }
       terminalOutcomes = { ...terminalOutcomes, [state.outcome]: true };
       continue;
     }

@@ -19,6 +19,7 @@ import { Value } from "typebox/value";
 
 import {
   ConfigRecord,
+  Plan as PlanSchema,
   TERMINAL_SESSION_STATUSES,
   UsageReport as UsageReportSchema,
   type ModelPricing,
@@ -28,12 +29,13 @@ import {
   type UsageReport,
   type UsageSessionTotal,
   type UsageTotals,
+  type Plan,
   type ResolvedSlotBinding,
 } from "../schema.ts";
 import { utcDayOf } from "../usage/cost.ts";
 
 /** Schema version written by this build. */
-export const SCHEMA_VERSION = 13;
+export const SCHEMA_VERSION = 14;
 
 const MIGRATIONS: string[] = [
   // 1: the configuration records and the Factory's own metadata.
@@ -283,6 +285,13 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE sessions ADD COLUMN bindings TEXT NOT NULL DEFAULT '[]';
   `,
+  // 14: a Session's Plan (ticket 19) — the ordered list of tasks a planned
+  // one-shot Session's worker proposes and its reviewer approves, with a
+  // status per task, as JSON (`Plan`). NULL for a Workflow that has no Plan
+  // (the one-shot) and until the worker's first `begin_plan`.
+  `
+  ALTER TABLE sessions ADD COLUMN plan TEXT;
+  `,
 ];
 
 /** One Slot's resolved binding as stored on a Session (ticket 18). */
@@ -311,6 +320,8 @@ export interface SessionRow {
   skills: SessionSkillRow[];
   /** The resolved per-Slot bindings (ticket 18), in Slot order. */
   bindings: ResolvedSlotBindingRow[];
+  /** The Session's Plan (ticket 19), or null for a Workflow that has no Plan. */
+  plan: Plan | null;
   error: string | null;
   /** True once the Session was archived (ticket 14): its Layers, caches and scratch are gone. */
   archived: boolean;
@@ -621,6 +632,7 @@ interface RawSession {
   secrets: string;
   skills: string;
   bindings: string;
+  plan: string | null;
   error: string | null;
   archived: number;
   archived_at: string | null;
@@ -915,7 +927,7 @@ function toProviderModelRow(row: RawProviderModel): ProviderModelRow {
 }
 
 const SESSION_COLUMNS =
-  "SELECT id, workflow, prompt, model, auto_approve_final, status, paused, pause_reason, recipients, environment, image, secrets, skills, bindings, error, archived, archived_at, finished_at, created_at, updated_at";
+  "SELECT id, workflow, prompt, model, auto_approve_final, status, paused, pause_reason, recipients, environment, image, secrets, skills, bindings, plan, error, archived, archived_at, finished_at, created_at, updated_at";
 const TOMBSTONE_COLUMNS =
   "SELECT session_id, workflow, model, title, project, created_at, finished_at, archived_at, deleted_at, outcome_status, outcome_error, usage, pr_links";
 const NOTIFICATION_COLUMNS =
@@ -994,6 +1006,22 @@ function parseBindings(raw: string | null | undefined): ResolvedSlotBindingRow[]
   }
 }
 
+/**
+ * Parse a stored Plan (ticket 19); anything unreadable is dropped rather than
+ * crashing the daemon. The Plan is written by the planned one-shot Workflow,
+ * so a malformed one means the store was edited by hand.
+ */
+function parsePlan(raw: string | null | undefined): Plan | null {
+  if (raw === null || raw === undefined || raw.trim() === "") return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Value.Check(PlanSchema, parsed)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 function toSkillRow(row: RawSkill): SkillRow {
   return {
     name: row.name,
@@ -1025,6 +1053,7 @@ function toSessionRow(row: RawSession): SessionRow {
     secrets: parseSecretNames(row.secrets),
     skills: parseSessionSkills(row.skills),
     bindings: parseBindings(row.bindings),
+    plan: parsePlan(row.plan),
     error: row.error,
     archived: row.archived === 1,
     archivedAt: row.archived_at ?? null,
@@ -1550,6 +1579,18 @@ export class FactoryStore {
     this.#db
       .prepare("UPDATE sessions SET skills = ?, updated_at = ? WHERE id = ?")
       .run(JSON.stringify([...skills]), new Date().toISOString(), id);
+    this.#changed(id);
+  }
+
+  /**
+   * Save a Session's Plan (ticket 19). Writing the same Plan twice changes
+   * nothing, and every write publishes the Session (the change listener), so
+   * the Dashboard's Session page shows the Plan move with the Session.
+   */
+  setSessionPlan(id: string, plan: Plan | null): void {
+    this.#db
+      .prepare("UPDATE sessions SET plan = ?, updated_at = ? WHERE id = ?")
+      .run(plan === null ? null : JSON.stringify(plan), new Date().toISOString(), id);
     this.#changed(id);
   }
 

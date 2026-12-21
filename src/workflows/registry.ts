@@ -18,6 +18,7 @@
 import { WORKFLOW_NAMES, type WorkflowInfo } from "../schema.ts";
 import { validateWorkflowDefinition } from "./engine.ts";
 import { ONE_SHOT_DEFINITION } from "./one-shot.ts";
+import { PLANNED_ONE_SHOT_DEFINITION } from "./planned-one-shot.ts";
 import type { WorkflowDefinition } from "./types.ts";
 
 /**
@@ -28,7 +29,7 @@ import type { WorkflowDefinition } from "./types.ts";
 export type RegisteredWorkflow = WorkflowDefinition<any>;
 
 /** The Workflows this build ships. */
-export const BUILTIN_WORKFLOWS: readonly RegisteredWorkflow[] = [ONE_SHOT_DEFINITION];
+export const BUILTIN_WORKFLOWS: readonly RegisteredWorkflow[] = [ONE_SHOT_DEFINITION, PLANNED_ONE_SHOT_DEFINITION];
 
 /** What `GET /api/workflows` reports about one Workflow. */
 export function workflowInfoOf(workflow: RegisteredWorkflow): WorkflowInfo {

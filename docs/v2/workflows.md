@@ -149,8 +149,14 @@ const workflow: WorkflowDefinition<MyData> = {
 - **`opening({ data, prompt, visit, host })`** returns the Factory message that
   starts each visit: `{ purpose, text }`. `purpose` is one of the transcript
   purposes (`task`, `review`, `changes-requested`, `nudge`, `skill-review`,
-  `skill-approved`, `skill-rejected`, `human`) and is what transcript recovery
-  looks for. `visit` is 1-based: the nth time this state is entered in the run.
+  `skill-approved`, `skill-rejected`, `plan`, `plan-review`, `task-review`,
+  `amendment-review`, `human`) and is what transcript recovery looks for.
+  `visit` is 1-based: the nth time this state is entered in the run.
+  **A state's purpose must be the same on every visit** (recovery matches the
+  purpose of the opening it is about to send), and **two states of the same
+  Slot must not share a legal tool**: recovery counts the handoffs of the
+  state's legal tools in the Slot's whole transcript, so the nth visit of a
+  state is the nth accepted call of its legal tools.
 - **`view(data)`** (optional) picks the Sandbox view the Agent acts in:
   - `{ kind: "slot" }` (the default) — the Slot's own Overlay: its persistent
     one, or a throw-away scratch view for a `scratch` Slot;
@@ -183,7 +189,10 @@ Operator sends wakes the Agent it is addressed to without leaving the state.
 `outcome` is `completed`, `failed` or `aborted`. `log(data, autoApproveFinal)`
 is the daemon log line (defaults to the outcome). A `failed` state may carry a
 `message` for the Session's `error`. Every Workflow must have a `completed`
-terminal state.
+terminal state — and the state a Session completes in must be called
+`completed` itself (`validateWorkflowDefinition` throws otherwise), because a
+state's id is the Session status and a Session's terminal statuses are the
+schema's own three.
 
 The rest of a Session's life is **engine-level**, identical for every Workflow:
 pausing and resuming (the pause gate holds new model requests), aborting,
@@ -203,6 +212,7 @@ Everything that touches the Sandbox store or the Skill library goes through
 | `host.installSkill(proposal)` | Installs a skill the reviewer approved into the Session's `/skills` view. Never throws; returns `{ ok, ... }`. Repeating it is a no-op. |
 | `host.skillLookup(name)` | What the Factory knows about a skill for this Session (library record, already installed) — for a decision message. |
 | `host.validateSkillProposal(params)` | The Factory's check of a `propose_skill_install` call. |
+| `host.savePlan(plan)` | Saves the Session's Plan (ticket 19), so `Session.plan`, the API and the Dashboard show it. Writing the same Plan twice changes nothing; `null` clears it. |
 | `host.log(line)` | A daemon log line (the Factory prefixes the Session id). |
 
 **Replay rule:** a transition may run again after a restart, so every effect
@@ -349,6 +359,81 @@ The views: `worker_working` uses the worker's persistent Overlay;
 `reviewer_skill_review` a throw-away `scratch` view (`skillreview`);
 `reviewer_reviewing` a fresh Review view on the latest Checkpoint with the
 reviewer's Notes.
+
+## The planned one-shot flow, annotated
+
+`PLANNED_ONE_SHOT_DEFINITION` in `src/workflows/planned-one-shot.ts`, with the
+Plan's model in `src/workflows/plan.ts` (task validation, amendments,
+`renderPlan`). Its Slots are the one-shot's (`worker`, `reviewer`); the Plan
+itself is `Session.plan`:
+
+```json
+{
+  "version": 2,
+  "status": "approved",
+  "title": "Ship the notes",
+  "summary": "Write notes.txt, then extend it.",
+  "tasks": [
+    { "id": "t1", "title": "Write notes.txt", "description": "…", "acceptanceCriteria": ["…"], "status": "done" },
+    { "id": "t2", "title": "Extend notes.txt", "description": "…", "acceptanceCriteria": ["…"], "status": "in_progress" }
+  ]
+}
+```
+
+`version` is 1 from `begin_plan` and goes up by one for each approved
+amendment; `status` is `draft`, `in_review`, `changes_requested` or `approved`;
+a task's `status` is `pending`, `in_progress`, `done` or `removed`. A task is
+`done` only when the reviewer approved it; the worker's `complete_task` leaves
+it `in_progress` while it is under review. An approved `remove` keeps the task
+in the list as `removed`, so the Session page shows what happened to it.
+
+| State | Slot | Legal tools | Opening (`purpose`) | Transition |
+| --- | --- | --- | --- | --- |
+| `worker_planning` | `worker` | `begin_plan`, `add_plan_tasks`, `submit_plan` | `plan`: `planTaskMessage`, `planCollectingMessage`, `planChangesRequestedMessage` | `begin_plan` / `add_plan_tasks`: mutate the Plan, `host.savePlan`, → `worker_planning` (the next chunk). `submit_plan`: the Plan becomes `in_review`, `host.savePlan`, → `reviewer_plan_review`. |
+| `reviewer_plan_review` | `reviewer` | `approve_plan`, `request_plan_changes` | `plan-review` (`renderPlan`) | approve: the Plan becomes `approved`, its first task `in_progress`, `host.savePlan`, → `worker_task`. request changes: the Plan becomes `changes_requested`, remember the handoff, → `worker_planning` (fails after `MAX_PLAN_ROUNDS`). |
+| `worker_task` | `worker` | `complete_task`, `propose_plan_amendment` | `task`: the task the worker is on, the Plan, and the reviewer's changes or the amendment's outcome | `complete_task`: a keyed Checkpoint (`task:<n>:<taskId>`), remember the completion, → `reviewer_task_review`. `propose_plan_amendment`: remember the amendment, → `reviewer_amendment_review`. |
+| `reviewer_task_review` | `reviewer` | `approve_task`, `request_task_changes` | `task-review`, in a fresh Review view on the task's Checkpoint | approve: the task becomes `done`, the next task `in_progress`, `host.savePlan`; when no task is left, `host.deleteNotes`, `host.integrate`, → `completed` (auto-approve) or `awaiting_final_approval`. request changes: → `worker_task` (fails after `MAX_TASK_ROUNDS`). |
+| `reviewer_amendment_review` | `reviewer` | `approve_amendment`, `reject_amendment` | `amendment-review` (the operations, the Plan, and the Plan if approved) | approve: `applyAmendment`, `host.savePlan` (the version goes up), the task the worker is on, → `worker_task` (or the acceptance path when the amendment removed the last task). reject: remember why, → `worker_task` with the Plan unchanged. |
+| `awaiting_final_approval` | — | — | — | on approval → `completed`. |
+| `completed` / `failed` / `aborted` | — | — | — | terminal. |
+
+The views: `worker_planning` and `worker_task` use the worker's persistent
+Overlay; `reviewer_plan_review` and `reviewer_amendment_review` a throw-away
+`scratch` view (they decide text, not the Sandbox); `reviewer_task_review` a
+fresh Review view on that task's Checkpoint beside the reviewer's Notes.
+
+**There is no `submit_result` step**: the last approved task is the accepted
+result (`complete_task`'s summary, report and artifacts, which
+`workflow.result` hands to the notifications), and the Plan is `Session.plan`.
+The Final-approval gate and the auto-approve flag work exactly as in the
+one-shot.
+
+**The Plan is the Workflow's data.** Every transition that changes it calls
+`host.savePlan`, so the Session record, the API and the Dashboard move with it
+and a restart replays the same saves. A refused control tool call never runs a
+transition, so a refusal changes nothing at all: no Plan write, no Checkpoint,
+no reviewer round.
+
+**The refusals** (all of them the state's `validate`, so they become
+`Correction:` tool results):
+
+| Refused call | Reason |
+| --- | --- |
+| `add_plan_tasks` before `begin_plan` | `there is no Plan yet: call begin_plan before add_plan_tasks.` |
+| `submit_plan` before `begin_plan` | `there is no Plan yet: call begin_plan before submit_plan.` |
+| `submit_plan` with no tasks | `the Plan has no tasks yet: add at least one with add_plan_tasks before submit_plan.` |
+| `add_plan_tasks` after `submit_plan` | `the Plan was submitted and is with the reviewer: …` (and in the reviewer's state it is not the worker's turn at all) |
+| a duplicate task id | `the Plan already has a task with the id "t1" (or this chunk names it twice): task ids must be unique in a Plan.` |
+| a blank id, title, description or criterion | `task "t2" has no title: …` and the like |
+| more than `MAX_PLAN_TASKS` (20) tasks not done | `a Plan may hold at most 20 tasks that are not done, and this would make it 21: …` |
+| `complete_task` for any task but the one the worker is on | `task "t2" is not the task you are on: the Plan's tasks are carried out in order, and task "t1" is not done yet.` |
+| `complete_task` for a done or removed task | `task "t1" is already done.` / `task "t3" was removed from the Plan.` |
+| `propose_plan_amendment` changing or removing a finished task | `task "t1" is done: a Plan amendment may not change or remove a finished task.` |
+| an amendment that adds an existing id, changes nothing, or names a task twice | its own reason |
+
+`renderPlan(plan)` in `src/workflows/plan.ts` is the one function that renders a
+Plan as Markdown for a prompt; its output is pinned in
+`test/planned-one-shot.test.ts`.
 
 ## A compact custom Workflow
 

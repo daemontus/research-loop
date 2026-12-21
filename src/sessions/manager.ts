@@ -498,6 +498,7 @@ function toSession(row: SessionRow, agents: AgentSummary[], usage: UsageTotals):
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
     bindings: row.bindings,
+    plan: row.plan,
     agents,
   };
 }
@@ -2497,6 +2498,12 @@ export class Factory {
         sandbox.deleteNotes(name);
       },
       installSkill: async (proposal) => await this.#installSkillForSession(running, proposal),
+      // The Plan of a planned one-shot Session (ticket 19): saved on the
+      // Session whenever the Workflow changes it, so `Session.plan`, the API
+      // and the Dashboard show it live and a restart rebuilds the same Plan.
+      savePlan: (plan) => {
+        this.#store.setSessionPlan(sessionId, plan);
+      },
       skillLookup: (name) => {
         const current = this.#store.getSession(sessionId);
         return {

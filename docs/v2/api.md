@@ -2769,6 +2769,9 @@ the author's guide; `src/workflows/one-shot.ts` is the built-in Workflow.
   `reviewer` (Role `reviewer`); states `worker_working`, `reviewer_reviewing`,
   `reviewer_skill_review`, `awaiting_final_approval`, `completed`, `failed`,
   `aborted`; the six control tools are unchanged from tickets 03 and 10.
+- **Planned one-shot** (ticket 19) is the second built-in Workflow: the same
+  two Slots and Roles, a Plan in the middle. See "The planned one-shot
+  Workflow (ticket 19)" below.
 
 ### `GET /api/workflows`
 
@@ -2781,6 +2784,15 @@ and default bindings:
     {
       "name": "one-shot",
       "title": "One-shot: a worker carries out the task, and a reviewer accepts it or asks for changes.",
+      "slots": [
+        { "id": "worker", "role": "worker", "name": "Worker" },
+        { "id": "reviewer", "role": "reviewer", "name": "Reviewer" }
+      ],
+      "defaultBindings": { "worker": "worker", "reviewer": "reviewer" }
+    },
+    {
+      "name": "planned-one-shot",
+      "title": "Planned one-shot: the worker submits a Plan, the reviewer approves it, and the worker completes its tasks in order.",
       "slots": [
         { "id": "worker", "role": "worker", "name": "Worker" },
         { "id": "reviewer", "role": "reviewer", "name": "Reviewer" }
@@ -2859,6 +2871,134 @@ is reported as a problem too.
 environment, body, bundled, createdAt, updatedAt }` (`model` and `environment`
 are `null` when the file sets none).
 
+## The planned one-shot Workflow (ticket 19)
+
+The second built-in Workflow: `"workflow": "planned-one-shot"` on
+`POST /api/sessions`. Its Slots are the one-shot's (`worker` with Role
+`worker`, `reviewer` with Role `reviewer`, both with default bindings), so a
+launch needs no `bindings`; everything about bindings, per-Slot models,
+Environments and skills is ticket 18's and unchanged. `docs/v2/workflows.md`
+has the author's view of the flow.
+
+**States (the Session statuses it moves through).** The one-shot's states are
+unchanged; the planned Workflow adds:
+
+| Status | Who acts | Legal control tools |
+| --- | --- | --- |
+| `worker_planning` | worker | `begin_plan`, `add_plan_tasks`, `submit_plan` |
+| `reviewer_plan_review` | reviewer | `approve_plan`, `request_plan_changes` |
+| `worker_task` | worker | `complete_task`, `propose_plan_amendment` |
+| `reviewer_task_review` | reviewer | `approve_task`, `request_task_changes` |
+| `reviewer_amendment_review` | reviewer | `approve_amendment`, `reject_amendment` |
+
+It shares `awaiting_final_approval`, `completed`, `failed` and `aborted` with
+the one-shot. A launch starts in `worker_planning`.
+
+**Control tools and their arguments.**
+
+| Tool | Role | Arguments |
+| --- | --- | --- |
+| `begin_plan` | worker | `{ title, summary }` — starts (or restarts) the Plan: version 1, `draft`, no tasks |
+| `add_plan_tasks` | worker | `{ tasks: [{ id, title, description, acceptanceCriteria: [string] }] }` — appends tasks, in order |
+| `submit_plan` | worker | `{ note? }` — hands the Plan to the reviewer (`in_review`) |
+| `approve_plan` | reviewer | `{ feedback }` — the Plan becomes `approved`, its first task `in_progress` |
+| `request_plan_changes` | reviewer | `{ feedback, required: [string] }` — the Plan becomes `changes_requested` and goes back to the worker |
+| `complete_task` | worker | `{ taskId, summary, report, artifacts?: [string] }` — only the task the worker is on; freezes a Checkpoint |
+| `approve_task` | reviewer | `{ taskId, feedback, verification?: [string] }` — the task becomes `done` |
+| `request_task_changes` | reviewer | `{ taskId, feedback, required: [string] }` — another round on the same task |
+| `propose_plan_amendment` | worker | `{ reason, operations: [{ op: "add" \| "remove" \| "modify", taskId, title?, description?, acceptanceCriteria? }] }` |
+| `approve_amendment` | reviewer | `{ note? }` — applies the amendment, the Plan's version goes up by one |
+| `reject_amendment` | reviewer | `{ reason }` — the Plan is unchanged |
+
+A legal call ends the Agent's turn. Every illegal call — the wrong Role, the
+wrong state, not the Slot's turn, a control tool beside other tools, or the
+state's own check below — changes **nothing** and returns the same
+`Correction:` error tool result as the one-shot; a turn that ends without a
+control tool is nudged (three times at most per phase).
+
+**The Plan's own rules** (each refusal is a `Correction:`):
+
+- a task is `{ id, title, description, acceptanceCriteria: [string], status }`.
+  `id` is letters, digits, dashes and underscores, at most 32 characters, and
+  unique in the Plan; `title` (≤ 200), `description` (≤ 4000) and at least one
+  acceptance criterion (each ≤ 1000) must not be empty;
+- a Plan holds at most **20 tasks that are not done** (pending or in progress);
+  `add_plan_tasks` or an `add` amendment that would exceed it is refused;
+- `begin_plan` needs a title (≤ 200) and a summary (≤ 2000); `submit_plan`
+  needs at least one task; `add_plan_tasks` and `submit_plan` are refused
+  before `begin_plan` and after `submit_plan`;
+- the worker carries the tasks out **in order**: `complete_task` is refused for
+  any task but the lowest-index task that is not done and not removed, and for
+  a task that is `done` or `removed`;
+- an amendment may only touch tasks that are **not done**: `modify` or `remove`
+  of a finished task is refused, an `add` needs a new id, a `modify` must
+  change at least one field, and one amendment names each task at most once.
+  `add` appends the task at the end of the Plan;
+- the reviewer's `approve_task` / `request_task_changes` must name the task
+  under review, and `reject_amendment` needs a reason.
+
+**How a task completes.** `complete_task` freezes the worker's Overlay into a
+keyed Checkpoint (`task:<n>:<taskId>`, so a replay never freezes twice) and
+sends the reviewer to `reviewer_task_review`, which acts in a fresh Review
+view of that Checkpoint beside the reviewer's Notes (each round's view is
+discarded). The task stays `in_progress` until `approve_task` marks it `done`.
+`request_task_changes` gives the worker another round on the same task.
+
+**Completion.** When the last task is approved (or an approved amendment
+removes the last task the worker had left) the reviewer's Notes are deleted,
+every Checkpoint the worker's Overlay froze is integrated fast-forward, and the
+Session enters `awaiting_final_approval` — or `completed` at once when the
+launch set `autoApproveFinal`. There is no separate `submit_result` step: the
+last approved task's `complete_task` call (summary, report, artifacts) is the
+Session's accepted result, which the `final_approval_needed` and
+`session_finished` notifications carry inline, and the Plan is `Session.plan`.
+The Final-approval gate (`POST /api/sessions/{id}/final-approval`) is the
+one-shot's, unchanged. A Session fails after 25 rounds of Plan changes or 25
+rounds of changes on one task.
+
+**`Session.plan`.** Every Session record has a `plan` field: the Plan of a
+planned one-shot Session, or `null` (the one-shot, and until the worker's first
+`begin_plan`):
+
+```json
+{
+  "version": 2,
+  "status": "approved",
+  "title": "Ship the notes",
+  "summary": "Write notes.txt, then extend it.",
+  "tasks": [
+    {
+      "id": "t1",
+      "title": "Write notes.txt",
+      "description": "Create /sandbox/notes.txt with a first line.",
+      "acceptanceCriteria": ["notes.txt exists in /sandbox", "it starts with `line one`"],
+      "status": "done"
+    },
+    { "id": "t2", "title": "Extend notes.txt", "description": "…", "acceptanceCriteria": ["…"], "status": "in_progress" }
+  ]
+}
+```
+
+- `version` is 1 from `begin_plan` and goes up by one for each approved
+  amendment;
+- `status` is `draft` (collecting tasks), `in_review` (with the reviewer),
+  `changes_requested` or `approved`;
+- a task's `status` is `pending`, `in_progress` (the task the worker is on),
+  `done` (the reviewer approved it) or `removed` (an approved amendment took it
+  out; it stays in the list so the Session page shows what happened).
+
+The Plan is part of the Session record, so it is in every `session` event of
+the live WebSocket (no new event kind) and in `GET /api/sessions/{id}`; the
+Dashboard's Session page shows it with a status per task. Store schema version
+**14** added the `plan` column (`sessions.plan`, JSON). A Session that fails or
+is aborted keeps the last Plan it had.
+
+**Recovery.** The Plan is rebuilt by replaying the Workflow's transitions from
+the transcripts and saved again with the same values, so a restart in the
+middle of the Plan phase, of the Plan review, of a task or of an amendment
+resumes in the same state with the same Plan, no repeated turn, no second
+Checkpoint and no second amendment.
+
 ## Deliberately not here yet
 
 - **Clone credentials** (ticket 30): a `clone` source names a URL and a branch;
@@ -2889,6 +3029,11 @@ are `null` when the file sets none).
   priced that way, which is how the demos and tests give it a price.)
 - **A per-request usage history endpoint**: `GET /api/usage` serves rollups;
   the rows themselves are in the store's `usage_records` table.
+- **Skill proposals in the planned one-shot Workflow**: `propose_skill_install`
+  is the one-shot's (ticket 10); the planned one-shot has no skill-review state,
+  so a planned Session gets the skills its launch and its Agent definitions
+  give it and no others. Adding the state to the planned Workflow is a small
+  change once a Workflow needs it.
 - **Bundled skills** (`source.kind: "bundled"`, ticket 30's `github` skill):
   the library holds a `bundled` source kind already, but nothing installs or
   attaches one yet. (Agent definitions' default skills arrive with ticket 18;

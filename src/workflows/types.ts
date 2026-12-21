@@ -14,7 +14,7 @@
  * See `docs/v2/workflows.md` for the guide, and `one-shot.ts` for the worked
  * example.
  */
-import type { AgentRole, Skill, TranscriptPurpose } from "../schema.ts";
+import type { AgentRole, Plan, Skill, TranscriptPurpose } from "../schema.ts";
 import type { Handoff } from "../sessions/control-tools.ts";
 import type { ControlToolSpec } from "../sessions/control-tools.ts";
 import type { AcceptedResult } from "../notifications/content.ts";
@@ -96,6 +96,13 @@ export interface WorkflowHost {
   deleteNotes(name: string): Promise<void>;
   /** Install a skill the reviewer approved into the Session's `/skills` view. Never throws. */
   installSkill(proposal: SkillProposal): Promise<SkillInstallOutcome>;
+  /**
+   * Save the Session's Plan (ticket 19): the planned one-shot Workflow calls
+   * this whenever the Plan changes, so `Session.plan`, the API and the
+   * Dashboard show it, and a restart can show the last Plan a failed Session
+   * had. `null` clears it. Writing the same Plan twice changes nothing.
+   */
+  savePlan(plan: Plan | null): void;
   /** What the Factory knows about a skill for this Session (for a reviewer's decision message). */
   skillLookup(name: string): SkillProposalContext;
   /**

@@ -31,7 +31,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
 - [x] 16: CLI  (`16-cli.md`)
 - [x] 17: Service install and first-run setup  (`17-service-install-and-first-run-setup.md`)
 - [x] 18: Agent definitions, Slots and the generic workflow engine  (`18-agent-definitions-slots-and-the-generic-workflow.md`)
-- [ ] 19: Planned one-shot  (`19-planned-one-shot.md`)
+- [x] 19: Planned one-shot  (`19-planned-one-shot.md`)
 - [ ] 20: Multi-task, one Subagent at a time  (`20-multi-task-one-subagent-at-a-time.md`)
 - [ ] 21: Parallel Subagents with fast-forward Integration  (`21-parallel-subagents-with-fast-forward-integration.md`)
 - [ ] 22: Tree limits and token budget  (`22-tree-limits-and-token-budget.md`)
@@ -2758,6 +2758,22 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
   - **Suite after 18: 368 tests (347 + 21), all green on two consecutive full runs on the committed tree** — `npm test`, `--test-concurrency=2`, load average ~2.7–3.6 on this shared host: **640 s** and **584 s** (R1's 347 tests ran in ~155 s earlier at load 0.05–3.3, so the host has been slower this session; the 21 new tests themselves add ~25 s of user time). `cd v1 && npm test` stays **229** (1.9 s). `node scripts/v2/smoke-run.mjs` passes in 21 s after the launch-form change (a Session launched from the form, with the new workflow/slot controls defaulting to the bundled bindings). No Containers, images (besides the pre-existing `debian:stable-slim`), FUSE mounts, temp data directories or stray daemons were left behind after the runs.
   - **Gotchas:** the faux trace records a system message as `{role:"system"}` only (no `text`) — assert prompt text on transcript entries, not trace lines. `locator.evaluateAll` needs a real function, not a string expression. An in-process `Factory` with a `ContainerRuntime` fake needs `imageExists`, `ensureEnvironment` and `buildImage` (the default Environment is built on demand by `resolveForLaunch`) plus `create`/`removeSessionContainers` stubs — faux turns that only call control tools never call `create`. `createSandbox`/`openOverlay` still need the host's fuse-overlayfs (available here). In `test/slot-bindings-e2e.test.ts` the alt Environment is built once through `POST /api/environments/alt/build` (debian base already pulled by the global setup). `AgentDefinitionService` writes files atomically with mode 0600 in a 0700 dir; a test may hand-edit them while a daemon runs and the API sees the change at once.
 
+
+- **19 (read before 20, 21, 22, 32 and anything that adds a Workflow with a task list; the flow is annotated in `docs/v2/workflows.md` → "The planned one-shot flow, annotated", the API in `docs/v2/api.md` → "The planned one-shot Workflow (ticket 19)"):**
+  - **Where the code is.** `src/workflows/planned-one-shot.ts` (the definition, its eleven control tools, its messages, `PlannedOneShotData`, `MAX_PLAN_ROUNDS`, `MAX_TASK_ROUNDS`), `src/workflows/plan.ts` (the Plan's model: `PlanTaskInput`, `PlanOperation`, `checkTaskFields`, `checkNewTasks`, `checkAmendment`, `applyAmendment`, `newPlan`, `currentTaskOf`, `taskById`, `unfinishedTasks`, `renderPlan`, `MAX_PLAN_TASKS`), `src/workflows/types.ts` (`WorkflowHost.savePlan`), `src/workflows/engine.ts` (the new authoring rule: a terminal state with outcome `completed` must be called `completed`), `src/workflows/registry.ts` (registered second), `src/schema.ts` (`WorkflowName` += `planned-one-shot`; `SessionStatus` += `worker_planning`, `reviewer_plan_review`, `worker_task`, `reviewer_task_review`, `reviewer_amendment_review`; `TranscriptPurpose` += `plan`, `plan-review`, `task-review`, `amendment-review`; new `PlanTaskId`, `PlanTaskStatus`, `PlanStatus`, `PlanTask`, `Plan`; `Session.plan`), `src/daemon/store.ts` (migration 14 `sessions.plan`, `setSessionPlan`, `parsePlan`), `src/sessions/manager.ts` (`toSession` carries `plan`; `#workflowHost` implements `savePlan`), `src/notifications/content.ts` (`acceptedResultFromTranscript` now reads `complete_task` too and skips calls that got a `Correction:`), `web/src/api.ts` (Plan types, `Session.plan`), `web/src/format.ts` (`progressLabel`/`reviewSummary` cases, `planStatusLabel`, `planTaskStatusLabel`, `planProgressLabel`), `web/src/views/PlanView.tsx` (new), `web/src/views/SessionView.tsx` (the Plan section replaces the empty state when `Session.plan !== null`), `web/src/styles.css`.
+  - **The state machine.** `worker_planning` (worker; `begin_plan` / `add_plan_tasks` / `submit_plan`, purpose `plan`) **self-loops** on `begin_plan` and `add_plan_tasks` — one chunk is one visit — and goes to `reviewer_plan_review` (reviewer; `approve_plan` / `request_plan_changes`, purpose `plan-review`, a `scratch` view `planreview`) on `submit_plan`; `approve_plan` → `worker_task` (worker; `complete_task` / `propose_plan_amendment`, purpose `task`), `request_plan_changes` → `worker_planning` again; `complete_task` → `reviewer_task_review` (reviewer; `approve_task` / `request_task_changes`, purpose `task-review`, `{ kind: "review", checkpoint: data.checkpointId, notes: "reviewer" }`); `propose_plan_amendment` → `reviewer_amendment_review` (reviewer; `approve_amendment` / `reject_amendment`, purpose `amendment-review`, a `scratch` view `amendmentreview`); the last `approve_task` (or an approved amendment that leaves no task) deletes the Notes, integrates the worker's Overlay and enters `awaiting_final_approval` (or `completed` with `autoApproveFinal`). **There is no `submit_result` step**: the last approved task's `complete_task` call is the accepted result (`workflow.result` → `resultFromHandoff`), and the Plan is `Session.plan`. The Final-approval gate and auto-approve are the one-shot's.
+  - **Two engine rules a new Workflow must obey** (learned here, written into `docs/v2/workflows.md`): (1) a state's `purpose` must be the same on every visit, because `inspectPhase` matches the purpose of the opening it is about to send; (2) two states of the **same Slot** must not share a legal tool, because recovery counts the handoffs of a state's legal tools in that Slot's whole transcript (the nth visit of a state is the nth accepted call of its legal tools). Both hold for the planned Workflow (`worker_planning` and `worker_task` have disjoint legal sets; the reviewer's three states are disjoint too). A self-loop state works because `visit` and the handoff count both advance by one per visit.
+  - **The Plan model.** `{ version, status, title, summary, tasks: [{ id, title, description, acceptanceCriteria: [string], status }] }`; `status` ∈ `draft | in_review | changes_requested | approved`; a task's `status` ∈ `pending | in_progress | done | removed`. `version` is 1 from `begin_plan` and +1 per approved amendment. A task becomes `done` only on `approve_task` (it stays `in_progress` while under review). An approved `remove` keeps the task in the list as `removed`. `MAX_PLAN_TASKS = 20` counts tasks that are **not done** (pending + in progress); ids are `[A-Za-z0-9][A-Za-z0-9_-]{0,31}`, unique across the whole list (removed ones included). An amendment's `add` appends at the end; `modify`/`remove` of a `done` task is refused; one amendment names a task at most once. `renderPlan(plan)` is the single Plan-to-Markdown function for prompts, pinned in `test/planned-one-shot.test.ts`.
+  - **Refusals have no side effects** (asserted e2e): a control tool the state's `validate` refuses never runs a transition, so no `savePlan`, no Checkpoint, no reviewer round, no model request beyond the scripted one. The messages are listed in `docs/v2/workflows.md`; the two the ticket names are `task "t2" is not the task you are on: the Plan's tasks are carried out in order, and task "t1" is not done yet.` and `task "t1" is done: a Plan amendment may not change or remove a finished task.`
+  - **For 20 (multi-task) and 21 (parallel Subagents):** `Session.plan` is one Plan for the whole Session, and `PlanView` renders any `Plan`. A multi-task Workflow with several workers needs either a Plan per Subagent (a new field, or a `Plan` that grows a per-task owner) or its own structure — the reusable parts are the Plan's task shape and statuses, `renderPlan`, the `savePlan` effect and the Session page's Plan section (test ids below). Review rounds per task already exist here (`MAX_TASK_ROUNDS` per task, `MAX_PLAN_ROUNDS` per Plan — both per Session guards; 22's engine-level limits sit above them). The planned Workflow integrates **once at the end** (`host.integrate("worker")` integrates every Checkpoint of the worker's Overlay in order), so 21's integration worker will have to work per Checkpoint instead; the review view per task is a `{ kind: "review", checkpoint, notes }` request, which is the seam for that.
+  - **For 32 (planner):** `renderPlan` is the Plan-as-tasks Markdown renderer; the planner Workflow produces GitHub issues instead and can copy the shape of `plan.ts` (a checked, versioned, renderable model) without `Session.plan`.
+  - **For 22 (limits/budget):** the two round limits are Workflow-level (`MAX_PLAN_ROUNDS`, `MAX_TASK_ROUNDS` = 25, thrown from a transition, failing the Session). A token budget belongs in the engine host, as ticket 18 noted.
+  - **For 16 (CLI):** `--workflow planned-one-shot` works with no CLI change (`WORKFLOW_NAMES` grew), and `--json` prints the Session's `plan`.
+  - **For 11/R1 (Dashboard):** the Session page's Plan section (inside the existing `plans` container) has test ids `plan` (`data-plan-status`, `data-plan-version`), `plan-title`, `plan-summary`, `plan-status`, `plan-version`, `plan-progress` ("1 of 2 tasks done"), `plan-tasks`, `plan-task` (`data-task-id`, `data-status`), `plan-task-id`, `plan-task-title`, `plan-task-status` (`data-status`), `plan-task-description`, `plan-task-criteria`, `plan-task-criterion`, `plan-tasks-empty`. `plans-empty` is still there for a Session with no Plan (the one-shot). `skipsSessionPage` is still true for `one-shot` only, so a planned Session opens its Session page from the launch form. `progressLabel`/`reviewSummary` have cases for the five new statuses.
+  - **Tests added (28):** `test/planned-one-shot.test.ts` (20: the whole state machine with a fake host incl. the three chunks, the amendment, the review-changes loop, a rejected amendment, auto-approve and the round limits; the recovery replay; every Plan/chunk/completion/amendment refusal incl. the `MAX_PLAN_TASKS` boundary; `applyAmendment`; `renderPlan` pinned; the binder's corrections; the nudge; registry/schema agreement; the `completed` terminal-state rule), `test/planned-one-shot-recovery.test.ts` (5: an in-process Factory with a fake ContainerRuntime restarted mid-Plan-chunks, mid-Plan-review, mid-task and with a pending amendment; then a real daemon killed with SIGKILL mid-Plan), `test/planned-one-shot-e2e.test.ts` (2: the real-Podman end-to-end Session with three chunks, two tasks, one approved amendment, two refusals and completion; and a Session whose only content is the two refusals, asserting the Plan, the Checkpoints and the request count did not move), `test/dashboard-planned.test.ts` (1 Playwright test: the workflow select, the Slot controls, the launch opening the Session page, and the Plan's per-task statuses moving live from `pending` to `in progress` to `done` and after the amendment). **Existing tests touched (all shape growth, no assertion weakened):** `test/events-hub.test.ts` `sessionOf` gained `plan: null`; `test/workflow-engine.test.ts`'s fake host gained `savePlan`; `test/cli.test.ts`'s `WORKFLOW_NAMES` assertion is now `["one-shot", "planned-one-shot"]`; `test/agent-definitions.test.ts`'s `/api/workflows` deep-equal lists the second Workflow; `test/usage-cost.test.ts`'s schema-version pin is 14.
+  - **Gotchas.** (1) The Workflow's `data` is mutated in place, so a fake host that records `savePlan` arguments must snapshot them (`JSON.parse(JSON.stringify(plan))`), or every recorded Plan reads as the final one. (2) For a crash test in the middle of a phase, put the *same* scripted turn twice in a row at the crash point (once with `delayMs`): whether the aborted turn is recorded as an assistant entry decides which index the resumed Agent's faux `consumed` lands on, and both must make the same call. (3) A refused control tool's tool call is still in the transcript (only its tool result is an error), so `acceptedResultFromTranscript` now skips tool calls whose result is an error — otherwise a refused `complete_task` would be read back as the accepted result. (4) `sandbox.flatten()` at completion replaces the stack with one Layer, so a test cannot count Checkpoint Layers after a Session completes: count the `froze Checkpoint L…` daemon-log lines instead (a replay repeats them with the *same* id, so distinct ids are the Checkpoints). (5) The dashboard test needs the web build (`npm run build:web`, which `npm test`'s pretest does) — running a single dashboard test file without it serves the old bundle and the page never shows the new section. (6) A single-file run of `test/planned-one-shot-e2e.test.ts` leaves `localhost/pat-a-mat/env:*` and `debian:stable-slim` behind (no global setup), and an image left in Podman's store lands in the next full run's baseline — `podman rmi` it or run the file with `--test-global-setup=test/global-setup.ts`.
+  - **Suite after 19: 396 tests (368 + 28).** Full `--test-concurrency=2` runs are recorded in the ticket's report; the new tests add ~30 s of wall time (`planned-one-shot.test.ts` 0.1 s, the recovery file ~11 s, the e2e file ~4 s, the Playwright test ~7 s) on top of the pre-existing suite. `cd v1 && npm test` stays 229.
+
 ## Decisions for human review
 
 - **01:** Verdict **viable with changes** (see `docs/v2/prototypes/01-overlay.md`).
@@ -3218,6 +3234,104 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
   - **Prompt fixed at launch.** The Agent's system prompt (`definition.body` + `## Environment` + `## Skills`) is recorded as the transcript's first entry when the Session starts; a recovered Session reuses that entry, so editing (or deleting) the definition afterwards affects later Sessions only. A definition file that is valid but names an unknown skill/model/Environment is refused at launch with that field's usual 4xx (`unknown_skill`, `provider_not_configured`/`unsupported_model`, `unknown_environment`) — never silently ignored.
   - **API and Dashboard additions.** `GET/POST /api/agent-definitions`, `GET/PUT/DELETE /api/agent-definitions/{id}`, `POST /api/agent-definitions/{id}/reset`, `GET /api/workflows` (workflows are code; there is no route to create or edit one). New error codes: `invalid_agent_definition`, `unknown_agent_definition`, `role_mismatch`, `missing_slot_binding`, `not_bundled` (400) and `bundled_definition` (409). `Session` gained `bindings` (required; fixtures in `test/events-hub.test.ts` adapted) and `AgentRole` gained `orchestrator` and `planner`. Dashboard: `#/agents` page (`AgentsView`), `nav-agents`, launch-form workflow and per-Slot binding controls (test ids in the notes above). The new guide is `docs/v2/workflows.md`; `scripts/v2/check-glossary.sh` scans it too.
   - **What changed in existing tests:** `test/events-hub.test.ts`'s `sessionOf` fixture gained `bindings: []`, and `test/usage-cost.test.ts`'s schema-version pin moved from 12 to 13 (ticket 18 adds migration 13, `sessions.bindings`) with its comment naming the new migration. No other existing assertion changed or was weakened; the 347 existing tests pass as they were (plus `test/agent-definitions.test.ts`, `test/workflow-engine.test.ts`, `test/workflows-generic.test.ts`, `test/slot-bindings-e2e.test.ts`, `test/dashboard-agents.test.ts` — 21 new tests).
+
+
+- **19:** the planned one-shot Workflow. Choices the ticket left open, in rough
+  order of how much they would matter to change:
+  - **The state ids (which are Session statuses).** `worker_planning`,
+    `reviewer_plan_review`, `worker_task`, `reviewer_task_review`,
+    `reviewer_amendment_review`; the one-shot's `awaiting_final_approval`,
+    `completed`, `failed` and `aborted` are shared. The worker's Plan phase is
+    **one state that loops**: `begin_plan` and `add_plan_tasks` each end a turn
+    and the transition names `worker_planning` again, so "submitting the Plan in
+    chunks" is several visits of one state (that is how the engine's one
+    handoff per phase still lets a worker make an unbounded number of
+    `add_plan_tasks` calls). The alternatives were a state per chunk (unbounded)
+    or a non-control tool for chunks (control tools are the engine's only
+    handoff).
+  - **The control tools.** Eleven: `begin_plan {title, summary}`,
+    `add_plan_tasks {tasks}`, `submit_plan {note?}`, `approve_plan {feedback}`,
+    `request_plan_changes {feedback, required}`, `complete_task {taskId, summary,
+    report, artifacts?}`, `approve_task {taskId, feedback, verification?}`,
+    `request_task_changes {taskId, feedback, required}`,
+    `propose_plan_amendment {reason, operations}`,
+    `approve_amendment {note?}`, `reject_amendment {reason}`. The spec names the
+    first three and `propose_plan_amendment`; the rest are named here. A
+    rejected amendment is `reject_amendment` (not a second round of "request
+    amendment changes"), and its `reason` is required. A review verdict always
+    needs a feedback string; a request for changes also needs at least one
+    required change.
+  - **The task schema and the Plan.** A task is `{ id, title, description,
+    acceptanceCriteria: [string], status }` — acceptance criteria as a **list of
+    lines**, so a reviewer can check them one by one. `id` is
+    `[A-Za-z0-9][A-Za-z0-9_-]{0,31}`, trimmed and validated (never rewritten).
+    At most **20 tasks that are not done** (`MAX_PLAN_TASKS`), refused with the
+    count it would make; `add_plan_tasks` and an `add` amendment that would
+    exceed it are refused. A `done` or `removed` task does not count.
+  - **`Session.plan`** (required field, `null` for the one-shot and until the
+    first `begin_plan`): `{ version, status, title, summary, tasks }` with
+    `status` ∈ `draft | in_review | changes_requested | approved` and a task
+    status ∈ `pending | in_progress | done | removed`. `version` is 1 from
+    `begin_plan` and +1 per approved amendment. A task becomes `done` only when
+    the reviewer approves it; `complete_task` leaves it `in_progress`. A
+    `removed` task **stays in the list** (marked), so the Session page shows what
+    the amendment did. Store schema version **14** (`sessions.plan`). It is part
+    of the Session record, so it rides the existing `session` WebSocket events —
+    no new event kind.
+  - **How a task completes.** `complete_task` freezes the worker's Overlay into
+    a keyed Checkpoint (`task:<n>:<taskId>`), as the one-shot freezes
+    `submit:<n>`; the reviewer reviews it in a fresh Review view plus its Notes.
+    Only the lowest-index task that is not done and not removed may be
+    completed; any other gets a `Correction:` and nothing changes. The worker's
+    Overlay accumulates across tasks and every Checkpoint is integrated
+    fast-forward once, when the last task is approved.
+  - **The final-result path.** No `submit_result`: the last approved task's
+    `complete_task` call is the Session's accepted result (it has the same
+    `summary`/`report`/`artifacts` shape as `submit_result`, so the
+    `final_approval_needed` and `session_finished` notifications and
+    `acceptedResultFromTranscript` work unchanged), and the Plan is
+    `Session.plan`. The Final-approval gate and the `autoApproveFinal` flag are
+    exactly the one-shot's (with auto-approve the last `approve_task` goes
+    straight to `completed`).
+  - **Amendments.** `propose_plan_amendment {reason, operations}` where an
+    operation is `{ op: "add" | "remove" | "modify", taskId, title?,
+    description?, acceptanceCriteria? }` — one flat shape for all three ops
+    (`taskId` is the new task's id for `add`), at least one operation, one
+    operation per task. `add` **appends** at the end of the Plan (no insertion
+    position); `remove` marks the task `removed`; `modify` replaces only the
+    fields it names and must name at least one. Only tasks that are not done may
+    be touched (`done` is refused); a proposed amendment changes nothing until
+    the reviewer approves it.
+  - **A rejected move changes nothing, ever.** All the Plan's rules are the
+    state's `validate`, so a refusal is the binder's `Correction:` tool result:
+    no transition, no `savePlan`, no Checkpoint, no reviewer round, no extra
+    model request. `test/planned-one-shot-e2e.test.ts` asserts the Plan, the
+    Checkpoint count and the Session's request count around both refusals.
+  - **Loop limits.** `MAX_PLAN_ROUNDS` and `MAX_TASK_ROUNDS` are 25, like the
+    one-shot's `MAX_REVIEW_ROUNDS`: past them the transition throws and the
+    Session fails rather than looping for ever.
+  - **New transcript purposes.** `plan`, `plan-review`, `task-review`,
+    `amendment-review`; the worker's task phase reuses `task`. A state's purpose
+    must be the same on every visit, and two states of one Slot must not share a
+    legal tool (both rules are now in `docs/v2/workflows.md`), because recovery
+    matches the purpose and counts the handoffs of a state's legal tools in the
+    Slot's whole transcript.
+  - **A new engine authoring rule.** `validateWorkflowDefinition` now refuses a
+    terminal state whose outcome is `completed` but whose id is not
+    `completed` (a state's id is the Session status, and a Session's terminal
+    statuses are the schema's three). No existing Workflow was affected.
+  - **Skill proposals are not part of the planned Workflow.** The ticket does
+    not ask for them, so `propose_skill_install`/`reviewer_skill_review` stay
+    the one-shot's; a planned Session gets the skills its launch and its Agent
+    definitions give it. Recorded under "Deliberately not here yet" in `api.md`.
+    If the human wants them, the one-shot's two states copy over unchanged.
+  - **What changed in existing tests:** `test/events-hub.test.ts` `sessionOf`
+    gained `plan: null`; `test/workflow-engine.test.ts`'s fake host gained a
+    `savePlan` effect; `test/cli.test.ts`'s `WORKFLOW_NAMES` assertion now lists
+    both Workflows; `test/agent-definitions.test.ts`'s `GET /api/workflows`
+    deep-equal lists the second Workflow; `test/usage-cost.test.ts`'s schema
+    version pin moved 13 → 14. No other existing assertion changed or was
+    weakened.
 
 ### 02 acceptance demo
 

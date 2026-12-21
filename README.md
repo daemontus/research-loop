@@ -308,8 +308,9 @@ exported /home/me/sandbox.tar: 20480 bytes, sha256 9f2c...
 
 - **`launch`** stores the Session and returns at once: it prints the new Session's id and
   status and exits. `--prompt <text>` or `--prompt-file <file>` (exactly one), `--model
-  <provider/model>` (required), `--workflow <name>` (default `one-shot`, the only Workflow
-  this build has), `--environment <id>` (default the built-in `default`), `--source
+  <provider/model>` (required), `--workflow <name>` (default `one-shot`; the other built-in
+  Workflow is `planned-one-shot`, where the worker submits a Plan for the reviewer to approve
+  and then carries its tasks out in order), `--environment <id>` (default the built-in `default`), `--source
   empty|clone|host-path|archive` with `--clone-url`/`--clone-branch`, `--host-path` or
   `--archive`, repeatable `--skill`, `--secret` and `--recipient`, and `--auto-approve`.
   The archive of an `--archive` launch is uploaded through `POST /api/uploads` first, and
@@ -418,7 +419,10 @@ src/cli/                 the command table (spec.ts), the parser and help (parse
 src/schema.ts            shared typebox schemas (health, API errors, Sessions, Agents, transcripts)
 src/version.ts           package name and version
 src/daemon/              the Factory daemon: HTTP API, WebSocket events, token auth, SQLite store, static Dashboard
-src/sessions/            the Session manager, the one-shot Workflow and its control tools
+src/sessions/            the Session manager, the control-tool binder, the pause gate, the idle monitor and
+                         the Cache path views
+src/workflows/           the Workflows: the generic engine, the registry, one-shot, planned one-shot
+                         and the Plan's model (src/workflows/plan.ts)
 src/runtime/             the AgentRuntime seam and its pi-agent-core implementation
 src/models/              model strings, the faux Provider and its scripted turns
 src/providers/           Provider catalog, records, model discovery and Provider limits

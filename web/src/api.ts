@@ -28,10 +28,40 @@ export type SessionStatus =
   | "worker_working"
   | "reviewer_reviewing"
   | "reviewer_skill_review"
+  // The planned one-shot Workflow's own states (ticket 19).
+  | "worker_planning"
+  | "reviewer_plan_review"
+  | "worker_task"
+  | "reviewer_task_review"
+  | "reviewer_amendment_review"
   | "awaiting_final_approval"
   | "completed"
   | "failed"
   | "aborted";
+
+/** The status of one task of a Plan (ticket 19). */
+export type PlanTaskStatus = "pending" | "in_progress" | "done" | "removed";
+
+/** The status of a Plan as a whole (ticket 19). */
+export type PlanStatus = "draft" | "in_review" | "changes_requested" | "approved";
+
+/** One task of a Session's Plan (ticket 19). */
+export interface PlanTask {
+  id: string;
+  title: string;
+  description: string;
+  acceptanceCriteria: string[];
+  status: PlanTaskStatus;
+}
+
+/** A Session's Plan (ticket 19): the ordered list of tasks with a status per task. */
+export interface Plan {
+  version: number;
+  status: PlanStatus;
+  title: string;
+  summary: string;
+  tasks: PlanTask[];
+}
 
 /** A skill installed into a Session's read-only /skills view (ticket 10). */
 export interface SessionSkill {
@@ -183,6 +213,12 @@ export interface Session {
   updatedAt: string;
   /** The per-Slot bindings the Session was launched with (ticket 18), in Slot order. */
   bindings: ResolvedSlotBinding[];
+  /**
+   * The Plan of a planned one-shot Session (ticket 19), with a status per
+   * task; null for a Workflow with no Plan (one-shot) and until the worker's
+   * first `begin_plan`.
+   */
+  plan: Plan | null;
   agents: AgentSummary[];
 }
 

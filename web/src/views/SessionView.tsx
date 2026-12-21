@@ -10,6 +10,7 @@ import {
 import { costLabel, requestsLabel, tokenBreakdown, tokensLabel } from "../cost.ts";
 import { useEventView, type EventClient, type ResyncInfo } from "../events.ts";
 import { formatBytes, reviewSummary, skipsSessionPage, timeLabel } from "../format.ts";
+import { PlanView } from "./PlanView.tsx";
 import { SessionControls } from "./SessionControls.tsx";
 import { SessionRetention } from "./SessionRetention.tsx";
 import { TaskTree } from "./TaskTree.tsx";
@@ -277,11 +278,15 @@ export function SessionView({ token, sessionId, events, onOpenTranscript, onBack
             <h3>Task tree</h3>
             <TaskTree session={session} onOpenTranscript={onOpenTranscript} />
 
-            <h3>Plans</h3>
+            <h3>Plan</h3>
             <section className="plans" data-testid="plans">
-              <p className="muted" data-testid="plans-empty">
-                No Plan for this Session. A planned Workflow submits a Plan here for the reviewer to approve.
-              </p>
+              {session.plan === null ? (
+                <p className="muted" data-testid="plans-empty">
+                  No Plan for this Session. A planned Workflow submits a Plan here for the reviewer to approve.
+                </p>
+              ) : (
+                <PlanView plan={session.plan} />
+              )}
             </section>
 
             <h3>Reviews</h3>

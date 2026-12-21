@@ -708,6 +708,62 @@ code.secret-name {
   margin: 0.25rem 0;
 }
 
+/* Plans (ticket 19): the Session page's Plan, with a status per task. */
+
+.plan-head {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.4rem;
+  align-items: baseline;
+}
+
+.plan-tasks {
+  margin: 0.5rem 0 0;
+  padding-left: 1.2rem;
+}
+
+.plan-task {
+  margin: 0.5rem 0;
+}
+
+.plan-task p {
+  margin: 0.15rem 0;
+}
+
+.plan-task-criteria {
+  margin: 0.15rem 0 0;
+  padding-left: 1.1rem;
+  font-size: 0.9rem;
+}
+
+.plan-task-removed .plan-task-title {
+  text-decoration: line-through;
+  color: var(--muted);
+}
+
+.plan-task-done .plan-task-title {
+  color: var(--accent);
+}
+
+.badge.plan-approved,
+.badge.plan-task-status-done {
+  background: color-mix(in srgb, var(--accent) 25%, transparent);
+}
+
+.badge.plan-in_review,
+.badge.plan-task-status-in_progress {
+  background: color-mix(in srgb, #b58900 25%, transparent);
+}
+
+.badge.plan-changes_requested {
+  background: color-mix(in srgb, var(--error) 18%, transparent);
+}
+
+.badge.plan-task-status-removed {
+  background: color-mix(in srgb, var(--error) 12%, transparent);
+  text-decoration: line-through;
+}
+
 .conn {
   font-size: 0.78rem;
   color: var(--muted);
