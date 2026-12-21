@@ -113,10 +113,17 @@ export function resolveSessionLimits(request: SessionLimitsRequest | undefined):
 }
 
 /** A launch's `tokenBudget`, checked: a positive whole number, `null` (or absent) for no budget, or why not. */
-export function resolveTokenBudget(value: unknown): { ok: true; tokenBudget: number | null } | { ok: false; reason: string } {
+export function resolveTokenBudget(
+  value: unknown,
+): { ok: true; tokenBudget: number | null } | { ok: false; reason: string } {
   if (value === undefined || value === null) return { ok: true, tokenBudget: null };
   if (typeof value !== "number" || !Number.isInteger(value)) {
-    return { ok: false, reason: `\`tokenBudget\` must be a whole number of at least ${MIN_TOKEN_BUDGET} tokens, or null for no budget (got ${JSON.stringify(value)})` };
+    return {
+      ok: false,
+      reason:
+        `\`tokenBudget\` must be a whole number of at least ${MIN_TOKEN_BUDGET} tokens, or null for no budget ` +
+        `(got ${JSON.stringify(value)})`,
+    };
   }
   if (value < MIN_TOKEN_BUDGET || value > MAX_TOKEN_BUDGET) {
     return {

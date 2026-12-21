@@ -3512,11 +3512,19 @@ Ticket 22 ports that:
   Those guards now apply **only when the Session sets no
   `maxReviewRejections`**: a Session that sets a limit is capped by the engine
   instead, so `maxReviewRejections: 30` is not cut short at 25. Reconciled, not
-  left as two limits (see `docs/v2/workflows.md` → "Tree limits").
+  left as two limits (see `docs/v2/workflows.md` → "Tree limits and the token
+  budget").
 - A replayed rejection is not a new one: after a crash the engine counts the
   same rejections from the transcripts, and the Factory does not block a Session
   again for a rejection the transcript already held (so a Session the Operator
   resumed is not re-blocked by a restart).
+
+v1's other caps, for the record: its `maxRejections` (default 6, *consecutive
+invalid handoffs* before the run aborted) is protocol correction, and in v2
+that is `MAX_NUDGES` (3 turns without a control tool) in
+`src/workflows/engine.ts`; `--max-plan-changes` (approved Plan changes in the
+main session) and `--max-handoffs` are **not** ported, and neither is
+`--max-turns-per-phase`.
 
 ### The token budget
 

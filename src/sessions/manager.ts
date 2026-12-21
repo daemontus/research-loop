@@ -1402,7 +1402,10 @@ export class Factory {
         const running = this.#running.get(sessionId);
         running?.gate.resume();
         running?.wake?.();
-        this.#log(`session ${sessionId}: the token budget is no longer exhausted (${used} of ${String(budget)} tokens); resuming`);
+        this.#log(
+          `session ${sessionId}: the token budget is no longer exhausted (${used} of ${String(budget)} tokens); ` +
+            "resuming",
+        );
       }
       return;
     }
