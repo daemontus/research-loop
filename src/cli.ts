@@ -16,7 +16,7 @@ import { installServiceCommand } from "./cli/service.ts";
 import { resolveConnection, DaemonClient } from "./cli/client.ts";
 import { commandHelp, parseArgs, topLevelHelp } from "./cli/parse.ts";
 import { COMMANDS, CONNECTION_OPTIONS, findCommand, SERVE_OPTIONS, type CliCommandSpec } from "./cli/spec.ts";
-import { DEFAULT_HOST, DEFAULT_PORT, startDaemon } from "./daemon/server.ts";
+import { DEFAULT_HOST, DEFAULT_PORT, startDaemon, type Daemon } from "./daemon/server.ts";
 import { resolveHome } from "./daemon/paths.ts";
 import { errorMessage } from "./errors.ts";
 import { PACKAGE_NAME, VERSION } from "./version.ts";
@@ -228,25 +228,41 @@ async function serve(
   const home = resolveHome(args.home, env);
 
   const loopback = host === "127.0.0.1" || host === "localhost" || host === "::1";
-  const daemon = await startDaemon({
+  // The signal handlers go in **before** the daemon starts. A SIGTERM that
+  // lands between the `listening on` line and the handler registration would
+  // otherwise kill the process with the default action instead of stopping
+  // the Factory — and anything that stops a daemon the moment it is up (the
+  // tests do) lands in that window on a loaded machine. A signal that arrives
+  // while the daemon is still starting is acted on as soon as it is up.
+  let daemon: Daemon | null = null;
+  let stopping: string | null = null;
+  let finish: (code: number) => void = () => {};
+  const closed = new Promise<number>((resolve) => {
+    finish = resolve;
+  });
+  const stop = (signal: string): void => {
+    if (stopping !== null) return;
+    stopping = signal;
+    out(`\n${signal}: stopping the Factory`);
+    if (daemon !== null) void daemon.close().then(() => finish(EXIT_OK));
+  };
+  process.once("SIGINT", () => stop("SIGINT"));
+  process.once("SIGTERM", () => stop("SIGTERM"));
+
+  const started = await startDaemon({
     home,
     port,
     host,
     env,
     log: out,
   });
+  daemon = started;
   if (!loopback) {
     out(
       `warning: bound to ${host}, not loopback: anyone who can reach this address and has the token can drive the Factory`,
     );
   }
+  if (stopping !== null) void started.close().then(() => finish(EXIT_OK));
 
-  return await new Promise<number>((resolve) => {
-    const stop = (signal: string): void => {
-      out(`\n${signal}: stopping the Factory`);
-      void daemon.close().then(() => resolve(EXIT_OK));
-    };
-    process.once("SIGINT", () => stop("SIGINT"));
-    process.once("SIGTERM", () => stop("SIGTERM"));
-  });
+  return await closed;
 }
