@@ -205,8 +205,14 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
     const roots = agentRoots(container.view);
     return `${roots.slice(0, -1).join(", ")} or ${roots[roots.length - 1] as string}`;
   };
+  // The remembered working directory of `bash`. The calls of one turn run in
+  // parallel (ticket 23) and start in call order, so each call reads this once
+  // when it starts (a `cwd` parameter updates it then) and its own exec runs
+  // in that directory; the last call of the turn, in call order, that names
+  // `cwd` is what later turns remember.
   let cwd = "/sandbox";
   let ripgrep: boolean | null = null;
+  let ripgrepCheck: Promise<boolean> | null = null;
 
   const resolve = (input: string | undefined): AgentPath => resolveAgentPath(container.view, input);
 
@@ -227,12 +233,22 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
    */
   const hasRipgrep = async (signal?: AbortSignal): Promise<boolean> => {
     if (ripgrep !== null) return ripgrep;
-    const result = await container.exec(["bash", "-c", "rg --version >/dev/null 2>&1"], {
-      ...(signal === undefined ? {} : { signal }),
-    });
-    ripgrep = result.exitCode === 0;
-    log(`grep: ripgrep ${ripgrep ? "is available" : "cannot run"} in ${container.name}; using ${ripgrep ? "it" : "the daemon-side walker"}`);
-    return ripgrep;
+    const pending = ripgrepCheck;
+    if (pending !== null) return await pending;
+    const check = (async (): Promise<boolean> => {
+      try {
+        const result = await container.exec(["bash", "-c", "rg --version >/dev/null 2>&1"], {
+          ...(signal === undefined ? {} : { signal }),
+        });
+        ripgrep = result.exitCode === 0;
+        log(`grep: ripgrep ${ripgrep ? "is available" : "cannot run"} in ${container.name}; using ${ripgrep ? "it" : "the daemon-side walker"}`);
+        return ripgrep;
+      } finally {
+        ripgrepCheck = null;
+      }
+    })();
+    ripgrepCheck = check;
+    return await check;
   };
 
   const tools: AgentTool[] = [];
@@ -244,9 +260,11 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
       description:
         "Run a shell command in the Container. It is a fresh login shell each time, in the working " +
         "directory remembered from the last call that set `cwd` (it starts at /sandbox and stays where " +
-        "you last put it, so `cd` inside a command does not persist). Use it for installing tools, " +
-        "building, running tests, git, downloading files and inspecting output. Output is capped. " +
-        `The tools' view is ${rootsText()}.`,
+        "you last put it, so `cd` inside a command does not persist). When you make several bash calls " +
+        "in one turn they run at the same time: each runs in the directory remembered when it starts, " +
+        "and the last call (in the order you wrote them) that sets `cwd` is the one remembered after. " +
+        "Use it for installing tools, building, running tests, git, downloading files and inspecting " +
+        `output. Output is capped. The tools' view is ${rootsText()}.`,
       parameters: Type.Object({
         command: Type.String({ description: "The shell command to run." }),
         cwd: Type.Optional(
@@ -259,10 +277,14 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
         ),
       }),
       execute: async (params, context): Promise<ToolResultBody> => {
-        if (params.cwd !== undefined && params.cwd.trim() !== "") cwd = resolve(params.cwd).container;
+        // Read once, when the call starts: a `cwd` parameter moves this call
+        // and the remembered directory from here on; without one the call
+        // starts in the directory remembered now.
+        const requested = params.cwd !== undefined && params.cwd.trim() !== "" ? resolve(params.cwd).container : cwd;
+        cwd = requested;
         const timeoutMs = Math.max(1, Math.floor(params.timeoutMs ?? DEFAULT_BASH_TIMEOUT_MS));
         const result = await container.exec(["bash", "-lc", params.command], {
-          cwd,
+          cwd: requested,
           timeoutMs,
           ...(context.signal === undefined ? {} : { signal: context.signal }),
         });

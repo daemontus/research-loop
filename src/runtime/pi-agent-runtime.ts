@@ -76,7 +76,13 @@ class PiAgentConversation implements AgentConversation {
         tools: options.tools,
         ...(options.history === undefined || options.history.length === 0 ? {} : { messages: options.history }),
       },
-      toolExecution: options.toolExecution ?? "sequential",
+      // The tool calls of one assistant message run in parallel (ticket 23):
+      // pi-agent-core 1.10.0's own mechanism (`Agent` option `toolExecution`).
+      // Its parallel path prepares every call of the message in call order,
+      // starts them all before awaiting any, and delivers their results in
+      // call order once all have settled; a failed call never cancels the
+      // others. "sequential" is kept for tests only.
+      toolExecution: options.toolExecution ?? "parallel",
       streamFn: async (model, context, streamOptions) => {
         // The gate: a pause waits here, a Provider slot is taken here.
         this.#requests += 1;

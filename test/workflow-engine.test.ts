@@ -522,6 +522,73 @@ test("the control-tool binder refuses every illegal move with a Correction: tool
   assert.ok(validated.length > 0, "the state's validation ran");
 });
 
+test("every control tool in a turn that calls more than one tool is refused with a Correction and changes nothing", async () => {
+  // Two worker control tools the state allows: a parallel turn can call both
+  // (or the same one twice) at once, and every call must be refused.
+  const TWO_TOOLS: readonly ControlToolSpec[] = [
+    ...PROBE_TOOLS,
+    {
+      name: "build_abandon",
+      label: "Build Abandon",
+      description: "Give the build up.",
+      roles: ["worker"],
+      parameters: Type.Object({}),
+      accepted: "The build is abandoned.",
+    },
+  ];
+  const illegal: Array<{ tool: string; reason: string }> = [];
+  let callsInTurn = 2;
+  const state = newControlState();
+  state.status = "worker_working";
+  state.activeSlot = "builder";
+  state.legal = ["build_done", "build_abandon"];
+  const tools = bindControlTools(TWO_TOOLS, {
+    slot: "builder",
+    role: "worker",
+    state,
+    toolCallsInCurrentTurn: () => callsInTurn,
+    onIllegal: (detail) => illegal.push(detail),
+  });
+  const byName = new Map(tools.map((tool) => [tool.name, tool]));
+  const invoke = async (name: string, params: Record<string, unknown>) => {
+    const tool = byName.get(name);
+    assert.ok(tool !== undefined, `the binder offers ${name}`);
+    return (await tool.execute("call_1", params)) as { content: Array<{ type: string; text?: string }>; isError?: boolean; terminate?: boolean };
+  };
+  const textOfResult = (result: { content: Array<{ type: string; text?: string }> }): string =>
+    result.content.map((block) => block.text ?? "").join("");
+  const only = /^Correction: a control tool must be the only tool call in its turn, and this turn calls 2 tools\. Nothing changed, and the Session has not moved on\./;
+
+  // Two different control tools, started together as a parallel turn does.
+  const [first, second] = await Promise.all([invoke("build_done", { note: "x" }), invoke("build_abandon", {})]);
+  for (const result of [first, second]) {
+    assert.equal(result.isError, true);
+    assert.equal(result.terminate, undefined, "a refused control tool never ends the turn");
+    assert.match(textOfResult(result), only);
+  }
+  const afterTwo: Handoff | null = state.handoff;
+  assert.equal(afterTwo, null, "neither control tool was accepted");
+
+  // The same control tool twice in one turn.
+  const [repeatA, repeatB] = await Promise.all([invoke("build_done", { note: "a" }), invoke("build_done", { note: "b" })]);
+  for (const result of [repeatA, repeatB]) {
+    assert.equal(result.isError, true);
+    assert.match(textOfResult(result), only);
+  }
+  const afterRepeat: Handoff | null = state.handoff;
+  assert.equal(afterRepeat, null, "a repeated control tool is accepted by neither call");
+
+  // A lone control tool in its turn still works, and only that one.
+  callsInTurn = 1;
+  const lone = await invoke("build_abandon", {});
+  assert.equal(lone.isError, undefined);
+  assert.equal(lone.terminate, true);
+  assert.equal(textOfResult(lone), "The build is abandoned.");
+  const loneHandoff: Handoff | null = state.handoff;
+  assert.equal(loneHandoff?.tool, "build_abandon");
+  assert.equal(illegal.length, 4, "the four refused calls were reported");
+});
+
 test("the nudge names the state and the legal control tools", () => {
   assert.equal(
     nudgeMessage("worker_working", [SUBMIT_RESULT, PROPOSE_SKILL_INSTALL]),

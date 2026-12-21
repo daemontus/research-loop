@@ -866,11 +866,19 @@ test("a human message to the reviewer at awaiting_final_approval runs a turn in 
       reviewer: [
         { text: "Reading.", toolCalls: [{ name: "read_file", arguments: { path: "a.txt" } }] },
         { text: "Accepting.", toolCalls: [{ name: "accept_result", arguments: { feedback: "fine" } }] },
-        // The human turn at awaiting_final_approval: a write and a bash call.
+        // The human turn at awaiting_final_approval: a write, then in the next
+        // turn a bash call that looks at the files (a turn's tool calls run in
+        // parallel, ticket 23, so the listing must not share a turn with the
+        // write it shows).
+        {
+          text: "Writing in the view.",
+          toolCalls: [
+            { name: "write_file", arguments: { path: "probe.txt", content: "written in the reviewer's view\n" } },
+          ],
+        },
         {
           text: "Looking at the files.",
           toolCalls: [
-            { name: "write_file", arguments: { path: "probe.txt", content: "written in the reviewer's view\n" } },
             {
               name: "bash",
               arguments: { command: "echo in-view > probe2.txt; echo reviewer-ok; ls -1 /sandbox; ls -1 /notes" },

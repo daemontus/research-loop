@@ -152,6 +152,13 @@ test("a granted Secret is usable in the Agent's tools, redacted everywhere else,
             },
             { name: "bash", arguments: { command: "printenv UNGRANTED_KEY > /dev/null; echo rc=$?" } },
             { name: "bash", arguments: { command: straddle } },
+          ],
+        },
+        // The reads come in the next turn (a turn's tool calls run in
+        // parallel, ticket 23): the files they read were written above.
+        {
+          text: "Reading what the bash calls wrote.",
+          toolCalls: [
             { name: "read_file", arguments: { path: "leak.txt" } },
             { name: "list_dir", arguments: { path: "d" } },
             { name: "grep", arguments: { pattern: "key=", path: "/sandbox" } },

@@ -42,6 +42,13 @@ export class ManagedContainer implements Container {
   #running: Container | null = null;
   /** A removal in flight: the next start waits for it, so `rm` never races `run`. */
   #removing: Promise<void> | null = null;
+  /**
+   * The start in flight: concurrent `exec` calls of one turn (ticket 23) share
+   * it, so a not-yet-started Container is started exactly once and the calls
+   * then run in it side by side. Single-flight, not a lock: a failed start
+   * clears it, and the next call starts the Container again.
+   */
+  #starting: Promise<Container> | null = null;
   #disposed = false;
   #onChange: (() => void) | undefined;
 
@@ -112,8 +119,20 @@ export class ManagedContainer implements Container {
     return this.#inner;
   }
 
-  /** Start the Container and mark it up. */
-  async #start(): Promise<Container> {
+  /**
+   * Start the Container and mark it up, once: every caller that arrives while
+   * a start is in flight waits for that same start.
+   */
+  #start(): Promise<Container> {
+    if (this.#starting !== null) return this.#starting;
+    const starting = this.#doStart().finally(() => {
+      if (this.#starting === starting) this.#starting = null;
+    });
+    this.#starting = starting;
+    return starting;
+  }
+
+  async #doStart(): Promise<Container> {
     // A `podman rm` still in flight must finish before a Container of the same
     // name is created again, or the removal would kill the new one.
     if (this.#removing !== null) await this.#removing;

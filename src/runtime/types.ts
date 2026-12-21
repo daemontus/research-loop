@@ -122,8 +122,9 @@ export interface OpenConversationOptions {
    */
   beforeRequest?: (context: BeforeRequestContext, signal: AbortSignal) => Promise<void> | void;
   /**
-   * How tool calls of one assistant message run. Sequential in this ticket;
-   * ticket 23 turns on parallel execution.
+   * How the tool calls of one assistant message run. `parallel` — the default
+   * since ticket 23 — starts every call of the turn before awaiting any and
+   * delivers the results in call order; `sequential` runs them one at a time.
    */
   toolExecution?: "sequential" | "parallel";
 }

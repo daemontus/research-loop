@@ -178,13 +178,17 @@ test("a one-shot Session runs end to end: tools in Containers, corrections, a nu
     },
     // 6: the reviewer asked for changes; fix the notes. The worker cannot
     // reach the reviewer's Notes, and the notes.txt it edits is still its own
-    // "hello" (the reviewer's tampering in its Review view was discarded).
+    // "hello" (the reviewer's tampering in its Review view was discarded). A
+    // turn's tool calls run in parallel (ticket 23), so the read-back of the
+    // edited file is its own turn: a read beside its write would race it.
     {
       toolCalls: [
         { name: "edit_file", arguments: { path: "notes.txt", oldString: "hello", newString: "hello world" } },
-        { name: "read_file", arguments: { path: "notes.txt" } },
         { name: "read_file", arguments: { path: "/notes/session-notes.txt" } },
       ],
+    },
+    {
+      toolCalls: [{ name: "read_file", arguments: { path: "notes.txt" } }],
     },
     // 7: resubmit
     {
@@ -212,16 +216,19 @@ test("a one-shot Session runs end to end: tools in Containers, corrections, a nu
     },
     // The reviewer works in a fresh Review view: writes there succeed inside
     // the view (and vanish with it), its Notes persist across rounds and its
-    // own /scratch is writable.
+    // own /scratch is writable. The read-back of the file it wrote is its own
+    // turn: a turn's tool calls run in parallel (ticket 23).
     {
       toolCalls: [
         { name: "write_file", arguments: { path: "sneaky.txt", content: "written in the Review view, discarded with it\n" } },
         { name: "write_file", arguments: { path: "notes.txt", content: "reviewer tampered with notes\n" } },
-        { name: "read_file", arguments: { path: "notes.txt" } },
         { name: "bash", arguments: { command: "touch /sandbox/sneaky2; echo \"exit=$?\"" } },
         { name: "bash", arguments: { command: "echo 'round one note' > /notes/check.txt && cat /notes/check.txt" } },
         { name: "bash", arguments: { command: "echo reviewer note > /scratch/review.txt && cat /scratch/review.txt" } },
       ],
+    },
+    {
+      toolCalls: [{ name: "read_file", arguments: { path: "notes.txt" } }],
     },
     // a turn that ends without a control tool: the Factory nudges
     { text: "Let me think about whether this is good enough." },
@@ -323,7 +330,7 @@ test("a one-shot Session runs end to end: tools in Containers, corrections, a nu
   assert.ok(reads.includes("2\tline two\n3\tline three\n[lines 2-3 of 4; continue with offset=4]"), JSON.stringify(reads));
   assert.ok(reads.includes("1\thello"), "read_file numbers the lines of notes.txt");
   assert.ok(reads.includes("1\thello world"));
-  const notesAttempt = toolResults(worker, "read_file").at(-1) as TranscriptEntry;
+  const notesAttempt = toolResults(worker, "read_file").find((entry) => isErrorResult(entry)) as TranscriptEntry;
   assert.equal(isErrorResult(notesAttempt), true, "the worker cannot reach the reviewer's Notes");
   assert.match(textOf(notesAttempt), /path escapes the Container view: \/notes\/session-notes\.txt/);
   assert.equal(textOf(toolResults(worker, "list_dir")[0] as TranscriptEntry), "docs/\nnotes.txt");
