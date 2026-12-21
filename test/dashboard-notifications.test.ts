@@ -26,7 +26,7 @@ import { chromium, type Page } from "playwright";
 import { startDaemon } from "../src/daemon/server.ts";
 import type { FreeSpaceProbe } from "../src/storage/disk.ts";
 import type { InboxResponse, Notification, Settings, SmtpSettings } from "../src/schema.ts";
-import { getJson, postJson, putJson, removeTestHome } from "./helpers/daemon.ts";
+import { getJson, postJson, putJson, removeTestHome, completeSetup } from "./helpers/daemon.ts";
 import { writeScript } from "./helpers/session.ts";
 
 const GiB = 1024 ** 3;
@@ -119,6 +119,10 @@ async function until<T>(what: string, probe: () => Promise<T | null>, timeoutMs 
 }
 
 async function unlock(page: Page, url: string, token: string): Promise<void> {
+  // This test is not about the first-run setup flow (ticket 17): a fresh data
+  // directory would land the page on `#/setup`, so the test skips the flow the
+  // way an Operator would, through POST /api/setup/complete.
+  await completeSetup({ url, token });
   await page.goto(url, { waitUntil: "domcontentloaded" });
   await page.getByLabel("API token").fill(token);
   await page.getByRole("button", { name: "Unlock" }).click();

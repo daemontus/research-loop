@@ -26,10 +26,14 @@ import path from "node:path";
 import { test } from "node:test";
 import { chromium, type Page } from "playwright";
 
-import { getJson, postJson, putJson, startDaemonProcess, waitFor } from "./helpers/daemon.ts";
+import { getJson, postJson, putJson, startDaemonProcess, waitFor, completeSetup } from "./helpers/daemon.ts";
 import { sessionOf, waitForStatus, writeScript } from "./helpers/session.ts";
 
 async function unlock(page: Page, url: string, token: string): Promise<void> {
+  // This test is not about the first-run setup flow (ticket 17): a fresh data
+  // directory would land the page on `#/setup`, so the test skips the flow the
+  // way an Operator would, through POST /api/setup/complete.
+  await completeSetup({ url, token });
   await page.goto(url, { waitUntil: "domcontentloaded" });
   await page.getByLabel("API token").fill(token);
   await page.getByRole("button", { name: "Unlock" }).click();

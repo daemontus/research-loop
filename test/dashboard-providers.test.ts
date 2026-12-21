@@ -14,7 +14,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { chromium } from "playwright";
 
-import { getJson, postJson, startDaemonProcess, waitFor } from "./helpers/daemon.ts";
+import { getJson, postJson, startDaemonProcess, waitFor, completeSetup } from "./helpers/daemon.ts";
 import { maskKey } from "../src/secrets/secrets-file.ts";
 
 const KEY = "sk-ant-api03-BROWSER-SENTINEL-key-4321";
@@ -30,6 +30,10 @@ test("the Dashboard adds a Provider, masks its key and offers it in the launch f
   t.after(() => browser.close());
 
   const page = await browser.newPage();
+  // This test is not about the first-run setup flow (ticket 17): a fresh data
+  // directory would land the page on `#/setup`, so the test skips the flow the
+  // way an Operator would, through POST /api/setup/complete.
+  await completeSetup(daemon);
   await page.goto(daemon.url, { waitUntil: "domcontentloaded" });
   await page.getByLabel("API token").fill(daemon.token);
   await page.getByRole("button", { name: "Unlock" }).click();

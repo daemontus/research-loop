@@ -33,7 +33,7 @@ import { WebSocket } from "ws";
 import { startDaemon } from "../src/daemon/server.ts";
 import type { EventView, FactoryEvent, OwnerNotice, Session } from "../src/schema.ts";
 import type { FreeSpaceProbe } from "../src/storage/disk.ts";
-import { getJson, postJson, removeTestHome, waitFor } from "./helpers/daemon.ts";
+import { getJson, postJson, removeTestHome, waitFor, completeSetup } from "./helpers/daemon.ts";
 import { readTrace, sessionOf, settle, writeScript } from "./helpers/session.ts";
 
 const GiB = 1024 ** 3;
@@ -96,6 +96,10 @@ class Events {
 }
 
 async function unlock(page: Page, url: string, token: string): Promise<void> {
+  // This test is not about the first-run setup flow (ticket 17): a fresh data
+  // directory would land the page on `#/setup`, so the test skips the flow the
+  // way an Operator would, through POST /api/setup/complete.
+  await completeSetup({ url, token });
   await page.goto(url, { waitUntil: "domcontentloaded" });
   await page.getByLabel("API token").fill(token);
   await page.getByRole("button", { name: "Unlock" }).click();

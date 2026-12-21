@@ -67,7 +67,18 @@ test("an invalid port is refused", async () => {
 // ---------------------------------------------------------------------------
 
 /** The commands this build documents: a new one cannot be added without saying so here. */
-const DOCUMENTED_COMMANDS = ["serve", "launch", "ls", "pause", "resume", "abort", "message", "export", "help"];
+const DOCUMENTED_COMMANDS = [
+  "serve",
+  "launch",
+  "ls",
+  "pause",
+  "resume",
+  "abort",
+  "message",
+  "export",
+  "install-service",
+  "help",
+];
 
 test("the command table is the documented command set, and every command has a spec", () => {
   assert.deepEqual(

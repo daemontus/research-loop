@@ -23,7 +23,7 @@ import { test } from "node:test";
 import { chromium } from "playwright";
 
 import { DEFAULT_IDLE_GRACE_SECONDS, type Settings } from "../src/schema.ts";
-import { getJson, startDaemonProcess, waitFor } from "./helpers/daemon.ts";
+import { getJson, startDaemonProcess, waitFor, completeSetup } from "./helpers/daemon.ts";
 import { writeScript } from "./helpers/session.ts";
 
 test("the Dashboard shows an Agent's Container state, sends a human message and edits the idle grace period", async (t) => {
@@ -56,6 +56,10 @@ test("the Dashboard shows an Agent's Container state, sends a human message and 
   t.after(() => browser.close());
 
   const page = await browser.newPage();
+  // This test is not about the first-run setup flow (ticket 17): a fresh data
+  // directory would land the page on `#/setup`, so the test skips the flow the
+  // way an Operator would, through POST /api/setup/complete.
+  await completeSetup(daemon);
   await page.goto(daemon.url, { waitUntil: "domcontentloaded" });
   await page.getByLabel("API token").fill(daemon.token);
   await page.getByRole("button", { name: "Unlock" }).click();

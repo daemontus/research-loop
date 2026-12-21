@@ -9,7 +9,8 @@
  *
  * After the last test file, it removes what the run created — containers
  * carrying the Factory's label, and images that were not there before — and
- * fails the run if anything is left behind.
+ * fails the run if anything is left behind, or if the machine's real service
+ * directories (`~/.config/systemd/user`, `~/Library/LaunchAgents`) changed.
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -26,6 +27,7 @@ import {
 } from "./helpers/podman.ts";
 import { containersWithLabel } from "./helpers/podman.ts";
 import { ensureHelloWorldTar, ensureNestedBaseImage } from "./helpers/nested.ts";
+import { serviceDirsChangedSinceBaseline, writeServiceDirBaseline } from "./helpers/service-dirs.ts";
 
 let setupHome: string | null = null;
 
@@ -85,6 +87,9 @@ function sweepStraySandboxTemps(): void {
 /** Run once before the test files. */
 export async function globalSetup(): Promise<void> {
   sweepStraySandboxTemps();
+  // The real service directories (~/.config/systemd/user, ~/Library/LaunchAgents)
+  // must be exactly as they are after the run: no test installs a real unit.
+  writeServiceDirBaseline();
   const before = await podmanBaseline();
   writeBaseline(before);
   // The Environment image is built once here, serially; a test file run on its
@@ -122,6 +127,7 @@ export async function globalTeardown(): Promise<void> {
     .filter((mount) => mount.fstype.startsWith("fuse") && mount.mountPoint.includes("pat-a-mat-"))
     .map((mount) => `view mount ${mount.mountPoint}`);
   for (const stray of strayMounts) leftovers.push(stray);
+  for (const changed of serviceDirsChangedSinceBaseline()) leftovers.push(changed);
   if (leftovers.length > 0) {
     throw new Error(`the test run left things behind: ${leftovers.join(", ")}`);
   }

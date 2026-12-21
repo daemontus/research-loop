@@ -146,7 +146,7 @@ test("the redactor walks a message and copies it instead of changing it", () => 
   assert.equal(Redactor.none.deep(message), message, "with nothing to redact the very object comes back");
 });
 
-test("the SecretsService stores values in the owner-only secrets file and metadata in SQLite, never the value", (t) => {
+test("the SecretsService stores values in the owner-only secrets file and metadata in SQLite, never the value", async (t) => {
   const dir = tempDir(t, "pat-a-mat-secrets-service-");
   const file = new SecretFile(path.join(dir, "secrets.json"));
   const store = new FactoryStore(path.join(dir, "factory.db"));
@@ -194,7 +194,13 @@ test("the SecretsService stores values in the owner-only secrets file and metada
     );
   }
 
-  // Replacing a value keeps createdAt and moves updatedAt.
+  // Replacing a value keeps createdAt and moves updatedAt. The timestamps have
+  // millisecond resolution, so the replace waits for the clock to tick: on a
+  // quiet host the create and the replace otherwise land in the same
+  // millisecond and `updatedAt` cannot move.
+  await new Promise((resolve) => {
+    setTimeout(resolve, 5);
+  });
   const replaced = service.setValue("OPENALEX_KEY", OTHER);
   assert.equal(replaced.createdAt, created.createdAt);
   assert.notEqual(replaced.updatedAt, created.updatedAt);

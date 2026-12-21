@@ -13,7 +13,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { chromium } from "playwright";
 
-import { startDaemonProcess } from "./helpers/daemon.ts";
+import { startDaemonProcess, completeSetup } from "./helpers/daemon.ts";
 
 test("the Dashboard launches a Session from the form, takes Final approval and shows the transcript", async (t) => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pat-a-mat-dashboard-"));
@@ -57,6 +57,10 @@ test("the Dashboard launches a Session from the form, takes Final approval and s
   t.after(() => browser.close());
 
   const page = await browser.newPage();
+  // This test is not about the first-run setup flow (ticket 17): a fresh data
+  // directory would land the page on `#/setup`, so the test skips the flow the
+  // way an Operator would, through POST /api/setup/complete.
+  await completeSetup(daemon);
   await page.goto(daemon.url, { waitUntil: "domcontentloaded" });
 
   // Unlock the Dashboard with the Factory's token.

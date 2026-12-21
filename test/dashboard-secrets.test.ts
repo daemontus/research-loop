@@ -15,7 +15,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { chromium } from "playwright";
 
-import { getJson, startDaemonProcess, waitFor } from "./helpers/daemon.ts";
+import { getJson, startDaemonProcess, waitFor, completeSetup } from "./helpers/daemon.ts";
 
 const VALUE = "sk-live-BROWSER-SECRET-0123456789";
 const ROTATED = "sk-live-ROTATED-9876543210";
@@ -43,6 +43,10 @@ test("the Dashboard stores a Secret without ever showing its value, warns before
   t.after(() => browser.close());
 
   const page = await browser.newPage();
+  // This test is not about the first-run setup flow (ticket 17): a fresh data
+  // directory would land the page on `#/setup`, so the test skips the flow the
+  // way an Operator would, through POST /api/setup/complete.
+  await completeSetup(daemon);
   await page.goto(daemon.url, { waitUntil: "domcontentloaded" });
   await page.getByLabel("API token").fill(daemon.token);
   await page.getByRole("button", { name: "Unlock" }).click();

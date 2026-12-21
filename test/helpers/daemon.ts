@@ -258,6 +258,23 @@ export async function getBytes(
   return { status: response.status, headers: response.headers, body };
 }
 
+/**
+ * Mark the first-run setup as completed, through the API the Dashboard's
+ * "Finish setup" and "Skip for now" buttons use (ticket 17).
+ *
+ * A fresh data directory leads the Dashboard to the setup flow instead of the
+ * overview. A test that wants the overview — and is not testing the setup flow
+ * itself — says so here, exactly as an Operator would by skipping it. Nothing
+ * else about the data directory changes: no Provider, no Environment, no
+ * Session.
+ */
+export async function completeSetup(daemon: { url: string; token: string }): Promise<void> {
+  const response = await postJson(`${daemon.url}/api/setup/complete`, daemon.token, { skipped: true });
+  if (response.status !== 200) {
+    throw new Error(`POST /api/setup/complete answered ${response.status}: ${JSON.stringify(response.body)}`);
+  }
+}
+
 /** Poll `probe` until it returns something other than null; fail loudly on timeout. */
 export async function waitFor<T>(
   what: string,

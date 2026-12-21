@@ -16,7 +16,7 @@ import { chromium } from "playwright";
 
 import { manifestOf } from "../src/sandbox/format.ts";
 import { extractTarFile } from "../src/sandbox/tar.ts";
-import { startDaemonProcess, waitFor } from "./helpers/daemon.ts";
+import { startDaemonProcess, waitFor, completeSetup } from "./helpers/daemon.ts";
 import { flattenedTree } from "./helpers/sandbox.ts";
 import { writeScript } from "./helpers/session.ts";
 
@@ -80,6 +80,10 @@ test("the Dashboard launches a Session from a host path with a prompt file, and 
   t.after(() => browser.close());
 
   const page = await browser.newPage();
+  // This test is not about the first-run setup flow (ticket 17): a fresh data
+  // directory would land the page on `#/setup`, so the test skips the flow the
+  // way an Operator would, through POST /api/setup/complete.
+  await completeSetup(daemon);
   await page.goto(daemon.url, { waitUntil: "domcontentloaded" });
   await page.getByLabel("API token").fill(daemon.token);
   await page.getByRole("button", { name: "Unlock" }).click();
