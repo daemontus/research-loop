@@ -5910,11 +5910,19 @@ $ bash scripts/v2/check-glossary.sh      # 240 files checked, no avoided term fo
 $ TMPDIR=/dev/shm/tmp npm test           # 475 tests in 89 files
   before the review (3eed90a): 467 pass, 0 fail — 211.4 s at load 2.1–2.8
   after the refactor:          475 pass, 0 fail — 207.3 s at load 1.1–2.9
-  final runs on the committed tree: see "the two final runs" below
+
+  the submitted tree (three consecutive full runs on the same code; the
+  commits after bee2246 only edit this file):
+  run A: 475 pass, 0 fail — 204.8 s at load 1.0–2.5 (exit 0)
+  run B: 475 pass, 0 fail — 207.9 s at load ~2.4 (the wrapper shell was cut
+         off by the harness tool timeout just after it started; the test
+         process itself ran to the end with "pass 475, fail 0")
+  run C: 475 pass, 0 fail — 208.1 s at load 2.0–3.1 (exit 0)
 
 $ cd v1 && npm test                      # 229 pass, 0 fail — 1.9 s
 
 $ node scripts/v2/smoke-run.mjs          # exit 0, 31 s at load 1.8–2.1
+  again on the submitted tree: exit 0, 30 s at load 2.0–2.2
   (three Sessions: the M1 one-shot, the planned one-shot with a Plan and an
    approved amendment to version 2, and the multi-task with two parallel
    Subagents, a Conflict on shared.txt and the integration worker — recorded
@@ -6384,8 +6392,12 @@ LLM, no GitHub.
 - **Runs** (`--test-concurrency=2`, `TMPDIR=/dev/shm/tmp`): ticket 22's last
   runs were 467/467 in 203–212 s at load ~1; R2's baseline before any change
   was 467/467 in **211.4 s** at load 2.1–2.8; after the refactor 475/475 in
-  **207.3 s** at load 1.1–2.9. The two final runs on the submitted tree are
-  recorded at the end of this file.
+  **207.3 s** at load 1.1–2.9; on the submitted tree three consecutive full
+  green runs — **204.8 s** at load 1.0–2.5, **207.9 s** at load ~2.4 (its
+  wrapper shell was cut off by the harness tool timeout just after it
+  started; the test process itself finished with `pass 475, fail 0`), and
+  **208.1 s** at load 2.0–3.1 (exit 0). The smoke run passed twice: 31 s and
+  30 s.
 - **Flakiness**: the tests' known failure mode is Podman being slow on a loaded
   shared host (the timing-sensitive files listed under earlier tickets), not
   assertions racing; no test flaked in R2 and no wait, timeout or assertion
