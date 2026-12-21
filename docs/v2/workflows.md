@@ -714,9 +714,12 @@ accepts the orchestrator's result the transition freezes the orchestrator's
 Overlay into a keyed Checkpoint (`orchestrator:<rounds>`) and integrates it
 fast-forward **before** the Session's Final approval. The Workflow's reviewer
 reviews the Sandbox stack, so it does not see the orchestrator's own files
-while it reviews (its opening carries the orchestrator's report). A Conflict there throws at the root — the Session fails naming the
-paths, and nothing of the orchestrator's Overlay is applied. Off (the
-default), the orchestrator is exactly the read-only one of ticket 20.
+while it reviews (its opening carries the orchestrator's report). A Conflict
+there throws at the root: the Session **fails** naming the paths, nothing of
+the orchestrator's Overlay is applied (its Checkpoint stays a Layer outside the
+stack, and a failed Session does not flatten the Sandbox), and the failed
+Session's cleanup discards the Overlay itself. Off (the default), the
+orchestrator is exactly the read-only one of ticket 20.
 
 ## A compact custom Workflow
 
