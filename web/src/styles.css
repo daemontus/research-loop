@@ -870,3 +870,24 @@ label.checkbox {
   align-items: center;
   gap: 0.4rem;
 }
+
+/* First-run setup (ticket 17): the steps and the Podman checks. */
+.setup-steps,
+.setup-checks {
+  list-style: none;
+  margin: 0.5rem 0 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.75rem;
+}
+
+.setup-steps > li,
+.setup-checks > li {
+  border-left: 2px solid color-mix(in srgb, var(--fg) 15%, transparent);
+  padding-left: 0.75rem;
+}
+
+.setup-checks .error {
+  margin-top: 0.25rem;
+}

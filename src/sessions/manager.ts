@@ -84,6 +84,7 @@ import {
 import { SandboxError, type Checkpoint, type ExportResult, type Overlay, type ReviewView } from "../sandbox/types.ts";
 import type { SandboxSource } from "../sandbox/types.ts";
 import { SettingsService } from "../settings.ts";
+import { SetupService } from "../setup/service.ts";
 import { DiskGuard, DEFAULT_DISK_GUARD_INTERVAL_MS, statfsProbe, type FreeSpaceProbe } from "../storage/disk.ts";
 import { StorageService } from "../storage/service.ts";
 import { SkillsService, sessionSkillsDir, sweepSessionSkillDirs } from "../skills/service.ts";
@@ -707,6 +708,7 @@ export class Factory {
   #diskGuard: DiskGuard;
   #storage: StorageService;
   #notifications: NotificationService;
+  #setup: SetupService;
 
   constructor(options: FactoryOptions) {
     this.#home = path.resolve(options.home);
@@ -785,6 +787,14 @@ export class Factory {
         log: this.#log,
       });
     this.#environments.ensureBuiltin();
+    // The first-run setup (ticket 17): what a fresh data directory still needs.
+    this.#setup = new SetupService({
+      store: this.#store,
+      providers: this.#providers,
+      environments: this.#environments,
+      env: this.#env,
+      log: this.#log,
+    });
     this.#skills =
       options.skills ??
       new SkillsService({
@@ -826,6 +836,11 @@ export class Factory {
   /** The Operator's settings: the Import roots and the Container idle grace period. */
   get settings(): SettingsService {
     return this.#settings;
+  }
+
+  /** The first-run setup: the Podman check, the steps and whether the flow is needed (ticket 17). */
+  get setup(): SetupService {
+    return this.#setup;
   }
 
   /**

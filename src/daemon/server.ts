@@ -22,6 +22,7 @@ import { Factory as SessionFactory } from "../sessions/manager.ts";
 import { SecretFile } from "../secrets/secrets-file.ts";
 import { SecretsService } from "../secrets/service.ts";
 import {
+  CompleteSetupRequest,
   CreateEnvironmentRequest,
   CreateProviderRequest,
   CreateSecretRequest,
@@ -585,6 +586,32 @@ async function handleApi(
     sendJson(res, 200, {
       notifications: factory.notificationList(sessionId === null || sessionId === "" ? {} : { sessionId }),
     });
+    return;
+  }
+
+  // /api/setup: the first-run setup (ticket 17) — the Podman check with its
+  // remediation, the four steps, and whether the Dashboard should show the
+  // setup flow. `POST /api/setup/complete` marks it done (or skipped);
+  // `POST /api/setup/check` runs the Podman check again.
+  if (parts[1] === "setup") {
+    if (parts.length === 2) {
+      if (!READ_METHODS.has(method)) return methodNotAllowed(res, req, pathname);
+      sendJson(res, 200, await factory.setup.status());
+      return;
+    }
+    if (parts.length === 3 && parts[2] === "complete") {
+      if (method !== "POST") return methodNotAllowed(res, req, pathname);
+      const request = validateBody(CompleteSetupRequest, await readJsonBody(req));
+      sendJson(res, 200, await factory.setup.complete(request));
+      return;
+    }
+    if (parts.length === 3 && parts[2] === "check") {
+      if (method !== "POST") return methodNotAllowed(res, req, pathname);
+      validateBody(SessionControlRequest, await readJsonBody(req));
+      sendJson(res, 200, await factory.setup.check());
+      return;
+    }
+    sendApiError(res, 404, "not_found", `no API route ${method} ${pathname}`);
     return;
   }
 

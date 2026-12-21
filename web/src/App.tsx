@@ -4,6 +4,7 @@ import {
   fetchHealth,
   fetchInbox,
   fetchNotices,
+  fetchSetup,
   forgetToken,
   markNoticeRead,
   storeToken,
@@ -22,6 +23,7 @@ import { SecretsView } from "./views/SecretsView.tsx";
 import { SessionView } from "./views/SessionView.tsx";
 import { SessionsView } from "./views/SessionsView.tsx";
 import { SettingsView } from "./views/SettingsView.tsx";
+import { SetupView } from "./views/SetupView.tsx";
 import { SkillsView } from "./views/SkillsView.tsx";
 import { TranscriptView } from "./views/TranscriptView.tsx";
 import { UsageView } from "./views/UsageView.tsx";
@@ -40,11 +42,17 @@ import { UsageView } from "./views/UsageView.tsx";
  *   #/usage (ticket 13: what the model requests used and cost),
  *   #/providers, #/secrets, #/environments, #/skills, #/settings
  *
+ * And #/setup is the first-run setup flow (ticket 17): a fresh data directory
+ * has nothing configured, so the page goes there instead of the overview until
+ * the Operator finishes or skips it (or configures a Provider and an
+ * Environment some other way).
+ *
  * One WebSocket per unlocked page (`/api/events`) carries live events for the
  * view the page is showing; there is no polling.
  */
 type Route =
   | { view: "sessions" }
+  | { view: "setup" }
   | { view: "inbox" }
   | { view: "usage" }
   | { view: "providers" }
@@ -64,6 +72,7 @@ function parseHash(hash: string): Route {
   if (parts[0] === "environments") return { view: "environments" };
   if (parts[0] === "skills") return { view: "skills" };
   if (parts[0] === "settings") return { view: "settings" };
+  if (parts[0] === "setup") return { view: "setup" };
   if (parts[0] === "sessions" && parts[1] !== undefined && parts[1] !== "") {
     const sessionId = decodeURIComponent(parts[1]);
     if (parts[2] === "agents" && parts[3] !== undefined && parts[3] !== "") {
@@ -82,6 +91,7 @@ function routeHash(route: Route): string {
   if (route.view === "environments") return "#/environments";
   if (route.view === "skills") return "#/skills";
   if (route.view === "settings") return "#/settings";
+  if (route.view === "setup") return "#/setup";
   if (route.view === "session") return `#/sessions/${encodeURIComponent(route.sessionId)}`;
   if (route.view === "transcript") {
     return `#/sessions/${encodeURIComponent(route.sessionId)}/agents/${encodeURIComponent(route.slot)}`;
@@ -220,6 +230,27 @@ export function App(): JSX.Element {
       }
     };
   }, [health, refreshInbox, token]);
+
+  // First-run setup (ticket 17): a fresh data directory has nothing configured,
+  // so the page opens the setup flow instead of the overview. This happens once
+  // per unlock, and only when the Operator landed on the overview: a deep link
+  // (`#/sessions/<id>`, `#/providers`) is a place they asked for.
+  const setupCheckedFor = useRef<string | null>(null);
+  useEffect(() => {
+    if (token === "" || health === null) return;
+    if (setupCheckedFor.current === token) return;
+    setupCheckedFor.current = token;
+    const controller = new AbortController();
+    fetchSetup(token, controller.signal)
+      .then((status) => {
+        if (controller.signal.aborted) return;
+        if (status.needed && window.location.hash.replace(/^#\/?/, "") === "") navigate({ view: "setup" });
+      })
+      .catch(() => {
+        // A setup state that cannot be read leaves the Operator on the overview.
+      });
+    return () => controller.abort();
+  }, [health, navigate, token]);
 
   useEffect(() => {
     if (events === null) return;
@@ -414,6 +445,8 @@ export function App(): JSX.Element {
             onOpenSession={openSessionById}
             onChanged={refreshInbox}
           />
+        ) : route.view === "setup" ? (
+          <SetupView token={token} onDone={() => navigate({ view: "sessions" })} />
         ) : route.view === "sessions" ? (
           <SessionsView token={token} events={events} onOpen={openSession} />
         ) : route.view === "usage" ? (
@@ -427,7 +460,7 @@ export function App(): JSX.Element {
         ) : route.view === "skills" ? (
           <SkillsView token={token} />
         ) : route.view === "settings" ? (
-          <SettingsView token={token} />
+          <SettingsView token={token} onOpenSetup={() => navigate({ view: "setup" })} />
         ) : route.view === "session" ? (
           <SessionView
             token={token}

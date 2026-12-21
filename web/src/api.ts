@@ -1195,3 +1195,61 @@ export async function purgeSession(token: string, id: string): Promise<PurgeResp
     body: JSON.stringify({}),
   });
 }
+
+// ---------------------------------------------------------------------------
+// First-run setup (ticket 17)
+// ---------------------------------------------------------------------------
+
+/** One check of the Podman check: what was found, and what to do about it when it failed. */
+export interface SetupCheck {
+  name: string;
+  ok: boolean;
+  detail: string;
+  remediation: string;
+}
+
+/** The Podman check: whether rootless Podman is ready, check by check. */
+export interface PodmanCheckReport {
+  ok: boolean;
+  binary: string;
+  version: string | null;
+  checks: SetupCheck[];
+}
+
+/** One step of the first-run setup. */
+export interface SetupStep {
+  id: "podman" | "provider" | "environment" | "git-identity";
+  title: string;
+  done: boolean;
+  optional: boolean;
+  detail: string;
+}
+
+/** `GET /api/setup`: the first-run setup state. */
+export interface SetupStatus {
+  needed: boolean;
+  completedAt: string | null;
+  skipped: boolean;
+  podmanOk: boolean | null;
+  podman: PodmanCheckReport;
+  steps: SetupStep[];
+  missing: string[];
+}
+
+/** `GET /api/setup`: what a fresh data directory still needs. */
+export async function fetchSetup(token: string, signal?: AbortSignal): Promise<SetupStatus> {
+  return await request<SetupStatus>(token, "/api/setup", signal === undefined ? {} : { signal });
+}
+
+/** `POST /api/setup/complete`: mark the first-run setup as finished (or skipped). */
+export async function completeSetup(token: string, options: { skipped?: boolean } = {}): Promise<SetupStatus> {
+  return await request<SetupStatus>(token, "/api/setup/complete", {
+    method: "POST",
+    body: JSON.stringify(options.skipped === true ? { skipped: true } : {}),
+  });
+}
+
+/** `POST /api/setup/check`: run the Podman check again. */
+export async function checkPodman(token: string): Promise<PodmanCheckReport> {
+  return await request<PodmanCheckReport>(token, "/api/setup/check", { method: "POST", body: JSON.stringify({}) });
+}

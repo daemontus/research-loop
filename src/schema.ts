@@ -2101,3 +2101,89 @@ export const PurgeResponse = Type.Object(
 export type PurgeResponse = Static<typeof PurgeResponse>;
 
 
+// ---------------------------------------------------------------------------
+// First-run setup (ticket 17)
+// ---------------------------------------------------------------------------
+
+/** One check of the Podman check: what was found, and what to do about it when it failed. */
+export const SetupCheck = Type.Object(
+  {
+    name: Type.String({ description: "the check: podman, rootless, subuid, fuse or storage" }),
+    ok: Type.Boolean(),
+    detail: Type.String({ description: "what was found, in one line" }),
+    remediation: Type.String({
+      description: "what the Operator can do about it; empty when the check passed",
+    }),
+  },
+  { $id: "SetupCheck", additionalProperties: false },
+);
+export type SetupCheck = Static<typeof SetupCheck>;
+
+/** The Podman check: whether rootless Podman is ready, check by check. */
+export const PodmanCheckReport = Type.Object(
+  {
+    ok: Type.Boolean({ description: "true when every check passed" }),
+    binary: Type.String({ description: "the binary that was run: podman, or $PAT_A_MAT_PODMAN when it is set" }),
+    version: Type.Union([Type.String(), Type.Null()], {
+      description: "the version the binary reported, or null when it did not run",
+    }),
+    checks: Type.Array(SetupCheck),
+  },
+  { $id: "PodmanCheckReport", additionalProperties: false },
+);
+export type PodmanCheckReport = Static<typeof PodmanCheckReport>;
+
+/** The ids of the setup steps. */
+export const SetupStepId = Type.Union(
+  [Type.Literal("podman"), Type.Literal("provider"), Type.Literal("environment"), Type.Literal("git-identity")],
+  { $id: "SetupStepId" },
+);
+export type SetupStepId = Static<typeof SetupStepId>;
+
+/** One step of the first-run setup. */
+export const SetupStep = Type.Object(
+  {
+    id: SetupStepId,
+    title: Type.String(),
+    done: Type.Boolean(),
+    optional: Type.Boolean({ description: "true for a step that need not be done (git-identity, a placeholder)" }),
+    detail: Type.String({ description: "what the step found, or what the placeholder says" }),
+  },
+  { $id: "SetupStep", additionalProperties: false },
+);
+export type SetupStep = Static<typeof SetupStep>;
+
+/**
+ * `GET /api/setup`: the first-run setup state. `needed` is true while the
+ * Dashboard should show the setup flow: no setup was completed and the data
+ * directory is not already configured (a Provider with a key and a built
+ * Environment).
+ */
+export const SetupStatus = Type.Object(
+  {
+    needed: Type.Boolean({ description: "true while the Dashboard should show the setup flow" }),
+    completedAt: Type.Union([Type.String({ format: "date-time" }), Type.Null()], {
+      description: "when the Operator finished or skipped the flow; null before that",
+    }),
+    skipped: Type.Boolean({ description: "true when the Operator finished the flow without doing every step" }),
+    podmanOk: Type.Union([Type.Boolean(), Type.Null()], {
+      description: "whether the Podman check passed when the flow was completed; null before that",
+    }),
+    podman: PodmanCheckReport,
+    steps: Type.Array(SetupStep),
+    missing: Type.Array(Type.String(), { description: "the ids of the steps that are not done and not optional" }),
+  },
+  { $id: "SetupStatus", additionalProperties: false },
+);
+export type SetupStatus = Static<typeof SetupStatus>;
+
+/** `POST /api/setup/complete`: mark the first-run setup as done (or skipped). */
+export const CompleteSetupRequest = Type.Object(
+  {
+    skipped: Type.Optional(
+      Type.Boolean({ description: "true when the Operator skipped the flow instead of finishing it" }),
+    ),
+  },
+  { $id: "CompleteSetupRequest", additionalProperties: false },
+);
+export type CompleteSetupRequest = Static<typeof CompleteSetupRequest>;

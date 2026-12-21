@@ -11,6 +11,8 @@ import {
 
 interface Props {
   token: string;
+  /** Open the first-run setup flow again (ticket 17); absent when the page has nowhere to go. */
+  onOpenSetup?: () => void;
 }
 
 /**
@@ -45,7 +47,7 @@ export const GMAIL_PRESET = { host: "smtp.gmail.com", port: 465, secure: true } 
 /** The Secret that holds the SMTP password (ticket 15). */
 const SMTP_PASSWORD_SECRET = "SMTP_PASSWORD";
 
-export function SettingsView({ token }: Props): JSX.Element {
+export function SettingsView({ token, onOpenSetup }: Props): JSX.Element {
   const [draft, setDraft] = useState<string>("");
   const [grace, setGrace] = useState<string>("");
   const [guardGb, setGuardGb] = useState<string>("");
@@ -417,6 +419,18 @@ export function SettingsView({ token }: Props): JSX.Element {
           </p>
         ) : null}
       </section>
+      {onOpenSetup === undefined ? null : (
+        <section className="panel">
+          <h2>First-run setup</h2>
+          <p className="muted">
+            The setup flow checks Podman, adds the first Provider, builds the first Environment and records the
+            optional Git identity step. It is shown by itself on a fresh data directory; open it again here.
+          </p>
+          <button type="button" data-testid="open-setup-wizard" onClick={onOpenSetup}>
+            Open the setup flow
+          </button>
+        </section>
+      )}
     </div>
   );
 }
