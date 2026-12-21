@@ -22,9 +22,6 @@ import path from "node:path";
 /** The id of the built-in default Environment. */
 export const DEFAULT_ENVIRONMENT_ID = "default";
 
-/** The name of the bundled default Environment (its id as well). */
-export const DEFAULT_ENVIRONMENT_NAME = DEFAULT_ENVIRONMENT_ID;
-
 /** An Environment id: a slug, like a Provider id. */
 export const ENVIRONMENT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
 

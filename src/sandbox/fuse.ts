@@ -100,11 +100,6 @@ export function fuseMechanism(): { ok: boolean; reason: string | null } {
   return mechanism;
 }
 
-/** Forget the cached mechanism check (tests). */
-export function resetFuseMechanism(): void {
-  mechanism = null;
-}
-
 function fuseCommand(): string {
   return process.env.PAT_A_MAT_FUSE_OVERLAYFS?.trim() || "fuse-overlayfs";
 }

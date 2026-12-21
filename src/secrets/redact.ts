@@ -120,8 +120,3 @@ export class Redactor {
     return out;
   }
 }
-
-/** A Redactor for one set of values. */
-export function redactorOf(values: readonly SecretValue[]): Redactor {
-  return new Redactor(values);
-}

@@ -70,7 +70,6 @@ import {
   emailSubject,
   emailText,
   noticeItem,
-  noticeItemId,
   notificationMessage,
   notificationTitle,
   oneLine,
@@ -84,9 +83,6 @@ import {
   type MailTransport,
   type OutgoingMail,
 } from "./mail.ts";
-
-/** The id prefix every notification row has. */
-export const NOTIFICATION_ID_PREFIX = "ntc_";
 
 /** What a caller tells the notification service about a transition. */
 export interface RaiseNotificationInput {
@@ -500,14 +496,3 @@ export function isBlockedItemId(itemId: string): boolean {
   return itemId.startsWith("blocked:");
 }
 
-/** The Session id inside an inbox item id, when it has one. */
-export function sessionIdOfItem(itemId: string): string | null {
-  if (isApprovalItemId(itemId)) return itemId.slice("approval:".length);
-  if (isBlockedItemId(itemId)) return itemId.slice("blocked:".length);
-  return null;
-}
-
-/** The three inbox item id prefixes, exported for the tests and the docs. */
-export const APPROVAL_ITEM_PREFIX = "approval:";
-export const BLOCKED_ITEM_PREFIX = "blocked:";
-export const NOTICE_ITEM_PREFIX = "notice:";

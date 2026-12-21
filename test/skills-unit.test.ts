@@ -362,7 +362,7 @@ test("sweeping removes the /skills view of every Session that is not kept", (t) 
     return dir;
   };
   const kept = make("ses_keep", true);
-  const dead = make("ses_dead", true);
+  make("ses_dead", true);
   const alreadyGone = path.join(home, "sessions", "ses_none", "scratch");
   fs.mkdirSync(alreadyGone, { recursive: true });
   const removed = sweepSessionSkillDirs(home, new Set(["ses_keep"]));

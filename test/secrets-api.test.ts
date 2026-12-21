@@ -25,7 +25,6 @@ import {
   sendMethod,
   startDaemonProcess,
   waitFor,
-  type DaemonHandle,
 } from "./helpers/daemon.ts";
 import { sessionOf, writeScript } from "./helpers/session.ts";
 

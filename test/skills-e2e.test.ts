@@ -31,7 +31,6 @@ import { test } from "node:test";
 
 import type { Skill } from "../src/schema.ts";
 import {
-  getJson,
   postJson,
   removeTestHome,
   sendMethod,

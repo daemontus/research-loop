@@ -484,17 +484,3 @@ export function sessionTitleOf(prompt: string): string {
 export function sessionTitle(session: Pick<Session, "prompt">): string {
   return sessionTitleOf(session.prompt);
 }
-
-/** The subject of a stored notification: its kind, its Session and its title. */
-export function notificationSubjectOf(notification: Notification, session: Session | null): NotificationSubject {
-  return {
-    kind: notification.kind,
-    title: session === null ? undefined : sessionTitle(session),
-    sessionId: notification.sessionId,
-    status: session?.status,
-    model: session?.model ?? null,
-    environment: session?.environment ?? null,
-    usage: session?.usage ?? null,
-    createdAt: session?.createdAt ?? null,
-  };
-}

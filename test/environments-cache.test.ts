@@ -32,7 +32,6 @@ import { SessionCaches, sessionCachesRoot } from "../src/sessions/caches.ts";
 import { createSandbox, layerTreePath, storeFilePath } from "../src/sandbox/store.ts";
 import { listMounts } from "../src/sandbox/fuse.ts";
 import {
-  getJson,
   postJson,
   removeTestHome,
   startDaemonProcess,

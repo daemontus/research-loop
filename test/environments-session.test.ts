@@ -17,7 +17,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
-import { getJson, postJson, sendMethod, startDaemonProcess, waitFor, type DaemonHandle } from "./helpers/daemon.ts";
+import { getJson, postJson, sendMethod, startDaemonProcess, type DaemonHandle } from "./helpers/daemon.ts";
 import { containersWithLabel } from "./helpers/podman.ts";
 import { flattenedHas, readFlattenedFile } from "./helpers/sandbox.ts";
 import {

@@ -40,9 +40,6 @@ import { checkPodman } from "./podman-check.ts";
 /** The configuration record that holds the setup state. */
 export const SETUP_STATE_SETTING = "setup.state";
 
-/** The ids of the setup steps, in the order they are shown. */
-export const SETUP_STEP_IDS: readonly SetupStepId[] = ["podman", "provider", "environment", "git-identity"];
-
 /** What is stored under `setup.state`. */
 interface StoredSetupState {
   completedAt: string;

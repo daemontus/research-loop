@@ -41,7 +41,6 @@ import {
   MAX_IDLE_GRACE_SECONDS,
   MIN_DISK_GUARD_FREE_BYTES,
   MIN_IDLE_GRACE_SECONDS,
-  SMTP_PASSWORD_SECRET,
   type Settings,
   type SmtpSettings,
   type UpdateSettingsRequest,
