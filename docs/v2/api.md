@@ -336,19 +336,24 @@ content byte for byte.
 | Field | Type | Notes |
 | --- | --- | --- |
 | `id` | string | `ses_` + 12 hex characters |
-| `workflow` | `"one-shot"` | |
+| `workflow` | `"one-shot"` or `"planned-one-shot"` | the Workflow the Session runs (ticket 18; the planned one is ticket 19) |
 | `prompt` | string | what the Operator asked for |
 | `model` | string | the model every Agent of the Session runs on |
 | `autoApproveFinal` | boolean | |
-| `status` | `SessionStatus` | `worker_working`, `reviewer_reviewing`, `reviewer_skill_review`, `awaiting_final_approval`, `completed`, `failed`, `aborted` |
+| `status` | `SessionStatus` | `worker_working`, `reviewer_reviewing`, `reviewer_skill_review`, `awaiting_final_approval`, `completed`, `failed`, `aborted`; a planned one-shot Session adds `worker_planning`, `reviewer_plan_review`, `worker_task`, `reviewer_task_review` and `reviewer_amendment_review` (ticket 19) |
 | `paused` | boolean | `true` while the Session is paused: no Agent of it starts a new model request |
 | `environment` | string | the id of the Environment the Session runs in (ticket 08) |
 | `image` | string or null | the Environment image reference the Session ran in (`null` only for a Session recorded before ticket 08) |
 | `secrets` | string[] | the names of the Secrets granted to the Session (ticket 09) |
 | `skills` | `SessionSkill[]` | the skills installed into the Session's `/skills` view, `{ name, contentHash }` each (ticket 10) |
+| `plan` | `Plan` or null | the Plan of a planned one-shot Session, with a status per task (ticket 19); `null` for a Workflow with no Plan and until the worker's first `begin_plan` |
 | `error` | string or null | why the Session failed |
 | `createdAt`, `updatedAt` | date-time | |
 | `agents` | `AgentSummary[]` | in Slot order |
+
+(Later tickets added more Session fields, documented in their own sections:
+`usage` (ticket 13), `archived` / `archivedAt` / `finishedAt` (ticket 14),
+`pauseReason` / `recipients` (ticket 15) and `bindings` (ticket 18).)
 
 `AgentSummary`: `id` (`agt_` + 8 hex), `sessionId`, `slot` (`worker`,
 `reviewer`), `role` (`worker`, `reviewer`), `model`, `status` (`idle`,
@@ -369,7 +374,9 @@ Session still says which phase it is paused in (`worker_working`,
 `reviewer_skill_review` (ticket 10) is the reviewer deciding the worker's
 `propose_skill_install` proposal: its control tools there are
 `approve_skill_install` and `reject_skill_install` (see
-[Skills](#skills-ticket-10)).
+[Skills](#skills-ticket-10)). The planned one-shot Workflow's states and its
+`plan` field are described in "The planned one-shot Workflow (ticket 19)"
+below.
 
 ### Environments (ticket 08)
 
