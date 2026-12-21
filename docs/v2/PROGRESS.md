@@ -5976,6 +5976,108 @@ it, then the recorded run).
 the guide should list the built-ins' message builders) plus the M2 summary's
 revisit list below.
 
+- **23:** Parallel tool calls. Choices the ticket left open, and the evidence:
+  - **Mechanism: pi-agent-core 1.10.0's own `toolExecution`.** Its `Agent`
+    runs the calls of one assistant message in parallel by default
+    (`executeToolCallsParallel` in `dist/agent-loop.js`: prepare each call in
+    call order, invoke all of them without awaiting any, `Promise.all`, then
+    emit the tool results in call order; each execution turns its own throw
+    into an error result). `PiAgentRuntime` now asks for `"parallel"` by
+    default (`OpenConversationOptions.toolExecution ?? "parallel"`;
+    `"sequential"` stays on the seam for tests). No Factory-side tool executor
+    was written and no tool sets `executionMode: "sequential"` — the loop is
+    pi's, unchanged.
+  - **Concurrency is unbounded per turn.** All calls of a turn start together;
+    there is no cap in the Factory (a model that asks for eight calls gets
+    eight concurrent `podman exec` calls). Provider limits cap model requests,
+    not tool calls. Documented in api.md; if the human wants a cap it is a
+    small addition around the tool execution, not something the current
+    mechanism needs.
+  - **Results are delivered after the whole turn settles, in call order.**
+    They are paired to their `toolCallId`, recorded in the transcript in call
+    order (assistant message, then one `toolResult` per call), and sent to the
+    model in the next request of the same Agent run. A failing, throwing or
+    unknown call is just one error result beside the others; nothing is
+    cancelled. (pi's own ordering; choosing completion order would have made
+    transcripts non-deterministic and recovery harder.)
+  - **A mixed turn: the Control tool is refused, the non-Control calls still
+    run.** A Control tool in a turn that calls more than one tool (or two
+    Control tools, or the same one twice) changes nothing and returns the
+    existing `Correction: a control tool must be the only tool call in its
+    turn, and this turn calls N tools. …`; the generic calls of that turn
+    execute normally (in parallel) and their results reach the model beside
+    the `Correction:`. The alternative — rejecting the whole turn and also
+    refusing the generic calls — would throw away work the model asked for.
+    Checked centrally in `bindControlTools`/`invalidReason`
+    (`toolCallsInCurrentTurn() > 1`), so every Workflow's Control tools and
+    later `wait` get it.
+  - **`bash`'s remembered working directory: read once when a call starts;
+    the last call in call order (not completion order) that sets `cwd`
+    wins.** Calls of a turn start in call order, so this is deterministic.
+    The other file tools never consult it (relative paths resolve against
+    `/sandbox`), as before.
+  - **Container start is single-flight in `ManagedContainer`** (`#starting`),
+    not a lock: concurrent execs share one start, a failed start rejects its
+    waiters and the next call retries. `PodmanContainer` already was
+    single-flight; `hasRipgrep`'s probe got the same treatment.
+  - **Four existing fixtures were adapted, additively, because a turn's calls
+    now run at the same time** (`test/session-e2e.test.ts` twice,
+    `test/secrets-e2e.test.ts`, `test/container-lifecycle.test.ts`): a read,
+    `ls` or `grep` of a file another call of the SAME turn writes moved to the
+    next turn. No assertion was weakened (the one replaced selector,
+    `notesAttempt` in session-e2e, now picks the error `read_file` explicitly
+    instead of the last one). Everything else in the suite already had
+    single-call turns. New tests/scripts must keep that rule.
+  - **No new ADR:** no architecture decision changed — pi's mechanism was
+    already named in the spec's Implementation Decisions ("parallel tool
+    execution is turned on for pi-agent-core"), and the Control-tool-alone
+    rule was already enforced by the binder since ticket 03/18.
+  - **Design notes for later tickets:** see the note entry above (24: starting
+    Jobs in parallel turns; 25: `wait` bound through `bindControlTools` gets
+    the rule for free; 26–29: history keeps call order and pairing; R3: the
+    choices above).
+
+### 23 acceptance demo
+
+The acceptance criteria measured on the submitted tree (commit `d4c4a3b`,
+`TMPDIR=/dev/shm/tmp`, host Pop!_OS 24.04, Node 26.15.1, rootless Podman
+4.9.3, `/` 60 GiB free):
+
+```
+$ npm run typecheck                                      # clean
+$ npx tsc -p tsconfig.json --noEmit --noUnusedLocals     # clean
+$ npx tsc -p web/tsconfig.json --noEmit --noUnusedLocals # clean
+$ bash scripts/v2/check-glossary.sh                      # 242 files checked, no avoided term found
+
+$ TMPDIR=/dev/shm/tmp node --test --test-global-setup=test/global-setup.ts test/parallel-tools-e2e.test.ts
+  # 1 pass, 0 fail, 17 s; the e2e's own diagnostics:
+  #   parallel bash turn: three 2 s calls, in-container span 2102 ms, daemon turn wall 2444 ms
+  #   mixed turn (one bash sleep 1 + writes/reads incl. a failure): 1534 ms
+
+$ TMPDIR=/dev/shm/tmp npm test
+  run 1: 482 pass, 0 fail — 208.7 s at load 1.3–1.7   (turn wall 2304 ms, mixed 1248 ms)
+  run 2: 482 pass, 0 fail — 206.8 s at load 2.2–2.4   (turn wall 2282 ms, mixed 1192 ms)
+  (482 = the 475 existing + 7 new: 5 in test/parallel-tools.test.ts,
+   1 in test/parallel-tools-e2e.test.ts, 1 in test/workflow-engine.test.ts;
+   an earlier run before the session-e2e fixture fix was 481 pass / 1 fail
+   in 208 s — the read-after-write race described in the note)
+
+$ cd v1 && npm test                                      # 229 pass, 0 fail — 1.9 s
+$ TMPDIR=/dev/shm/tmp node scripts/v2/smoke-run.mjs      # exit 0, three Sessions as before
+```
+
+After the runs: `podman ps -a` and `podman images` empty, no `pat-a-mat-*`
+directory in `/dev/shm/tmp` or `/tmp`, no FUSE mount, no daemon process, `git
+status` clean.
+
+**Acceptance criteria**
+
+| Criterion | Evidence |
+| --- | --- |
+| End-to-end test: three `bash` calls that each sleep 2 s, in one turn, finish in well under 6 s | `test/parallel-tools-e2e.test.ts`: one faux turn with three `bash` calls, each touching `/scratch/started-<n>`, waiting for all three markers (so it reports `saw all` only if all three are in flight) and sleeping 2 s with `date +%s%3N` timestamps. All three report `saw all`, each sleeps ≥ 2000 ms, the three intervals overlap (`latestStart < earliestEnd`), in-container span 2102 ms and daemon-side turn wall ≈ 2.3 s (asserted `< 4500 ms` in-container and `< 5000 ms` turn wall; sequential would be ≥ 6 s and `saw missing`). |
+| Test: a Control tool mixed with other calls is rejected with a correction | `test/workflow-engine.test.ts` (two different Control tools and the same one twice in a turn → `Correction: a control tool must be the only tool call in its turn, and this turn calls 2 tools.`, `handoff` stays null; lone one accepted); `test/parallel-tools-e2e.test.ts` (worker `submit_result` + `bash` → `Correction:` + the bash result, nothing submitted; reviewer `accept_result` + `request_result_changes` → both `Correction:`; reviewer `read_file` + `accept_result` → read ran + `Correction:`; lone `accept_result` accepted; the Session completes only through the lone calls). |
+| `npm test` (v2) and the v1 suite pass; at least one commit starting `T23: ` on branch `v2`; working tree clean | Two green full runs above; v1 229; commits `5832b88` and `d4c4a3b` (plus the docs commit that records these numbers) all start `T23: ` on `v2`; tree clean. |
+
 
 ## Milestone summaries
 
