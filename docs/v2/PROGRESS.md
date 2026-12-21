@@ -17,7 +17,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
 - [x] 11: Three-level lazy dashboard  (`11-three-level-lazy-dashboard.md`)
 - [x] 12: Container lifecycle  (`12-container-lifecycle.md`)
 - [x] 13: Usage and cost  (`13-usage-and-cost.md`)
-- [ ] 14: Disk and retention  (`14-disk-and-retention.md`)
+- [x] 14: Disk and retention  (`14-disk-and-retention.md`)
 - [ ] 15: Notifications  (`15-notifications.md`)
 - [ ] 16: CLI  (`16-cli.md`)
 - [ ] 17: Service install and first-run setup  (`17-service-install-and-first-run-setup.md`)
@@ -1882,6 +1882,245 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     "Storage" decision ("SQLite holds state: sessions, agents, configuration
     records, usage, tombstones"); nothing in `docs/adr/` is contradicted.
 
+- **14 (for 15, 16, 11, 19/20/21/22, 30, R1):** read `docs/v2/api.md` →
+  "Disk and retention (ticket 14)" for the full contract and
+  `docs/v2/sandbox-store.md` → "Ticket 14's two changes to the store".
+  - **Where the code is.** `src/storage/disk.ts` (`FreeSpaceProbe`,
+    `statfsProbe`, `DiskGuard`, `DEFAULT_DISK_GUARD_INTERVAL_MS = 30_000`),
+    `src/storage/service.ts` (`StorageService`, `SESSION_STORAGE_CATEGORIES`,
+    `FACTORY_STORAGE_CATEGORIES`, `sessionCategoryOf`, `factoryCategoryOf`),
+    `src/settings.ts` (`DISK_GUARD_SETTING = "disk.guardFreeBytes"`,
+    `SettingsService.diskGuardFreeBytes()`), `src/sessions/manager.ts`
+    (`startDiskGuard`, `diskGuard`, `storageReport`, `sessionHazards`,
+    `archiveSession`, `deleteSession`, `purgeSession`, `tombstones`, `notices`,
+    `markNoticeRead`, `sessionTitleOf`, `#pauseAllForDiskGuard`, `#notify`,
+    `#dropSandbox`, `#requireNotArchived`, `#requireRetirable`,
+    `#sessionRemoved`), `src/daemon/server.ts` (the routes, plus
+    `DaemonOptions.freeSpace` / `diskGuardIntervalMs`),
+    `src/daemon/store.ts` (migration 10 and 11, `setSessionArchived`,
+    `deleteSession`, `putTombstone`/`getTombstone`/`listTombstones`/
+    `deleteTombstone`, `createNotice`/`getNotice`/`listNotices`/
+    `markNoticeRead`, `deleteUsageForSession`/`countUsageForSession`),
+    `src/sandbox/store.ts` (`GIT_SCAN_CONFIG`, `gitArgs`, hardened `runGit` and
+    `findRepos`, `archive()` removes `exports/`, `openSandbox({ garbageCollect:
+    false })`), `src/daemon/events.ts` (`FactoryEventSink.sessionRemoved`/
+    `notice`, `#matches`), web `api.ts`/`App.tsx`/`format.ts` (`formatBytes`)/
+    `views/SessionsView.tsx`/`SessionView.tsx`/`SessionRetention.tsx`/
+    `UsageView.tsx`/`SettingsView.tsx`, four new test files and two new test
+    helpers.
+  - **Schema and shapes.** `SCHEMA_VERSION` is **11**: migration 10 adds
+    `sessions.archived`, `sessions.archived_at`, `sessions.finished_at` and the
+    `tombstones` table; migration 11 adds `owner_notices`. `Session` gained
+    three **required** fields (`archived`, `archivedAt`, `finishedAt`) and
+    `Settings`/`UpdateSettingsRequest` gained `diskGuardFreeBytes` (required /
+    optional) — fixtures that build a `Session` or deepEqual `Settings` were
+    updated honestly: `test/events-hub.test.ts`'s `sessionOf`,
+    `test/idle-monitor.test.ts`'s three `settings.get()/update()` deepEquals,
+    `test/sandbox-sources-api.test.ts`'s four `/api/settings` deepEquals, and
+    `test/usage-cost.test.ts`'s `SCHEMA_VERSION === 11`. New schemas:
+    `StorageBreakdown`, `LayerStorage`, `SessionStorage`, `StorageReport`,
+    `GitRepoHazards`, `GitHazardReport`, `Tombstone`,
+    `TombstoneListResponse`, `PurgeResponse`, `OwnerNotice` (with
+    `$id: OwnerNoticeKind` on its `kind` union), `NoticeEvent`,
+    `SessionRemovedEvent`; `FactoryEvent` is the union of five kinds now.
+    `finished_at` is set once, by `setSessionStatus` when a Session first
+    reaches a terminal status, and by `createSession` for a Session seeded
+    straight into a terminal status.
+  - **Owner notices are ticket 15's starting point.** `owner_notices` (id,
+    kind, title, message, session_id, created_at, read_at) is durable and
+    nothing ever deletes a notice (a purge leaves them). `Factory.#notify()`
+    is the one way to raise one: it stores, logs and publishes the `notice`
+    event. The `notice` event is matched for **every subscription of every
+    view** (`EventConnection.#matches` returns true when the connection has at
+    least one subscription), which is how the App shell's banner works on any
+    page with no extra view kind — a needs-you inbox in T15 can do the same
+    and should add its kinds to `OwnerNotice.kind` (extend the union
+    additively) and `GET /api/notices` stays the list. `readAt` is the
+    dismissal; `POST /api/notices/{id}/read` is idempotent and keeps the first
+    time. The disk guard's notice has `kind: "disk_guard"`, `sessionId: null`
+    and text that names free space, the threshold, that every unfinished
+    Session was paused, that new launches are refused and that nothing resumes
+    on its own. **The disk guard notifies the owner only** (SPEC, Notifications
+    section): no recipients, no browser notification and no SMTP until T15, and
+    T15 must not route a `disk_guard` notice to Session recipients.
+  - **The disk guard.** `Factory.startDiskGuard(intervalMs)` (called by
+    `startDaemon` right after `recover()`) takes one check and arms the one
+    timer; `factory.diskGuard` exposes `armed`, `active`, `activatedAt`,
+    `checks`, `freeBytes`, `totalBytes`, `thresholdBytes`, `intervalMs`,
+    `check()`, `arm(ms)`, `close()`. `arm()` is idempotent and reschedules the
+    one timer at a new interval (never a second loop); `Factory.close()` calls
+    `close()`, and `test/disk-guard.test.ts` asserts a child daemon exits
+    cleanly on SIGTERM with the loop armed. **The free-space probe seam is
+    `FactoryOptions.freeSpace` / `DaemonOptions.freeSpace` only** — an explicit
+    constructor option (`{ freeBytes(), totalBytes() }`); there is no
+    environment variable, no setting and no API field that swaps it, so
+    production always measures the real filesystem with `statfsProbe(home)`
+    (`fs.statfsSync`, `bavail × frsize`, falling back to the nearest existing
+    parent). `diskGuardIntervalMs` (Factory and daemon option) shortens the
+    loop for a test. A settings change makes the guard take one check at once
+    when it is armed, so raising the threshold above the current free space acts
+    inside the request. **Semantics:** it acts on the crossing — every Session
+    row that is not `completed`/`failed`/`aborted` gets `paused: true` and its
+    live gate paused (an already-paused one keeps its pause, an
+    `awaiting_final_approval` one is paused too); one owner notice per
+    crossing; `POST /api/sessions` answers `409 disk_guard_active` and creates
+    nothing (the check runs at the top of `Factory.launch`, before any
+    validation); recovery to the threshold clears `active` and **resumes
+    nothing**, and clearing raises no notice. While active the guard does not
+    re-pause a Session the Operator resumed. **For T22:** `Session.paused` is
+    still one boolean with no reason field, and 22's token-budget guard must
+    keep its own state and its own "do not re-pause" rule; if a pause reason is
+    wanted, add a column and have both guards write it.
+  - **Retention.** `archiveSession`/`deleteSession`/`purgeSession` take a
+    **terminal** Session only (`#requireRetirable`: 409 `invalid_state` naming
+    the status otherwise, and a live run counts as not over), are idempotent
+    (archive → 200 with the same `archivedAt`; delete → 200 with the same
+    Tombstone, `deletedAt` included; purge → `404 not_found` the second time),
+    and never look at the hazard scan. `archive` removes the store's Layers,
+    Overlays, views, Notes, `exports/` and `tmp/` (leaving `store.json` with its
+    `archived` record), plus `sessions/<id>/caches`, `sessions/<id>/skills` and
+    each `agents/<slot>/scratch`; **Plans live at `sessions/<id>/plans/`** and
+    are kept by an archive and removed by a delete — T19/20 should write Plans
+    there so the storage categories and retention pick them up for free. An
+    archived Session's record is read-only: `pause`, `resume`, `abort`,
+    `final-approval`, a human message and `GET .../export` all answer `409
+    invalid_state` with "is archived" in the message (`#requireNotArchived`).
+    `delete` removes the whole `sessions/<id>/` directory and the Session row
+    (Agents and human messages cascade) and writes the **Tombstone**; the
+    usage records stay. `purge` removes the directory, the row, any Tombstone
+    and `DELETE FROM usage_records WHERE session_id = ?`, and is also how a
+    deleted Session's Tombstone and usage rows are dropped. A deleted Session
+    is `404 not_found` on `GET /api/sessions/{id}`, its transcript and its
+    hazards. **For T30/31:** `Tombstone.project` is `null` and `prLinks` is
+    `[]`; `putTombstone` takes both (`NewTombstone`), and `Tombstone.title` is
+    `sessionTitleOf(prompt)` — the first non-blank line, whitespace squashed,
+    120 characters, `(no prompt)` when the prompt is blank. There is still no
+    title field on a Session.
+  - **Storage report.** `GET /api/storage` measures the file system fresh on
+    every request: `StorageService.sessionStorage()` walks
+    `sessions/<sessionId>/` once and classifies every entry into one of twelve
+    categories (so the categories add up exactly to the Session's totals),
+    **skipping mounted view directories** (`mountPointsUnder`, or an Overlay's
+    fuse view would count its Layers twice); the per-Layer rows are the Sandbox
+    store's own `usage()` numbers, read through `openSandbox({ garbageCollect:
+    false })` so a report never removes anything. A Session with no directory
+    is all zeros; a leftover `sessions/<id>` directory no Session claims is
+    listed; archived Sessions are listed with `layers: []`. `filesystem` is the
+    data directory's filesystem; **Environment images are not measured** (they
+    live in Podman's storage) and nothing removes them.
+  - **Hazard scan.** `GET /api/sessions/{id}/hazards` answers the store's
+    `scanGitHazards()`: a throw-away read-only fuse view mounted over the
+    **current Layer stack**, host `git -C` inside it, everything discarded with
+    the view. A running Session's worker Overlay is not in the stack, so
+    unsubmitted hazard-bearing work is invisible until a Checkpoint is
+    integrated; an archived Session (no Layers) and a Session with no store
+    answer `{ repos: [], hasHazards: false }`; an unknown id is 404; a missing
+    `git` is `503 git_unavailable`. A repository with **no commits** reports its
+    untracked files, no unpushed commits, no local-only branch (an unborn
+    branch is not a ref) and an empty stash list. **Host hardening (do not
+    weaken it in later tickets):** every scan `git` call goes through
+    `gitArgs()` with `GIT_SCAN_CONFIG` — `--no-optional-locks --no-pager`,
+    `-c core.hooksPath=/dev/null`, `-c core.fsmonitor=false`,
+    `-c core.pager=cat`, `-c core.sshCommand=false`, `-c core.editor=false`,
+    `-c credential.helper=`, `-c protocol.allow=never`,
+    `-c log.showSignature=false`, `-c gpg.program=false`,
+    `-c status.showUntrackedFiles=normal`, `-c status.submoduleSummary=false`,
+    `-c safe.directory=*` — with a minimal environment (`GIT_CONFIG_NOSYSTEM`,
+    `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_SYSTEM=/dev/null`,
+    `GIT_ATTR_NOSYSTEM`, `GIT_TERMINAL_PROMPT=0`, `GIT_OPTIONAL_LOCKS=0`,
+    `GIT_ASKPASS=false`, `SSH_ASKPASS=false`, `GIT_SSH_COMMAND=false`,
+    `GIT_PAGER=cat`, `LC_ALL=C`, `PATH`, `HOME`), `stdio` ignored/piped and a
+    60 s timeout; `findRepos` also refuses a `.git` file whose `gitdir:` resolves
+    outside the view and the daemon logs the skip. `-c` beats the repository's
+    `.git/config`. T30's clone takes its own route (`src/sandbox/sources.ts`,
+    ticket 07's env) and must keep the same discipline.
+  - **New REST surface.** `GET /api/storage`, `GET /api/sessions/{id}/hazards`,
+    `POST /api/sessions/{id}/archive|delete|purge` (empty
+    `SessionControlRequest` body), `GET /api/tombstones`, `GET /api/notices`
+    (`?unread=true`), `POST /api/notices/{id}/read`. Errors to print in the
+    CLI (T16): `409 disk_guard_active` (a launch while the guard is active),
+    `409 invalid_state` (archive/delete/purge of a running Session; pause,
+    resume, abort, final-approval, a human message or an export of an archived
+    one), `503 git_unavailable`, `404 not_found` (unknown Session, a purged
+    Session purged again, an unknown notice). `tombstones` and `notices` are
+    `GET`-only (`405` on `POST`); the retention routes are `POST`-only.
+  - **Dashboard (for 15, 16, 31, R1).** The overview shows
+    `storage-summary` (`storage-free`, `storage-total`, `storage-factory`,
+    `storage-threshold`), a `disk-guard-banner` while the guard is active, a
+    real `session-disk` cell (text plus `data-bytes`, replacing ticket 11's
+    placeholder — `test/dashboard-lazy.test.ts` now asserts the printed size
+    agrees with the byte count), a `session-archived` badge, a
+    `session-layers-count` ("2 Layers" / "no Layers") and a `tombstones` panel
+    of `tombstone` rows (`tombstone-title`, `tombstone-outcome`,
+    `tombstone-cost`, `tombstone-tokens`, `tombstone-deleted`). The Session page
+    shows `session-storage` (`session-storage-total`, `session-storage-categories`,
+    `session-layers` with `layer-usage` rows carrying `data-layer-id`/`data-kind`
+    and `layer-kind`/`layer-bytes` (+`data-bytes`)/`layer-entries`/`layer-in-stack`,
+    `session-storage-no-layers`), `session-archived-note` (and hides
+    `SessionControls` when archived) and a `session-retention` section:
+    `archive-session`, `delete-session`, `purge-session` (all disabled unless the
+    Session is over, `archive-session` hidden when archived) which open a
+    `retention-confirm` panel (`data-action`) holding `hazard-warning`
+    (`hazard-scan-pending` → `hazard-scan-summary`, `hazard-repo` rows with
+    `data-repo-path` and `hazard-uncommitted`/`hazard-unpushed`/
+    `hazard-branches`/`hazard-stashes`), then `confirm-archive`,
+    `confirm-delete`, `confirm-purge` and `cancel-retention`. The App shell
+    carries `notice-banner` (`notice`, `data-kind`, `data-notice-id`,
+    `notice-title`, `notice-message`, `notice-dismiss`) and `removed-banner`
+    (`removed-message`, `removed-dismiss`); it fetches `GET /api/notices` on
+    unlock, adds notices from `notice` events on the page's one client
+    (`EventClient.onEvent` sees every event of the page's subscriptions) and
+    refetches them on a resync. `navigate()` clears the `removed-banner`
+    message, so a page that has one to set does it **after** calling its
+    `onBack()`/`navigate()`. The Usage page adds `data-tombstoned` to
+    `usage-session` rows plus a `usage-session-tombstone` badge and refetches
+    usage and tombstones (coalesced 150 ms) on `session` **and**
+    `session.removed`. The Settings page has `disk-guard-gb` (GB = 1024³
+    bytes). `TranscriptView` now ignores `notice` and `session.removed` events.
+    Overview/Session pages refetch `/api/storage` coalesced at 200 ms on session
+    events and `session.removed`; no polling was added anywhere.
+  - **Tests and timings.** New: `test/retention.test.ts` (8 tests, in-process
+    `Factory`, no Podman, ~1.5 s), `test/disk-guard.test.ts` (6 tests, unit +
+    in-process Factory + a child daemon's SIGTERM, ~2.2 s),
+    `test/retention-api.test.ts` (2 tests, a child daemon on a seeded home,
+    ~1 s), `test/disk-guard-e2e.test.ts` (1 test, **real Podman + faux + fake
+    probe + `ws` client + Playwright**, three real Sessions, ~9.5 s of test
+    time, ~22 s with the global setup), `test/dashboard-retention.test.ts` (1 Playwright test on a
+    seeded daemon, ~1.4 s, ~14 s with the setup). Helpers:
+    `test/helpers/retention.ts` (`seedRetentionSession` — a finished Session
+    with a real Sandbox store from a `host-path` source, an optional integrated
+    Checkpoint, transcripts, caches, a `/skills` view, scratch, a Plan and
+    priced usage records; `listTree`; `retentionMechanismsOk`, which skips a
+    test when `fuse-overlayfs` or `git` is missing) and
+    `test/helpers/gitfixtures.ts` (`gitIn`, `makeCleanRepo`, `makeHazardRepo`,
+    `makeRepoWithNoCommits`, `makeHostileRepo`, `fingerprintTree`).
+  - **Gotchas.** (1) `Factory.recover()` (which `startDaemon` always runs)
+    removes the shared **caches**, the `/skills` views and the non-integrated
+    Checkpoints of every Session it does not resume, so a **seeded daemon**
+    loses those at startup: assert "archive removes caches and the `/skills`
+    view" through an in-process `Factory` that never recovers
+    (`test/retention.test.ts`), and use the seeded daemon for the HTTP shapes
+    (`test/retention-api.test.ts`). (2) `makeHostileRepo` configures
+    `core.hooksPath` **after** the commit that adds the hooks — git runs them
+    otherwise. (3) `seedRetentionSession` takes `fixture` (a host directory
+    copied into the bottom Layer) and `checkpoint: true`; both the Checkpoint
+    and the hazard scan need `fuse-overlayfs`, and the scan needs host `git`
+    (`retentionMechanismsOk`). (4) An in-process `startDaemon({ freeSpace })`
+    drives real Podman Sessions, and Playwright can point at it — but the
+    Dashboard's static files come from `dist/web`, so `npm run build:web` (the
+    `pretest`) must have run. (5) A faux script is consumed per Agent from turn
+    1: a Session that already used two worker turns needs a **third** scripted
+    turn before another human message can run, or that turn fails the Session
+    (`No more faux responses queued`). (6) `#requireRetirable` treats a Session
+    with a live run as not over even if its row says terminal. (7) The disk
+    guard's `check()` is synchronous and re-entrancy guarded; `onBelow` must not
+    await.
+  - **No ADR changed:** ticket 14 implements SPEC stories 71–77, the "Disk and
+    retention" and "Storage" decisions (SQLite holds tombstones and notices; the
+    store's `archive()`/`scanGitHazards()` seam was already in ADR-0003) and
+    ADR-0005's event model (two new event kinds on the same hub, no new
+    channel). Nothing in `docs/adr/` is contradicted.
+
 ## Decisions for human review
 
 - **01:** Verdict **viable with changes** (see `docs/v2/prototypes/01-overlay.md`).
@@ -3572,5 +3811,157 @@ podman inspect --format '{{json .Mounts}}' pat-a-mat-<id>-worker -> same Destina
     `byAgent` ordered by id (Session id, Slot) so a report is stable.
   - **No new ADR.** Story 103 and the "Storage" decision already say SQLite
     holds usage; no decision in `docs/adr/` changed.
+
+- **14:** Every choice the ticket left open, with the reason:
+  - **The free-space probe seam** is `FactoryOptions.freeSpace` /
+    `DaemonOptions.freeSpace` — an explicit constructor option — and nothing
+    else: no setting, no environment variable, no API field swaps it, so a
+    production Factory always measures the data directory's filesystem with
+    `statfsProbe(home)` (`fs.statfsSync`, `bavail × frsize` = the figure `df`
+    prints). `diskGuardIntervalMs` (option) shortens the 30-second loop for
+    tests. This is how "an end-to-end test with a fake free-space probe" runs
+    with real Podman, a real WebSocket client and a real browser.
+  - **Threshold setting and units.** `diskGuardFreeBytes` in `Settings` /
+    `PUT /api/settings`, stored under `disk.guardFreeBytes` as a JSON integer:
+    whole bytes from 0 (the guard is off) to 1 PiB, anything else `400
+    invalid_request`. The default is **10 GiB = 10 737 418 240 bytes** — the
+    spec's "10 GB" read as the binary unit `df -h` and `du -h` print; that
+    reading is written down in the schema, the API docs and the Settings page.
+    The Settings page takes the number in GB (1024³ bytes) and converts.
+  - **Guard semantics.** It looks once at daemon start (after `recover()`),
+    every 30 s, and once right after a settings change — one timer, idempotent
+    `arm()`, stopped by `Factory.close()` (asserted with a child daemon's
+    SIGTERM exit). It acts on the **crossing** below the threshold: it pauses
+    every Session whose status is not `completed`/`failed`/`aborted` (an
+    already-paused one keeps its pause; an `awaiting_final_approval` one is
+    paused too), raises one owner notice per crossing, and while active
+    refuses a new launch with `409 disk_guard_active` (checked at the top of
+    `Factory.launch`, so nothing is created). While it stays active it does not
+    re-pause a Session the Operator resumed — the Operator is in control of
+    their own disk. When free space recovers to the threshold the active flag
+    clears, **nothing is resumed** and no notice is raised; the Operator resumes
+    what they want (asserted, pending human messages included).
+  - **Owner notices (the shape ticket 15 extends).** A new table
+    `owner_notices` (migration 11) and `OwnerNotice = { id ("ntc_" + 12 hex),
+    kind, title, message, sessionId | null, createdAt, readAt | null }`;
+    `GET /api/notices` lists them newest first (`?unread=true` filters),
+    `POST /api/notices/{id}/read` dismisses one (idempotent), notices are never
+    deleted, and a `notice` event is delivered to **every** subscription of
+    every view, which is how the Dashboard can show its banner on any page. Only
+    one kind exists today (`disk_guard`, `sessionId: null`); T15 adds kinds to
+    the union and extends the same record into the needs-you inbox, browser
+    notifications and email. The disk guard's notice is for the owner only.
+  - **Archived is a flag, not a status.** `SessionStatus` keeps its seven
+    values; `Session.archived` + `archivedAt` mark an archive, so an archived
+    Session still says how it ended (`completed`, `failed` or `aborted`) and its
+    `finishedAt` is untouched. `finishedAt` was added because a Tombstone's
+    dates ask for "completed" and nothing recorded it before: `setSessionStatus`
+    sets it once, when the Session first reaches a terminal status.
+  - **Allowed states: terminal only, for all three.** Archiving, deleting or
+    purging a Session that is not over (`completed`/`failed`/`aborted`) is `409
+    invalid_state`, with a message naming the status and saying to abort it
+    first; a Session with a live run counts as not over. The alternative
+    (pause-and-stop it for the Operator) would throw away a conversation the
+    Operator did not end, and "transcripts, Plans, reports and statistics" only
+    make sense for a finished Session. An **archived** Session is read-only:
+    `pause`, `resume`, `abort`, `final-approval`, a human message and `GET
+    .../export` are `409 invalid_state` mentioning "archived". Idempotence:
+    archive → `200` with the same `archivedAt`; delete → `200` with the same
+    Tombstone (`deletedAt` included), and deleting a tombstoned id whose row a
+    crash left behind finishes the job; purge → `404 not_found` the second time
+    (there is nothing left to name), and purging a deleted Session's id removes
+    its Tombstone and usage records.
+  - **What archive keeps, and `exports/`.** Archive removes the store's Layers,
+    Overlays, views, Notes, `tmp/` and **`exports/`** (an export is a full copy
+    of the Sandbox content — keeping it would keep the bytes archiving
+    reclaims; download what you want first), plus the Cache path directories,
+    each Agent's scratch and the `/skills` view. It keeps the transcripts, the
+    Plans (`sessions/<id>/plans/`, where T19/20 should write them),
+    `sessions/<id>/sandbox/store.json` (a few hundred bytes of archive record:
+    when, which Layers, bytes freed — so a reopened store still knows it was
+    archived and reports no Layers) and the Session record with its usage
+    records. **Uploads** (`<data dir>/uploads`) are left alone by every
+    retention action: they are the Operator's, not a Session's, and are counted
+    in the storage report's `uploads` category instead of being auto-pruned.
+  - **Tombstones: a table of their own (`tombstones`, migration 10)**, not a
+    hidden Session row: the Session row is genuinely deleted (its Agents and
+    human messages cascade) so `GET /api/sessions` and `GET /api/sessions/{id}`
+    tell the truth (`404 not_found`), and a Tombstone is a plain record listed
+    by `GET /api/tombstones` (no per-Tombstone route). Shape: `sessionId`,
+    `workflow`, `model`, `title`, `project` (`null` today), `createdAt`,
+    `finishedAt`, `archivedAt`, `deletedAt`, `outcome { status, error }`,
+    `usage` (the `UsageTotals` totals as they stood at delete time), `prLinks` (`[]`
+    today). **Title** = `sessionTitleOf(prompt)`: the first non-blank line,
+    whitespace squashed, at most 120 characters with an ellipsis, `(no prompt)`
+    for a blank prompt — and the full prompt is *not* kept, because delete
+    removes what is not in the Tombstone's list. T30/31 fill `project` and
+    `prLinks`; there is still no title field on a Session.
+  - **Purge and usage history.** Purge deletes the Session's `usage_records`
+    (`DELETE FROM usage_records WHERE session_id = ?`), so its totals leave
+    `GET /api/usage` for good (both directions asserted through the API);
+    delete keeps them, so the Usage page still lists a deleted Session's row
+    (marked `tombstoned`) and the totals do not move. A purge is irreversible
+    and that is said in the Dashboard's confirmation, in the API docs and in
+    the Purge button's title.
+  - **Hazard scan target and output.** A throw-away read-only fuse view of the
+    **current Layer stack** (the store's existing mechanism), so nothing a scan
+    does reaches the Sandbox — proven by fingerprinting the Layer tree (paths,
+    modes, sizes, mtimes, contents) before and after, and re-verifying every
+    manifest. A running Session's worker Overlay is not part of the stack, so
+    hazards that exist only in unsubmitted work are not seen; that is why the
+    scan is a pre-flight for a Session that is over, and it is documented. An
+    archived Session, and one with no Sandbox, answer `{ repos: [],
+    hasHazards: false }` (nothing to scan rather than an error); an unknown id
+    is 404; a missing `git` is `503 git_unavailable`. Output is the store's
+    `GitRepoHazards` per repository (path inside the Sandbox, the four lists, a
+    per-repo flag) plus a report-level flag. **A warning only**: no retention
+    route consults it and the Operator can confirm past it (asserted in the
+    browser test).
+  - **Host-side git hardening** (the advisor's condition, now a rule): every
+    scan invocation drops the host's git configuration, sets
+    `GIT_CONFIG_GLOBAL=/dev/null`, and overrides the repository's own config on
+    the command line with `--no-optional-locks --no-pager` and `-c
+    core.hooksPath=/dev/null -c core.fsmonitor=false -c core.pager=cat -c
+    core.sshCommand=false -c core.editor=false -c credential.helper= -c
+    protocol.allow=never -c log.showSignature=false -c gpg.program=false -c
+    status.showUntrackedFiles=normal -c status.submoduleSummary=false -c
+    safe.directory=*`; `findRepos` refuses a `.git` file whose `gitdir:`
+    resolves outside the view (and the daemon logs the skip). The seam-2 test
+    proves the attack is real (an unhardened `git status` in a copy of the
+    hostile repository runs its fsmonitor script and drops the marker) and that
+    the scan does not run it and leaves the Layer unchanged. `GIT_SCAN_CONFIG`
+    is exported from `src/sandbox/store.ts` so later tickets can reuse it.
+  - **Storage report shape.** One `GET /api/storage` for everything (free
+    space, the guard, the Factory's totals, every Session with its categories
+    and Layers) rather than a second per-Session route; the Dashboard's overview
+    and Session pages refetch it (coalesced at 200 ms) on session events
+    instead of carrying disk numbers in `Session` events, because measuring is a
+    file-system walk. Twelve Session categories in a fixed order, seven Factory
+    ones; mounted view directories are skipped (counting them would double-count
+    the Layers); per-Layer rows are the store's own `usage()` numbers, read
+    through `openSandbox({ garbageCollect: false })` so a report never removes
+    anything. `bytes` is apparent size and `diskBytes` allocated
+    (`st_blocks × 512`), the same rounding `measureDir` uses. Environment images
+    are **not** measured (they live in Podman's storage, outside the data
+    directory) and nothing removes them; nothing removes an unused upload either.
+    Every request walks every Session directory: fine for a machine's worth of
+    Sessions, and R1 can cache it if a Factory ever holds hundreds.
+  - **`session.removed` and `notice` are the two new event kinds** (no new
+    channel, no new view kind): an archive needs no event of its own because
+    the archived `Session` arrives as a `session` event; a delete or a purge
+    sends `session.removed` to the overview, that Session's `session` view and
+    its Agents' transcript views.
+  - **Test-time fixture changes (nothing weakened).** `Session`'s three new
+    required fields and the new setting meant additive edits to
+    `test/events-hub.test.ts`, `test/idle-monitor.test.ts`,
+    `test/sandbox-sources-api.test.ts` and `test/usage-cost.test.ts`'s schema
+    version. `test/dashboard-lazy.test.ts`'s `session-disk` placeholder
+    assertion ("—") became a real check: the cell's `data-bytes` is > 1024 and
+    the size it prints agrees with that byte count; `session-layers-count` and
+    `storage-free` are asserted too.
+  - **No new ADR.** Nothing in `docs/adr/` is contradicted: ADR-0003 already
+    named `usage()`, `export()`, `scanGitHazards()` and `archive()` as the store
+    seam (ticket 14 implements them and hardens the scan), and ADR-0005's hub
+    carries two more event kinds unchanged.
 
 ## Milestone summaries

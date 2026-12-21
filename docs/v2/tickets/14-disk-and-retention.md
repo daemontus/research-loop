@@ -13,7 +13,7 @@
 - Usage history includes Tombstones.
 
 **Acceptance criteria**
-- [ ] End-to-end test with a fake free-space probe: crossing the threshold pauses all Sessions and notifies the owner.
-- [ ] Tests for archive, delete and purge: what remains after each matches the spec, and usage totals survive delete.
-- [ ] Test: the hazard scan reports each hazard type in a Sandbox with two repos.
+- [x] End-to-end test with a fake free-space probe: crossing the threshold pauses all Sessions and notifies the owner.
+- [x] Tests for archive, delete and purge: what remains after each matches the spec, and usage totals survive delete.
+- [x] Test: the hazard scan reports each hazard type in a Sandbox with two repos.
 

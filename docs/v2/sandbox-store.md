@@ -456,10 +456,46 @@ deliberate baselines:
 | `openReviewView(checkpoint)` | full, fresh view + persistent Notes | 20/21 use one Notes name per subagent reviewer |
 | `integrate(checkpoint)` | fast-forward + Conflicts (same/ancestor path), `exclude` hook, idempotent, stale base refused | 08 passes Cache paths; 21 passes `.gitignore` matching and drops gitignored files |
 | `flatten()` | full, safe point enforced, replaced Layers dropped | 12/14 flatten at other safe points |
-| `usage()` | per-Layer/stack/checkpoint/Overlay/view/Notes/exports, apparent and allocated bytes | 14 shows free disk, per Session/Layer in the Dashboard, disk guard |
-| `export()` | deterministic tar under `exports/`; same content → same SHA-256; PAX for long names; the REST download is `GET /api/sessions/{id}/export` and the archive is a Sandbox source | 14 prunes `exports/` (each download writes a new file) |
-| `scanGitHazards()` | every repo: porcelain status, unpushed commits (`--branches --tags --not --remotes`, so stash internals are not reported as commits), local-only branches, stashes | 14 shows the warning before archive/delete |
-| `archive()` | removes Layers, Overlays, views, Notes and temp files; keeps a record; leaves transcripts outside the store | 14 adds delete/purge/tombstones, caches, scratch and usage history |
+| `usage()` | per-Layer/stack/checkpoint/Overlay/view/Notes/exports, apparent and allocated bytes; ticket 14 reports it per Session and per Layer in `GET /api/storage` | 14's storage service adds the directories outside the store (transcripts, caches, scratch, skills) and free space |
+| `export()` | deterministic tar under `exports/`; same content → same SHA-256; PAX for long names; the REST download is `GET /api/sessions/{id}/export` and the archive is a Sandbox source | each download still writes a new file; **ticket 14 removes `exports/` with the Layers** on an archive, delete or purge, so nothing removes them earlier than that |
+| `scanGitHazards()` | every repo, sorted by path: porcelain status, unpushed commits (`--branches --tags --not --remotes`, so stash internals are not reported as commits), local-only branches, stashes; **ticket 14 hardened every host `git` call** (see below) and refuses a `.git` file whose gitdir is outside the view | 14 shows the scan as a warning before archive/delete (`GET /api/sessions/{id}/hazards`) |
+| `archive()` | **ticket 14**: removes Layers, Overlays, views, Notes, `exports/` and `tmp/`; keeps `store.json` with an `archived` record (when, which Layers, bytes freed) and reports `alreadyArchived` on a second call; leaves everything outside the store (transcripts, Plans) alone | 14's Factory adds delete, purge, Tombstones, caches, scratch, the `/skills` view and usage history around it |
+
+### Ticket 14's two changes to the store
+
+**`archive()` also removes `exports/`.** An export is a full copy of the
+Sandbox's content, so keeping it would keep the very bytes archiving is meant
+to reclaim; download an export you want to keep before archiving. `store.json`
+stays (a few hundred bytes) so a reopened store is still known to be archived
+and reports `stack: []`, no Layers and `usage().totalBytes === 0`.
+
+**The git hazard scan's host hardening.** A Sandbox may hold a repository whose
+`.git/config` an Agent wrote, and `scanGitHazards` runs host `git` in it. Every
+invocation (`GIT_SCAN_CONFIG` + `gitEnv()` in `src/sandbox/store.ts`) therefore
+drops the host's git config and overrides the repository's own on the command
+line: `--no-optional-locks --no-pager`, `-c core.hooksPath=/dev/null`,
+`-c core.fsmonitor=false`, `-c core.pager=cat`, `-c core.sshCommand=false`,
+`-c core.editor=false`, `-c credential.helper=`, `-c protocol.allow=never`,
+`-c log.showSignature=false`, `-c gpg.program=false`,
+`-c status.showUntrackedFiles=normal`, `-c status.submoduleSummary=false`,
+`-c safe.directory=*`; the environment is minimal (`GIT_CONFIG_NOSYSTEM=1`,
+`GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_SYSTEM=/dev/null`,
+`GIT_ATTR_NOSYSTEM=1`, `GIT_TERMINAL_PROMPT=0`, `GIT_OPTIONAL_LOCKS=0`,
+`GIT_ASKPASS=false`, `SSH_ASKPASS=false`, `GIT_SSH_COMMAND=false`,
+`GIT_PAGER=cat`, `LC_ALL=C`, `PATH`, `HOME`), `stdio` is ignored/piped and a
+60-second timeout applies. `-c` beats `.git/config`, so a repository cannot reach
+any of those with its own config, and `status.showUntrackedFiles=normal` keeps
+the report honest when a repository hides its untracked files. `findRepos` also
+skips (and the daemon logs) a `.git` **file** whose `gitdir:` resolves outside
+the view — a linked checkout or submodule pointing at a host path. The seam-2
+test builds a hostile repository (committed `hooks/`, `core.hooksPath`,
+`core.fsmonitor`, `gpg.program`, `log.showSignature`) and asserts that an
+unhardened `git status` in a copy does run the script while the scan does not,
+and that the Layer's tree is unchanged.
+
+`openSandbox({ garbageCollect: false })` is the read-only open the storage
+report uses: it reads `store.json` and measures, and never removes an
+unreferenced Layer directory.
 
 Extra store methods the Factory uses: `openNotes`/`deleteNotes`, `discardView`,
 `discardOverlay`, `close` (unmount views, keep Overlay uppers), `verifyLayer(s)`,

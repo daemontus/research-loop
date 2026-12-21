@@ -9,7 +9,10 @@ page and the code cannot drift apart.
 Ticket 11 added the one WebSocket per client (`/api/events`), the
 subscription-per-view live events and the cursor-paged transcripts the
 Dashboard's three levels load lazily; ticket 13 added usage records, the
-estimated cost and `GET /api/usage`; ticket 16 wraps this API for the CLI.
+estimated cost and `GET /api/usage`; ticket 14 added free space, per-Session
+and per-Layer disk use, the disk guard, the retention actions (archive, delete,
+purge), the git hazard scan, Tombstones and owner notices; ticket 16 wraps this
+API for the CLI.
 Nothing in this document is a promise about later tickets beyond what it
 already says.
 
@@ -245,7 +248,9 @@ The upload is stored under `<data dir>/uploads/<id>.tar` and is **consumed** by
 the launch that uses it: once the Session's Sandbox has been filled from the
 archive the file is deleted. A launch that fails keeps the upload, so the
 Operator can try again. An id that is not there is `400 invalid_source` on the
-launch. Ticket 14's retention work prunes uploads nobody used.
+launch. No ticket removes an unused upload: it is the Operator's file, it is
+counted in `GET /api/storage`'s `uploads` category, and the Operator deletes it
+from `<data dir>/uploads` when they no longer want it.
 
 ### `GET /api/sessions/{id}/export` — download the Sandbox
 
@@ -270,7 +275,10 @@ an Agent's Overlay — a submission that has not been frozen into a Checkpoint
 yet — is **not** in it); a Session whose Sandbox was archived has nothing to
 export and answers `409 invalid_state`. `404 not_found` for an unknown Session.
 Each download writes a new `exports/export-NNNN.tar` under the Session's
-Sandbox store (counted in `usage()`; ticket 14 prunes them).
+Sandbox store (counted in `usage()` and in `GET /api/storage`'s `exports`
+category). **Archive, delete and purge remove `exports/` with the Layers**
+(ticket 14): an export is a full copy of the Sandbox content, so download what
+you want to keep before archiving.
 
 The archive is exactly what the `archive` source accepts, so exporting a
 Session and launching a new one from the download reproduces its Sandbox
@@ -365,9 +373,10 @@ most 20 per Environment. Anything else is `400 invalid_request`.
 can one that a Session which is not over is running in (`409 invalid_state`);
 the Session's Environment is what it resumes in. Deleting an Environment
 removes its record and its Dockerfile directory and **keeps the image** in
-Podman's store (ticket 14 prunes images nothing uses), so a Session that
-already ran keeps the image it ran in — and a Session that is over is not
-affected by the deletion at all.
+Podman's store (nothing removes an Environment image yet, and `GET /api/storage`
+does not measure Podman's storage), so a Session that already ran keeps the
+image it ran in — and a Session that is over is not affected by the deletion at
+all.
 
 | Method and path | Body | Answer |
 | --- | --- | --- |
@@ -447,18 +456,23 @@ covers both, with real rootless Podman, offline.
 `GET` answers `200` `Settings`:
 
 ```json
-{ "importRoots": ["/home/me/projects", "/srv/imports"], "idleGraceSeconds": 600 }
+{
+  "importRoots": ["/home/me/projects", "/srv/imports"],
+  "idleGraceSeconds": 600,
+  "diskGuardFreeBytes": 10737418240
+}
 ```
 
 | Field | Type | Default | Notes |
 | --- | --- | --- | --- |
 | `importRoots` | string[] | `[]` | the **Import roots**: host directories a `host-path` Sandbox source may copy from (ticket 07) |
 | `idleGraceSeconds` | number | `600` | how long an Agent must be idle before its Container is stopped (ticket 12): 0.1 to 86 400 seconds, fractions allowed |
+| `diskGuardFreeBytes` | integer | `10737418240` | the disk guard's free-space threshold, in bytes (ticket 14): 10 GiB — the spec's "10 GB", the unit `df -h` prints — to 1 PiB; `0` turns the guard off |
 
 `PUT` changes the settings (body `UpdateSettingsRequest`) and answers `200`
-with the stored `Settings`. **Both fields are optional**: one that is absent
+with the stored `Settings`. **Every field is optional**: one that is absent
 keeps the value it has, and an empty body (`{}`) changes nothing — so a client
-can set one setting without re-sending the other.
+can set one setting without re-sending the others.
 
 - `importRoots` replaces the list (at most 100 roots). Every root must be an
   absolute path to an existing directory and no directory may be listed twice;
@@ -477,9 +491,19 @@ can set one setting without re-sending the other.
   change, so a new grace period applies **at once**, also to Agents that are
   already idle (shortening it can stop their Containers within moments).
 
+- `diskGuardFreeBytes` sets the disk guard's **free-space threshold** (ticket
+  14). It must be a whole number of bytes from 0 (`MIN_DISK_GUARD_FREE_BYTES`:
+  the guard is off) to 1 PiB (`MAX_DISK_GUARD_FREE_BYTES`); anything else — a
+  fraction, a negative number, a string, `null` — is `400 invalid_request` and
+  nothing is stored. The value is read from SQLite at every check, and a change
+  makes the guard take **one check right away**, so a threshold above the
+  current free space acts at once. The Settings page of the Dashboard takes it
+  in **gigabytes** (1 GB = 1024³ bytes) and converts. See "Disk and retention"
+  below for what crossing it does.
+
 Settings are configuration records in the existing `settings` table
-(`sandbox.importRoots`, `container.idleGraceSeconds`), so no schema migration
-was needed for either. An **Import root** is the only place a `host-path`
+(`sandbox.importRoots`, `container.idleGraceSeconds`,
+`disk.guardFreeBytes`), so no schema migration was needed for any of them. An **Import root** is the only place a `host-path`
 Sandbox source may copy from. There is no environment override for the grace
 period: this API (and the Settings page of the Dashboard) is the one place it
 is configured.
@@ -491,6 +515,13 @@ the names of the Secrets granted at launch (ticket 09) — names only, never a
 value. `Session.usage` and each `AgentSummary.usage` are that Session's and
 that Agent's usage totals and estimated cost (ticket 13, see "Usage and cost"
 below).
+
+Ticket 14 added three fields to `Session`: `archived` and `archivedAt` (the
+Session was archived; when) and `finishedAt` (when it first reached a terminal
+status — `completed`, `failed` or `aborted`; null while it is still going). An
+**archived** Session is still listed and still readable, with its transcripts;
+a **deleted** or **purged** one is not listed at all (a Tombstone replaces a
+delete: see `GET /api/tombstones`).
 
 ### `GET /api/sessions/{id}`
 
@@ -1806,6 +1837,362 @@ Agents and validated by Role and state, as in ticket 03):
   new purposes are the shapes ticket 18's generic Workflow engine must be able
   to express.
 
+## Disk and retention (ticket 14)
+
+### What is on the disk
+
+| Endpoint | Answers |
+| --- | --- |
+| `GET /api/storage` | `StorageReport`: free space, the guard's state, the Factory's totals and every Session with its Layers |
+| `GET /api/sessions/{id}/hazards` | `GitHazardReport`: the git hazard scan of every repository in the Sandbox |
+| `POST /api/sessions/{id}/archive` | `Session` — Layers, caches and scratch removed; transcripts, Plans and stats kept |
+| `POST /api/sessions/{id}/delete` | `Tombstone` — additionally removes transcripts and Plans; usage records stay |
+| `POST /api/sessions/{id}/purge` | `PurgeResponse` — removes everything, usage records included |
+| `GET /api/tombstones` | `{ "tombstones": [Tombstone, ...] }`, most recently deleted first |
+| `GET /api/notices` | `{ "notices": [OwnerNotice, ...] }`, newest first (`?unread=true` leaves the dismissed ones out) |
+| `POST /api/notices/{id}/read` | `OwnerNotice` — the Operator dismissed it (idempotent) |
+
+### `GET /api/storage`
+
+```json
+{
+  "filesystem": { "path": "/home/me/.local/share/pat-a-mat", "freeBytes": 39947862016, "totalBytes": 235482357760, "usedBytes": 195534495744 },
+  "guard": { "active": false, "thresholdBytes": 10737418240, "activatedAt": null },
+  "factory": {
+    "totalBytes": 81234567,
+    "totalDiskBytes": 94371840,
+    "categories": [{ "name": "sessions", "bytes": 81200000, "diskBytes": 94322688 }, "..."]
+  },
+  "sessions": [
+    {
+      "sessionId": "ses_1a2b3c4d5e6f",
+      "archived": false,
+      "totalBytes": 1234567,
+      "totalDiskBytes": 1441792,
+      "categories": [{ "name": "layers", "bytes": 1000000, "diskBytes": 1204224 }, "..."],
+      "layers": [
+        { "id": "L0001", "kind": "base", "inStack": true, "bytes": 900000, "diskBytes": 1105920, "entries": 42 },
+        { "id": "L0002", "kind": "checkpoint", "inStack": true, "bytes": 100000, "diskBytes": 98304, "entries": 3 }
+      ]
+    }
+  ]
+}
+```
+
+Every number is **measured from the file system on each request** — nothing is
+cached and nothing is estimated:
+
+- `filesystem` is the filesystem the data directory lives on, read with
+  `fs.statfsSync` (`freeBytes` is `bavail × frsize`, the figure `df` prints;
+  `usedBytes` is `totalBytes - freeBytes`). `path` is the data directory that
+  was measured.
+- `sessions` lists **every Session the Factory knows, newest first, the
+  archived ones included**, plus a `sessions/<id>` directory no Session claims
+  any more. A Session with no directory (never ran, or purged) is all zeros. A
+  Session's `totalBytes` / `totalDiskBytes` are what its directory holds;
+  `categories` breaks that down into `layers`, `overlays`, `views`, `notes`,
+  `exports`, `sandbox-scratch`, `transcripts`, `scratch`, `caches`, `skills`,
+  `plans` and `other`, always in that order with zeros included, and the
+  categories **add up exactly** to the Session's total.
+- `layers` is each Layer of the Session's Sandbox store with the **store's own
+  numbers** (`SandboxStore.usage()`): its `kind`, whether it is part of the
+  stack (`inStack` false for a Checkpoint that was never integrated), bytes,
+  allocated bytes and entry count. An archived Session has no Layers.
+- A **mounted view directory** (a `fuse-overlayfs` view of an Overlay or a
+  Review view) is skipped while measuring: walking it would count the Layers it
+  is mounted over a second time. What an Overlay writes is in its `upper` and
+  `work` directories, which are counted.
+- `factory` is the whole data directory: `sessions` (the sum of the listed
+  Sessions), `uploads`, `skills` (the library), `helpers` (the harness helper
+  copies), `environments`, `database` (`factory.db` and its WAL files) and
+  `other`; the categories add up to `factory.totalBytes`. **Podman's own
+  storage — including Environment images — is not part of it**: images live in
+  the Container runtime's store, not in the data directory.
+- `guard` is the disk guard: whether it is active, the threshold in force and
+  when it became active. `filesystem.freeBytes` is read fresh on this request;
+  the guard's own next check reads the same number.
+
+`bytes` is apparent bytes (file sizes and symlink targets, as
+`du --apparent-size` counts them) and `diskBytes` is allocated bytes
+(`st_blocks × 512`, directories included); both round the same way
+`measureDir` in `src/sandbox/format.ts` does.
+
+### The disk guard
+
+The guard watches **free space on the data directory's filesystem** against the
+Operator's threshold (`diskGuardFreeBytes`, default 10 GiB). It looks once when
+the daemon starts (after recovering the unfinished Sessions), then every 30
+seconds, and once right after a settings change. There is exactly one timer;
+`close()` stops it, so a daemon that has stopped its Sessions exits at once.
+
+When free space drops **below** the threshold the guard becomes **active**:
+
+- **every Session that is not terminal is paused** — `completed`, `failed` and
+  `aborted` Sessions are left alone; a Session already paused keeps its pause;
+  a Session at `awaiting_final_approval` is paused too. Pausing is the ordinary
+  durable pause: the Session row carries `paused: true`, a `session` event
+  publishes it, and no Agent of it starts a new model request (a request
+  already in flight finishes);
+- **the owner is notified**: an **owner notice** (`kind: "disk_guard"`,
+  `sessionId: null` — the guard's notice is about the Factory, not one Session)
+  is stored, published as a `notice` event, listed by `GET /api/notices` and
+  shown as a banner in the Dashboard until the Operator dismisses it;
+- **a new launch is refused**: `POST /api/sessions` answers `409
+  disk_guard_active` and creates no Session, no Sandbox and no Sandbox source
+  copy.
+
+While free space stays below the threshold the guard does nothing more: it acts
+on the **crossing**. An Operator who resumes a Session while the guard is
+active is in control of their own disk, and the guard will not pause it again
+until free space recovers and crosses the threshold once more.
+
+When free space recovers to the threshold or above, the guard clears itself
+(`guard.active` false, `activatedAt` null) and logs it. **Nothing is resumed**:
+the Sessions the guard paused stay paused until the Operator resumes them, and
+a human message that was sent to one of them waits as pending. Clearing the
+guard raises no notice of its own.
+
+`startDaemon` runs the guard with the real filesystem probe. A test can hand
+the Factory or the daemon a **fake free-space probe** (`FactoryOptions.freeSpace`
+/ `DaemonOptions.freeSpace`, `{ freeBytes(), totalBytes() }`): it is an explicit
+constructor option only — there is no setting, no environment variable and no
+API field that swaps the probe — so a production Factory always measures the
+real filesystem.
+
+### `GET /api/sessions/{id}/hazards` — the git hazard scan
+
+`200` `GitHazardReport`:
+
+```json
+{
+  "repos": [
+    {
+      "path": "repo-a",
+      "uncommitted": [" M README.md", "?? scratch.txt"],
+      "unpushedCommits": ["fc207996ea625dd2721703a72a1b89127f473585"],
+      "localOnlyBranches": ["local-only"],
+      "stashes": ["stash@{0}"],
+      "hasHazards": true
+    }
+  ],
+  "hasHazards": true
+}
+```
+
+For **every git repository in the Sandbox** — the root and any nested one, so a
+Sandbox can hold several — it reports:
+
+| Field | What it is | How it is read |
+| --- | --- | --- |
+| `uncommitted` | uncommitted work: modified, staged and untracked paths | `git status --porcelain --ignore-submodules=all` |
+| `unpushedCommits` | commits no remote has, as full hashes | `git log --branches --tags --not --remotes --format=%H` |
+| `localOnlyBranches` | local branches with no remote branch of the same name | `git for-each-ref refs/heads` against `refs/remotes` |
+| `stashes` | each stash entry (`stash@{0}`, …) | `git stash list --format=%gd` |
+
+- `path` is the repository's path **inside the Sandbox**; `""` is the Sandbox
+  root. Repositories are listed sorted by path.
+- `hasHazards` (per repository and in the report) is true when any of the four
+  lists is not empty. A repository that is committed, pushed and stash-free
+  reports none.
+- A repository with **no commits** is not an error: its untracked files are
+  reported, it has no commits to push, its unborn branch is not a ref and its
+  stash list is empty.
+- A repository whose config makes a command fail simply reports nothing for
+  that command; the scan never throws. A missing `git` binary is `503
+  git_unavailable`.
+- The **scan target** is a throw-away read-only view the store mounts over the
+  Sandbox's **current Layer stack** (`SandboxStore.scanGitHazards`): host `git`
+  runs inside that view, anything git writes (its index) is discarded with it,
+  and the Layers, Checkpoints and manifests of the Sandbox are untouched. A
+  running Session's worker Overlay is not part of the stack, so hazards that
+  exist only in unsubmitted work are not seen; a finished Session's work is in
+  its Layers.
+- An **archived** Session has no Layers, so it answers `{ "repos": [],
+  "hasHazards": false }`; so does a Session whose Sandbox never existed. An
+  unknown Session is `404 not_found`.
+
+**Host-side hardening.** A Sandbox may hold a repository whose `.git/config` an
+Agent wrote, and the scan runs host `git` in it. Every invocation therefore
+drops the host's git configuration (`GIT_CONFIG_NOSYSTEM=1`,
+`GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_SYSTEM=/dev/null`,
+`GIT_ATTR_NOSYSTEM=1`, a minimal environment with no prompt, no askpass and no
+SSH command) and overrides the repository's own config on the command line — a
+`-c` beats `.git/config`:
+
+```
+--no-optional-locks --no-pager
+-c core.hooksPath=/dev/null      no hook of the repository can run
+-c core.fsmonitor=false          no fsmonitor program of the repository runs
+-c core.pager=cat                nothing is piped to a pager (with GIT_PAGER=cat)
+-c core.sshCommand=false         no transport; with credential.helper= and protocol.allow=never, no fetch
+-c core.editor=false             nothing opens an editor
+-c log.showSignature=false -c gpg.program=false   no gpg for signed commits
+-c status.showUntrackedFiles=normal -c status.submoduleSummary=false
+                                 the report cannot be shortened by the repo's own config
+-c safe.directory=*              a repository owned by another uid is read, not silently skipped
+```
+
+`findRepos` also refuses a `.git` **file** whose `gitdir:` resolves outside the
+view (a linked checkout or submodule pointing at a host path): that repository
+is skipped, and the daemon logs that it was. A repository whose git directory
+is outside the Sandbox is not a repository in the Sandbox.
+
+### Retention: archive, delete and purge
+
+All three are `POST` with an empty body (`SessionControlRequest`, `{}` is
+fine), answer `200` with JSON, and act on a Session that is **over** —
+`completed`, `failed` or `aborted`. Anything else is `409 invalid_state` with a
+message naming the Session's status ("Abort it first"); an unknown id is `404
+not_found`; `GET` on them is `405`. **The hazard scan is a warning, not a
+block**: no retention route looks at it, and the Dashboard shows it before the
+Operator confirms.
+
+| | archive | delete | purge |
+| --- | --- | --- | --- |
+| Layers, Overlays, views, Notes, exports, sandbox scratch | removed | removed | removed |
+| Cache path directories, Agents' scratch, the `/skills` view | removed | removed | removed |
+| Session directory `sessions/<id>/` | kept (transcripts, Plans) | removed | removed |
+| `sandbox/store.json` (the archive record) | kept | removed | removed |
+| transcripts (`agents/<slot>/transcript.jsonl`) | **kept** | **removed** | removed |
+| Plans (`plans/`) | **kept** | **removed** | removed |
+| Session row, Agents, human messages | kept, `archived: true` | **removed** | removed |
+| usage records (`GET /api/usage`) | kept | **kept** | **removed** |
+| Tombstone (`GET /api/tombstones`) | — | **created** | removed if one exists |
+| answer | `Session` | `Tombstone` | `PurgeResponse` |
+| calling it twice | `200`, same `archivedAt` | `200`, the same Tombstone | `404 not_found` |
+
+#### `POST /api/sessions/{id}/archive`
+
+Removes the Sandbox's **Layers, Overlays, review views, Notes, exports and
+scratch** (the store's `archive()`, which leaves a few-hundred-byte
+`store.json` saying when it happened and which Layers went), the Session's
+Cache path directories, its Agents' scratch spaces and its `/skills` view.
+**Keeps** the transcripts, the Plans, the Session record and its usage records
+— so the Session is still listed, `GET /api/sessions/{id}` still answers it,
+its transcript pages still load and its cost is unchanged.
+
+The answer is the archived `Session`: `archived: true` and `archivedAt` set,
+with its status, error and usage as they were. An archived Session is
+**read-only**: `pause`, `resume`, `abort`, `final-approval`, a human message and
+the Sandbox export (`GET .../export`) all answer `409 invalid_state` with a
+message saying the Session is archived. Archiving it again is fine and changes
+nothing.
+
+#### `POST /api/sessions/{id}/delete`
+
+Like an archive, and then removes what the archive kept: the transcripts and
+the Plans go with the whole `sessions/<id>/` directory, and the Session row is
+deleted (its Agents and human messages go with it — `GET /api/sessions` no
+longer lists it and `GET /api/sessions/{id}`, its transcript and its hazards
+are `404 not_found`).
+
+What stays is a **Tombstone**:
+
+```json
+{
+  "sessionId": "ses_1a2b3c4d5e6f",
+  "workflow": "one-shot",
+  "model": "faux/m1",
+  "title": "Fix the failing build",
+  "project": null,
+  "createdAt": "2026-02-01T09:00:00.000Z",
+  "finishedAt": "2026-02-01T09:14:02.000Z",
+  "archivedAt": null,
+  "deletedAt": "2026-02-02T11:30:00.000Z",
+  "outcome": { "status": "completed", "error": null },
+  "usage": { "requests": 12, "unpricedRequests": 0, "tokens": { "...": 0 }, "costMicros": 41250 },
+  "prLinks": []
+}
+```
+
+- `title` is the **first non-blank line of the Session's prompt**, its runs of
+  whitespace squashed to one space, at most 120 characters (there is no title
+  field on a Session yet; a prompt with no text at all reads `(no prompt)`);
+  the full prompt is not kept — that is what "delete also removes" means.
+- `project` is `null` today: a Session belongs to no Project until tickets 30
+  and 31. `prLinks` is `[]` for the same reason.
+- `outcome` is the Session's final status and its `error` text (null unless it
+  failed); `dates` are when it was launched, finished, archived (if it was) and
+  deleted.
+- `usage` is its usage totals and estimated cost at the moment of the delete.
+  **The usage records themselves are kept**: `GET /api/usage` totals are
+  unchanged by a delete, and the Session is still listed in the report's
+  `bySession` and `byAgent` rollups — the Usage page marks its row
+  `tombstoned`.
+
+Deleting is **idempotent**: the same call again returns the Tombstone the first
+one stored (same `deletedAt`) rather than a `404`.
+
+#### `POST /api/sessions/{id}/purge`
+
+Removes **everything** the Session left — the directory (transcripts and Plans
+included), the Session row, a Tombstone if it was deleted, and its **usage
+records** — and answers `PurgeResponse`:
+
+```json
+{ "sessionId": "ses_1a2b3c4d5e6f", "removed": ["files", "session", "usageRecords"], "usageRecordsRemoved": 2, "bytesFreed": 1234567 }
+```
+
+`removed` names what was found and removed (`files`, `tombstone`, `session`,
+`usageRecords`). **Purge is irreversible and it undoes usage history**: the
+Session's requests leave `GET /api/usage` — its `bySession`, `byAgent`, `byDay`
+and `byProvider` rows drop by its totals and so does the overall total — and
+there is nothing left to look up, archive, delete or export (a second purge is
+`404 not_found`). Purging the id of an already **deleted** Session is how a
+Tombstone is removed: it drops the Tombstone and the usage records and answers
+`removed: ["tombstone", "usageRecords"]`.
+
+### Tombstones and usage history
+
+`GET /api/tombstones` lists every Tombstone, most recently deleted first. There
+is no per-Tombstone route: `GET /api/sessions/{id}` is `404 not_found` for a
+deleted Session — a Tombstone is a plain record in the list.
+
+Usage history is built from the **usage records**, which carry no foreign key to
+`sessions`: a deleted Session's records stay and are reported by
+`GET /api/usage` exactly as before, and a purge deletes them. The Dashboard's
+Usage page therefore still lists a deleted Session's row, with a `tombstoned`
+marker; its purge makes the row disappear and the totals drop.
+
+### Owner notices
+
+An **owner notice** is a durable message for the Operator's eyes only:
+
+```json
+{
+  "id": "ntc_0a1b2c3d4e5f",
+  "kind": "disk_guard",
+  "title": "Free disk space is below the threshold",
+  "message": "The Factory's data filesystem has 1.0 GB free, below the threshold of 10.0 GB. ...",
+  "sessionId": null,
+  "createdAt": "2026-02-02T11:30:00.000Z",
+  "readAt": null
+}
+```
+
+`kind` is `disk_guard` today — the only notice this ticket raises; ticket 15
+extends the same record into the needs-you inbox, browser notifications and
+email. `sessionId` is null for a notice that is about the Factory rather than
+one Session. `GET /api/notices` lists them newest first; `POST
+/api/notices/{id}/read` marks one dismissed (idempotent — the first `readAt` is
+kept, and an unknown id is `404 not_found`). Notices are never deleted, and
+nothing about a Session's retention removes one.
+
+### New live events
+
+Two `FactoryEvent` kinds join the session and transcript events (ticket 11):
+
+- `{ "kind": "notice", "notice": OwnerNotice }` — an owner notice was raised.
+  It is delivered to **every subscription**, of any view, because a notice is
+  about the Factory rather than one page: the Dashboard shows it as a banner on
+  whatever page is open.
+- `{ "kind": "session.removed", "sessionId": "ses_..." }` — the Session's record
+  is gone: it was **deleted** or **purged**. It goes to an `overview`
+  subscription, that Session's `session` subscription and the `transcript`
+  subscriptions of its Agents, and the client drops the Session from its list.
+  An archive needs no new event: the archived `Session` arrives as an ordinary
+  `session` event.
+
 ## Deliberately not here yet
 
 - **Clone credentials** (ticket 30): a `clone` source names a URL and a branch;
@@ -1814,8 +2201,14 @@ Agents and validated by Role and state, as in ticket 03):
 - **A `source` on the Session record** and in `Session` responses: the Sandbox
   store holds the Layers a Session was created from, and the Session shape is
   unchanged by ticket 07.
-- **Pruning uploads and exports** (ticket 14): an unused upload and every
-  `exports/export-NNNN.tar` a download wrote stay until then.
+- **Removing unused uploads**: an unused upload stays in `<data dir>/uploads` until the
+  Operator removes it (it is counted in `GET /api/storage`'s `uploads`
+  category). Exports are another matter: `archive`, `delete` and `purge` remove
+  the store's `exports/` directory with the Layers, since an export is a full
+  copy of the Sandbox content. (Ticket 14 named removing unused uploads and exports;
+  removing an upload automatically is left alone deliberately — nothing in the
+  Factory can tell an upload the Operator still wants from one a failed launch
+  left behind.)
 - **A Provider-reported billed cost**: the estimate is the Factory's own, from
   the model's price (see "Usage and cost"); pi-ai's `usage.cost` is not used.
 - **Anthropic's 1-hour cache-write rate**: cache writes are charged at the
@@ -1839,7 +2232,13 @@ Agents and validated by Role and state, as in ticket 03):
   retention and the `needs you` inbox are later tickets.
 - **Per-Slot Environments** (ticket 18): a launch names one Environment and
   every Agent of the Session runs in it.
-- **Pruning Environment images** (ticket 14): a deleted Environment's image
-  stays in Podman's store.
+- **Removing Environment images** and measuring them: a deleted Environment's
+  image stays in Podman's store, and `GET /api/storage` measures the data
+  directory only — an Environment image lives in Podman's storage, outside it.
+- **A per-Session disk limit** of any kind: the disk guard pauses
+  every Session at a free-space threshold, which is the only disk control there
+  is.
+- **A title field on a Session**: a Tombstone's `title` is derived from the
+  prompt's first line (see "Retention" above); the Session shape has none.
 - **Subscription and OAuth Provider logins** are out of scope: a Provider is
   configured with an API key.
