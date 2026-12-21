@@ -3,7 +3,9 @@
  *
  * The data directory defaults to `$XDG_DATA_HOME/pat-a-mat` (i.e.
  * `~/.local/share/pat-a-mat`) and can be moved with `PAT_A_MAT_HOME` or the
- * `--home` flag.
+ * `--home` flag. `resolveHome` is the one rule every part of pat-a-mat uses —
+ * the daemon, the CLI's token lookup, the service unit and the setup state —
+ * so a data directory is the same everywhere.
  */
 import os from "node:os";
 import path from "node:path";
@@ -27,10 +29,17 @@ export interface DaemonPaths {
   running: string;
 }
 
+/** The user's home directory as the given environment sees it: `HOME` when it is set, else the account's own. */
+export function homeDirectory(env: NodeJS.ProcessEnv = process.env): string {
+  const home = env.HOME;
+  if (home !== undefined && home.trim() !== "") return path.resolve(home.trim());
+  return os.homedir();
+}
+
 /** The data directory used when neither the flag nor the environment says otherwise. */
 export function defaultHome(env: NodeJS.ProcessEnv = process.env): string {
   const xdg = env.XDG_DATA_HOME;
-  const base = xdg && xdg.trim() !== "" ? xdg : path.join(os.homedir(), ".local", "share");
+  const base = xdg && xdg.trim() !== "" ? path.resolve(xdg.trim()) : path.join(homeDirectory(env), ".local", "share");
   return path.join(base, "pat-a-mat");
 }
 

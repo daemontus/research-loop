@@ -116,8 +116,11 @@ function sleep(ms: number): Promise<void> {
   });
 }
 
-/** The podman command to run; `PAT_A_MAT_PODMAN` overrides it (tests, other installs). */
-function podmanCommand(env: NodeJS.ProcessEnv): string {
+/**
+ * The podman command to run; `PAT_A_MAT_PODMAN` overrides it (tests, other
+ * installs). The first-run Podman check (ticket 17) reads the same rule.
+ */
+export function podmanBinary(env: NodeJS.ProcessEnv): string {
   const configured = env.PAT_A_MAT_PODMAN;
   return configured !== undefined && configured.trim() !== "" ? configured.trim() : "podman";
 }
@@ -303,7 +306,7 @@ export class PodmanRuntime implements ContainerRuntime {
 
   constructor(options: { env?: NodeJS.ProcessEnv; log?: (line: string) => void } = {}) {
     this.#env = options.env ?? process.env;
-    this.#binary = podmanCommand(this.#env);
+    this.#binary = podmanBinary(this.#env);
     this.#log = options.log ?? (() => {});
   }
 

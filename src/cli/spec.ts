@@ -244,6 +244,40 @@ export const COMMANDS: readonly CliCommandSpec[] = [
     daemon: true,
   },
   {
+    name: "install-service",
+    summary: "Write and enable the Factory's systemd user unit (Linux) or launchd agent (macOS)",
+    synopsis: "install-service [options]",
+    usage: "pat-a-mat install-service [options]",
+    arguments: [],
+    options: [
+      {
+        flag: "--home",
+        value: "<dir>",
+        description:
+          "the data directory the service will use (default: $PAT_A_MAT_HOME, else $XDG_DATA_HOME/pat-a-mat, else ~/.local/share/pat-a-mat)",
+      },
+      {
+        flag: "--platform",
+        value: "<name>",
+        description: "the service manager to generate for: linux (a systemd user unit) or darwin (a launchd agent); default: this machine's",
+      },
+      {
+        flag: "--target-dir",
+        value: "<dir>",
+        description: "write the unit file into this directory instead of the service directory; never enables anything",
+      },
+      { flag: "--print", description: "print the unit or plist to stdout instead of writing it: nothing is written, nothing is enabled" },
+      { flag: "--no-enable", description: "write the unit file but do not enable or start the service" },
+    ],
+    notes: [
+      "Linux writes the systemd user unit to $XDG_CONFIG_HOME/systemd/user/pat-a-mat.service (default ~/.config/systemd/user/pat-a-mat.service) and then runs `systemctl --user daemon-reload` and `systemctl --user enable --now pat-a-mat.service`. macOS writes the launchd agent to ~/Library/LaunchAgents/dev.pat-a-mat.daemon.plist and runs `launchctl bootstrap gui/<uid> <plist>`. Both are per-user locations: nothing needs root, and this command never runs as root.",
+      "The unit and the plist run `pat-a-mat serve` with the data directory pinned in their environment (PAT_A_MAT_HOME), so the service serves the data directory the command was given. Neither file holds the API token or a Secret: they name paths only.",
+      "When the service manager cannot be reached (no systemd user session, for example) the file stays written and the exact commands to enable it are printed to stderr; the command still exits 0.",
+      "Exit codes: 0 the file was written (or printed), 1 a file could not be written, 2 a wrong command line.",
+    ],
+    daemon: false,
+  },
+  {
     name: "help",
     summary: "Print this help, or one command's help: pat-a-mat help <command>",
     synopsis: "help [command]",
@@ -251,7 +285,8 @@ export const COMMANDS: readonly CliCommandSpec[] = [
     arguments: [
       {
         name: "<command>",
-        description: "the command whose help to print (serve, launch, ls, pause, resume, abort, message, export, help)",
+        description:
+          "the command whose help to print (serve, launch, ls, pause, resume, abort, message, export, install-service, help)",
       },
     ],
     options: [],

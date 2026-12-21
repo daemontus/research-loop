@@ -1,16 +1,18 @@
 /**
  * The `pat-a-mat` command line.
  *
- * `serve` starts the Factory daemon; every other command (`launch`, `ls`,
- * `pause`, `resume`, `abort`, `message`, `export`) is a thin client of the
- * daemon's REST API (`docs/v2/api.md`) — it never calls a model, Podman or the
- * store itself. The command table in `src/cli/spec.ts` is the single source of
- * both the parser and `--help`.
+ * `serve` starts the Factory daemon; `install-service` writes the service file
+ * that runs it (`src/service/`); every other command (`launch`, `ls`, `pause`,
+ * `resume`, `abort`, `message`, `export`) is a thin client of the daemon's REST
+ * API (`docs/v2/api.md`) — it never calls a model, Podman or the store itself.
+ * The command table in `src/cli/spec.ts` is the single source of both the
+ * parser and `--help`.
  *
  * Exit codes: 0 success, 1 an API or other error, 2 a wrong command line.
  */
 import { runClientCommand } from "./cli/commands.ts";
 import { CliError, ApiRequestError, UsageError } from "./cli/errors.ts";
+import { installServiceCommand } from "./cli/service.ts";
 import { resolveConnection, DaemonClient } from "./cli/client.ts";
 import { commandHelp, parseArgs, topLevelHelp } from "./cli/parse.ts";
 import { COMMANDS, CONNECTION_OPTIONS, findCommand, SERVE_OPTIONS, type CliCommandSpec } from "./cli/spec.ts";
@@ -136,6 +138,16 @@ export async function main(argv: string[], env: NodeJS.ProcessEnv = process.env)
   if (rest.includes("--help") || rest.includes("-h")) {
     out(commandHelp(spec));
     return EXIT_OK;
+  }
+  if (spec.name === "install-service") {
+    // A local command: it writes the service file and never talks to a Factory.
+    return await installServiceCommand(rest, env, {
+      out,
+      write: (text) => {
+        process.stdout.write(text);
+      },
+      err,
+    });
   }
   return await clientCommand(spec, rest, env, out, err);
 }
