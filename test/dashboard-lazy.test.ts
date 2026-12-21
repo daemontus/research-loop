@@ -15,13 +15,18 @@ import { chromium, type Page } from "playwright";
 import { getJson, postJson, removeTestHome, startDaemonProcess, waitFor } from "./helpers/daemon.ts";
 import { writeScript } from "./helpers/session.ts";
 
-/** A size as the Dashboard prints it ("12.3 kB", "1.5 GB") agrees with its byte count. */
+/**
+ * A size as the Dashboard prints it ("12.3 kB", "1.5 GB") agrees with its byte
+ * count: the page rounds to one decimal of the unit it chose, so the printed
+ * number can differ from the bytes by up to half a tenth of that unit.
+ */
 function assertSizeText(text: string, bytes: number): void {
   const match = /^([\d.]+) (B|kB|MB|GB|TB)$/.exec(text.trim());
   assert.ok(match !== null, `a size is printed: ${JSON.stringify(text)}`);
   const units: Record<string, number> = { B: 1, kB: 1024, MB: 1024 ** 2, GB: 1024 ** 3, TB: 1024 ** 4 };
-  const shown = Number(match[1]) * (units[match[2] as string] as number);
-  assert.ok(shown >= bytes - 1 && shown <= bytes + (units[match[2] as string] as number) * 0.06, `${text} matches ${bytes} bytes`);
+  const unit = units[match[2] as string] as number;
+  const shown = Number(match[1]) * unit;
+  assert.ok(Math.abs(shown - bytes) <= unit * 0.05 + 1, `${text} (${shown} bytes) matches ${bytes} bytes`);
 }
 
 async function unlock(page: Page, url: string, token: string): Promise<void> {
@@ -111,9 +116,17 @@ test("a one-shot Session skips the Session page; the overview shows progress, ac
     const raw = await diskCell.getAttribute("data-bytes");
     return raw !== null && raw !== "" && Number(raw) > 0 ? Number(raw) : null;
   });
-  const diskBytes = Number(await diskCell.getAttribute("data-bytes"));
+  // Read the printed size and the byte count in one go, so a refetch between
+  // the two can never compare two different renders.
+  const [diskText, diskRaw] = (await page.evaluate(
+    `(() => {
+       const node = document.querySelector('[data-testid="session"][data-session-id="${sessionId}"] [data-testid="session-disk"]');
+       return [node.textContent.trim(), node.getAttribute("data-bytes")];
+     })()`,
+  )) as [string, string];
+  const diskBytes = Number(diskRaw);
   assert.ok(diskBytes > 1024, `a real Sandbox takes real room (${String(diskBytes)} bytes)`);
-  assertSizeText((await diskCell.textContent()) ?? "", diskBytes);
+  assertSizeText(diskText, diskBytes);
   assert.match((await row.getByTestId("session-layers-count").textContent()) ?? "", /^(\d+ Layers?|no Layers)$/);
   assert.match((await page.getByTestId("storage-free").textContent()) ?? "", /^[\d.]+ (B|kB|MB|GB|TB) free$/);
 
