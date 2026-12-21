@@ -431,6 +431,11 @@ label.check input {
   background: color-mix(in srgb, var(--accent) 15%, transparent);
 }
 
+/* Waits and the event bus (ticket 25): an Agent asleep on the bus. */
+.badge.status-waiting {
+  background: color-mix(in srgb, #6c71c4 22%, transparent);
+}
+
 /* Container lifecycle (ticket 12): whether an Agent's Container is up. */
 /* Background Jobs (ticket 24): the Agent's Jobs on its page. */
 .badge.job-running {

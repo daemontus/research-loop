@@ -79,6 +79,9 @@ function fakeHost(options: {
   const predictions: Array<{ params: Record<string, unknown>; reason: string | null }> = [];
   const approvals: Array<{ state: string; result: unknown }> = [];
   const outcomes = [...(options.outcomes ?? [])];
+  // What the fake host handed out so far: `subagentOutcomes()` is the durable
+  // record of a run's finished Subagents (ticket 25).
+  const handedOut: SubagentOutcome[] = [];
   const effectsHost: WorkflowHost = {
     options: options.workflowOptions ?? {},
     limits: options.limits ?? DEFAULT_SESSION_LIMITS,
@@ -115,8 +118,15 @@ function fakeHost(options: {
       effects.push({ effect: "runSubagent", args: [request] });
       const next = outcomes.shift();
       if (next === undefined) throw new Error("the fake host has no Subagent outcome left");
+      handedOut.push(next);
       return next;
     },
+    startSubagents: (requests) => {
+      for (const request of requests) subagents.push(request);
+      effects.push({ effect: "startSubagents", args: [requests] });
+      return requests.map((_request, index) => `sa-${index + 1}`);
+    },
+    subagentOutcomes: () => handedOut,
     runSubagents: async (requests) => {
       for (const request of requests) subagents.push(request);
       effects.push({ effect: "runSubagents", args: [requests] });
@@ -125,6 +135,7 @@ function fakeHost(options: {
         const outcome = outcomes.shift();
         if (outcome === undefined) throw new Error("the fake host has no Subagent outcome left");
         next.push(outcome);
+        handedOut.push(outcome);
       }
       return next;
     },
@@ -299,6 +310,8 @@ test("an orchestrator's illegal and refused control tool calls change nothing an
                 : null,
           runSubagent: async () => outcome({ id: "sa-1" }),
           runSubagents: async () => [outcome({ id: "sa-1" })],
+          startSubagents: () => [],
+          subagentOutcomes: () => [],
         },
       });
     },

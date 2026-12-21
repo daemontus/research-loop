@@ -9,7 +9,7 @@
 - The system prompt discourages `sleep`-based waiting.
 
 **Acceptance criteria**
-- [ ] End-to-end tests for each wake source.
-- [ ] Test: no Provider slot is held while waiting.
-- [ ] Test: the Container stops while waiting with no Jobs, and restarts on wake.
+- [x] End-to-end tests for each wake source.
+- [x] Test: no Provider slot is held while waiting.
+- [x] Test: the Container stops while waiting with no Jobs, and restarts on wake.
 

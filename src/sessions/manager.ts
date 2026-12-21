@@ -54,12 +54,14 @@ import { SessionCaches, derivedPathsOf, ensureCacheMountPoints } from "./caches.
 import { systemPromptFor } from "./environment-prompt.ts";
 import type {
   AgentRow,
+  AgentWaitRow,
   FactoryStore,
   HumanMessageRow,
   JobRow,
   SessionRow,
   TombstoneRow,
   UsageRow,
+  WaitWakeRow,
 } from "../daemon/store.ts";
 import { conflict, errorMessage, notFound, FactoryError } from "../errors.ts";
 import { parseModelSpec, resolveModel } from "../models/model.ts";
@@ -173,6 +175,18 @@ import {
 } from "../jobs/jobs.ts";
 import { JobWatcher, type WatchedJob } from "../jobs/watcher.ts";
 import { bindControlTools, newControlState, type ControlState, type Handoff } from "./control-tools.ts";
+import { EventBus, WAIT_EVENT_KINDS, newWakeId, type WaitEvent, type WaitEventKind } from "./bus.ts";
+import {
+  WAIT_TOOL_NAME,
+  childFinishedWakeText,
+  parseWaitArgs,
+  planWait,
+  timerWakeText,
+  waitAcceptedText,
+  waitControlTool,
+  waitDescription,
+  type WaitPlan,
+} from "./wait.ts";
 import { SessionGate } from "./gate.ts";
 import {
   defaultSessionLimits,
@@ -300,6 +314,12 @@ interface RunScope {
    * block the Session again for it.
    */
   replayedHandoff: boolean;
+  /**
+   * The Slot of the Agent whose phase of this run ran last: the Agent whose
+   * control tool call the run's current transition is answering (ticket 25: a
+   * background Subagent's outcome is handed to it).
+   */
+  lastAgent: string | null;
 }
 
 /** A Session the daemon is running now. */
@@ -347,6 +367,17 @@ interface RunningSession {
   caches: SessionCaches | null;
   /** The names of the Secrets granted to the Session (always names, never values). */
   grants: string[];
+  /**
+   * The runs of the Subagents this Session started in the background (ticket
+   * 25: `propose_subagent` with `wait: false`). They are followed so that a
+   * Session cannot complete out from under a running child.
+   */
+  background: Set<Promise<unknown>>;
+  /**
+   * Set when the Session's own run is over and its background Subagents must
+   * stop with it: `#checkStopped` then ends them like a Factory shutdown does.
+   */
+  stopping: boolean;
   done: Promise<void>;
 }
 
@@ -366,11 +397,23 @@ interface PhaseSpec {
   round: number;
   /** The message that opens the phase, built from what came before it. */
   opening: () => string;
+  /**
+   * Re-open the phase's view (ticket 25): an Agent that wakes from a wait gets
+   * a throw-away view of the Sandbox **as it is now** — what a Subagent
+   * integrated while it waited is in it. Nothing is refreshed for a persistent
+   * Overlay (it is the Agent's own) or a Review view of a Checkpoint (the
+   * Checkpoint does not move, and the round's writes are the reviewer's).
+   */
+  refreshView?: () => Promise<void>;
 }
 
-/** One step of a phase: continue the conversation as it stands, or send a Factory message. */
+/** One step of a phase: continue the conversation as it stands, send a Factory message, or wait. */
 type PhaseStep =
   | { kind: "continue" }
+  /** Put the Agent to wait on the event bus (ticket 25): its `wait` call was accepted. */
+  | { kind: "wait"; wait: WaitPlan }
+  /** A restart found the phase asleep on a `wait` call: wake it, or wait again. */
+  | { kind: "resume-wait" }
   | {
       kind: "send";
       text: string;
@@ -379,14 +422,20 @@ type PhaseStep =
       humanMessageId?: string;
       /** Set for a Job's completion message (ticket 24). */
       jobId?: string;
+      /** Set for the wake message of a `wait` (ticket 25). */
+      waitWakeId?: string;
     };
 
 /** What an Agent's transcript shows about a phase. */
 interface PhaseInspection {
   /** The handoff the phase produced before the restart, if it ran already. */
   handoff: Handoff | null;
-  /** What the phase does next. */
-  next: "send" | "continue" | "nudge";
+  /**
+   * What the phase does next: send its opening, continue the conversation,
+   * nudge — or, when the Agent's last turn ended in a `wait` call (ticket 25),
+   * `wait`: the Agent is waiting, and is not a turn that needs a nudge.
+   */
+  next: "send" | "continue" | "nudge" | "wait";
   /** Nudges already delivered in this phase. */
   nudges: number;
 }
@@ -434,12 +483,36 @@ function newRunScope(
   data: unknown,
   prompt: string,
 ): RunScope {
-  return { id, workflow, slots, agents: new Map(), overlays: new Map(), data, prompt, replayedHandoff: false };
+  return {
+    id,
+    workflow,
+    slots,
+    agents: new Map(),
+    overlays: new Map(),
+    data,
+    prompt,
+    replayedHandoff: false,
+    lastAgent: null,
+  };
 }
 
 /** The Agent id of a Slot of a run (ticket 20): `<subagentId>.<slot>` in a Subagent, the Slot id at the root. */
 function agentKeyOf(scopeId: string | null, slotId: string): string {
   return scopeId === null ? slotId : `${scopeId}.${slotId}`;
+}
+
+/**
+ * True when an Agent's recorded status is one a run puts back to `idle` when it
+ * stops: it was working, queued for a Provider slot, or waiting on the event
+ * bus (ticket 25).
+ */
+function isBusyStatus(status: string): boolean {
+  return status === "working" || status === "queued" || status === "waiting";
+}
+
+/** The key a waiting Agent's wake resolver is filed under (ticket 25). */
+function sleeperKey(sessionId: string, slot: string): string {
+  return `${sessionId}\u0000${slot}`;
 }
 
 /** The Notes name a Slot of a run uses: `<subagentId>.<name>` in a Subagent, the name at the root. */
@@ -1008,7 +1081,7 @@ function toolCallOf(
  */
 export function inspectPhase(
   entries: readonly TranscriptEntry[],
-  spec: { slot: string; legal: readonly string[]; purpose: TranscriptPurpose; round: number },
+  spec: { slot: string; legal: readonly string[]; purpose: TranscriptPurpose; round: number; waitTool?: string },
 ): PhaseInspection {
   const handoffs: number[] = [];
   for (let index = 0; index < entries.length; index += 1) {
@@ -1046,6 +1119,17 @@ export function inspectPhase(
   if (!delivered) return { handoff: null, next: "send", nudges: 0 };
   const tail = effectiveTail(phase);
   if (tail === undefined || tail.role === "user") return { handoff: null, next: "continue", nudges };
+  if (tail.role === "toolResult") {
+    // A `wait` call ends the turn with its result in the transcript (ticket
+    // 25): the Agent is **waiting**, not between turns. Recovery puts it back
+    // on the bus (or delivers the wake it is owed); it is never a turn that
+    // ended without a control tool, so it is never nudged.
+    const result = tail.message as ToolResultMessage;
+    if (result.isError !== true && result.toolName === (spec.waitTool ?? WAIT_TOOL_NAME)) {
+      return { handoff: null, next: "wait", nudges };
+    }
+    return { handoff: null, next: "continue", nudges };
+  }
   if (tail.role === "assistant") {
     const hasToolCalls = (tail.message as AssistantMessage).content.some((block) => block.type === "toolCall");
     // A tool call whose result the crash swallowed was answered with an
@@ -1088,6 +1172,14 @@ export class Factory {
   #setup: SetupService;
   /** The one watcher that notices when a background Job ends (ticket 24). */
   #jobs: JobWatcher;
+  /** The event bus every wait is woken by (ticket 25). */
+  #bus: EventBus;
+  /**
+   * The resolvers of the Agents that are waiting right now (ticket 25), keyed
+   * by Session and Agent: an event that matches an Agent's wait, an abort, a
+   * Factory shutdown, or the end of the Session calls its resolver.
+   */
+  #sleepers = new Map<string, () => void>();
 
   constructor(options: FactoryOptions) {
     this.#home = path.resolve(options.home);
@@ -1210,6 +1302,11 @@ export class Factory {
       },
       log: this.#log,
     });
+    // The event bus (ticket 25): every wait of every Agent of this Factory
+    // listens here, and the timers of the waits are the bus's own (cancellable,
+    // and unref'd so a wait pending for days never keeps the daemon alive).
+    this.#bus = new EventBus({ log: this.#log });
+    this.#bus.subscribe((event) => this.#onWaitEvent(event));
   }
 
   /** The Agent definitions: editable Markdown files with frontmatter (ticket 18). */
@@ -2013,6 +2110,9 @@ export class Factory {
     this.#log(
       `session ${sessionId}: the Operator sent a message to the ${slot} (${message.text.length} characters)`,
     );
+    // A human message is an event on the bus (ticket 25): an Agent waiting for
+    // `human_message` is woken by it and reads the message next.
+    this.#bus.publish({ kind: "human_message", sessionId, agent: slot, ref: message.id });
     // Wake the run: at `awaiting_final_approval` it delivers the message now; in
     // a phase the turn boundary picks it up; a paused Session keeps it pending.
     this.#running.get(sessionId)?.wake?.();
@@ -2197,6 +2297,15 @@ export class Factory {
           "may be gone). job_status shows what is known about it.",
       };
     }
+    // The kill owns this Job from here: the exit file the signal produces is
+    // this call's to read, so the watcher stops watching before the signal goes
+    // out. Its tick could otherwise land between the runner's exit file and
+    // the code read below and record the Job as `failed`. A Job that survives
+    // the kill is watched again.
+    this.#jobs.untrack(sessionId, slot, job.id);
+    const watchAgain = (): void => {
+      this.#jobs.track({ sessionId, slot, id: job.id, exitFile: files.exitFile, container: container.name });
+    };
     let code: number | null = null;
     try {
       await container.exec(["bash", "-c", jobSignalScript("TERM"), "pat-a-mat", String(pid)], { timeoutMs: 15_000 });
@@ -2226,6 +2335,7 @@ export class Factory {
         alive = false;
       }
       if (alive) {
+        watchAgain();
         return {
           ok: false,
           message: `could not stop ${job.id}: its process group ${String(pid)} is still alive in the Container`,
@@ -2263,7 +2373,12 @@ export class Factory {
       exitCode,
       finishedAt: new Date().toISOString(),
     });
-    if (row !== null) this.#publishJob(row);
+    if (row !== null) {
+      this.#publishJob(row);
+      // A Job that ended is an event on the bus (ticket 25): an Agent waiting
+      // for `job_completed` is woken by it, with this Job's completion message.
+      this.#bus.publish({ kind: "job_completed", sessionId: job.sessionId, agent: job.slot, ref: row.id });
+    }
     return row;
   }
 
@@ -2396,6 +2511,269 @@ export class Factory {
         logPath: jobLogPath(row.id),
       }),
     );
+  }
+
+  // -- Waits and the event bus (ticket 25) ---------------------------------
+
+  /**
+   * One event on the bus (ticket 25): does any Agent wait for it? Only the
+   * Agent named by the event can be woken by it, and only while its durable
+   * wait names that kind. Everything else about an event is delivered by the
+   * ordinary paths: a Job's completion message by `#pendingJobNotice`, a human
+   * message by `#pendingHumanMessage`, a Subagent's outcome at the next turn
+   * boundary.
+   */
+  #onWaitEvent(event: WaitEvent): void {
+    const running = this.#running.get(event.sessionId);
+    if (running === undefined || running.closed || running.aborted || running.stopping) return;
+    const wait = this.#store.getAgentWait(event.sessionId, event.agent);
+    if (wait === null || !wait.kinds.includes(event.kind)) return;
+    this.#wakeWaiter(running, wait, event);
+  }
+
+  /**
+   * An event matched a waiting Agent: the wait is over. Its timer is cancelled
+   * and its row dropped **first** (so a second event of the same wait matches
+   * nothing), then the wake is made durable, and only then is the Agent
+   * released: a crash between the match and the wake message loses nothing and
+   * repeats nothing — the restarted Factory finds the wake owed and delivers
+   * it once.
+   */
+  #wakeWaiter(running: RunningSession, wait: AgentWaitRow, event: WaitEvent): void {
+    const sessionId = running.id;
+    this.#bus.cancelTimer(wait.waitId);
+    this.#store.deleteAgentWait(sessionId, wait.slot);
+    const wake = this.#recordWake(sessionId, wait, event);
+    this.#log(
+      `session ${sessionId}: the ${event.kind} event woke the ${wait.slot} ` +
+        `(it waited for ${wait.kinds.join(", ")}${wake === null ? "" : `; wake ${wake.id}`})`,
+    );
+    this.#wakeSleeper(sessionId, wait.slot);
+  }
+
+  /**
+   * The durable record of a wake (ticket 25), for the kinds that have none of
+   * their own. A Job's completion message is the wake message of a
+   * `job_completed` wake — the same text ticket 24's implicit subscription
+   * delivers, recorded here so it reaches the Agent once; a `timer` wake is
+   * recorded with the timeout it came from. A human message is its own durable
+   * record (`human_messages`, ticket 12) and a Subagent's outcome was recorded
+   * when the child finished, so neither is recorded twice.
+   */
+  #recordWake(sessionId: string, wait: AgentWaitRow, event: WaitEvent): WaitWakeRow | null {
+    const now = new Date().toISOString();
+    if (event.kind === "job_completed") {
+      const job = event.ref === null ? null : this.#store.getJob(sessionId, wait.slot, event.ref);
+      if (job === null) return null;
+      return this.#store.createWaitWake({
+        id: newWakeId(),
+        sessionId,
+        slot: wait.slot,
+        kind: event.kind,
+        ref: job.id,
+        waitId: wait.waitId,
+        text: this.#jobNoticeText(job),
+        createdAt: now,
+      });
+    }
+    if (event.kind === "timer") {
+      return this.#store.createWaitWake({
+        id: newWakeId(),
+        sessionId,
+        slot: wait.slot,
+        kind: "timer",
+        ref: wait.waitId,
+        waitId: wait.waitId,
+        text: timerWakeText(wait.timeoutMs),
+        createdAt: now,
+      });
+    }
+    return null;
+  }
+
+  /** Release one waiting Agent's resolver, if it is waiting. */
+  #wakeSleeper(sessionId: string, slot: string): void {
+    const resolve = this.#sleepers.get(sleeperKey(sessionId, slot));
+    if (resolve === undefined) return;
+    this.#sleepers.delete(sleeperKey(sessionId, slot));
+    resolve();
+  }
+
+  /** Release every waiting Agent of a Session: it was aborted, stopped or is over. */
+  #releaseSleepers(running: RunningSession): void {
+    const prefix = `${running.id}\u0000`;
+    for (const [key, resolve] of [...this.#sleepers]) {
+      if (!key.startsWith(prefix)) continue;
+      this.#sleepers.delete(key);
+      resolve();
+    }
+  }
+
+  /**
+   * The oldest wake owed to one Agent (ticket 25), or null. A wake whose
+   * message is already in the transcript was delivered before a crash: it is
+   * marked delivered and never sent a second time.
+   */
+  #pendingWaitWake(running: RunningSession, slot: string): WaitWakeRow | null {
+    if (running.closed || running.aborted) return null;
+    const agent = running.agents.find((candidate) => candidate.slot === slot);
+    if (agent === undefined) return null;
+    for (const wake of this.#store.pendingWaitWakes(running.id, slot)) {
+      if (agent.entries.some((entry) => entry.waitWakeId === wake.id)) {
+        this.#store.markWaitWakeDelivered(wake.id);
+        continue;
+      }
+      return wake;
+    }
+    return null;
+  }
+
+  /**
+   * What an Agent is owed at a turn boundary, in this order (ticket 25): a wake
+   * (a Job's completion message, a timer, a Subagent's outcome), then a Job's
+   * completion message of its own (ticket 24), then a human message (ticket
+   * 12). Null when there is nothing owed: the phase goes on, or the Agent is
+   * nudged. None of these is a nudge or counts as one.
+   */
+  #boundaryStep(running: RunningSession, agent: AgentRun): PhaseStep | null {
+    const wake = this.#pendingWaitWake(running, agent.slot);
+    if (wake !== null) {
+      this.#log(`session ${running.id}: delivering the ${wake.kind} wake ${wake.id} to ${agent.slot}`);
+      return {
+        kind: "send",
+        text: wake.text,
+        // A Job's completion message keeps the purpose of ticket 24; every
+        // other wake is a `wait-wake`.
+        purpose: wake.kind === "job_completed" ? "job-completed" : "wait-wake",
+        waitWakeId: wake.id,
+        ...(wake.kind === "job_completed" && wake.ref !== null ? { jobId: wake.ref } : {}),
+      };
+    }
+    const notice = this.#pendingJobNotice(running, agent.slot);
+    if (notice !== null) {
+      this.#log(
+        `session ${running.id}: delivering the completion message of ${notice.id} to ${agent.slot} ` +
+          `(${jobStatusText(notice)}, exit code ${notice.exitCode === null ? "none" : String(notice.exitCode)})`,
+      );
+      return { kind: "send", text: this.#jobNoticeText(notice), purpose: "job-completed", jobId: notice.id };
+    }
+    const human = this.#pendingHumanMessage(running, agent.slot);
+    if (human !== null) {
+      this.#log(`session ${running.id}: delivering a human message to ${agent.slot}`);
+      return { kind: "send", text: humanMessageText(human.text), purpose: "human", humanMessageId: human.id };
+    }
+    return null;
+  }
+
+  /**
+   * Put one Agent to wait on the event bus (ticket 25) and return what it does
+   * when it wakes: the wake message (or the message that was waiting for it) is
+   * the next step of its phase.
+   *
+   * What the Agent waits for is durable before the Agent is released: the row
+   * in `agent_waits` (its kinds, its timeout and the absolute deadline) and the
+   * bus timer armed for that deadline. The Agent makes no model request while
+   * it waits — no Provider slot, no tokens — and it counts as idle for the
+   * Container's sake, so its Container is stopped after the idle grace period
+   * unless it has a live Job (ticket 24). The next tool call after the wake
+   * starts a new Container from the same spec: the files stay, the processes
+   * do not.
+   */
+  async #putToWait(
+    running: RunningSession,
+    agent: AgentRun,
+    wait: WaitPlan,
+    spec: PhaseSpec,
+  ): Promise<PhaseStep> {
+    const sessionId = running.id;
+    this.#store.saveAgentWait({
+      sessionId,
+      slot: agent.slot,
+      waitId: wait.waitId,
+      kinds: wait.kinds,
+      timeoutMs: wait.timeoutMs,
+      deadlineAt: wait.deadlineAt,
+    });
+    if (wait.deadlineAt !== null) {
+      // The timer publishes on the bus like every other wake source; it fires
+      // at the absolute deadline, so a restart re-arms it from that deadline
+      // and never from the time that is left.
+      this.#bus.scheduleTimer(wait.waitId, Date.parse(wait.deadlineAt), () => {
+        this.#bus.publish({ kind: "timer", sessionId, agent: agent.slot, ref: wait.waitId });
+      });
+    }
+    this.#store.setAgentStatus(sessionId, agent.slot, "waiting");
+    this.#setAgentIdle(running, agent, true);
+    this.#log(`session ${sessionId}: the ${agent.slot} is waiting for ${waitDescription(wait)}`);
+    try {
+      await new Promise<void>((resolve) => {
+        this.#sleepers.set(sleeperKey(sessionId, agent.slot), resolve);
+      });
+    } finally {
+      this.#bus.cancelTimer(wait.waitId);
+      this.#store.deleteAgentWait(sessionId, agent.slot);
+    }
+    this.#checkStopped(running);
+    this.#log(`session ${sessionId}: the ${agent.slot} woke from its wait`);
+    // The Sandbox may have moved while the Agent waited (a background Subagent
+    // integrated its Checkpoint): a throw-away view is opened again.
+    if (spec.refreshView !== undefined) await spec.refreshView();
+    this.#checkStopped(running);
+    this.#store.setAgentStatus(sessionId, agent.slot, "working");
+    this.#setAgentIdle(running, agent, false);
+    return this.#boundaryStep(running, agent) ?? { kind: "continue" };
+  }
+
+  /**
+   * What a phase that ended in a `wait` call was waiting for (ticket 25): the
+   * durable row while the Factory is still the one that recorded it, and
+   * otherwise the transcript — the wait row is written just after the tool
+   * result, so a crash in between leaves the call's arguments and the result's
+   * date as the record, which is what the deadline is recomputed from.
+   */
+  #waitOfPhase(running: RunningSession, agent: AgentRun): WaitPlan | null {
+    const saved = this.#store.getAgentWait(running.id, agent.slot);
+    if (saved !== null) {
+      const kinds = saved.kinds.filter((kind): kind is WaitEventKind =>
+        (WAIT_EVENT_KINDS as readonly string[]).includes(kind),
+      );
+      if (kinds.length > 0) {
+        return { waitId: saved.waitId, kinds, timeoutMs: saved.timeoutMs, deadlineAt: saved.deadlineAt };
+      }
+    }
+    for (let index = agent.entries.length - 1; index >= 0; index -= 1) {
+      const entry = agent.entries[index] as TranscriptEntry;
+      if (entry.role !== "toolResult") continue;
+      const message = entry.message as ToolResultMessage;
+      if (message.isError === true || message.toolName !== WAIT_TOOL_NAME) continue;
+      const call = toolCallOf(agent.entries, index, message.toolCallId);
+      if (call === null) return null;
+      const parsed = parseWaitArgs(call.args);
+      if (!parsed.ok) return null;
+      return planWait(parsed.request, Date.parse(entry.at));
+    }
+    return null;
+  }
+
+  /**
+   * Hand one finished background Subagent's outcome to its parent Agent
+   * (ticket 25): the outcome is recorded as a wake owed to it — it wakes the
+   * Agent if it is waiting for `child_finished`, and is delivered at its next
+   * turn boundary otherwise — and the `child_finished` event is published on
+   * the bus. Exactly once either way.
+   */
+  #childFinished(running: RunningSession, parentAgent: string, outcome: SubagentOutcome): void {
+    this.#store.createWaitWake({
+      id: newWakeId(),
+      sessionId: running.id,
+      slot: parentAgent,
+      kind: "child_finished",
+      ref: outcome.id,
+      waitId: null,
+      text: this.#secrets.redactAll(childFinishedWakeText(outcome)),
+      createdAt: new Date().toISOString(),
+    });
+    this.#bus.publish({ kind: "child_finished", sessionId: running.id, agent: parentAgent, ref: outcome.id });
   }
 
   /** Throw when a `send` of an Agent failed or was aborted (the Agent's phase fails with it). */
@@ -3100,6 +3478,10 @@ export class Factory {
     running.gate.abort();
     running.wake?.();
     running.active?.abort();
+    // A waiting Agent is released by the abort: no wait and no timer of this
+    // Session outlives it (ticket 25).
+    this.#releaseSleepers(running);
+    this.#store.clearSessionWaits(sessionId);
     await waitAtMost(running.done, 15_000);
     const settled = this.#store.getSession(sessionId);
     if (settled !== null && settled.status !== "aborted") {
@@ -3168,12 +3550,17 @@ export class Factory {
     // Nor the disk guard's timer (ticket 14): a loop that is still armed would
     // keep the daemon alive after it stopped its Sessions.
     this.#diskGuard.close();
+    // Nor may a wait's timer or an armed wake: every waiting Agent is released
+    // and the waits themselves stay in the store, so the next start puts the
+    // Agent back on the bus (ticket 25).
+    this.#bus.close();
     const running = [...this.#running.values()];
     for (const session of running) {
       session.closed = true;
       session.gate.close();
       session.wake?.();
       session.active?.abort();
+      this.#releaseSleepers(session);
     }
     if (running.length > 0) {
       await waitAtMost(Promise.all(running.map((session) => session.done)).then(() => undefined), 15_000);
@@ -3210,6 +3597,8 @@ export class Factory {
       store: null,
       caches: null,
       grants: [...grants],
+      background: new Set(),
+      stopping: false,
       done: Promise.resolve(),
     };
     this.#running.set(sessionId, running);
@@ -3349,10 +3738,23 @@ export class Factory {
       if (outcome.outcome === "failed") {
         throw new Error(outcome.message ?? `the ${workflow.name} Workflow ended in state ${outcome.state}`);
       }
-      // A completed Session has nothing left running: the Containers go
-      // first, then every persistent Overlay (of the Session's own run and of
-      // its Subagents) is discarded, the stack is flattened (a safe point: no
-      // view is mounted) and the status moves on.
+      // A completed Session has nothing left running: a Subagent started in the
+      // background (ticket 25: `wait: false`) is stopped with it — the
+      // orchestrator submitted without waiting for it — and a bounded wait
+      // gives it a moment to unwind before its Container goes.
+      if (running.background.size > 0) {
+        this.#log(
+          `session ${sessionId}: the Session is over with ${running.background.size} background Subagent(s) still ` +
+            "running; they are stopped with it",
+        );
+        running.stopping = true;
+        this.#releaseSleepers(running);
+        await waitAtMost(Promise.allSettled([...running.background]).then(() => undefined), 10_000);
+        running.stopping = false;
+      }
+      // The Containers go first, then every persistent Overlay (of the
+      // Session's own run and of its Subagents) is discarded, the stack is
+      // flattened (a safe point: no view is mounted) and the status moves on.
       await this.#disposeContainers(running);
       for (const scope of running.scopes.values()) {
         for (const overlay of scope.overlays.values()) sandbox.discardOverlay(overlay);
@@ -3462,6 +3864,11 @@ export class Factory {
       } catch (error) {
         this.#log(`session ${sessionId}: could not clean up its Cache path overlays: ${errorMessage(error)}`);
       }
+      // A wait, and a wake that is still owed, belongs to the Session's run: it
+      // goes when the Session is over for good. A graceful shutdown keeps both,
+      // so the restarted Factory puts the Agent back on the bus (ticket 25) —
+      // from the absolute deadline, and delivering the wake exactly once.
+      if (completed || running.aborted || !running.closed) this.#store.clearSessionWaits(sessionId);
       // The Session's `/skills` view goes when it is over (completed, failed or
       // aborted). A graceful Factory shutdown keeps it for the resumed Session,
       // like the persistent Overlays and the shared caches.
@@ -3474,7 +3881,7 @@ export class Factory {
       }
       for (const agent of running.agents) {
         const current = this.#store.getAgent(sessionId, agent.slot);
-        if (current?.status === "working" || current?.status === "queued") {
+        if (current !== null && isBusyStatus(current.status)) {
           this.#store.setAgentStatus(sessionId, agent.slot, "idle");
         }
         agent.transcript.close();
@@ -3529,7 +3936,7 @@ export class Factory {
     if (changed) this.#saveSubagents(running);
     for (const agent of running.agents) {
       const current = this.#store.getAgent(running.id, agent.slot);
-      if (current?.status === "working" || current?.status === "queued") {
+      if (current !== null && isBusyStatus(current.status)) {
         this.#store.setAgentStatus(running.id, agent.slot, "idle");
       }
     }
@@ -3649,6 +4056,8 @@ export class Factory {
       validateSubagentProposal: (params, context) => this.#validateSubagentProposal(running, scope, params, context),
       runSubagent: async (request) => await this.#runSubagent(running, scope, request),
       runSubagents: async (requests) => await this.#runSubagents(running, scope, requests),
+      startSubagents: (requests) => this.#startSubagents(running, scope, requests),
+      subagentOutcomes: () => this.#subagentOutcomes(running, scope),
     };
   }
 
@@ -4189,6 +4598,77 @@ export class Factory {
   }
 
   /**
+   * Start a batch of Subagents **in the background** (ticket 25:
+   * `propose_subagent { …, wait: false }`): the children run now and the
+   * parent Agent's turn goes on without them, its phase making its next model
+   * request at once. The ids are allocated here, before any child starts, so a
+   * replay names the same children.
+   *
+   * Each child's outcome is handed to the parent Agent when it finishes: a
+   * durable wake that wipes the parent awake if it is waiting for
+   * `child_finished`, and reaches it at its next turn boundary otherwise. The
+   * batch's Integrations are applied when the whole batch is over, in proposal
+   * order, as for a batch the parent waited for (ticket 21).
+   */
+  #startSubagents(running: RunningSession, parentScope: RunScope, requests: readonly SubagentRequest[]): string[] {
+    this.#checkStopped(running);
+    const ids = requests.map((request) => this.#subagentIdOf(parentScope, request));
+    // The same second line as `#runSubagents`: a Workflow that spawns without
+    // validating is refused before anything is created.
+    const fresh = ids.filter((id) => !running.subagents.some((entry) => entry.id === id)).length;
+    if (fresh > 0) {
+      const row = this.#store.getSession(running.id);
+      if (row !== null) {
+        const refusal = this.#subagentLimitRefusal(row, running, parentScope, fresh);
+        if (refusal !== null) throw new FactoryError(400, "limit_exceeded", refusal);
+      }
+    }
+    // The Agent that proposed them: the one whose phase ran last in this run.
+    const parentAgent = parentScope.lastAgent === null ? null : agentKeyOf(parentScope.id, parentScope.lastAgent);
+    const task: Promise<unknown> = this.#runSubagents(running, parentScope, requests)
+      .then((outcomes) => {
+        if (parentAgent === null) return;
+        for (const outcome of outcomes) this.#childFinished(running, parentAgent, outcome);
+      })
+      .catch((error: unknown) => {
+        if (
+          error instanceof SessionAborted ||
+          error instanceof SessionClosed ||
+          running.closed ||
+          running.aborted ||
+          running.stopping
+        ) {
+          return;
+        }
+        this.#log(
+          `session ${running.id}: the background Subagents ${ids.join(", ")} stopped: ${errorMessage(error)}`,
+        );
+      })
+      .finally(() => {
+        running.background.delete(task);
+      });
+    running.background.add(task);
+    return ids;
+  }
+
+  /**
+   * Every finished Subagent of one run of a Session (ticket 25): the durable
+   * outcome of each child of this run, in the order they were proposed. A
+   * Workflow reads it to see what its Subagents came to without having waited
+   * for them — the multi-task Workflow hands the reviewer every outcome of the
+   * orchestrator's Subagents, background ones included.
+   */
+  #subagentOutcomes(running: RunningSession, scope: RunScope): SubagentOutcome[] {
+    return running.subagents
+      .filter(
+        (record) =>
+          record.parent === scope.id &&
+          (record.status === "completed" || record.status === "failed" || record.status === "aborted"),
+      )
+      .map((record) => outcomeOfSubagent(record, readConflictReport(this.#home, running.id, record.id)));
+  }
+
+  /**
    * Run one child Workflow of a proposal to its terminal state and record what
    * it came to. A finished Subagent returns at once without running anything;
    * an interrupted one is resumed exactly as the Session's own run is (its
@@ -4417,6 +4897,9 @@ export class Factory {
       round: request.round,
       opening: () => request.text,
     };
+    // The Agent whose turn this is: the run's current transition answers it
+    // (ticket 25 hands a background Subagent's outcome back to it).
+    scope.lastAgent = agent.slot;
     const inspection = inspectPhase(agent.entries, {
       slot: agent.slot,
       legal: request.legal,
@@ -4428,9 +4911,21 @@ export class Factory {
     // a handoff the transcript already held is not a new rejection.)
     scope.replayedHandoff = inspection.handoff !== null;
     if (inspection.handoff !== null) return await this.#phase(running, spec);
-    const view = await this.#openPhaseView(running, scope, agent, request.view);
+    let view = await this.#openPhaseView(running, scope, agent, request.view);
+    const viewKind = request.view ?? { kind: "slot" as const };
+    const withView: PhaseSpec = {
+      ...spec,
+      // A wait puts the Agent to sleep in the middle of its phase (ticket 25):
+      // when it wakes, a throw-away view of the Sandbox is opened again, so it
+      // sees whatever was integrated while it waited.
+      refreshView: async (): Promise<void> => {
+        if (viewKind.kind === "review") return;
+        await view?.release();
+        view = await this.#openPhaseView(running, scope, agent, request.view);
+      },
+    };
     try {
-      return await this.#phase(running, spec);
+      return await this.#phase(running, withView);
     } finally {
       await view?.release();
     }
@@ -4532,7 +5027,7 @@ export class Factory {
   /** Throw when the run must stop instead of doing more work. */
   #checkStopped(running: RunningSession): void {
     if (running.aborted) throw new SessionAborted();
-    if (running.closed) throw new SessionClosed();
+    if (running.closed || running.stopping) throw new SessionClosed();
   }
 
   /**
@@ -4567,10 +5062,12 @@ export class Factory {
     // Its Containers are gone: any Job that was still running died with them.
     this.#interruptSessionJobs(sessionId, "its Session was aborted");
     for (const agent of this.#store.listAgents(sessionId)) {
-      if (agent.status === "working" || agent.status === "queued") {
+      if (isBusyStatus(agent.status)) {
         this.#store.setAgentStatus(sessionId, agent.slot, "idle");
       }
     }
+    // No wait of it outlives it either (ticket 25).
+    this.#store.clearSessionWaits(sessionId);
     this.#skills.removeSessionSkills(sessionId);
   }
 
@@ -4882,7 +5379,11 @@ export class Factory {
     const tools: AgentTool[] = [
       ...jobTools,
       ...genericTools,
-      ...bindControlTools(workflow.controlTools, {
+      // The Workflow's own control tools, and `wait` (ticket 25): every Agent
+      // of every Role may wait in every state, and a wait never hands anything
+      // over. It is bound through the same binder, so the alone-in-turn rule is
+      // the control tools' own.
+      ...bindControlTools([...workflow.controlTools, waitControlTool()], {
         slot,
         role,
         state: control,
@@ -4894,6 +5395,15 @@ export class Factory {
           const state = workflow.states[control.status];
           if (state === undefined || state.kind !== "agent" || state.validate === undefined) return null;
           return state.validate(tool, params, { data, prompt: input.prompt, host: effects });
+        },
+        // `wait`'s arguments are the Factory's own business: what it waits for
+        // is recorded on the control state, which the phase that called the
+        // tool reads when the turn ends.
+        prepareSleep: (params) => {
+          const parsed = parseWaitArgs(params);
+          if (!parsed.ok) return { reason: parsed.reason };
+          control.wait = planWait(parsed.request);
+          return { accepted: waitAcceptedText(parsed.request) };
         },
       }),
     ];
@@ -4940,6 +5450,11 @@ export class Factory {
           const jobRow = this.#store.getJob(sessionId, slot, entry.jobId);
           if (jobRow !== null) this.#publishJob(jobRow);
         }
+        // A `wait`'s wake message is in the transcript now: mark the wake
+        // delivered (ticket 25). A crash before this line leaves it owed, and
+        // `#pendingWaitWake` finds the entry in the transcript and marks it
+        // delivered without sending it again.
+        if (entry.waitWakeId !== undefined) this.#store.markWaitWakeDelivered(entry.waitWakeId);
         // The finalized entry goes to every client subscribed to this Agent's
         // transcript (ticket 11). Partial tokens are never recorded.
         this.#events?.transcriptEntry(entry);
@@ -5222,7 +5737,7 @@ export class Factory {
       state.legal = [];
       await view?.release();
       const current = this.#store.getAgent(sessionId, agent.slot);
-      if (!running.closed && !running.aborted && (current?.status === "working" || current?.status === "queued")) {
+      if (!running.closed && !running.aborted && current !== null && isBusyStatus(current.status)) {
         this.#store.setAgentStatus(sessionId, agent.slot, "idle");
       }
       this.#setAgentIdle(running, agent, true);
@@ -5303,7 +5818,7 @@ export class Factory {
       state.activeSlot = null;
       state.legal = [];
       const current = this.#store.getAgent(running.id, agent.slot);
-      if (current?.status === "working" || current?.status === "queued") {
+      if (current !== null && isBusyStatus(current.status)) {
         this.#store.setAgentStatus(running.id, agent.slot, "idle");
       }
       this.#log(
@@ -5319,6 +5834,11 @@ export class Factory {
     let nudges = inspection.nudges;
     if (inspection.next === "continue") {
       step = { kind: "continue" };
+    } else if (inspection.next === "wait") {
+      // The phase ended in a `wait` call before the restart (ticket 25): the
+      // Agent is waiting, and this is not a turn that ended without a control
+      // tool — it is never nudged for it.
+      step = { kind: "resume-wait" };
     } else if (inspection.next === "nudge") {
       if (nudges >= MAX_NUDGES) {
         throw new Error(
@@ -5348,6 +5868,31 @@ export class Factory {
     let recorded: Handoff | null = null;
     try {
       for (;;) {
+        if (step.kind === "resume-wait") {
+          // A wake the Agent is owed goes out now (the message it was woken
+          // by, or the one that arrived while it was not running); with
+          // nothing owed it goes back to waiting — no model request is made
+          // and no nudge is sent.
+          const owed = this.#boundaryStep(running, agent);
+          if (owed !== null) {
+            step = owed;
+            continue;
+          }
+          const saved = this.#waitOfPhase(running, agent);
+          if (saved === null) {
+            this.#log(
+              `session ${running.id}: the ${agent.slot} was waiting, but nothing says what for; continuing its turn`,
+            );
+            step = { kind: "continue" };
+            continue;
+          }
+          step = { kind: "wait", wait: saved };
+          continue;
+        }
+        if (step.kind === "wait") {
+          step = await this.#putToWait(running, agent, step.wait, spec);
+          continue;
+        }
         const outcome =
           step.kind === "continue"
             ? await agent.conversation.continue()
@@ -5357,6 +5902,7 @@ export class Factory {
                   ? {}
                   : { source: "operator" as const, humanMessageId: step.humanMessageId }),
                 ...(step.jobId === undefined ? {} : { jobId: step.jobId }),
+                ...(step.waitWakeId === undefined ? {} : { waitWakeId: step.waitWakeId }),
               });
         this.#checkStopped(running);
         this.#checkOutcome(agent, outcome);
@@ -5364,28 +5910,29 @@ export class Factory {
           recorded = state.handoff;
           break;
         }
-        // A turn ended without a control tool. This is the Agent's turn
-        // boundary: a background Job that ended since the last turn hands its
-        // completion message to the Agent here (ticket 24) — the implicit
-        // subscription, which is not a nudge and does not count as one. A Job
-        // the Agent started in this very turn is not one of them: its
-        // completion arrives at a later boundary, or the Job is still running.
-        const notice = this.#pendingJobNotice(running, agent.slot);
-        if (notice !== null) {
-          this.#log(
-            `session ${running.id}: delivering the completion message of ${notice.id} to ${agent.slot} ` +
-              `(${jobStatusText(notice)}, exit code ${notice.exitCode === null ? "none" : String(notice.exitCode)})`,
-          );
-          step = { kind: "send", text: this.#jobNoticeText(notice), purpose: "job-completed", jobId: notice.id };
+        // A `wait` call was accepted in the turn that just ended (ticket 25):
+        // the Agent goes to wait until an event on the bus wakes it. What is
+        // already owed to the Agent goes first — a message that arrived while
+        // its turn ran is delivered now, and the wait is not entered at all
+        // (the Agent may wait again after it). A restart reads it the same
+        // way, which is what keeps the live path and the replayed one equal.
+        if (state.wait !== null) {
+          const wait = state.wait;
+          state.wait = null;
+          const owed = this.#boundaryStep(running, agent);
+          step = owed ?? { kind: "wait", wait };
           continue;
         }
-        // A human message the Operator sent to this Agent is delivered next: it
-        // is not a nudge and does not count as one (ticket 12). The opening
-        // message of the phase always went out before any human message.
-        const human = this.#pendingHumanMessage(running, agent.slot);
-        if (human !== null) {
-          this.#log(`session ${running.id}: delivering a human message to ${agent.slot}`);
-          step = { kind: "send", text: humanMessageText(human.text), purpose: "human", humanMessageId: human.id };
+        // A turn ended without a control tool. This is the Agent's turn
+        // boundary: a wake the Agent is owed (ticket 25), a background Job
+        // that ended since the last turn (ticket 24) or a human message
+        // (ticket 12) is delivered here — none of them is a nudge or counts as
+        // one. A Job the Agent started in this very turn is not one of them:
+        // its completion arrives at a later boundary, or the Job is still
+        // running.
+        const boundary = this.#boundaryStep(running, agent);
+        if (boundary !== null) {
+          step = boundary;
           continue;
         }
         nudges += 1;
@@ -5400,7 +5947,7 @@ export class Factory {
     } finally {
       running.active = null;
       const current = this.#store.getAgent(running.id, agent.slot);
-      if (!running.closed && !running.aborted && (current?.status === "working" || current?.status === "queued")) {
+      if (!running.closed && !running.aborted && current !== null && isBusyStatus(current.status)) {
         this.#store.setAgentStatus(running.id, agent.slot, "idle");
       }
       // The turn is over: the Agent is idle again and its Container's grace

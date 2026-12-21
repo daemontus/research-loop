@@ -80,7 +80,14 @@ function outcome(overrides: Partial<SubagentOutcome> & { id: string }): Subagent
 
 test("parseSubagentProposals reads the single form and the batch form, and refuses everything else with a reason", () => {
   const single = parseSubagentProposals({ workflow: "one-shot", brief: "do it", tier: "cheap" });
-  assert.deepEqual(single, { ok: true, children: [{ workflow: "one-shot", brief: "do it", tier: "cheap" }] });
+  // `wait` is the ticket 25 flag: absent it means the orchestrator waits for the
+  // Subagents (the behaviour every earlier ticket had).
+  assert.deepEqual(single, { ok: true, children: [{ workflow: "one-shot", brief: "do it", tier: "cheap" }], wait: true });
+  assert.deepEqual(parseSubagentProposals({ workflow: "one-shot", brief: "do it", wait: false }), {
+    ok: true,
+    children: [{ workflow: "one-shot", brief: "do it" }],
+    wait: false,
+  });
 
   const batch = parseSubagentProposals({
     subagents: [
@@ -94,10 +101,20 @@ test("parseSubagentProposals reads the single form and the batch form, and refus
       { workflow: "one-shot", brief: "write a" },
       { workflow: "planned-one-shot", brief: "write b", tier: "strong" },
     ],
+    wait: true,
   });
+  assert.deepEqual(
+    parseSubagentProposals({ subagents: [{ workflow: "one-shot", brief: "write a" }], wait: false }),
+    { ok: true, children: [{ workflow: "one-shot", brief: "write a" }], wait: false },
+    "a batch may be started in the background too",
+  );
 
   const one = parseSubagentProposals({ subagents: [{ workflow: "one-shot", brief: "  write a  " }] });
-  assert.deepEqual(one, { ok: true, children: [{ workflow: "one-shot", brief: "write a" }] }, "a batch of one is a batch");
+  assert.deepEqual(
+    one,
+    { ok: true, children: [{ workflow: "one-shot", brief: "write a" }], wait: true },
+    "a batch of one is a batch",
+  );
 
   const reasonOf = (params: Record<string, unknown>): string => {
     const parsed = parseSubagentProposals(params);
@@ -118,6 +135,7 @@ test("parseSubagentProposals reads the single form and the batch form, and refus
   assert.match(reasonOf({ subagents: [{ workflow: "one-shot", brief: "x", tier: " " }] }), /`subagents\[0\]`: `tier`, when given, must name a Tier/);
   assert.match(reasonOf({ workflow: "one-shot", brief: "" }), /say what the Subagent should do in `brief`/);
   assert.match(reasonOf({ brief: "x" }), /give the child Workflow's name in `workflow`/);
+  assert.match(reasonOf({ workflow: "one-shot", brief: "x", wait: "no" }), /`wait`, when given, must be true or false/);
 });
 
 test("a batch of Subagents is proposed through runSubagents with keys allocated in proposal order, and both outcomes come back in one opening", async () => {
@@ -173,6 +191,41 @@ test("a batch of Subagents is proposed through runSubagents with keys allocated 
   assert.equal(single.effects.filter((effect) => effect.effect === "runSubagent").length, 1);
   assert.equal(single.effects.filter((effect) => effect.effect === "runSubagents").length, 0);
   assert.match(single.phases[1]?.text ?? "", /## Subagent sa-1 is over \(completed\)/);
+});
+
+test("a proposal with `wait: false` starts the Subagents in the background and opens with the ids, not the outcomes", async () => {
+  const recorded = fakeMultiTaskHost({
+    handoffs: {
+      "orchestrator_working:orchestrator:1": handoff(PROPOSE_SUBAGENT, {
+        subagents: [
+          { workflow: "one-shot", brief: "write a" },
+          { workflow: "one-shot", brief: "write b" },
+        ],
+        wait: false,
+      }),
+      "orchestrator_working:orchestrator:2": handoff(MT_SUBMIT_RESULT, { summary: "both", report: "done" }),
+      "reviewer_reviewing:reviewer:1": handoff(MT_ACCEPT_RESULT, { feedback: "fine" }),
+    },
+  });
+  const result = await runWorkflow(MULTI_TASK_DEFINITION, recorded.host);
+  assert.equal(result.outcome, "completed");
+  // The children were started, not awaited: `startSubagents`, never `runSubagents`.
+  assert.equal(recorded.effects.filter((effect) => effect.effect === "startSubagents").length, 1);
+  assert.equal(recorded.effects.filter((effect) => effect.effect === "runSubagents").length, 0);
+  assert.equal(recorded.effects.filter((effect) => effect.effect === "runSubagent").length, 0);
+  assert.deepEqual(recorded.subagents.map((request) => request.key), ["1", "2"], "keys allocated in proposal order");
+  // The orchestrator's next opening names the ids and says how to wait for them.
+  const opening = recorded.phases[1];
+  assert.equal(opening?.purpose, "subagent-spawned");
+  assert.match(opening?.text ?? "", /^## Subagents sa-1, sa-2 are running in the background/);
+  assert.match(opening?.text ?? "", /wait/);
+  assert.match(opening?.text ?? "", /child_finished/);
+  assert.deepEqual(result.data.spawned, ["sa-1", "sa-2"]);
+  assert.deepEqual(result.data.lastOutcomes, [], "no outcome came back synchronously");
+  // The reviewer's view of the Subagents is refreshed from the durable outcomes
+  // when the orchestrator submits (ticket 25): nothing was recorded here, so it
+  // reads as "no Subagent".
+  assert.equal(result.data.outcomes.length, 0);
 });
 
 test("a refused proposal batch changes nothing and gets a Correction, and a valid batch is a handoff", async () => {
@@ -1165,11 +1218,14 @@ function fakeEffects(options: {
   const effects = options.effects ?? [];
   const subagents = options.subagents ?? [];
   const outcomes = options.outcomes ?? [];
+  // What the fake host handed out: `subagentOutcomes()` is the durable record of
+  // a run's finished Subagents (ticket 25).
+  const handedOut: SubagentOutcome[] = [];
   const next = (request: SubagentRequest): SubagentOutcome => {
     const fromOption = options.onSubagent?.(request);
-    if (fromOption !== undefined) return fromOption;
-    const outcome_ = outcomes.shift();
+    const outcome_ = fromOption ?? outcomes.shift();
     if (outcome_ === undefined) throw new Error("the fake host has no Subagent outcome left");
+    handedOut.push(outcome_);
     return outcome_;
   };
   return {
@@ -1209,6 +1265,12 @@ function fakeEffects(options: {
       effects.push({ effect: "runSubagents", args: [requests] });
       return requests.map((request) => next(request));
     },
+    startSubagents: (requests) => {
+      for (const request of requests) subagents.push(request);
+      effects.push({ effect: "startSubagents", args: [requests] });
+      return requests.map((_request, index) => `sa-${index + 1}`);
+    },
+    subagentOutcomes: () => handedOut,
   };
 }
 

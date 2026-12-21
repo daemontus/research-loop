@@ -167,6 +167,10 @@ function fakeHost(handoffs: Record<string, Handoff>): Recorded {
     runSubagents: async () => {
       throw new Error("the probe Workflow spawns no Subagent");
     },
+    startSubagents: () => {
+      throw new Error("the probe Workflow spawns no Subagent");
+    },
+    subagentOutcomes: () => [],
   };
   const host: WorkflowEngineHost<ProbeData> = {
     prompt: "the probe prompt",
@@ -321,6 +325,8 @@ function probeHostMembers(): Record<string, unknown> {
       throw new Error("no Subagents");
     },
     runSubagents: async () => [],
+    startSubagents: () => [],
+    subagentOutcomes: () => [],
   };
   return Object.fromEntries(Object.keys(host).map((key) => [key, true]));
 }

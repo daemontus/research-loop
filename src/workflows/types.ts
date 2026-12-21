@@ -297,6 +297,25 @@ export interface WorkflowHost {
    * replay derives the same ids, transcripts and Checkpoint keys).
    */
   runSubagents(requests: readonly SubagentRequest[]): Promise<SubagentOutcome[]>;
+  /**
+   * Start several Subagents **in the background** (ticket 25) and return their
+   * ids at once: the children run while the parent Agent's turn goes on, and
+   * each child's outcome reaches it later — as the wake of a
+   * `wait { for: ["child_finished"] }` or, if it did not wait, at its next turn
+   * boundary. The ids are allocated before any child starts (a replay names the
+   * same children) and each child's outcome is delivered exactly once. The
+   * batch's Integrations are applied when the whole batch is over, in proposal
+   * order, as for `runSubagents`.
+   */
+  startSubagents(requests: readonly SubagentRequest[]): string[];
+  /**
+   * Every finished Subagent of this run, in proposal order (ticket 25): the
+   * durable outcome of each child, for a Workflow that has to hand them on
+   * without having waited for them — the multi-task Workflow refreshes its
+   * `outcomes` from this before the reviewer reads them, so Subagents started
+   * in the background are in the reviewer's view too.
+   */
+  subagentOutcomes(): SubagentOutcome[];
 }
 
 /**

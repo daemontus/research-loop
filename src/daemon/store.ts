@@ -42,7 +42,7 @@ import { normalizeSessionLimits } from "../sessions/limits.ts";
 import { utcDayOf } from "../usage/cost.ts";
 
 /** Schema version written by this build. */
-export const SCHEMA_VERSION = 18;
+export const SCHEMA_VERSION = 19;
 
 const MIGRATIONS: string[] = [
   // 1: the configuration records and the Factory's own metadata.
@@ -355,6 +355,41 @@ const MIGRATIONS: string[] = [
   CREATE INDEX jobs_session ON jobs(session_id);
   CREATE INDEX jobs_status ON jobs(status);
   `,
+  // 19: waits and their wakes (ticket 25). `agent_waits` is one row per waiting
+  // Agent — the Agent's key, the event kinds it waits for, the timeout and the
+  // **absolute** deadline (`deadline_at`, so a restart recomputes the timer
+  // from the deadline and never from the time that is left) — and the row is
+  // deleted when the wait ends. `wait_wakes` is the wake that is owed to an
+  // Agent: the kind of event, the durable record it is about (`ref`), the wait
+  // it answered and the message text, rendered when the event matched;
+  // `delivered_at` is set when the message reaches the Agent's transcript, so
+  // a wake survives a crash and is delivered exactly once. Both tables go with
+  // their Session (ON DELETE CASCADE).
+  `
+  CREATE TABLE agent_waits (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    agent_slot TEXT NOT NULL,
+    wait_id TEXT NOT NULL,
+    kinds TEXT NOT NULL,
+    timeout_ms INTEGER,
+    deadline_at TEXT,
+    created_at TEXT NOT NULL,
+    PRIMARY KEY (session_id, agent_slot)
+  );
+  CREATE TABLE wait_wakes (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    agent_slot TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    ref TEXT,
+    wait_id TEXT,
+    text TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    delivered_at TEXT
+  );
+  CREATE INDEX wait_wakes_agent ON wait_wakes(session_id, agent_slot, delivered_at);
+  CREATE UNIQUE INDEX wait_wakes_record ON wait_wakes(session_id, agent_slot, kind, ref);
+  `,
 ];
 
 /** One Slot's resolved binding as stored on a Session (ticket 18). */
@@ -645,6 +680,60 @@ export interface JobFinish {
   status: JobStatus;
   exitCode: number | null;
   finishedAt: string;
+}
+
+/**
+ * One waiting Agent as stored (ticket 25): the event kinds it waits for, the
+ * timeout it asked for and the absolute deadline that timeout comes to.
+ * `deadlineAt` is null for a wait with no timeout.
+ */
+export interface AgentWaitRow {
+  sessionId: string;
+  slot: string;
+  waitId: string;
+  kinds: string[];
+  timeoutMs: number | null;
+  deadlineAt: string | null;
+  createdAt: string;
+}
+
+/** What is needed to record a wait. */
+export interface NewAgentWait {
+  sessionId: string;
+  slot: string;
+  waitId: string;
+  kinds: readonly string[];
+  timeoutMs: number | null;
+  deadlineAt: string | null;
+}
+
+/**
+ * A wake that is owed to an Agent (ticket 25): the event that matched, the
+ * durable record it is about, and the message the Agent will be given.
+ * `deliveredAt` is null until that message is in the Agent's transcript.
+ */
+export interface WaitWakeRow {
+  id: string;
+  sessionId: string;
+  slot: string;
+  kind: string;
+  ref: string | null;
+  waitId: string | null;
+  text: string;
+  createdAt: string;
+  deliveredAt: string | null;
+}
+
+/** What is needed to record a wake. */
+export interface NewWaitWake {
+  id: string;
+  sessionId: string;
+  slot: string;
+  kind: string;
+  ref: string | null;
+  waitId: string | null;
+  text: string;
+  createdAt: string;
 }
 
 /** A Provider as stored. `limits` is the JSON text of its Provider limits. */
@@ -1390,6 +1479,59 @@ function toJobRow(row: RawJob): JobRow {
 const JOB_COLUMNS =
   "session_id, agent_slot, job_id, command, cwd, status, exit_code, started_at, finished_at, notice_at, mount_paths, slot_overlay";
 
+/** One waiting Agent as SQLite returns it (ticket 25). */
+interface RawAgentWait {
+  session_id: string;
+  agent_slot: string;
+  wait_id: string;
+  kinds: string;
+  timeout_ms: number | null;
+  deadline_at: string | null;
+  created_at: string;
+}
+
+function toAgentWaitRow(row: RawAgentWait): AgentWaitRow {
+  return {
+    sessionId: row.session_id,
+    slot: row.agent_slot,
+    waitId: row.wait_id,
+    kinds: parseStringList(row.kinds),
+    timeoutMs: row.timeout_ms === null ? null : Number(row.timeout_ms),
+    deadlineAt: row.deadline_at,
+    createdAt: row.created_at,
+  };
+}
+
+/** One wake as SQLite returns it (ticket 25). */
+interface RawWaitWake {
+  id: string;
+  session_id: string;
+  agent_slot: string;
+  kind: string;
+  ref: string | null;
+  wait_id: string | null;
+  text: string;
+  created_at: string;
+  delivered_at: string | null;
+}
+
+function toWaitWakeRow(row: RawWaitWake): WaitWakeRow {
+  return {
+    id: row.id,
+    sessionId: row.session_id,
+    slot: row.agent_slot,
+    kind: row.kind,
+    ref: row.ref,
+    waitId: row.wait_id,
+    text: row.text,
+    createdAt: row.created_at,
+    deliveredAt: row.delivered_at,
+  };
+}
+
+/** The columns every wake query selects, in one place. */
+const WAKE_COLUMNS = "id, session_id, agent_slot, kind, ref, wait_id, text, created_at, delivered_at";
+
 /** The Factory's SQLite store. Close it when the daemon stops. */
 export class FactoryStore {
   readonly file: string;
@@ -2095,10 +2237,154 @@ export class FactoryStore {
       .prepare(
         `SELECT ${JOB_COLUMNS} FROM jobs
          WHERE session_id = ? AND agent_slot = ? AND notice_at IS NULL AND status IN ('exited', 'failed', 'interrupted')
+           AND NOT EXISTS (
+             SELECT 1 FROM wait_wakes w
+             WHERE w.session_id = jobs.session_id AND w.agent_slot = jobs.agent_slot
+               AND w.kind = 'job_completed' AND w.ref = jobs.job_id
+           )
          ORDER BY finished_at, rowid`,
       )
       .all(sessionId, slot) as unknown as RawJob[];
     return rows.map(toJobRow);
+  }
+
+  // -- Waits and their wakes (ticket 25) -----------------------------------
+
+  /**
+   * Record what one Agent waits for, replacing any wait it had: one wait per
+   * Agent at a time. The row is the durable half of a wait — its kinds, its
+   * timeout and the **absolute** deadline that timeout comes to, so a restarted
+   * Factory re-arms the timer from the deadline and never from the time left.
+   */
+  saveAgentWait(wait: NewAgentWait, at = new Date().toISOString()): AgentWaitRow {
+    this.#db
+      .prepare(
+        `INSERT INTO agent_waits (session_id, agent_slot, wait_id, kinds, timeout_ms, deadline_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (session_id, agent_slot) DO UPDATE SET
+           wait_id = excluded.wait_id,
+           kinds = excluded.kinds,
+           timeout_ms = excluded.timeout_ms,
+           deadline_at = excluded.deadline_at,
+           created_at = excluded.created_at`,
+      )
+      .run(
+        wait.sessionId,
+        wait.slot,
+        wait.waitId,
+        JSON.stringify(wait.kinds),
+        wait.timeoutMs,
+        wait.deadlineAt,
+        at,
+      );
+    const row = this.getAgentWait(wait.sessionId, wait.slot);
+    if (row === null) throw new Error(`the wait ${wait.waitId} was not stored`);
+    return row;
+  }
+
+  /** One Agent's wait, or null when it is not waiting. */
+  getAgentWait(sessionId: string, slot: string): AgentWaitRow | null {
+    const row = this.#db
+      .prepare(
+        `SELECT session_id, agent_slot, wait_id, kinds, timeout_ms, deadline_at, created_at
+         FROM agent_waits WHERE session_id = ? AND agent_slot = ?`,
+      )
+      .get(sessionId, slot) as unknown as RawAgentWait | undefined;
+    return row === undefined ? null : toAgentWaitRow(row);
+  }
+
+  /** Every wait of a Session (or of every Session), oldest first. */
+  listAgentWaits(sessionId?: string): AgentWaitRow[] {
+    const rows = (
+      sessionId === undefined
+        ? this.#db
+            .prepare(
+              `SELECT session_id, agent_slot, wait_id, kinds, timeout_ms, deadline_at, created_at
+               FROM agent_waits ORDER BY rowid`,
+            )
+            .all()
+        : this.#db
+            .prepare(
+              `SELECT session_id, agent_slot, wait_id, kinds, timeout_ms, deadline_at, created_at
+               FROM agent_waits WHERE session_id = ? ORDER BY rowid`,
+            )
+            .all(sessionId)
+    ) as unknown as RawAgentWait[];
+    return rows.map(toAgentWaitRow);
+  }
+
+  /** End an Agent's wait: it woke, or the wait was cancelled. */
+  deleteAgentWait(sessionId: string, slot: string): void {
+    this.#db.prepare("DELETE FROM agent_waits WHERE session_id = ? AND agent_slot = ?").run(sessionId, slot);
+  }
+
+  /**
+   * Record a wake that is owed to an Agent. It starts **pending** (`deliveredAt`
+   * null).
+   *
+   * One wake per Agent, kind and record: recording the same wake again — a
+   * recovery replays the transition that hands a Subagent's outcome over —
+   * changes nothing and returns the wake that is already there, so the message
+   * is delivered exactly once.
+   */
+  createWaitWake(wake: NewWaitWake): WaitWakeRow {
+    this.#db
+      .prepare(
+        `INSERT OR IGNORE INTO wait_wakes (id, session_id, agent_slot, kind, ref, wait_id, text, created_at, delivered_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+      )
+      .run(wake.id, wake.sessionId, wake.slot, wake.kind, wake.ref, wake.waitId, wake.text, wake.createdAt);
+    const row = this.#db
+      .prepare(
+        `SELECT ${WAKE_COLUMNS} FROM wait_wakes
+         WHERE session_id = ? AND agent_slot = ? AND kind = ? AND ref IS ?`,
+      )
+      .get(wake.sessionId, wake.slot, wake.kind, wake.ref) as unknown as RawWaitWake | undefined;
+    if (row === undefined) throw new Error(`the wake ${wake.id} was not stored`);
+    return toWaitWakeRow(row);
+  }
+
+  /** One wake by id, or null. */
+  getWaitWake(id: string): WaitWakeRow | null {
+    const row = this.#db
+      .prepare(`SELECT ${WAKE_COLUMNS} FROM wait_wakes WHERE id = ?`)
+      .get(id) as unknown as RawWaitWake | undefined;
+    return row === undefined ? null : toWaitWakeRow(row);
+  }
+
+  /** The wakes owed to one Agent that were not delivered yet, oldest first. */
+  pendingWaitWakes(sessionId: string, slot: string): WaitWakeRow[] {
+    const rows = this.#db
+      .prepare(
+        `SELECT ${WAKE_COLUMNS} FROM wait_wakes
+         WHERE session_id = ? AND agent_slot = ? AND delivered_at IS NULL ORDER BY rowid`,
+      )
+      .all(sessionId, slot) as unknown as RawWaitWake[];
+    return rows.map(toWaitWakeRow);
+  }
+
+  /** Every wake of a Session, oldest first (delivered and pending). */
+  listWaitWakes(sessionId: string): WaitWakeRow[] {
+    const rows = this.#db
+      .prepare(`SELECT ${WAKE_COLUMNS} FROM wait_wakes WHERE session_id = ? ORDER BY rowid`)
+      .all(sessionId) as unknown as RawWaitWake[];
+    return rows.map(toWaitWakeRow);
+  }
+
+  /**
+   * Mark a wake delivered: its message is in the Agent's transcript. Idempotent.
+   */
+  markWaitWakeDelivered(id: string, at = new Date().toISOString()): void {
+    this.#db.prepare("UPDATE wait_wakes SET delivered_at = ? WHERE id = ? AND delivered_at IS NULL").run(at, id);
+  }
+
+  /**
+   * Drop every wait and every wake of a Session: the Session ended, was
+   * archived, or is being dropped. Nothing of it is waited for any more.
+   */
+  clearSessionWaits(sessionId: string): void {
+    this.#db.prepare("DELETE FROM agent_waits WHERE session_id = ?").run(sessionId);
+    this.#db.prepare("DELETE FROM wait_wakes WHERE session_id = ?").run(sessionId);
   }
 
   // -- Providers ----------------------------------------------------------

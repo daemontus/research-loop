@@ -87,9 +87,11 @@ export function skipsSessionPage(workflow: string): boolean {
   return workflow === "one-shot";
 }
 
-/** The Agent a Session's direct link opens: one that is working or queued, else the first Slot. */
+/** The Agent a Session's direct link opens: one that is working, queued or waiting, else the first Slot. */
 export function primaryAgentSlot(session: Session): string {
-  const active = session.agents.find((agent) => agent.status === "working" || agent.status === "queued");
+  const active = session.agents.find(
+    (agent) => agent.status === "working" || agent.status === "queued" || agent.status === "waiting",
+  );
   return active?.slot ?? session.agents[0]?.slot ?? "worker";
 }
 
@@ -127,9 +129,15 @@ export function progressLabel(session: Session): string {
   }
 }
 
-/** The Agents that are working or queued right now, as a short label. */
+/**
+ * The Agents that are working, queued or waiting right now, as a short label.
+ * A waiting Agent (ticket 25) is not working, but it is not finished either:
+ * the Session page says it is waiting rather than claiming it is idle.
+ */
 export function activeAgentsLabel(session: Session): string {
-  const active = session.agents.filter((agent) => agent.status === "working" || agent.status === "queued");
+  const active = session.agents.filter(
+    (agent) => agent.status === "working" || agent.status === "queued" || agent.status === "waiting",
+  );
   if (active.length === 0) return "none";
   return active.map((agent) => `${agent.slot} (${agent.status})`).join(", ");
 }

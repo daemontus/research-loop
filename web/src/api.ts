@@ -180,8 +180,12 @@ export interface AgentSummary {
   slot: string;
   role: AgentRole;
   model: string;
-  /** `queued`: the Agent wants to make a model request and a Provider limit holds it back. */
-  status: "idle" | "queued" | "working" | "done" | "failed";
+  /**
+   * `queued`: the Agent wants to make a model request and a Provider limit
+   * holds it back. `waiting`: it called the `wait` control tool and is asleep
+   * on the event bus (ticket 25) — no tokens, no Provider slot.
+   */
+  status: "idle" | "queued" | "waiting" | "working" | "done" | "failed";
   /**
    * `running` while a Container for the Agent is there; `stopped` when it is
    * not (never started, stopped after the idle grace period, or removed).

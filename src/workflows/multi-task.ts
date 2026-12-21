@@ -127,9 +127,12 @@ export interface SubagentProposal {
   tier?: string;
 }
 
-/** What one `propose_subagent` call's arguments came to: one or more Subagents, or why not. */
+/**
+ * What one `propose_subagent` call's arguments came to: one or more Subagents,
+ * whether the orchestrator waits for them, or why the call is refused.
+ */
 type SubagentProposalParse =
-  | { ok: true; children: SubagentProposal[] }
+  | { ok: true; children: SubagentProposal[]; wait: boolean }
   | { ok: false; reason: string };
 
 /**
@@ -159,6 +162,12 @@ export function parseSubagentProposals(params: Record<string, unknown>): Subagen
     const tier = typeof item.tier === "string" ? item.tier.trim() : "";
     return { workflow, brief, ...(tier === "" ? {} : { tier }) };
   };
+  // `wait: false` (ticket 25) starts the Subagents in the background: the
+  // orchestrator's turn goes on without them and their outcomes reach it later.
+  if (params.wait !== undefined && typeof params.wait !== "boolean") {
+    return { ok: false, reason: "`wait`, when given, must be true or false." };
+  }
+  const wait = params.wait !== false;
   const single = params.workflow !== undefined || params.brief !== undefined || params.tier !== undefined;
   if (params.subagents !== undefined) {
     if (single) {
@@ -186,7 +195,7 @@ export function parseSubagentProposals(params: Record<string, unknown>): Subagen
       if (typeof parsed === "string") return { ok: false, reason: parsed };
       children.push(parsed);
     }
-    return { ok: true, children };
+    return { ok: true, children, wait };
   }
   if (!single) {
     return {
@@ -198,7 +207,7 @@ export function parseSubagentProposals(params: Record<string, unknown>): Subagen
   }
   const parsed = readOne(params, "");
   if (typeof parsed === "string") return { ok: false, reason: parsed };
-  return { ok: true, children: [parsed] };
+  return { ok: true, children: [parsed], wait };
 }
 
 /** The Workflow names a brief may name (for the refusal message). */
@@ -257,6 +266,14 @@ const proposeSubagentTool: ControlToolSpec = {
         },
       ),
     ),
+    wait: Type.Optional(
+      Type.Boolean({
+        description:
+          "true (the default): your turn waits for the Subagents and their outcomes come back to you together. " +
+          "false: they start in the background and your turn goes on at once — the ids come back, and each " +
+          `outcome reaches you when it finishes (wait { "for": ["child_finished"] } sleeps until then)`,
+      }),
+    ),
   }),
   accepted: "The Subagent or Subagents will run now; their outcomes come back to you on your next turn.",
 };
@@ -272,11 +289,13 @@ const MULTI_TASK_CONTROL_TOOLS: readonly ControlToolSpec[] = [
 ];
 
 /** How the orchestrator's next visit opens. */
-type OrchestratorOpening = "task" | "subagent-result" | "changes-requested";
+type OrchestratorOpening = "task" | "subagent-result" | "changes-requested" | "spawned";
 
 /** What a transition carries from one state to the next: rebuilt by replaying the transitions. */
 export interface MultiTaskData {
   opening: OrchestratorOpening;
+  /** The ids of the Subagents started in the background by the last `propose_subagent` (`wait: false`). */
+  spawned: string[];
   /** How many Subagents were proposed so far (one handoff may propose several): the Subagent keys count from 1. */
   proposed: number;
   /** The outcomes of the last `propose_subagent` call: one for the single form, one per child for a batch. */
@@ -390,6 +409,30 @@ function subagentOutcomesMessage(outcomes: readonly SubagentOutcome[]): string {
   return lines.join("\n");
 }
 
+/**
+ * The opening that tells the orchestrator its Subagents are running in the
+ * background (ticket 25: `propose_subagent { …, wait: false }`).
+ */
+function subagentSpawnedMessage(ids: readonly string[]): string {
+  const lines = [
+    ids.length === 1
+      ? `## Subagent ${ids[0] as string} is running in the background`
+      : `## Subagents ${ids.join(", ")} are running in the background`,
+    "",
+    `- ${ids.join(", ")}: started now, each in its own Overlay over the Sandbox as it was when you proposed it.`,
+    "",
+    "Their outcomes reach you when they finish: call the `wait` control tool with " +
+      '`{ "for": ["child_finished"] }` (optionally with a `timeout`) to sleep until one does — you use no tokens, ' +
+      "no Provider slot and no Container cost while you wait — or keep working, and an outcome is delivered at " +
+      "your next turn boundary.",
+    "",
+    "When a Subagent finishes its Checkpoints are integrated fast-forward, in the order they were proposed; a " +
+      "Conflict comes back to you in its outcome. Then decide what happens next: propose another Subagent, or " +
+      `finish the work with ${MT_SUBMIT_RESULT} { summary, report, artifacts? }.`,
+  ];
+  return lines.join("\n");
+}
+
 /** The opening that sends the orchestrator back with the reviewer's required changes. */
 function orchestratorChangesRequestedMessage(handoff: Handoff): string {
   const feedback = typeof handoff.params.feedback === "string" ? handoff.params.feedback : "";
@@ -472,6 +515,7 @@ export const MULTI_TASK_DEFINITION: WorkflowDefinition<MultiTaskData> = {
   initialState: "orchestrator_working",
   initialData: (): MultiTaskData => ({
     opening: "task",
+    spawned: [],
     proposed: 0,
     lastOutcomes: [],
     outcomes: [],
@@ -494,6 +538,9 @@ export const MULTI_TASK_DEFINITION: WorkflowDefinition<MultiTaskData> = {
       opening: ({ data, prompt, host }): OpeningMessage => {
         if (data.opening === "subagent-result" && data.lastOutcomes.length > 0) {
           return { purpose: "subagent-result", text: subagentOutcomesMessage(data.lastOutcomes) };
+        }
+        if (data.opening === "spawned" && data.spawned.length > 0) {
+          return { purpose: "subagent-spawned", text: subagentSpawnedMessage(data.spawned) };
         }
         if (data.opening === "changes-requested" && data.changes !== null) {
           return { purpose: "changes-requested", text: orchestratorChangesRequestedMessage(data.changes) };
@@ -524,6 +571,10 @@ export const MULTI_TASK_DEFINITION: WorkflowDefinition<MultiTaskData> = {
         if (handoff.tool === MT_SUBMIT_RESULT) {
           data.submission = handoff;
           data.changes = null;
+          // Every Subagent of this run that finished, in proposal order — the
+          // durable outcomes, so Subagents started in the background (ticket 25)
+          // are in the reviewer's view too.
+          data.outcomes = host.subagentOutcomes();
           host.log("the orchestrator submitted its result");
           return "reviewer_reviewing";
         }
@@ -539,6 +590,17 @@ export const MULTI_TASK_DEFINITION: WorkflowDefinition<MultiTaskData> = {
           ...(child.tier === undefined ? {} : { tier: child.tier }),
         }));
         data.proposed += requests.length;
+        if (!parsed.wait) {
+          // Background Subagents (ticket 25): they start now and this turn goes
+          // on; each outcome reaches the orchestrator as the wake of
+          // `wait { for: ["child_finished"] }` or at its next turn boundary.
+          const ids = host.startSubagents(requests);
+          data.opening = "spawned";
+          data.lastOutcomes = [];
+          data.spawned = ids;
+          host.log(`the orchestrator started ${ids.join(", ")} in the background`);
+          return "orchestrator_working";
+        }
         // One Subagent runs through `runSubagent`; a batch runs in parallel
         // through `runSubagents`, which applies their Integrations in proposal
         // order once they are all over.

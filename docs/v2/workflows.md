@@ -316,6 +316,8 @@ effect:
 | `host.validateSubagentProposal(params, context?)` | The Factory's check of **one** `propose_subagent` child (ticket 20): the Workflow exists, the brief is not blank, a named Tier exists, the Session's tree limits allow the proposal (ticket 22), and the child's Slots can be bound. Return a reason to refuse, or null. `context` is `{ index, batchSize }`: the limits count the whole proposal, so they are checked once, on the child at `index: 0`, with `batchSize` Subagents proposed. For a call that names one Subagent or a batch, call `validateSubagentProposals(host, children)` instead — it loops with that context. |
 | `host.runSubagent(request)` | Run one **Subagent** (ticket 20): `{ key, workflow, brief, tier? }` — a child Workflow run in the same Session, to a terminal state, returning a `SubagentOutcome` (id, status, result, verdict, integration, conflict paths, the Conflict report, error). `key` is the Workflow's own deterministic key (the multi-task Workflow passes the ordinal of its `propose_subagent` handoff); the Factory builds the Subagent id from it. Idempotent by that id: a replay returns the recorded outcome without running a finished Subagent and resumes an interrupted one. An Integration Conflict inside a child does not throw — it comes back in the outcome. |
 | `host.runSubagents(requests)` | Run several **Subagents** of one proposal **in parallel** (ticket 21), returning their outcomes **in proposal order**. Each request needs its own `key`. Their Integrations are applied when the whole batch is over, in proposal order (see "Parallel Subagents" below). |
+| `host.startSubagents(requests)` | Start several **Subagents** in the **background** (ticket 25) and return their ids at once: the children run while the parent Agent's turn goes on, and each child's outcome reaches it later — as the wake of `wait { for: ["child_finished"] }`, or at its next turn boundary if it did not wait (exactly once). Each request needs its own `key`. The batch's Integrations are applied when the whole batch is over, in proposal order, as for `runSubagents`. |
+| `host.subagentOutcomes()` | Every finished Subagent of this run, in proposal order: the durable outcomes, for a Workflow that hands them on without having waited for them (the multi-task Workflow refreshes its `outcomes` from this before the reviewer reads them). |
 | `host.options` | The Session's effective Workflow options (ticket 21), by name. |
 | `host.limits` | The Session's effective **tree limits** (ticket 22): `{ maxDepth, maxConcurrentActiveAgents, maxTotalSpawned, maxReviewRejections }`, each a number or `null` for unlimited. Read them to see what the Operator allows. |
 | `host.log(line)` | A daemon log line (the Factory prefixes the Session id). |
@@ -329,6 +331,56 @@ notification carries inline; `verdict(data)` (ticket 20) is what a Subagent's
 parent orchestrator is told beside the child's report — the built-ins return
 their own reviewer's accepting feedback, and a Workflow without `verdict`
 gives a Subagent a null verdict.
+
+## `wait`: waiting inside a phase (ticket 25)
+
+Every Agent of every Workflow has the **`wait` control tool**
+(`wait { "for": [...], "timeout"? }`), and **a Workflow does not declare it** —
+it is not in `controlTools`, it is not in a state's `legal` list, and it is not
+filtered by an Agent definition's `allowedTools`. It is legal in every state, for
+every Role, and it is bound through the same binder as the Workflow's own control
+tools, so it inherits the alone-in-turn rule (`Correction:` if the turn calls
+anything else or a second control tool).
+
+What a Workflow author needs to know about it:
+
+- **It never advances the state machine.** A `wait` call hands nothing over: no
+  transition runs, `data` is untouched, the state's opening is not re-sent, and
+  the Session's status stays the state's id. The Agent is woken and carries on
+  **in the same visit**: the phase's loop continues, so a phase that has already
+  had its opening can wait and resume without the engine being involved.
+- **It is not a nudge.** A phase whose last entry is an accepted `wait` result is
+  read by `inspectPhase` as `next: "wait"`, so a restart puts the Agent back on
+  the event bus (or delivers the wake it is owed) instead of nudging it or
+  continuing a turn that never ended. Never count a wait as a turn in your own
+  state bookkeeping: it does not appear as a handoff (its tool name is not in
+  `legal`) and it adds no `nudge` entry.
+- **Wake messages are Factory messages, not openings**: their purposes are
+  `wait-wake` (a timer, a Subagent's outcome, a Job's completion message) and
+  `job-completed` (ticket 24's own message), or `human` for the Operator's
+  message. None of them matches a state's opening `purpose`, so a Workflow's
+  recovery rule ("the opening of this visit was delivered") is unaffected.
+- **A wait is never entered while something is owed** to the Agent: a message
+  that arrived while its turn was running is delivered first and the wait is
+  dropped — the Agent may wait again after it.
+- **Your validators are not asked about it.** A state's `validate(tool, params,
+  …)` is called for the Workflow's own control tools only; `wait`'s arguments are
+  the Factory's business (`parseWaitArgs` in `src/sessions/wait.ts`).
+- **A paused Session, an aborted Session, a restart** are handled by the Factory
+  (see `docs/v2/api.md` → "`wait` and the event bus"); the Workflow sees nothing
+  of them.
+
+**Background Subagents.** `propose_subagent` accepts `wait: false`: the
+multi-task Workflow then calls `host.startSubagents(requests)` (which returns
+the child ids at once) instead of `host.runSubagent(s)`, and its next visit opens
+with purpose `subagent-spawned` naming those ids. Each child's outcome reaches
+the orchestrator as the wake of `wait { "for": ["child_finished"] }`, or at its
+next turn boundary if it did not wait. Because that outcome never passed through
+a transition, the Workflow refreshes what it shows the reviewer from the durable
+records: `host.subagentOutcomes()` is every finished Subagent of the run, in
+proposal order, and the multi-task Workflow assigns it to `data.outcomes` when
+the orchestrator submits. A Workflow that spawns in the background should do the
+same, or its reviewer will not see those children.
 
 ## Recovery: how a restart lands in the same state
 
@@ -605,7 +657,7 @@ Plan as Markdown for a prompt; its output is pinned in
 
 | State | Slot | Legal tools | Opening (`purpose`) | Transition |
 | --- | --- | --- | --- | --- |
-| `orchestrator_working` | `orchestrator` | `propose_subagent`, `submit_result` | `task` (the prompt and how to delegate), `subagent-result` (the outcomes of the last proposal), `changes-requested` (the reviewer's required changes) | `propose_subagent`: keys `data.proposed + 1 …` in proposal order; one Subagent through `host.runSubagent`, a batch through `host.runSubagents`; remember the outcomes, → `orchestrator_working`. `submit_result`: remember the submission, → `reviewer_reviewing`. |
+| `orchestrator_working` | `orchestrator` | `propose_subagent`, `submit_result` | `task` (the prompt and how to delegate), `subagent-result` (the outcomes of the last proposal), `subagent-spawned` (the ids of Subagents started in the background, ticket 25), `changes-requested` (the reviewer's required changes) | `propose_subagent`: keys `data.proposed + 1 …` in proposal order; one Subagent through `host.runSubagent`, a batch through `host.runSubagents`, or — with `wait: false` (ticket 25) — through `host.startSubagents`, which returns the ids and leaves the outcomes to the wake; remember the outcomes, → `orchestrator_working`. `submit_result`: remember the submission and refresh `data.outcomes` from `host.subagentOutcomes()`, → `reviewer_reviewing`. |
 | `reviewer_reviewing` | `reviewer` | `accept_result`, `request_result_changes` | `review` (the prompt, the submission, the Subagents' reports and verdicts), in a fresh **read-only** view | accept: remember the accepted submission and the verdict; with `orchestratorWrites`, `host.checkpoint("orchestrator", { key: "orchestrator:<rounds>" })` and `host.integrate("orchestrator")` first; `host.deleteNotes("reviewer")`; → `completed` (auto-approve) or `awaiting_final_approval`. request changes: `data.rounds += 1`, → `orchestrator_working` (fails after `MAX_ORCHESTRATOR_ROUNDS`). |
 | `awaiting_final_approval` | — | — | — | on approval → `completed`. |
 | `completed` / `failed` / `aborted` | — | — | — | terminal. |

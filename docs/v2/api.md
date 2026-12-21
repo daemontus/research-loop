@@ -4083,6 +4083,241 @@ when it opens (and after a resync) and applies `job.updated` events live.
   Job appears as running and flips to failed with its exit code live over the
   WebSocket, after a reload too — and the Jobs endpoint's shapes and 404.
 
+## `wait` and the event bus (ticket 25)
+
+An Agent that is waiting for something outside the Session — a background Job, a
+message from the Operator, a Subagent, a timeout — **never sleeps in `bash`**.
+It calls the `wait` control tool, ends its turn, and is woken by an event on the
+Factory's event bus. While it waits it makes no model request: no tokens, no
+Provider slot, and its Container is stopped after the idle grace period unless
+it has a live Job.
+
+### The `wait` control tool
+
+| Argument | Meaning |
+| --- | --- |
+| `for` | the event kinds to wait for: `job_completed`, `human_message`, `timer`, `child_finished` (a non-empty list; duplicates collapse) |
+| `timeout` | optional: how many milliseconds to wait at most (a whole number, 1 to `604800000` — seven days) |
+
+```json
+{ "for": ["job_completed"], "timeout": 900000 }
+```
+
+- **It is a control tool**: it must be the only tool call in its turn, one per
+  turn, and a turn takes one control tool call. Bound through the same binder
+  (`bindControlTools` in `src/sessions/control-tools.ts`), so a mixed turn or a
+  second control tool gets the same `Correction:` as any other control tool, and
+  nothing changes.
+- **It is legal in every state of every Workflow, for every Role.** A Workflow
+  does not declare it and its `legal` list does not mention it; an Agent
+  definition's `allowedTools` does not filter it. `wait` is never a Workflow
+  state's business: the Workflow's own `validate` is not asked about it.
+- **It never hands anything over.** A `wait` call leaves the Workflow's state,
+  its `data` and the Session's status exactly as they were: when the Agent is
+  woken it carries on in the state it was in. It is not a nudge, it never counts
+  against the nudge budget, and `inspectPhase` reads a phase whose last entry is
+  an accepted `wait` result as **waiting** (`next: "wait"`), not as a turn that
+  ended without a control tool.
+- **Its tool result is recorded at once** and the turn ends with it
+  (`terminate`). The text says what the Agent waits for, that the wait costs
+  nothing, and that the Session's state does not change:
+  `Waiting until a background Job to finish or 900000 ms to pass. Your turn ends
+  here: …`. So a restart while the Agent waits never reports an interrupted tool
+  call, and the transcript says exactly what was being waited for.
+- **A wait ends at the first matching event.** After it, the Agent is awake: the
+  wake message is the next thing it reads, and a new `wait` call starts a new
+  wait.
+- **A timeout is a wake of its own**, whatever `for` names: waiting for a Job
+  with a `timeout` wakes on whichever comes first, and the `timer` kind is added
+  to the wait's kinds. `for: ["timer"]` therefore needs a `timeout` — the timeout
+  *is* the timer.
+- **Illegal arguments are a `Correction:`**: an empty or missing `for`, an
+  unknown kind (the known ones are listed), a `timer` without a `timeout`, and a
+  `timeout` that is not a whole number of milliseconds in range. Nothing is
+  stored and nothing changes.
+
+### The event bus
+
+`EventBus` in `src/sessions/bus.ts`: `publish(event)` / `subscribe(listener)`
+over four kinds, and the cancellable timers a wait's timeout needs.
+
+| Kind | Published when | By whom |
+| --- | --- | --- |
+| `job_completed` | a background Job of the Agent ended (`exited`, `failed`, `killed`, `interrupted`) | `Factory.#finishJob`, for every Job |
+| `human_message` | the Operator sent the Agent a message | `Factory.sendHumanMessage` |
+| `timer` | a wait's deadline passed | the bus's own timer, armed for the wait |
+| `child_finished` | a Subagent the Agent's Workflow started **in the background** finished | `Factory.#childFinished` |
+
+An event carries `{ kind, sessionId, agent, ref, at }`, where `agent` is the
+Agent id whose wait it may wake (`worker`, `sa-1.orchestrator`) and `ref` is the
+durable record it is about (a Job id, a human message id, a wait id, a Subagent
+id). The Factory subscribes once; an event wakes an Agent only when that Agent
+has a durable wait whose kinds include the event's kind. **Ticket 31 adds the
+GitHub kinds** (a watched pull request or issue changed) here, published by its
+`EventSource` poller, and a `wait` whose `for` names them.
+
+A timer is **unref'd** and cancellable: a wait pending for days never keeps the
+daemon from exiting, and `Factory.close()` cancels every one of them. A wait's
+timer is armed for the **absolute** deadline the wait registered
+(`deadlineAt`), never for a duration, so a restarted Factory re-arms it from the
+deadline — a wait whose deadline passed while the daemon was down wakes at once
+when the Session is recovered.
+
+### Wake messages
+
+A wake message is a Factory message like the others; the transcript entry
+carries `waitWakeId`, the id of the wake it delivers.
+
+| Wake | Purpose | What the Agent reads |
+| --- | --- | --- |
+| `job_completed` | `job-completed` | **the Job's completion message** (`jobId` set) — the same text ticket 24's implicit subscription delivers. One message, not two: a Job that woke a waiter is claimed by the wake and is not also a pending notice |
+| `human_message` | `human` (source `operator`) | the Operator's message (`humanMessageId` set) |
+| `timer` | `wait-wake` | `Your wait is over: <n> ms passed, the timeout you set. Nothing else happened while you waited. …` |
+| `child_finished` | `wait-wake` | `## Subagent sa-1 finished (<status>)` with its report, its own reviewer's verdict, its Integration and any Conflict report, then what to do next |
+
+**Order at a turn boundary** (`Factory.#boundaryStep`), after a turn ends and
+before the next model request: a wake the Agent is owed (oldest first) → a Job's
+own completion message (ticket 24) → a human message (ticket 12) → a nudge.
+None of the first three is a nudge or counts as one. **A wait is not entered
+while something is already owed to the Agent**: a message that arrived while the
+Agent's turn was running is delivered first, and the Agent may wait again after
+it (`state.wait` is dropped). The replayed path reads it the same way, which is
+what keeps a live phase and a recovered one identical.
+
+**Exactly once.** A wake is a durable row (`wait_wakes`) created *before* the
+Agent is released, and the transcript entry that delivers it carries its id:
+
+- the wake's message is in the transcript (an entry with `waitWakeId`) → a
+  restarted Factory marks the wake delivered and never sends it again;
+- the wake is owed but its message is not in the transcript → it is delivered
+  once, at the Agent's next turn boundary or when the phase resumes.
+
+A wake row is idempotent per Agent, kind and record (`wait_wakes_record`), so a
+recovery that replays the transition handing a Subagent's outcome over records
+nothing twice.
+
+### `AgentStatus.waiting`
+
+`AgentStatus` gained **`waiting`**: the Agent called `wait` and is asleep on the
+event bus. It is in the `session` event and in every `Session` response; the
+Dashboard shows it as its own badge (`.status-waiting`) on the Session page's
+task tree, and `activeAgentsLabel` (the overview's "Active Agents" line) names a
+waiting Agent — a waiting Agent is not "none". A waiting Agent is **not** one of
+the active Agents the tree limits count (ticket 22 counts `working` and
+`queued`), and it is **idle** for the Container's sake.
+
+### While an Agent waits
+
+- **No Provider slot, no budget, no tokens.** The Agent makes no model request,
+  so nothing enters the Provider's semaphore or request window; a paused or
+  waiting Agent holds no slot. (`ProviderLimiter.inFlight()` reports the slots
+  held right now, for tests and diagnostics.)
+- **Container**: a waiting Agent counts as **idle** — no request in flight, no
+  tool executing, not queued. After the idle grace period (`idleGraceSeconds`)
+  its Container is removed and the next tool call after the wake starts it
+  again from the same spec with the same mounts: the files written before the
+  wait are still there, processes and `/tmp` are not. A waiting Agent with a
+  **live Job** keeps its Container (ticket 24's rule: a Container is never
+  stopped while any of its Agent's Jobs is alive); the grace starts again when
+  the last Job ends.
+- **The view it wakes into**: an Agent whose phase runs in a throw-away view of
+  the Sandbox (the read-only orchestrator, a scratch Slot) gets a **fresh**
+  view when it wakes, so what a Subagent integrated while it waited is in it. A
+  persistent Overlay is the Agent's own and is never refreshed; a Review view of
+  a Checkpoint does not move, and its writes belong to the reviewer's round.
+
+### Background Subagents: `propose_subagent { …, wait: false }`
+
+`propose_subagent` gained an optional `wait` (boolean, default **true**): the
+multi-task Workflow's way of letting an orchestrator hand work out and go on
+without it.
+
+- **`wait: true` (the default) is unchanged**: the Subagent or batch runs inside
+  the orchestrator's turn and the outcomes come back together as the
+  `subagent-result` opening (tickets 20 and 21).
+- **`wait: false`**: `host.startSubagents(requests)` (new `WorkflowHost` member)
+  starts the children and returns their ids at once. The orchestrator's next
+  visit opens with purpose **`subagent-spawned`** (`## Subagent sa-1 is running
+  in the background …`), which tells it the ids and that `wait { "for":
+  ["child_finished"] }` sleeps until one finishes.
+- **The outcome** of each background child is recorded on its `Subagent` (as for
+  any child: report, verdict, Integration) and handed to the parent Agent as a
+  durable wake (`child_finished`) plus the `child_finished` event on the bus: it
+  wakes a waiting orchestrator, and reaches one that did not wait at its next
+  turn boundary. Exactly once either way.
+- `host.subagentOutcomes()` (new) is every finished Subagent of the run, in
+  proposal order. The multi-task Workflow refreshes `data.outcomes` from it when
+  the orchestrator submits, so the **reviewer** sees the outcomes of Subagents
+  the orchestrator never awaited.
+- A Session that completes or aborts with a background child still running
+  **stops it** (bounded wait, then the child's run is ended and its record keeps
+  the state it was in). The child's Integrations are applied when its batch is
+  over, in proposal order, as for `runSubagents`.
+- `parseSubagentProposals` refuses a `wait` that is not a boolean; `'wait`,
+  when given, must be true or false`.
+
+### Durability: the `agent_waits` and `wait_wakes` tables
+
+`SCHEMA_VERSION` is **19** (migration 19).
+
+| Table | Columns |
+| --- | --- |
+| `agent_waits` | one row per waiting Agent: `session_id`, `agent_slot`, `wait_id`, `kinds` (JSON), `timeout_ms`, `deadline_at` (absolute, null without a timeout), `created_at` |
+| `wait_wakes` | one row per wake owed to an Agent: `id`, `session_id`, `agent_slot`, `kind`, `ref`, `wait_id`, `text` (the wake message, rendered when the event matched), `created_at`, `delivered_at` |
+
+Both tables cascade with their Session (`ON DELETE CASCADE`).
+
+- **Across a restart**: the wait row is the durable half. The restarted Factory
+  replays the phase, `inspectPhase` sees a `wait` call at the end of the
+  transcript → the phase resumes **waiting** (nothing owed) or **delivers what
+  is owed**, and the timer is re-armed from `deadline_at`. The wait row is
+  written just after the `wait` tool result, so a crash in between leaves the
+  transcript as the record: the call's arguments say what was waited for and the
+  result's date is what the deadline is recomputed from.
+- **Pause**: a paused Session's wake still arrives — the message reaches the
+  transcript and the Agent's next request parks at the pause gate until the
+  Session is resumed. Nothing is delivered twice.
+- **Abort**: the waiting Agent is released, its wait row, its timer and every
+  wake of the Session are dropped, and the endpoint refuses further messages
+  (`409 invalid_state`).
+- **Close (a graceful shutdown)**: every timer is cancelled and every waiting
+  Agent released; the wait rows and undelivered wakes **stay**, so the next start
+  resumes the wait — from the deadline, delivering the wake once.
+- **A Session that is over** (completed, failed or aborted, or aborted with no
+  live run) drops every wait and every wake of it. `archive`, `delete` and
+  `purge` clear them too (the rows cascade with the Session row).
+
+### Tests (ticket 25)
+
+- `test/wait-factory.test.ts`: the bus (delivery, unsubscribe, a throwing
+  listener, timers firing/cancelled/re-armed/overdue/closed); `parseWaitArgs` and
+  the texts; `inspectPhase` reading a wait call (`next: "wait"`, no nudge, a
+  refused wait is no wait); the binder's control-tool rules for `wait`
+  (alone-in-turn, one per turn, any state, any Role, `Correction:` on illegal
+  arguments); the Waiting section of the assembled system prompt; and an
+  in-process Factory for a restart while waiting (no new request, no interrupted
+  tool call, the human message delivered once), a paused Session's wake, an abort
+  while waiting, two events while waiting (the second delivered before the next
+  wait), a background Subagent's outcome reaching the waiting orchestrator and
+  the reviewer, the store's one-wait-per-Agent and one-wake-per-record rules, and
+  no Provider slot held (`ProviderLimiter.inFlight()`).
+- `test/wait-e2e.test.ts` (a real daemon, rootless Podman Containers and the
+  faux provider): the four wake sources — timer (no model request until the
+  timeout passes), job completed (one completion message, `job_output` after the
+  wake), human message, child finished (a `wait: false` Subagent, the
+  `subagent-spawned` opening, the wake with the child's outcome, the
+  orchestrator reading the child's file after the wake, the reviewer's view of
+  the outcome); with the faux Provider capped at concurrency 1 another Session's
+  three requests go through while an Agent waits; and a timer wait surviving a
+  SIGKILL (the restarted daemon wakes it from the deadlined time, one wake).
+- `test/wait-container-e2e.test.ts`: a waiting Agent's Container stops after the
+  idle grace with no Job and starts again on the wake with the same mounts and
+  the same files; a waiting Agent with a live Job keeps its Container past the
+  grace until the Job ends.
+- `test/dashboard-waiting.test.ts` (Chromium): the Session page's badge says
+  `waiting` with `.status-waiting`, the overview's Active Agents line says
+  `worker (waiting)`, and both follow the wake live over the WebSocket.
+
 ## Deliberately not here yet
 
 - **CLI flags for the limits and the budget**: `pat-a-mat launch` has no

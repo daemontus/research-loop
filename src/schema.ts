@@ -424,19 +424,26 @@ export const AgentRole = Type.Union(
 export type AgentRole = Static<typeof AgentRole>;
 
 /**
- * Whether an Agent is running a turn, waiting for a Provider slot, idle
- * between turns, done or failed.
+ * Whether an Agent is running a turn, waiting for a Provider slot, waiting on
+ * the event bus, idle between turns, done or failed.
  *
  * `queued` is the visible wait of ticket 05: the Agent wants to make a model
  * request but a Provider limit holds it back — the concurrency semaphore of
  * its Provider (or of the model's override), the Provider's request budget, or
  * a backoff after a throttle or outage error. An Agent that is `queued` starts
  * no request and holds no slot.
+ *
+ * `waiting` is the Agent's own Wait (ticket 25): it called the `wait` control
+ * tool and is asleep on the event bus until a Job finishes, a human message
+ * arrives, a timer passes or a Subagent finishes. A waiting Agent makes no
+ * model request, holds no Provider slot, and its Container is stopped after
+ * the idle grace period unless it has a live Job (ticket 12).
  */
 export const AgentStatus = Type.Union(
   [
     Type.Literal("idle"),
     Type.Literal("queued"),
+    Type.Literal("waiting"),
     Type.Literal("working"),
     Type.Literal("done"),
     Type.Literal("failed"),
@@ -1847,7 +1854,12 @@ export type TranscriptSource = Static<typeof TranscriptSource>;
  * ended, delivered at the Agent's next turn boundary whether the Agent asked
  * for it or not. It is not a nudge: it never counts against the Workflow's
  * nudge budget and a phase's opening message is still the one the phase is
- * waiting for.
+ * waiting for. `wait-wake` is the wake message of a `wait` (ticket 25): the
+ * message that says the wait is over and what happened — a Job's completion
+ * message is a `job-completed` one, a human message a `human` one, and a
+ * timer's or a Subagent's wake arrives as `wait-wake`. `subagent-spawned` is
+ * the multi-task Workflow's opening after it started Subagents in the
+ * background (ticket 25: `propose_subagent` with `wait: false`).
  */
 export const TranscriptPurpose = Type.Union(
   [
@@ -1865,6 +1877,8 @@ export const TranscriptPurpose = Type.Union(
     Type.Literal("subagent-result"),
     Type.Literal("human"),
     Type.Literal("job-completed"),
+    Type.Literal("wait-wake"),
+    Type.Literal("subagent-spawned"),
   ],
   { $id: "TranscriptPurpose" },
 );
@@ -1905,6 +1919,13 @@ export const TranscriptEntry = Type.Object(
         description:
           "for a `job-completed` message (ticket 24): the Job the message is about, so a completion " +
           "message interrupted by a crash is delivered exactly once",
+      }),
+    ),
+    waitWakeId: Type.Optional(
+      Type.String({
+        description:
+          "for a wake message of a `wait` (ticket 25): the wake the message delivers, so a wake interrupted " +
+          "by a crash is delivered exactly once",
       }),
     ),
     message: Type.Unknown({ description: "the pi-ai message object, verbatim" }),

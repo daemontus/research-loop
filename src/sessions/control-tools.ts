@@ -15,6 +15,7 @@ import type { TObject } from "typebox";
 
 import type { AgentRole } from "../schema.ts";
 import { defineTool, type ToolResultBody } from "../tools/tool.ts";
+import type { WaitPlan } from "./wait.ts";
 
 /** What an Agent handed over when its control tool call was accepted. */
 export interface Handoff {
@@ -34,6 +35,12 @@ export interface ControlState {
   legal: string[];
   /** The handoff accepted in this phase, if any. */
   handoff: Handoff | null;
+  /**
+   * The wait a `wait` control tool call asked for (ticket 25), until the phase
+   * takes it: a sleep ends the turn like a handoff does, but it hands nothing
+   * over — the Workflow's state does not move.
+   */
+  wait: WaitPlan | null;
 }
 
 /** A control tool a Workflow offers. */
@@ -56,7 +63,24 @@ export interface ControlToolSpec {
    * install, say) is not one.
    */
   reviewRejection?: boolean;
+  /**
+   * True for a control tool that ends the turn **without handing anything
+   * over** (ticket 25: `wait`): it sets `state.wait` instead of `state.handoff`
+   * and the phase puts the Agent to wait. `prepareSleep` reads its arguments
+   * and writes `state.wait`.
+   */
+  sleep?: boolean;
+  /**
+   * True for a control tool that is legal in every state of every Workflow,
+   * whatever the Agent's Role (`wait`): the state's `legal` list and the Role
+   * check do not apply to it. Only the "one control tool call per turn, alone
+   * in its turn" rules still do.
+   */
+  alwaysLegal?: boolean;
 }
+
+/** What `prepareSleep` came to: the refusal to hand back, or the accepted text. */
+export type SleepPreparation = { reason: string } | { accepted: string };
 
 /** Options for binding a Workflow's control tools to one Agent. */
 export interface BindControlToolsOptions {
@@ -77,11 +101,20 @@ export interface BindControlToolsOptions {
    * illegal move gets, and changes nothing.
    */
   validateTool?: (tool: string, params: Record<string, unknown>) => string | null;
+  /**
+   * Called for the sleep control tool (`wait`, ticket 25) once the call is
+   * otherwise legal. It reads the call's arguments: a refusal comes back as a
+   * reason (the same `Correction:` an illegal move gets, and nothing changes);
+   * on success it records what the Agent waits for in `state.wait` and returns
+   * the text the Agent is told. A Workflow's own `validateTool` is not asked
+   * about a sleep call: a wait is never a Workflow state's business.
+   */
+  prepareSleep?: (params: Record<string, unknown>) => SleepPreparation;
 }
 
 /** A fresh control state, before any phase has begun. */
 export function newControlState(): ControlState {
-  return { status: "", activeSlot: null, legal: [], handoff: null };
+  return { status: "", activeSlot: null, legal: [], handoff: null, wait: null };
 }
 
 /** Why a call is illegal, or null when it is legal. */
@@ -96,14 +129,16 @@ export function invalidReason(
   if (state.activeSlot !== slot) {
     return `it is not the ${slot}'s turn (${state.activeSlot === null ? "nothing is running" : `${state.activeSlot} is working`}).`;
   }
-  if (!spec.roles.includes(options.role)) {
-    return (
-      `${spec.name} belongs to the ${spec.roles.join(" or ")} Role; ` +
-      `you are the ${options.role}${slot !== options.role ? ` (Slot ${slot})` : ""}.`
-    );
-  }
-  if (!state.legal.includes(spec.name)) {
-    return `${spec.name} is not a legal control tool in the state ${state.status}.`;
+  if (spec.alwaysLegal !== true) {
+    if (!spec.roles.includes(options.role)) {
+      return (
+        `${spec.name} belongs to the ${spec.roles.join(" or ")} Role; ` +
+        `you are the ${options.role}${slot !== options.role ? ` (Slot ${slot})` : ""}.`
+      );
+    }
+    if (!state.legal.includes(spec.name)) {
+      return `${spec.name} is not a legal control tool in the state ${state.status}.`;
+    }
   }
   if (options.toolCallsInCurrentTurn() > 1) {
     return `a control tool must be the only tool call in its turn, and this turn calls ${options.toolCallsInCurrentTurn()} tools.`;
@@ -123,7 +158,18 @@ export function bindControlTools(specs: readonly ControlToolSpec[], options: Bin
       description: spec.description,
       parameters: spec.parameters,
       execute: async (params): Promise<ToolResultBody> => {
-        const reason = invalidReason(spec, options) ?? options.validateTool?.(spec.name, params) ?? null;
+        // A sleep control tool (`wait`, ticket 25) is read by the Factory
+        // itself; every other control tool is validated by the Workflow.
+        let prepared: SleepPreparation | null = null;
+        let reason = invalidReason(spec, options);
+        if (reason === null) {
+          if (spec.sleep === true) {
+            prepared = options.prepareSleep?.(params) ?? { reason: `${spec.name} is not available in this Session.` };
+            if ("reason" in prepared) reason = prepared.reason;
+          } else {
+            reason = options.validateTool?.(spec.name, params) ?? null;
+          }
+        }
         if (reason !== null) {
           options.onIllegal?.({ tool: spec.name, reason });
           const legal = options.state.legal.length === 0 ? "none" : options.state.legal.join(", ");
@@ -138,6 +184,15 @@ export function bindControlTools(specs: readonly ControlToolSpec[], options: Bin
             ],
             details: {},
             isError: true,
+          };
+        }
+        if (spec.sleep === true) {
+          // The turn ends here; what the Agent waits for is in `state.wait`,
+          // which the phase that called this takes.
+          return {
+            content: [{ type: "text", text: (prepared as { accepted: string }).accepted }],
+            details: {},
+            terminate: true,
           };
         }
         options.state.handoff = {

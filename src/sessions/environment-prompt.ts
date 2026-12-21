@@ -40,6 +40,29 @@ export function environmentSection(environment: Environment): string {
 }
 
 /**
+ * The system-prompt section that says how to wait (ticket 25): every Agent of
+ * every Workflow has the `wait` control tool, and `sleep` in a `bash` call is
+ * never the way to wait for something outside the Session. The wording names
+ * the tool, the four wake sources of ticket 25 and what a wait costs (nothing),
+ * because an Agent that does not know a wait is free will fill the time with a
+ * loop of `sleep` calls and model requests.
+ */
+export function waitingSection(): string {
+  return [
+    "## Waiting",
+    "",
+    "Never wait by running `sleep` in `bash`, or any other loop that keeps a tool call open: it holds a model " +
+      "request and a Provider slot open and burns tokens for nothing. Use the `wait` control tool instead: " +
+      '`wait { "for": ["job_completed"], timeout? }` ends your turn and puts you to wait until a background Job ' +
+      "finishes (`job_completed`), the Operator sends you a message (`human_message`), a Subagent finishes " +
+      "(`child_finished`), or `timeout` milliseconds pass (`timer`).",
+    "While you wait you use no tokens and no Provider slot, and your Container may be stopped — your files stay " +
+      "in their mounts. A message wakes you and says what happened. A wait is the only tool call in its turn, it " +
+      "hands nothing over, and the Session's state does not change: when you wake you carry on in the same state.",
+  ].join("\n");
+}
+
+/**
  * The system-prompt section that lists the Session's skills. Null when the
  * Session has none: a prompt without skills says nothing about them.
  */
@@ -56,14 +79,15 @@ export function skillsSection(skills: readonly SkillListing[]): string | null {
 
 /**
  * The whole system prompt of an Agent: its Role's prompt, its Environment's
- * section and — when the Session has skills — the skills listing.
+ * section, the Waiting section (ticket 25) and — when the Session has skills —
+ * the skills listing.
  */
 export function systemPromptFor(
   rolePrompt: string,
   environment: Environment,
   skills: readonly SkillListing[] = [],
 ): string {
-  const sections = [rolePrompt, environmentSection(environment)];
+  const sections = [rolePrompt, environmentSection(environment), waitingSection()];
   const skillsText = skillsSection(skills);
   if (skillsText !== null) sections.push(skillsText);
   return sections.join("\n\n");

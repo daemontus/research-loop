@@ -154,6 +154,10 @@ function fakeHost(options: {
       runSubagents: async () => {
         throw new Error("this test's fake host has no Subagents");
       },
+      startSubagents: () => {
+        throw new Error("this test's fake host has no Subagents");
+      },
+      subagentOutcomes: () => [],
       runSubagent: async () => {
         throw new Error("this test's fake host has no Subagents");
       },

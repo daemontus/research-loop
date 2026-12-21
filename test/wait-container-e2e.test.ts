@@ -1,0 +1,225 @@
+/**
+ * Seam 1: a Container while its Agent waits (ticket 25) — a real daemon and
+ * real rootless Podman Containers.
+ *
+ * Two rules, one direction each:
+ *
+ * - an Agent that waits with **no live Job** is idle for the Container's sake:
+ *   its Container is stopped after the idle grace period, and the next tool
+ *   call after the wake starts it again from the same spec, with the same
+ *   mounts — the files written before the wait are still there;
+ * - an Agent that waits with a **live Job** keeps its Container: the Job's
+ *   process lives in it, so the grace period never stops it while the Job runs.
+ */
+import assert from "node:assert/strict";
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
+import { test } from "node:test";
+
+import { containerName } from "../src/container/podman.ts";
+import { getJson, postJson, putJson, startDaemonProcess, waitFor, type DaemonHandle } from "./helpers/daemon.ts";
+import { containerId, containersWithLabel, containerMountsOf, type ContainerMount } from "./helpers/podman.ts";
+import { sessionOf, textOf, toolResults, transcriptOf, waitForStatus, writeScript } from "./helpers/session.ts";
+import type { Session, TranscriptEntry } from "../src/schema.ts";
+
+function tempDir(t: { after: (fn: () => void) => void }, prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  return dir;
+}
+
+async function agentOf(daemon: DaemonHandle, sessionId: string, slot: string): Promise<Session["agents"][number] | null> {
+  const { status, body } = await getJson(`${daemon.url}/api/sessions/${sessionId}`, daemon.token);
+  if (status !== 200) return null;
+  return sessionOf(body).agents.find((agent) => agent.slot === slot) ?? null;
+}
+
+async function waitForAgent(
+  daemon: DaemonHandle,
+  sessionId: string,
+  slot: string,
+  label: string,
+  condition: (agent: Session["agents"][number]) => boolean,
+  timeoutMs = 60_000,
+): Promise<void> {
+  await waitFor(
+    `the ${slot} of ${sessionId} to be ${label}`,
+    async () => {
+      const agent = await agentOf(daemon, sessionId, slot);
+      return agent !== null && condition(agent) ? true : null;
+    },
+    { timeoutMs, intervalMs: 40 },
+  );
+}
+
+/** Set the idle grace period through the API (seconds). */
+async function setIdleGrace(daemon: DaemonHandle, seconds: number): Promise<void> {
+  const response = await putJson(`${daemon.url}/api/settings`, daemon.token, { idleGraceSeconds: seconds });
+  assert.equal(response.status, 200, `settings: ${JSON.stringify(response.body)}`);
+}
+
+const SUBMIT = (summary: string, report: string): Record<string, unknown> => ({
+  toolCalls: [{ name: "submit_result", arguments: { summary, report, artifacts: [] } }],
+});
+
+test("a waiting Agent's Container stops after the idle grace and starts again on wake, with its files", async (t) => {
+  const dir = tempDir(t, "pat-a-mat-wait-container-");
+  const scriptFile = writeScript(dir, "faux-script.json", {
+    agents: {
+      worker: [
+        // 1: write a file in the Sandbox (this is what starts the Container).
+        {
+          toolCalls: [
+            { id: "f1", name: "write_file", arguments: { path: "notes.txt", content: "kept while waiting\n" } },
+          ],
+        },
+        // 2: wait for the Operator: nothing to run, so the grace period starts.
+        { toolCalls: [{ id: "w1", name: "wait", arguments: { for: ["human_message"] } }] },
+        // 3: after the wake the Container has to be started again for this call.
+        { toolCalls: [{ id: "r1", name: "bash", arguments: { command: "cat notes.txt" } }] },
+        // 4: submit.
+        SUBMIT("waited in a stopped Container", "Wrote notes.txt, waited, and read it back after the wake."),
+      ],
+      // A slow reviewer: the worker's Container stays up for a moment after the
+      // wake, which is when the test reads its mounts again.
+      reviewer: [
+        {
+          delayMs: 1_500,
+          toolCalls: [{ id: "a1", name: "accept_result", arguments: { feedback: "accepted", verification: ["read the transcript"] } }],
+        },
+      ],
+    },
+  });
+  const daemon = await startDaemonProcess({ env: { PAT_A_MAT_FAUX_SCRIPT: scriptFile } });
+  t.after(() => daemon.stop());
+  // A short grace: three quarters of a second of waiting stops the Container.
+  await setIdleGrace(daemon, 1.5);
+
+  const launched = await postJson(`${daemon.url}/api/sessions`, daemon.token, {
+    prompt: "Write notes.txt, wait for the Operator, then read it back.",
+    model: "faux/m1",
+    autoApproveFinal: true,
+  });
+  assert.equal(launched.status, 201, JSON.stringify(launched.body));
+  const session = sessionOf(launched.body);
+  const label = `pat-a-mat.session=${session.id}`;
+  const container = containerName(session.id, "worker");
+
+  // The Container is up for the write, and the Agent is waiting for a message.
+  await waitForAgent(daemon, session.id, "worker", "waiting with its Container up", (agent) => agent.status === "waiting");
+  const runningId = await containerId(container);
+  assert.notEqual(runningId, null, "the worker's Container is up when the wait starts");
+  const mountsBefore: ContainerMount[] = await containerMountsOf(container);
+  assert.ok(mountsBefore.length > 0, "the Container has mounts");
+  assert.equal(
+    (await containersWithLabel(label)).length,
+    1,
+    "one Container for the waiting Agent, before the grace runs out",
+  );
+
+  // The grace runs out with no Job alive: the Container is **removed**.
+  await waitForAgent(
+    daemon,
+    session.id,
+    "worker",
+    "waiting with its Container stopped",
+    (agent) => agent.status === "waiting" && agent.container === "stopped",
+    30_000,
+  );
+  assert.deepEqual(await containersWithLabel(label), [], "the waiting Agent's Container is gone");
+  assert.equal(await containerId(container), null);
+  assert.equal((await agentOf(daemon, session.id, "worker"))?.status, "waiting", "the Agent is still waiting");
+
+  // The Operator's message wakes it: the Container starts again for its tool
+  // call, from the same spec with the same mounts.
+  const sent = await postJson(`${daemon.url}/api/sessions/${session.id}/agents/worker/messages`, daemon.token, {
+    text: "Carry on and read the file back.",
+  });
+  assert.equal(sent.status, 201, JSON.stringify(sent.body));
+  const restarted = await waitFor(
+    "the worker's Container to start again after the wake",
+    async () => {
+      const id = await containerId(container);
+      return id === null ? null : id;
+    },
+    { timeoutMs: 60_000, intervalMs: 100 },
+  );
+  assert.equal(await containerId(container), restarted);
+  const mountsAfter: ContainerMount[] = await containerMountsOf(container);
+  assert.deepEqual(mountsAfter, mountsBefore, "the restarted Container mounts exactly what it mounted before");
+
+  const finished = await waitForStatus(daemon, session.id, ["completed", "failed"]);
+  assert.equal(finished.status, "completed", `the Session failed: ${finished.error ?? ""}`);
+  const worker = await transcriptOf(daemon, session.id, "worker");
+  // The file written before the wait is still there: it lives in the mounts.
+  const read = toolResults(worker, "bash")[0] as TranscriptEntry;
+  assert.ok(read !== undefined, "the worker ran its read after the wake");
+  assert.equal(textOf(read).trim(), "kept while waiting");
+  const human = worker.filter((entry) => entry.purpose === "human");
+  assert.equal(human.length, 1, "the wake message was delivered once");
+  // The Container was removed and started again: `container` went stopped → running.
+  assert.equal(worker.filter((entry) => entry.purpose === "nudge").length, 0);
+});
+
+test("a waiting Agent with a live Job keeps its Container until the Job ends", async (t) => {
+  const dir = tempDir(t, "pat-a-mat-wait-job-container-");
+  const scriptFile = writeScript(dir, "faux-script.json", {
+    agents: {
+      worker: [
+        // 1: a Job that outlives the idle grace by far.
+        {
+          toolCalls: [
+            {
+              id: "b1",
+              name: "bash",
+              arguments: { command: "sh -c 'sleep 4; echo done'", background: true },
+            },
+          ],
+        },
+        // 2: wait for it: the Job's process is inside the Container.
+        { toolCalls: [{ id: "w1", name: "wait", arguments: { for: ["job_completed"], timeout: 60_000 } }] },
+        // 3: submit once the Job has reported back.
+        SUBMIT("waited with a Job running", "Waited for a Job that outlived the idle grace."),
+      ],
+      reviewer: [
+        { toolCalls: [{ id: "a1", name: "accept_result", arguments: { feedback: "accepted", verification: ["read the transcript"] } }] },
+      ],
+    },
+  });
+  const daemon = await startDaemonProcess({ env: { PAT_A_MAT_FAUX_SCRIPT: scriptFile } });
+  t.after(() => daemon.stop());
+  // The same short grace as the other test: a Container with no live Job would
+  // go long before the 4 s Job ends.
+  await setIdleGrace(daemon, 0.5);
+
+  const launched = await postJson(`${daemon.url}/api/sessions`, daemon.token, {
+    prompt: "Start a slow Job, wait for it, then submit.",
+    model: "faux/m1",
+    autoApproveFinal: true,
+  });
+  assert.equal(launched.status, 201, JSON.stringify(launched.body));
+  const session = sessionOf(launched.body);
+  const container = containerName(session.id, "worker");
+
+  await waitForAgent(daemon, session.id, "worker", "waiting", (agent) => agent.status === "waiting");
+  const upBefore = await containerId(container);
+  assert.notEqual(upBefore, null, "the Container is up when the wait starts");
+
+  // Wait out more than two grace periods while the Job runs: the Container is
+  // still there, because a Job's process lives in it.
+  await new Promise((resolve) => setTimeout(resolve, 1_500));
+  const stillThere = await agentOf(daemon, session.id, "worker");
+  assert.equal(stillThere?.status, "waiting", "the Agent is waiting for the Job");
+  assert.equal(stillThere?.container, "running", "the Container was kept while the Job ran");
+  assert.equal(await containerId(container), upBefore, "it is the same Container, not a new one");
+
+  // The Job ends: its completion message wakes the Agent and the Session completes.
+  const finished = await waitForStatus(daemon, session.id, ["completed", "failed"]);
+  assert.equal(finished.status, "completed", `the Session failed: ${finished.error ?? ""}`);
+  const worker = await transcriptOf(daemon, session.id, "worker");
+  const completions = worker.filter((entry) => entry.purpose === "job-completed");
+  assert.equal(completions.length, 1, "one completion message, delivered as the wake");
+  assert.equal(typeof completions[0]?.waitWakeId, "string", "the completion message is the wait's wake message");
+  assert.match(textOf(completions[0] as TranscriptEntry), /exit code 0/);
+});

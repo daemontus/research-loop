@@ -509,6 +509,18 @@ export class ProviderLimiter {
     return this.#limits;
   }
 
+  /**
+   * The requests in flight right now, for tests and diagnostics: the
+   * Provider's own concurrency bucket and each model's override bucket. A
+   * Session's Agent that is paused or waiting on the event bus is in none of
+   * them (ticket 25): it makes no request, so it holds no slot.
+   */
+  inFlight(): { provider: number; models: Record<string, number> } {
+    const models: Record<string, number> = {};
+    for (const [modelId, bucket] of this.#modelBuckets) models[modelId] = bucket.semaphore.inFlight;
+    return { provider: this.#providerBucket.semaphore.inFlight, models };
+  }
+
   /** The backoff level and outage state, for tests and diagnostics. */
   diagnostics(): { throttleLevel: number; outage: { startedAt: number; attempts: number } | null } {
     return { throttleLevel: this.#throttleLevel, outage: this.#outage === null ? null : { ...this.#outage } };

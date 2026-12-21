@@ -287,6 +287,10 @@ function oneShotHost(options: {
       runSubagents: async () => {
         throw new Error("no Subagents in this test");
       },
+      startSubagents: () => {
+        throw new Error("no Subagents in this test");
+      },
+      subagentOutcomes: () => [],
     },
   };
   return { host, phases, blocks, effects };

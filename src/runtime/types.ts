@@ -49,6 +49,11 @@ export interface RecordedMessage {
    * `notice_at` never delivers the completion message twice.
    */
   jobId?: string;
+  /**
+   * For the wake message of a `wait` (ticket 25): the id of the wake it
+   * delivers, so a wake interrupted by a crash is delivered exactly once.
+   */
+  waitWakeId?: string;
   /** The pi-ai message object, verbatim; its `role` says what it is. */
   message: Message;
 }
@@ -82,6 +87,8 @@ export interface SendOptions {
   humanMessageId?: string;
   /** Sets the transcript entry's `jobId` (ticket 24): a Job's completion message. */
   jobId?: string;
+  /** Sets the transcript entry's `waitWakeId` (ticket 25): the wake message of a `wait`. */
+  waitWakeId?: string;
 }
 
 /** Why a run of the loop ended. */

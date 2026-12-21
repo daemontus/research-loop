@@ -172,10 +172,10 @@ test("the store records usage, keeps the rates applied and rolls totals up per A
   // ticket 22's: the tree limits and the token budget.
   assert.equal(
     SCHEMA_VERSION,
-    18,
+    19,
     "the usage records are migration 9; retention is 10, notices 11, notifications and recipients 12, " +
       "bindings 13, the Plan 14, Tiers and Subagents 15, Workflow options 16, limits and token budget 17, " +
-      "background Jobs 18",
+      "background Jobs 18, waits and wakes 19",
   );
   assert.deepEqual(store.usageTotals(), emptyUsageTotals(), "no requests yet");
 
