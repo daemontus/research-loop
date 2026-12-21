@@ -18,7 +18,15 @@ import path from "node:path";
 import { test } from "node:test";
 
 import { containerName } from "../src/container/podman.ts";
-import { getJson, postJson, putJson, startDaemonProcess, waitFor, type DaemonHandle } from "./helpers/daemon.ts";
+import {
+  getJson,
+  postJson,
+  putJson,
+  removeTestHome,
+  startDaemonProcess,
+  waitFor,
+  type DaemonHandle,
+} from "./helpers/daemon.ts";
 import { containerId, containersWithLabel, containerMountsOf, type ContainerMount } from "./helpers/podman.ts";
 import { sessionOf, textOf, toolResults, transcriptOf, waitForStatus, writeScript } from "./helpers/session.ts";
 import type { Session, TranscriptEntry } from "../src/schema.ts";
@@ -223,3 +231,73 @@ test("a waiting Agent with a live Job keeps its Container until the Job ends", a
   assert.equal(typeof completions[0]?.waitWakeId, "string", "the completion message is the wait's wake message");
   assert.match(textOf(completions[0] as TranscriptEntry), /exit code 0/);
 });
+
+test("a job_completed wait survives a SIGKILL: the restarted daemon delivers the Job's completion message once", async (t) => {
+  const dir = tempDir(t, "pat-a-mat-wait-job-kill-");
+  const home = path.join(dir, "home");
+  const scriptFile = writeScript(dir, "faux-script.json", {
+    agents: {
+      worker: [
+        // 1: a Job that outlives the crash.
+        {
+          toolCalls: [
+            { id: "b1", name: "bash", arguments: { command: "sh -c 'sleep 3; echo done; exit 0'", background: true } },
+          ],
+        },
+        // 2: wait for it.
+        { toolCalls: [{ id: "w1", name: "wait", arguments: { for: ["job_completed"], timeout: 60_000 } }] },
+        // 3: submit once the Job has reported back.
+        SUBMIT("waited across a crash", "The Job finished while the daemon was down; the wait woke it once."),
+      ],
+      reviewer: [
+        { toolCalls: [{ id: "a1", name: "accept_result", arguments: { feedback: "accepted", verification: ["read the transcript"] } }] },
+      ],
+    },
+  });
+  const env = { PAT_A_MAT_FAUX_SCRIPT: scriptFile };
+  let daemon: DaemonHandle | null = null;
+  t.after(async () => {
+    await daemon?.stop();
+    removeTestHome(home);
+  });
+  daemon = await startDaemonProcess({ home, env });
+  const launched = await postJson(`${daemon.url}/api/sessions`, daemon.token, {
+    prompt: "Start a slow Job and wait for it across a crash.",
+    model: "faux/m1",
+    autoApproveFinal: true,
+  });
+  assert.equal(launched.status, 201, JSON.stringify(launched.body));
+  const session = sessionOf(launched.body);
+  await waitForAgent(daemon, session.id, "worker", "waiting", (agent) => agent.status === "waiting");
+  const jobsBefore = await jobsOf(daemon, session.id);
+  assert.equal(jobsBefore[0]?.status, "running", "the Job is running in the kept Container when the daemon dies");
+
+  // The daemon is killed while the Agent waits and its Job runs on.
+  await daemon.crash();
+  daemon = await startDaemonProcess({ home, env });
+  const finished = await waitForStatus(daemon, session.id, ["completed", "failed"]);
+  assert.equal(finished.status, "completed", `the Session failed: ${finished.error ?? ""}`);
+
+  const worker = await transcriptOf(daemon, session.id, "worker");
+  const completions = worker.filter((entry) => entry.purpose === "job-completed");
+  assert.equal(completions.length, 1, "the Job's completion message was delivered exactly once, across the crash");
+  assert.equal(completions[0]?.jobId, "job-1");
+  assert.match(textOf(completions[0] as TranscriptEntry), /exit code 0/);
+  assert.equal(worker.filter((entry) => entry.purpose === "nudge").length, 0);
+  assert.equal(worker.filter((entry) => entry.role === "assistant").length, 3, "one turn per scripted turn");
+  const jobsAfter = await jobsOf(daemon, session.id);
+  assert.equal(jobsAfter[0]?.status, "exited");
+  assert.equal(jobsAfter[0]?.exitCode, 0);
+  assert.equal(jobsAfter[0]?.completionDelivered, true);
+});
+
+/** One Agent's Jobs, through the API. */
+async function jobsOf(
+  daemon: DaemonHandle,
+  sessionId: string,
+): Promise<Array<{ id: string; status: string; exitCode: number | null; completionDelivered: boolean }>> {
+  const { status, body } = await getJson(`${daemon.url}/api/sessions/${sessionId}/agents/worker/jobs`, daemon.token);
+  assert.equal(status, 200, `jobs: ${JSON.stringify(body)}`);
+  return (body as { jobs: Array<{ id: string; status: string; exitCode: number | null; completionDelivered: boolean }> })
+    .jobs;
+}

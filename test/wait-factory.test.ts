@@ -722,6 +722,44 @@ test("aborting a Session while an Agent waits cancels the wait, its timer and it
   assert.equal(transcriptLines(h.home, launched.id, "worker").filter((e) => e.role === "assistant").length, 1);
 });
 
+test("closing the Factory with a long wait pending returns at once and keeps the wait for the resume", async (t) => {
+  const h = harness(t, [
+    { toolCalls: [{ name: "wait", arguments: { for: ["timer"], timeout: 600_000 } }] },
+    { text: "Never reached in this test." },
+  ]);
+  const factory = h.factory();
+  const launched = await factory.launch({
+    prompt: "Wait for a timer nobody will wait for.",
+    model: "faux/m1",
+    autoApproveFinal: true,
+  });
+  await waitForAgentStatus(h.store, launched.id, "worker", "waiting");
+  const waits = h.store.listAgentWaits(launched.id);
+  assert.equal(waits.length, 1);
+  assert.equal(typeof waits[0]?.deadlineAt, "string");
+
+  // The Factory shuts down: the timer of a wait that had ten minutes left does
+  // not hold it, and the wait itself stays for the resume.
+  const started = Date.now();
+  await factory.close();
+  const took = Date.now() - started;
+  assert.ok(took < 10_000, `close() took ${took} ms with a ten-minute wait pending`);
+  assert.equal(h.store.getSession(launched.id)?.status, "worker_working", "a closed Session keeps its status");
+  assert.equal(h.store.listAgentWaits(launched.id).length, 1, "the wait is kept for the resumed Session");
+
+  // The next start resumes the wait on the bus — and, the deadline being far
+  // away, makes no request and sends no message.
+  const second = h.factory();
+  await second.recover();
+  await waitForAgentStatus(h.store, launched.id, "worker", "waiting");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(readTrace(h.trace).length, 1, "no model request after the resume: it is still waiting");
+  // The third way out: the Session ends here, and the Agent's wait goes with it.
+  await second.abort(launched.id);
+  assert.equal(h.store.getSession(launched.id)?.status, "aborted");
+  assert.equal(h.store.listAgentWaits(launched.id).length, 0);
+});
+
 test("two events while an Agent waits: the first wakes it, the second is delivered at the next boundary, oldest first", async (t) => {
   const h = harness(t, [
     { toolCalls: [{ name: "wait", arguments: { for: ["human_message"] } }] },

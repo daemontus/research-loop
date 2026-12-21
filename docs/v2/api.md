@@ -4281,8 +4281,10 @@ Both tables cascade with their Session (`ON DELETE CASCADE`).
   wake of the Session are dropped, and the endpoint refuses further messages
   (`409 invalid_state`).
 - **Close (a graceful shutdown)**: every timer is cancelled and every waiting
-  Agent released; the wait rows and undelivered wakes **stay**, so the next start
-  resumes the wait — from the deadline, delivering the wake once.
+  Agent released; the wait rows and undelivered wakes **stay** (`#putToWait`'s
+  cleanup deletes the wait row only when the Session is not closing), so the
+  next start resumes the wait — from the deadline, delivering the wake once. A
+  wait with ten minutes left holds nothing: `close()` returns at once.
 - **A Session that is over** (completed, failed or aborted, or aborted with no
   live run) drops every wait and every wake of it. `archive`, `delete` and
   `purge` clear them too (the rows cascade with the Session row).

@@ -2711,7 +2711,11 @@ export class Factory {
       });
     } finally {
       this.#bus.cancelTimer(wait.waitId);
-      this.#store.deleteAgentWait(sessionId, agent.slot);
+      // A graceful shutdown keeps the wait row: it is the durable half of a
+      // wait, and the next start puts the Agent back on the bus from it (with
+      // the deadline it registered). Every other way out of the wait — a wake,
+      // an abort, the end of the Session — drops it.
+      if (!running.closed || running.aborted) this.#store.deleteAgentWait(sessionId, agent.slot);
     }
     this.#checkStopped(running);
     this.#log(`session ${sessionId}: the ${agent.slot} woke from its wait`);
