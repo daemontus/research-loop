@@ -2627,7 +2627,29 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     default-Environment build), `test/setup-browser.test.ts` 2 tests (~5.9 s: two
     daemons, Chromium, one Environment build), `test/pat-a-mat-home.test.ts` 3
     tests (~2.3 s) — 25 new tests, ~18 s of test time, and the adapted Dashboard
-    tests add one cheap `POST /api/setup/complete` each.
+    tests add one cheap `POST /api/setup/complete` each (the suite went from 318
+    to 343 tests).
+  - **The host's disk made the suite unusable for a while (read this, R1).** This
+    shared host's root filesystem went from ~19 GiB free to **0 bytes free** while
+    another run on it was compiling: three full `npm test` runs failed wholesale
+    with `409 disk_guard_active` (the disk guard's default threshold is 10 GiB and
+    every test daemon's data directory was on that filesystem) and one died of
+    `ENOSPC`. Two things helped and are worth keeping in mind: `PAT_A_MAT_TEST_HOME_ROOT`
+    exists in `test/helpers/daemon.ts` but only for homes the helper makes (several
+    existing tests create a home directly under `os.tmpdir()`), so the lever that
+    covers **all** of them is **`TMPDIR`**: `TMPDIR=/dev/shm/tmp npm test` puts
+    every temporary data directory on the 62 GiB tmpfs, which also takes the disk
+    guard out of the picture. The two green full runs reported here (343 tests:
+    **333 s** at load ~3 and **154 s** at load ~1.5) both used that `TMPDIR`; the
+    same suite at load 22–35 flaked on the timing-sensitive files
+    (`container-lifecycle`, `idle-monitor`, `dashboard-lazy`,
+    `notifications-e2e`) exactly as earlier tickets recorded. Nothing in the
+    committed code depends on `TMPDIR`.
+  - **Fixed a pre-existing flake:** `test/secrets-redact.test.ts`'s
+    "Replacing a value keeps createdAt and moves updatedAt" compared two
+    millisecond timestamps taken microseconds apart and failed ~40% of runs (5
+    runs in a row confirmed it). The test now waits 5 ms before the replace; the
+    assertion is unchanged.
 
 ## Decisions for human review
 
@@ -4945,6 +4967,18 @@ $ node --test test/pat-a-mat-home.test.ts
   environments/) and the CLI finds its token through PAT_A_MAT_HOME; the
   unit and plist carry the resolved directory for PAT_A_MAT_HOME, --home, an
   XDG_DATA_HOME and the plain default.
+
+$ TMPDIR=/dev/shm/tmp npm test          # the whole suite
+  343 tests, 343 pass, 0 fail, 0 skipped — twice: 333 s at load ~3 and 154 s
+  at load ~1.5. (TMPDIR was on the 62 GiB tmpfs because this host's root
+  filesystem had under 10 GiB free; see the note in "Notes for later
+  tickets" → 17. Earlier runs on the same code: 342/343 with the pre-existing
+  test/secrets-redact.test.ts millisecond flake, now fixed; and three runs
+  lost to the host's filesystem filling to 0 bytes: 409 disk_guard_active on
+  every Session launch, then ENOSPC.)
+
+$ cd v1 && npm test
+  229 tests, 229 pass.
 ```
 
 ## Milestone summaries

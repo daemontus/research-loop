@@ -357,6 +357,16 @@ real LLM, no API keys. The run's global setup (`test/global-setup.ts`) builds th
 images a run needs — the default **Environment** image and the nested-Podman base image
 (Debian with Podman, plus the saved `hello-world` image the nested test loads offline) —
 and its teardown removes what the test run created, so Podman is left as it was found.
+The teardown also fails the run if the machine's real service directories
+(`~/.config/systemd/user`, `~/Library/LaunchAgents`) changed: no test installs or enables
+a real service unit (`pat-a-mat install-service` is always pointed at a temporary
+directory).
+
+The temporary data directories go under the system temp folder (`os.tmpdir()`, which
+honours `TMPDIR`). On a machine whose filesystem holding it has less than the disk
+guard's default 10 GiB free, every test daemon's guard is active and Sessions refuse to
+launch (`409 disk_guard_active`): point `TMPDIR` at a roomier filesystem for the run,
+e.g. `TMPDIR=/dev/shm/tmp npm test` when `/dev/shm` is a large tmpfs.
 
 The Dashboard browser test needs Playwright's Chromium once:
 
