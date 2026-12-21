@@ -79,7 +79,7 @@ export const MULTI_TASK_OPTIONS: Readonly<Record<string, WorkflowOptionSpec>> = 
 };
 
 /** The name of the multi-task Workflow's implicit Tier that binds a child's worker to the integration worker. */
-export const INTEGRATION_TIER_NAME = "integration";
+const INTEGRATION_TIER_NAME = "integration";
 
 /**
  * The multi-task Workflow's implicit Tier (ticket 21): `propose_subagent

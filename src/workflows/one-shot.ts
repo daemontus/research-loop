@@ -189,7 +189,7 @@ export function reviewerTaskMessage(prompt: string, handoff: Handoff, round: num
 }
 
 /** Read a `propose_skill_install` handoff's parameters defensively. */
-export function skillProposalOf(params: Record<string, unknown>): SkillProposal {
+function skillProposalOf(params: Record<string, unknown>): SkillProposal {
   const name = typeof params.name === "string" ? params.name.trim() : "";
   const reason = typeof params.reason === "string" ? params.reason.trim() : "";
   const from = typeof params.from === "string" ? params.from.trim() : "";
