@@ -9,6 +9,6 @@
 - Every compaction is logged with the strategy, tokens before and after, and cost, and these are visible on the agent page.
 
 **Acceptance criteria**
-- [ ] Seam-3 tests for truncation: the result fits the budget, tool calls and their results stay paired, and the bootstrap message is kept.
-- [ ] End-to-end test: a Session crossing the context threshold compacts and continues, and the metrics are recorded.
+- [x] Seam-3 tests for truncation: the result fits the budget, tool calls and their results stay paired, and the bootstrap message is kept.
+- [x] End-to-end test: a Session crossing the context threshold compacts and continues, and the metrics are recorded.
 
