@@ -2463,8 +2463,8 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     `LaunchSessionRequest` and omits what was not given) and one test. The
     `--json` output is the `Session` record, so a new `Session` field shows up
     there with no CLI change. `--recipient` is repeatable and already maps to
-    `recipients`; 30's Project defaults will be the daemon's job, so the CLI
-    needs no change unless it gains a `--project` flag.
+    `recipients`; 30's Project defaults will be the daemon's business, so the
+    CLI needs no change unless it gains a `--project` flag.
   - **For R1:** the CLI is REST-only (no WebSocket, no transcript command, no
     polling command: `launch` prints the new Session and exits, `ls` is one GET).
     It has no `--token` option on purpose (a token in argv is in `ps`) — do not

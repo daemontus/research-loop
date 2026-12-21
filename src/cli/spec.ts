@@ -11,7 +11,7 @@
 export interface CliOption {
   /** The flag as it is typed, e.g. `--prompt`. */
   flag: string;
-  /** The value's placeholder (`<text>`); absent when the flag is a switch. */
+  /** The value's notation (`<text>`); absent when the flag is a switch. */
   value?: string;
   /** The option may be given more than once; every value is kept, in the order given. */
   repeatable?: boolean;
