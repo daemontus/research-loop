@@ -9,7 +9,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
 | [Tickets](#tickets) | the goal list and the ticket files, ticked |
 | [Notes for later tickets](#notes-for-later-tickets) | one entry per finished ticket: where the code is, the seams later tickets extend, gotchas, timings |
 | [Decisions for human review](#decisions-for-human-review) | every deviation from the spec, per ticket, oldest first; the acceptance demos of each ticket sit under it |
-| [Milestone summaries](#milestone-summaries) | what a milestone delivers, its known gaps and the revisit list (M1 is there) |
+| [Milestone summaries](#milestone-summaries) | what a milestone delivers, its known gaps and the revisit list (M1 and M2 are there) |
 
 ## Tickets
 
@@ -48,7 +48,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
 - [ ] 33: Running an epic  (`33-running-an-epic.md`)
 - [ ] 34: `@mention` commands  (`34-mention-commands.md`)
 - [x] R1: Milestone 1 review and hardening  (`R1-milestone-1-review-and-hardening.md`)
-- [ ] R2: Milestone 2 review and hardening  (`R2-milestone-2-review-and-hardening.md`)
+- [x] R2: Milestone 2 review and hardening  (`R2-milestone-2-review-and-hardening.md`)
 - [ ] R3: Milestone 4 review and hardening  (`R3-milestone-4-review-and-hardening.md`)
 - [ ] R4: Milestone 3 review and hardening  (`R4-milestone-3-review-and-hardening.md`)
 - [ ] R5: Final review  (`R5-final-review.md`)
@@ -2807,6 +2807,15 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
   - **Tests added (26):** `test/gitignore.test.ts` (7: the git-check-ignore comparison, nested repos, rules above a repo, parseGitignore syntax, the ignored-dir rule, Layer-stack resolution, `copyLayerPaths`), `test/parallel-subagents.test.ts` (13: batch parsing, a batch through a fake host, Corrections, `orchestratorWrites` on the state machine, the Conflict report renderer, the integration Tier, two children at once in an in-process Factory with `maxInFlight >= 2` and per-child Overlays, close/resume mid-batch, a child completed before its sibling and its Integration recovered on resume, abort mid-batch, pause/resume mid-batch, Workflow options at launch, `orchestratorWrites` across a restart — the stored option, the reopened Overlay over its pre-close upper, one freeze and one Integration), `test/parallel-subagents-e2e.test.ts` (4, real daemon + rootless Podman: disjoint parallel children + gitignored `target/` output dropped, same-file Conflict with the conflicting child finishing first + integration worker resolves, `orchestratorWrites`, and its root-scope Integration Conflict failing the Session with nothing of its Overlay applied), `test/dashboard-parallel.test.ts` (1 Playwright: two siblings live in the tree), plus two in `test/sandbox-store.test.ts` (one adapted, one new: excluded paths dropped at Integration, dropped deletion never removes a file, a filtered Layer verifies, an all-excluded Checkpoint adds no Layer). Existing tests adapted, honestly and additively: `test/usage-cost.test.ts` `SCHEMA_VERSION` 15 → 16; `test/agent-definitions.test.ts` `/api/workflows` += `options` and the multi-task title; `test/events-hub.test.ts` `sessionOf` += `options: {}`; the fake hosts of `test/multi-task.test.ts`, `test/planned-one-shot.test.ts`, `test/workflow-engine.test.ts` += `options`, `runSubagents`; `test/multi-task.test.ts`'s `outcome()` helper += `conflictReport: null`. No assertion was weakened.
   - **Timings:** 440 tests (414 existing + 26 new). Full `npm test` (`--test-concurrency=2`, `TMPDIR=/dev/shm/tmp` because the root filesystem had under 10 GiB free — see ticket 17's warning): **440/440 twice in a row on the committed tree — 202.7 s and 202.4 s** at load 1.4–3.3 (203.1 s and 208.6 s on the same tests one commit earlier; 438/438 in 190.5 s, 192.5 s, 199.1 s and 199.9 s before the last two tests were added; the advisor measured 627 s wall on its own ext4 `/tmp`). The new test files' own wall time: `gitignore` 0.2 s, `parallel-subagents` ~8 s, `parallel-subagents-e2e` ~15 s (three Sessions, five Containers' worth of work), `dashboard-parallel` ~4 s — the parallel Podman work adds roughly 15–20 s to the suite. `cd v1 && npm test` 229; `node scripts/v2/smoke-run.mjs` passes unchanged; glossary, `--noUnusedLocals` (both projects) and the export scan clean.
   - **Gotchas:** (0) two for the tests added after the review: an in-process Factory test with `orchestratorWrites` can exercise the orchestrator's write by putting the file straight into `overlays/orchestrator/upper` on the host (the fake ContainerRuntime starts no Container, so that is where its tools' writes would land); and a *failed* Session does not flatten the Sandbox (its stack is the base plus whatever integrated), so assert on `store.json`'s `stack` and the Layer trees rather than on a flattened Layer. (1) `host.integrate` for a child scope inside a batch is *deferred*: it returns before anything is applied, so a Workflow must not expect the stack to have changed on the next line (only the built-in one-shots call it, at their last transition). (2) `Subagent.integration` for a child of a batch is written at the end of the batch, not at the child's acceptance. (3) In tests, `t.after` hooks run in **registration order**: remove a temp dir in the same hook that closes the Factory (or after it), or `rmSync` hits `EBUSY` on a mounted Sandbox view. (4) An in-process Factory test that closes while a faux stream is in flight can trip `appendTrace` (`ENOENT`) if the trace file's directory is removed first — wait for the Sessions to finish, or keep the trace file inside the home you remove last. (5) `read_file` outputs are line-numbered (`     1\tA`); assert on that, not on the raw file text. (6) A Conflict report's lines are indented 4 spaces inside the orchestrator's opening, so regexes must allow `\s*` around the code fences. (7) The e2e for a gitignored `target/` needs a real repository in the Sandbox: a `host-path` source of a fixture `git init`-ed directory (plus `PUT /api/settings {importRoots}`); `host-path` copies `.git` too. (8) The orchestrator's bundled definition has read-only `allowedTools`, so `orchestratorWrites` only works because the Factory widens the tools of a read-only Slot an option turns into a writer — do not "simplify" that away.
+
+- **R2 (read before 23 onwards and anything that edits a Workflow, `docs/v2/workflows.md` or `scripts/v2/smoke-run.mjs`):**
+  - **The authoring API is one module now.** `src/workflows/index.ts` exports everything a Workflow imports: the definition and state types, `WorkflowHost`, `ControlToolSpec`, `Handoff`, the engine (`runWorkflow`, `WorkflowEngineHost`, `validateWorkflowDefinition`, `effectiveSlot`, `slotOverlayFor`, `validateSubagentProposals`, `nudgeMessage`, `MAX_NUDGES`) and the argument helpers (`stringParam`, `stringListParam` in the new `src/workflows/params.ts`). The three built-ins import from `./index.ts`. The index does **not** export the registry or the built-ins (no cycle): `BUILTIN_WORKFLOWS`, `WorkflowRegistry`, `workflowInfoOf` stay in `registry.ts`, the Plan model in `plan.ts`. A Workflow module under `src/workflows/` imports from `./index.ts`; `stringParam` is no longer in `one-shot.ts` (`stringListParam` is new).
+  - **What changed in the API (behaviour-preserving):** `WorkflowHost.savePlan` returns `Promise<void>` and is awaited like every other effect (`log` is the one synchronous call); `SlotOverlayWhen`, `FinalApprovalContext<D>`, `TerminalLogContext<D>` and `OpeningPurpose` (`TranscriptPurpose` minus `nudge` and `human`) are named types replacing inline shapes; the engine host callback `reviewRejectionLimit` is now `blockForReviewRejectionLimit` (it blocks the Session for the Operator); `validateSubagentProposals(host, children)` loops `{ index, batchSize }` for one `propose_subagent` call's children and the multi-task `validate` uses it. **A fake `WorkflowEngineHost` in a test needs the new callback name and an `async` `savePlan`.**
+  - **Two authoring rules are now checked at start-up** by `validateWorkflowDefinition`: a `legal` tool listed twice in one state, and a legal tool shared by two states of the same Slot (recovery counts a state's handoffs by tool in the Slot's whole transcript). Reuse across two *different* Slots is fine. **For 32/33 and any new Workflow:** give each state of a Slot its own legal tool names.
+  - **The guide and its compiled example.** `docs/v2/workflows.md` gained an authoring-API table and an "Author checklist"; every snippet imports from `./index.ts`. Its "A compact custom Workflow" block is mirrored in `test/workflow-author-api.test.ts`, which runs it on the engine, compares the mirror with the guide's block, checks that every export of `index.ts` is named in the guide, and that every `host.<name>` the guide writes is a `WorkflowHost` member (and every member is in the Effects table). **Add an export to `index.ts` → name it in the guide; the test will fail otherwise.**
+  - **The smoke run covers M2.** `node scripts/v2/smoke-run.mjs` (~31 s) runs three Sessions in one daemon: the R1 one-shot, a **planned one-shot** (Plan tasks `in progress` → `done`, an approved amendment to version 2, Final approval) and a **multi-task** from a temp git repository whose Import root is saved through the Settings page (two parallel Subagents conflicting on `shared.txt`, the Conflict report on disk, the integration worker's `Tier integration` node, the flattened `shared.txt` is `one\ntwo\n`). It rewrites the same script file before each launch (the faux Provider reads the script at every launch), and cleans up in `finally` even on a failure (exit 1). `docs/v2/smoke-test.md` steps 13–14 are the by-hand version with both scripts and what success looks like.
+  - **Test count and timings:** 475 tests (467 + 8 in `test/workflow-author-api.test.ts`); no existing assertion changed — the fakes' `savePlan` became `async` and their `reviewRejectionLimit` key became `blockForReviewRejectionLimit`. Baseline before the review: 467/467 in 211.4 s at load 2.1–2.8 (`TMPDIR=/dev/shm/tmp`); after the change 475/475 in 207.3 s at load 1.1–2.9; the final two runs are recorded below. `cd v1 && npm test` 229; glossary, `--noUnusedLocals` (both projects) and the export scan clean.
+  - **Gotchas:** (1) `test/slot-bindings-e2e.test.ts`'s unusable-model fixture is `nowhere/m1` now (`400 provider_not_configured`, message `no Provider "nowhere" is configured`) — no catalog Provider name in that test. (2) The smoke run needs `git` on `PATH` (it makes a temp repository under its temp dir; `--keep` keeps it with the screenshots). (3) Unused exports removed in R2: `SubagentProposalParse`, `amendmentOf`, `reviewerAmendmentMessage`, `reviewerPlanMessage` — the rest of the message builders are named in `workflows.md` and stay exported. (4) The engine's own host (`WorkflowEngineHost`) is not the author's `WorkflowHost`: `blockForReviewRejectionLimit`, `runPhase`, `setStatus`, `awaitFinalApproval`, `subagentId`, `data()` live on the former.
 
 ## Decisions for human review
 
@@ -5829,6 +5838,119 @@ been run on a Mac.
     `sessionOf` fixture, fake hosts' `options`/`runSubagents`, the `outcome()`
     helper's `conflictReport`); no assertion weakened.
 
+
+- **R2:** the Milestone 2 review and hardening. **No behaviour change** to any
+  Workflow run, **no ADR** (no architectural decision changed), no assertion
+  softened — the only test edits are the fakes' honest new shapes (`savePlan`
+  returns a Promise, `reviewRejectionLimit` renamed) and the one fixture below.
+  - **Engine API for authors** (`src/workflows/index.ts` is the one entry
+    point now): named context types (`FinalApprovalContext`,
+    `TerminalLogContext`), `SlotOverlayWhen`, `OpeningPurpose`;
+    `WorkflowHost.savePlan` returns `Promise<void>` like every other effect;
+    `stringParam`/`stringListParam` moved to `src/workflows/params.ts` (they
+    were in `one-shot.ts`); `validateSubagentProposals(host, children)` checks a
+    whole `propose_subagent` proposal as one batch; the engine-host callback
+    `reviewRejectionLimit` is now `blockForReviewRejectionLimit`; the orphaned
+    `WorkflowHost` doc comment moved to `WorkflowHost`; every export of the
+    module is documented in `docs/v2/workflows.md`.
+  - **Two documented authoring rules are now enforced by
+    `validateWorkflowDefinition`**: a `legal` tool listed twice in one state,
+    and a legal tool shared by two states of the same Slot (recovery counts a
+    state's handoffs by tool in the Slot's whole transcript). Both were prose
+    in `workflows.md` only; a definition that broke either would have
+    mis-replayed after a restart. Built-ins and every test Workflow obey them.
+  - **Dead exports removed** (the scan found them): `SubagentProposalParse`,
+    `amendmentOf`, `reviewerAmendmentMessage`, `reviewerPlanMessage`. The
+    message builders `workflows.md` names stay exported.
+  - **`test/slot-bindings-e2e.test.ts`'s "unusable model" fixture** no longer
+    names a real catalog Provider: `anthropic/claude-sonnet` →
+    `nowhere/m1`, still `400 provider_not_configured` (message `no Provider
+    "nowhere" is configured`). It never made a request before either.
+  - **The other small T18 leftovers named in the brief** — `#freeId` in
+    `src/agents/definitions.ts` and the definition-validation error order —
+    were inspected and left as they are: `#freeId` is a deterministic suffix
+    loop and both validation failures are `400 invalid_request` naming the
+    field.
+  - **The smoke run covers M2** (`scripts/v2/smoke-run.mjs`,
+    `docs/v2/smoke-test.md`): a planned one-shot Session (Plan tasks
+    `in progress` → `done`, an approved amendment to version 2) and a
+    multi-task Session from a temp git repository whose parallel Subagents
+    conflict on `shared.txt`, resolved by the bundled integration worker.
+    The script checks the Plan nodes, the three Subagent nodes and their
+    Integrations, the Conflict report on disk and the flattened `shared.txt`,
+    and cleans up in `finally` even on a failure (exit 1). It rewrites the
+    same faux script file before each launch.
+  - **Guide** (`docs/v2/workflows.md`): an authoring-API table, an author
+    checklist, updated snippets and names; its example is compiled and run by
+    `test/workflow-author-api.test.ts`, which also compares the guide's block
+    with the test's mirror, checks that every export of the authoring module
+    is named in the guide and that every `host.<name>` in the guide is a
+    `WorkflowHost` member.
+  - **What a human may want to decide:** whether `savePlan` should really be
+    awaited by Workflow authors (consistency with the other effects) rather
+    than staying synchronous; whether the new validator rules are strict
+    enough (a state's `opening().purpose` stability and the replay contract
+    still cannot be checked statically); whether the guide should also list
+    the built-ins' message builders (they stay exported, named in the flow
+    tables).
+### R2 acceptance demo
+
+The Milestone 2 review in one sitting: what R2 ran, what it changed and what it
+saw. (This host: Pop!_OS 24.04, Node 26.15.1, rootless Podman 4.9.3, Chromium
+161 from Playwright 1.66.1; the host is shared, so load is recorded with every
+run; all runs used `TMPDIR=/dev/shm/tmp` because the root filesystem's free
+space has been tight.)
+
+```
+$ npm run typecheck                      # clean (daemon and Dashboard)
+$ npx tsc -p tsconfig.json --noEmit --noUnusedLocals      # clean
+$ npx tsc -p web/tsconfig.json --noEmit --noUnusedLocals  # clean
+$ bash scripts/v2/check-glossary.sh      # 240 files checked, no avoided term found
+
+$ TMPDIR=/dev/shm/tmp npm test           # 475 tests in 89 files
+  before the review (3eed90a): 467 pass, 0 fail — 211.4 s at load 2.1–2.8
+  after the refactor:          475 pass, 0 fail — 207.3 s at load 1.1–2.9
+  final runs on the committed tree: see "the two final runs" below
+
+$ cd v1 && npm test                      # 229 pass, 0 fail — 1.9 s
+
+$ node scripts/v2/smoke-run.mjs          # exit 0, 31 s at load 1.8–2.1
+  (three Sessions: the M1 one-shot, the planned one-shot with a Plan and an
+   approved amendment to version 2, and the multi-task with two parallel
+   Subagents, a Conflict on shared.txt and the integration worker — recorded
+   in docs/v2/smoke-test.md → "The run recorded for R2")
+
+after the runs: podman ps -a / podman images empty (except the warnings on
+stderr), no pat-a-mat-* directory left under /dev/shm/tmp, git status clean
+```
+
+**What R2 changed** (all review; no new capability):
+
+| Area | Before | After |
+| --- | --- | --- |
+| authoring entry point | a Workflow imported types from `types.ts`, helpers from `engine.ts`, `stringParam` from `one-shot.ts` | one module, `src/workflows/index.ts`; `params.ts` holds the argument helpers; the built-ins import from the index |
+| effects | `savePlan` was synchronous while every other effect returned a Promise | `savePlan` returns `Promise<void>` and is awaited; `log` is documented as the one synchronous call |
+| contract types | inline `{ option, overlay }`, `{ data, host, prompt }`, `{ data, autoApproveFinal }`; opening purposes were any `TranscriptPurpose` | `SlotOverlayWhen`, `FinalApprovalContext<D>`, `TerminalLogContext<D>`, `OpeningPurpose` (no `nudge`/`human`) |
+| batch proposal check | the multi-task Workflow looped `validateSubagentProposal(child, { index, batchSize })` by hand | `validateSubagentProposals(host, children)` does the loop; the multi-task `validate` calls it |
+| engine host callback | `reviewRejectionLimit` (read like a getter) | `blockForReviewRejectionLimit` (it blocks the Session) |
+| authoring checks | duplicate legal tools and shared legal tools per Slot were prose only | `validateWorkflowDefinition` refuses both at start-up |
+| dead exports | 4 unused exports (`SubagentProposalParse`, `amendmentOf`, `reviewerAmendmentMessage`, `reviewerPlanMessage`) | unexported; the export scan is clean |
+| docs | `workflows.md` described the pre-review names; the smoke run covered M1 only | `workflows.md` matches the code symbol by symbol (checked by a test), an author checklist and API table added; the smoke run covers the planned one-shot and the multi-task Conflict |
+| tests | 467 | 475 (`test/workflow-author-api.test.ts`: the guide's example compiled and run, the doc drift check, the new validator rules, the batch helper, the param helpers) |
+
+**Flakiness:** no test flaked in any R2 run (the baseline, the post-refactor
+run and the final runs were all green first time). The suite's known
+sensitivity to host load (Podman being slow, not assertions racing) is
+unchanged; nothing was retried, no timeout raised, no assertion relaxed. The
+smoke run passed first time on both executions (with `--keep` while building
+it, then the recorded run).
+
+**What is still for the human:** the R2 decision bullet above (whether
+`savePlan` should be asynchronous, how strict the validator should be, whether
+the guide should list the built-ins' message builders) plus the M2 summary's
+revisit list below.
+
+
 ## Milestone summaries
 
 ### M1: factory core (tickets 01–17)
@@ -6054,3 +6176,252 @@ and no SMTP anywhere in the tests or in the smoke run.
 10. **Tickets 12–16's acceptance demos are recorded as prose** rather than as
     one re-runnable script; `scripts/v2/smoke-run.mjs` is the pattern to follow
     if the human wants each acceptance demo scripted.
+
+
+### M2: the workflow model (tickets 18–22)
+
+The milestone's acceptance, in one paragraph: a **Session** now runs a
+**Workflow** — TypeScript code in the bundle with **Slots** filled by **Agent
+definitions**, **Control tools** and a state machine on one generic engine —
+and three ship: **one-shot**, **planned one-shot** (a **Plan** of tasks with
+acceptance criteria, approved amendments and per-task **Checkpoints**) and
+**multi-task** (an orchestrator that proposes **Subagents**, one at a time or
+**parallel** in one proposal, integrated fast-forward in proposal order with
+`.gitignore`/Cache path exclusions, a **Conflict** reported with both versions
+and resolved by the bundled integration worker). **Tiers** and Workflow
+options adjust a child's bindings, and the Session's tree limits and **token
+budget** are enforced. The one **Dashboard** shows the Plan, the Subagent
+tree and the limits/budget; the faux Provider scripts every flow; no real
+LLM, no GitHub.
+
+#### What works
+
+- **Workflows as code, one authoring API.** `src/workflows/index.ts` exports
+  the whole authoring surface (definition/state types and contexts,
+  `WorkflowHost`, the engine and its helpers, `stringParam`/`stringListParam`,
+  `ControlToolSpec`/`Handoff`). A state's id is the Session status it writes
+  (a new state id is a new `SessionStatus`), the terminal state a Session
+  completes in is called `completed`, openings carry an `OpeningPurpose`, and
+  `validateWorkflowDefinition` refuses authoring mistakes when the registry is
+  built: an unknown Slot, a legal tool of the wrong Role, a tool listed twice,
+  a tool shared by two states of one Slot, an `overlayWhen` naming an
+  undeclared option, no `completed` terminal state, or a `WorkflowName`/built-in
+  disagreement. `GET /api/workflows` lists the built-ins with Slots, default
+  bindings and options; `FactoryOptions.workflows` registers a test Workflow;
+  the CLI's `--workflow` reads the schema union.
+- **Agent definitions and Slots.** Markdown files under
+  `<home>/agent-definitions/` with frontmatter (name, role, skills,
+  allowedTools, model, environment) and a body that is the system prompt; five
+  bundled (`worker`, `reviewer`, `orchestrator`, `planner`,
+  `integration-worker`) seeded when missing, editable, reset-able, never
+  deletable (`409 bundled_definition`); a malformed file is reported as a
+  problem, never a crash. A launch binds every Slot to a definition of the
+  Slot's Role (`bindings: { <slot>: { definition, model?, environment?,
+  skills? } }`, the Workflow's `defaultBindings` as fallback), with the
+  documented field-by-field precedence; every refusal (`missing_slot_binding`,
+  `unknown_agent_definition`, `invalid_agent_definition`, `role_mismatch`,
+  unknown Slot, unknown skill/Environment, unusable model) happens before any
+  Session, Sandbox or Agent exists. `allowedTools` filters only the generic
+  tools; the Workflow's control tools are always bound. The prompt (body +
+  `## Environment` + `## Skills`) is recorded as transcript entry 1; `#/agents`
+  edits definitions.
+- **The one-shot Workflow** on the engine (ported from ticket 03's runner),
+  with the skill-proposal flow (`propose_skill_install` → reviewer decision →
+  `host.installSkill`), 25 review rounds, `autoApproveFinal` and the
+  Final-approval gate.
+- **The planned one-shot and the Plan model.** Eleven control tools; the Plan
+  is built in chunks (`begin_plan`, `add_plan_tasks`, `submit_plan`), reviewed
+  (`approve_plan`, `request_plan_changes`), carried out task by task
+  (`complete_task` → a keyed Checkpoint → a fresh Review view → `approve_task`
+  or `request_task_changes`) and amended (`propose_plan_amendment` →
+  `approve_amendment`/`reject_amendment`, the version goes up). Every refusal
+  is the state's `validate` → a `Correction:` and changes nothing (no Plan
+  write, no Checkpoint, no reviewer round). `Session.plan` is saved live with
+  `host.savePlan`, survives a restart and is shown by `PlanView` with a status
+  per task. There is no `submit_result`: the last approved task's completion
+  is the accepted result.
+- **Multi-task, Subagents, Tiers and parallel Integration.** `propose_subagent`
+  takes one child (`{ workflow, brief, tier? }`) or a batch (`{ subagents: [
+  … ] }`, at most 8); `parseSubagentProposals` is the single parser;
+  `host.validateSubagentProposal` (through `validateSubagentProposals`) checks
+  the Workflow, brief, Tier, bindings and tree limits; a child is a `runWorkflow`
+  of its own with its own Agents (`<subagentId>.<slot>` ids, transcripts,
+  Containers, usage), Overlays, Notes and reviewer, with a deterministic id
+  from the parent id and the recipe's key (`sa-1`, `sa-1-1`) so a crash replays
+  to the same ids, rows, transcripts and Checkpoint keys. A batch runs in
+  parallel (`Promise.allSettled`) and its Integrations are applied at batch end
+  in **proposal order**, whatever order the children finish in. Integration
+  excludes Cache paths and `.gitignore`-matched paths (a pure matcher, no `git`
+  on Sandbox content), dropping excluded changes from both the Conflict check
+  and the Layer. A child's Conflict is not fatal: nothing of that Checkpoint is
+  applied, the record says `integration: "conflict"` with the paths, and the
+  orchestrator is handed the Conflict report with both versions; the implicit
+  Tier `integration` binds the bundled `integration-worker` (optionally
+  overridden at launch) to resolve it. `orchestratorWrites` gives the
+  read-only orchestrator its own Overlay, checkpointed and integrated when the
+  Session's reviewer accepts (a Conflict there fails the root Session). A
+  failed child is reported, not fatal; aborting the Session marks non-terminal
+  children `aborted`; close/crash resumes them; a completed Subagent whose
+  Checkpoint was not yet integrated is replayed to apply it. Nested Agents have
+  their own transcript pages; `SubagentTree` shows the tree live.
+- **Tree limits and the token budget.** `SessionLimits` (maxDepth,
+  maxConcurrentActiveAgents, maxTotalSpawned, maxReviewRejections; `null` is
+  unlimited, defaults 6 / 16 / null / null, validated bounds, fixed at launch),
+  counted per Workflow run and per proposal batch; a refusal at spawn is a
+  `Correction:` from the Workflow's `validate`, with a `400 limit_exceeded`
+  second line in `#runSubagents`. The review-rejection cap is enforced by the
+  engine: the Session's own run is blocked for the Operator (`pauseReason
+  "review_limit"`, inbox item, `session_blocked` notification, resume carries
+  on and the next rejection blocks again); a Subagent's run fails with the
+  message and its parent is told; a replay does not re-block; the built-ins'
+  own round guards defer to a Session that sets a limit. The token budget is
+  checked in `Factory.recordUsage` after every new usage record (so compaction's
+  auxiliary calls in 26–29 count with a durable request key): at the cap the
+  Session pauses with `pauseReason "token_budget"` (one notification to its
+  recipients, idempotent, every Agent and child parks at the gate), raising the
+  budget above the used total clears the block and continues (`resume()` refuses
+  a budget block, `409`). `PUT /api/sessions/{id}/budget`; the Session page
+  shows limits, budget, tokens used and the blocked reason with a raise
+  control; the launch form takes limits and a budget.
+- **API, Dashboard, CLI and schema.** `Session` gained `bindings`, `tiers`,
+  `subagents`, `options`, `plan`, `limits`, `tokenBudget`; `SessionStatus`
+  gained `worker_planning`, `reviewer_plan_review`, `worker_task`,
+  `reviewer_task_review`, `reviewer_amendment_review`, `orchestrator_working`;
+  `TranscriptPurpose` gained `plan`, `plan-review`, `task-review`,
+  `amendment-review`, `subagent-result`; schema version 17 (migrations 13–17).
+  `docs/v2/api.md` documents every route, record and refusal; the CLI gains
+  `--workflow` (and prints the new fields with `--json`); the Dashboard adds
+  `#/agents`, the Plan section, the Subagent tree, the limits/budget section
+  and the nested Agent transcript pages, all live over the existing WebSocket
+  (no polling).
+- **The faux Provider** serves several Agents: script keys `agents[
+  "<agentId>"]` first, then `agents["<slot>"]`, per-Agent `consumed`, `delayMs`
+  and scripted usage, and the script file is re-read at every launch.
+
+#### Known gaps (deliberately deferred to later tickets)
+
+- **Parallel tool calls** (ticket 23): tool calls in one turn still run one at
+  a time.
+- **Background Jobs** (ticket 24) and **`wait` / the event bus** (ticket 25):
+  no Job runner, no `wait`; `#hasLiveJobs` is still false.
+- **Compaction** (tickets 26–29): an Agent's context grows to the Provider's
+  limit; `Factory.recordUsage({ requestKey: "aux:…" })` is the seam for an
+  auxiliary model call to count toward the token budget.
+- **GitHub, Projects, Git identity, planner Workflow, epic runs and
+  `@mention`** (tickets 30–34): none yet. No credential for a private clone,
+  no PR links, nothing raises `pr_ready`, no `watch`, no `Binding`; the
+  bundled `planner` definition exists but no planner Workflow uses it;
+  `Session.source` is still not recorded; `pr_ready` is a notification kind
+  with no producer.
+- **Per-Slot Secrets grants and per-Slot skills** are still Session-wide (a
+  Subagent inherits the Session's grants and its `/skills` view).
+- **No UI or CLI for Tiers, Workflow options or limits-at-launch**: `POST
+  /api/sessions` accepts `tiers`, `options`, `limits` and `tokenBudget`, and
+  `PUT /api/sessions/{id}/budget` raises the budget, but the Dashboard launch
+  form has no Tier or option control (it lists Workflows, per-Slot bindings,
+  limits and a budget) and the CLI has `--workflow` only, no `--tier`,
+  `--options` or `--max-depth`/`--token-budget`.
+- **One Plan per Session** (`Session.plan`; a planned Subagent's Plan is
+  `Subagent.plan`): a planned Workflow orchestrating multi-task Subagents
+  would need a per-task owner or another field.
+- **Skills in the planned one-shot**: no `propose_skill_install` flow there
+  (the one-shot has it).
+- **The budget is checked after a usage record lands**: one response may cross
+  the cap before the pause applies (documented); there is no Project-level or
+  Factory-wide default budget yet (ticket 30).
+- **A read-only Slot that an option turns into a writer gets every generic
+  tool** (its Agent definition's `allowedTools` was written for a read-only
+  Slot) — documented, the resolved binding records `allowedTools`.
+- **macOS** overlay support is unchanged (the check script has still never
+  been run on a Mac).
+
+#### Deviations from the spec (short version; each ticket's own entry is in "Decisions for human review", and R2's is above)
+
+- **Workflows are TypeScript code in the bundle**, not data, and not editable
+  in the Dashboard (`docs/v2/SPEC.md` → Out of Scope); a Workflow's state ids
+  are Session statuses (`SessionStatus`), and the `completed` terminal state
+  must be called `completed`.
+- **Slots and overlays**: a Slot is `{ id, role, name, overlay, overlayWhen?,
+  notes? }` with `overlay` one of `persistent`, `scratch` or `read-only`
+  (ticket 20's addition); `overlayWhen` + boolean **Workflow options** (ticket
+  21) switch a Slot's overlay; a read-only Slot an option turns into a writer
+  gets all generic tools.
+- **Tiers** are an array of named partial binding sets (`{ name, bindings }`),
+  resolved field by field (child Slot id → Session binding of the same Slot →
+  Session binding of the same Role → child Workflow default binding / bundled
+  definition named after the Role → definition defaults → Session launch
+  model/Environment); the multi-task Workflow ships an implicit `integration`
+  Tier; a launch Tier of that name wins.
+- **Subagents** are nested Workflow runs in the same Session: deterministic
+  ids from the parent and the Workflow's key, nested Agent ids
+  `<subagentId>.<slot>`, `Session.subagents` records; abort marks non-terminal
+  children `aborted` (a child never ends `aborted` by itself); close/crash
+  resumes; a failed child is reported, not fatal; a child's Conflict is
+  reported (at the root it fails the Session).
+- **Parallel Integration** is applied at batch end in proposal order, with
+  exclusions (Cache paths + a pure `.gitignore` matcher; unsupported gitignore
+  forms listed in `workflows.md`) dropped from the Conflict check and from the
+  Layer; the Conflict report is a file under
+  `<home>/sessions/<id>/subagents/<subagentId>/conflict-<checkpointId>.md`
+  capped at 5 paths and 1500 characters per side, redacted.
+- **Tree limits** default to unlimited (`null`; v1 used `0`), are fixed at
+  launch, counted per Workflow run and per proposal batch; the review-rejection
+  cap is in the engine (the Session's own run pauses for the Operator under
+  `review_limit`; a Subagent's run fails); the token budget pauses the Session
+  under `token_budget` and `POST .../resume` refuses a budget block — raising
+  the budget clears it.
+- **R2** added no capability: it gave the authoring API one entry point and
+  uniform effects, named its context types, enforced two documented authoring
+  rules, removed four dead exports, fixed one test fixture, and extended the
+  smoke run and the guide (see the R2 decision bullet).
+
+#### Tests, timings and flakiness
+
+- **Suite**: `npm test` = `pretest` (Vite build of the Dashboard) + `node
+  --test --test-concurrency=2 --test-global-setup=test/global-setup.ts
+  test/*.test.ts`. **475 tests** in 89 files (ticket 22 ended at 467; R2 added
+  8 in `test/workflow-author-api.test.ts`). `cd v1 && npm test` stays **229**.
+- **Runs** (`--test-concurrency=2`, `TMPDIR=/dev/shm/tmp`): ticket 22's last
+  runs were 467/467 in 203–212 s at load ~1; R2's baseline before any change
+  was 467/467 in **211.4 s** at load 2.1–2.8; after the refactor 475/475 in
+  **207.3 s** at load 1.1–2.9. The two final runs on the submitted tree are
+  recorded at the end of this file.
+- **Flakiness**: the tests' known failure mode is Podman being slow on a loaded
+  shared host (the timing-sensitive files listed under earlier tickets), not
+  assertions racing; no test flaked in R2 and no wait, timeout or assertion
+  was touched. No test is known to be order-dependent.
+- **Leftovers**: the global teardown removes what a run created (labelled
+  Containers, images not in the name-based baseline, stray FUSE mounts, temp
+  directories) and fails the run if the real `~/.config/systemd/user` or
+  `~/Library/LaunchAgents` changed. Verified after every R2 run: no
+  Containers, no images, no temp dirs, no daemon processes.
+
+#### Revisit list
+
+1. **`Session.source` still missing** — ticket 30 should record the clone URL
+   and branch (or host path) a Sandbox came from.
+2. **Tier / Workflow-option / limits UI and CLI** — `POST /api/sessions`
+   accepts them; the Dashboard and CLI do not offer them yet (tickets 16/30).
+3. **Plans beyond one per Session** — a planned Workflow driving multi-task
+   Subagents, or a planner Workflow (32), may want a Plan per scope.
+4. **Per-Slot Secrets and skills** — Session-wide today; a later ticket that
+   needs a per-Agent grant will have to widen `Session.secrets`/`Session.skills`
+   (the bindings array is the natural place).
+5. **A static check for a state's opening purpose** — the validator cannot
+   compare `opening().purpose` across visits; it stays an authoring rule.
+   Consider a runtime assertion in `#runPhase`'s recovery match if a real
+   Workflow ever breaks it.
+6. **`savePlan` asynchronous** (R2): decide whether keeping it a Promise like
+   every other effect is worth the `await` in every Plan-mutating transition.
+7. **The built-ins' message builders** stay exported and are named in
+   `workflows.md`'s flow tables; decide whether they are public API or should
+   be unexported with the tables inlined.
+8. **Token budget is a per-Session value**; a Project default (30) or a
+   Factory-wide cap is not designed yet, and one response may overshoot the cap.
+9. **The `integration` Tier's worker** is a bundled Agent definition the
+   Operator can edit — decide whether the integration worker should be pinned
+   against edits.
+10. **Earlier revisit items** from M1 (v1's truncation heuristics → compaction
+    26–29; uploads/exports/images retention → 14 follow-ups; disk guard unit;
+    usage overview vs `/api/usage`; the `inbox` view; the test-only env knobs;
+    prose acceptance demos) stand unchanged.

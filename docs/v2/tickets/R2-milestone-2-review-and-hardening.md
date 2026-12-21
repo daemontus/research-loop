@@ -8,7 +8,7 @@
 - Update `docs/v2/workflows.md` and `PROGRESS.md`.
 
 **Acceptance criteria**
-- [ ] All tests pass.
-- [ ] The extended smoke test is documented and works.
-- [ ] `PROGRESS.md` has an M2 summary, with deviations and known gaps.
+- [x] All tests pass.
+- [x] The extended smoke test is documented and works.
+- [x] `PROGRESS.md` has an M2 summary, with deviations and known gaps.
 
