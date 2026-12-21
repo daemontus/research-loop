@@ -2494,6 +2494,20 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     Container and completes in under a second, so launch-flag tests are cheap
     (`test/cli-e2e.test.ts` launches nine such Sessions in ~5 s). One faux script
     file serves several Sessions: `consumed` starts at 0 per Agent transcript.
+  - **Timings and flakiness (honest record).** The new tests are 12 in
+    `test/cli.test.ts` (~12 s alone: the five ticket 02 subprocess tests, the
+    help/table tests and the 21 usage-error runs are ~200 ms each) and 4 in
+    `test/cli-e2e.test.ts` (~17 s alone on a quiet host, `real` ~5 s of that the
+    two daemon starts). Full `--test-concurrency=2` runs: **413 s** (317 tests,
+    green, load ~3), **584 s** (317, one pre-existing timing failure:
+    `test/environments-cache.test.ts` "an aborted Session leaves no cache
+    directory behind" hit its 32 s cap at load 7 — it passes alone in 3.4 s and
+    is untouched by this ticket), **~590 s** (318, 15 failures from a host stall
+    at load 8.7: daemons did not print anything within the helper's 20 s start
+    timeout — including seven pre-existing files), then **531 s** and **573 s**
+    (318, green, back to back, load ~3). Before ticket 16 the same suite was
+    302 tests in 299–380 s, so the new tests add ~30 s and the rest of the
+    spread is the shared host.
 
 ## Decisions for human review
 
