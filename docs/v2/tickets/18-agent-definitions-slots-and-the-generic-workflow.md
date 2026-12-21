@@ -12,8 +12,8 @@
 - The launch form binds each Slot to an Agent definition, with model, Environment and skills per Slot.
 
 **Acceptance criteria**
-- [ ] End-to-end test: launch one-shot with the reviewer Slot bound to a custom definition, and that definition's system prompt is used.
-- [ ] Test: binding a definition with the wrong Role to a Slot is rejected.
-- [ ] Test: an illegal Control tool in the current state gets a correction prompt.
-- [ ] A short guide in `docs/v2/workflows.md` explains how to write a Workflow.
+- [x] End-to-end test: launch one-shot with the reviewer Slot bound to a custom definition, and that definition's system prompt is used.
+- [x] Test: binding a definition with the wrong Role to a Slot is rejected.
+- [x] Test: an illegal Control tool in the current state gets a correction prompt.
+- [x] A short guide in `docs/v2/workflows.md` explains how to write a Workflow.
 
