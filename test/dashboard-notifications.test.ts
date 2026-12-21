@@ -236,10 +236,9 @@ test("the Gmail preset, the write-only SMTP password, the launch recipients, the
   await page.getByTestId("nav-sessions").click();
   const prompt = page.getByTestId("launch-prompt");
   await prompt.waitFor({ timeout: 10_000 });
-  assert.equal(
-    await page.getByTestId("launch-recipients").getAttribute("placeholder"),
-    OWNER,
-    "the recipients field says who the default is",
+  // The launch form reads the setting when it opens: wait for it to arrive.
+  await until("the recipients placeholder to show the Operator's address", async () =>
+    (await page.getByTestId("launch-recipients").getAttribute("placeholder")) === OWNER ? true : null,
   );
   assert.equal((await page.getByTestId("launch-recipients-default").textContent()) ?? "", OWNER);
   assert.equal(await page.getByTestId("smtp-password").count(), 0, "the settings password is not on the overview");
@@ -425,7 +424,10 @@ test("the disk guard and crash notices reach the Owner only, and the inbox clear
     const inbox = (await getJson(`${daemon.url}/api/inbox`, token)).body as InboxResponse;
     return inbox.items.length === 1 && inbox.items[0]?.kind === "session_blocked" ? true : null;
   });
-  assert.equal(await page.getByTestId("inbox-item").count(), 1, "only the blocked Session is left");
+  await until("the inbox page to show only the blocked Session", async () =>
+    (await page.getByTestId("inbox-item").count()) === 1 ? true : null,
+  );
+  assert.equal(await page.getByTestId("inbox-item").getAttribute("data-kind"), "session_blocked");
 
   // Resuming the Session clears the blocked item; the Session carries on.
   const resumed = await postJson(`${daemon.url}/api/sessions/${sessionId}/resume`, token, {});
