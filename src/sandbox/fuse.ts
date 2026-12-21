@@ -199,7 +199,7 @@ export function emptyDir(dir: string): void {
 }
 
 /** Kill any `fuse-overlayfs` process whose command line mentions `dir`. */
-function killStrayFuseProcesses(dir: string, log?: (line: string) => void): string[] {
+function killStrayFuseProcesses(dir: string, log?: (line: string) => void, keep: ReadonlySet<string> = new Set()): string[] {
   const killed: string[] = [];
   let entries: string[];
   try {
@@ -220,6 +220,12 @@ function killStrayFuseProcesses(dir: string, log?: (line: string) => void): stri
       continue;
     }
     if (!cmdline.includes("fuse-overlayfs") || !cmdline.includes(dir)) continue;
+    // The fuse-overlayfs of a kept view is the one serving a live Job's mount.
+    let servesKept = false;
+    for (const mountPoint of keep) {
+      if (cmdline.includes(mountPoint)) servesKept = true;
+    }
+    if (servesKept) continue;
     try {
       process.kill(Number(entry), "SIGTERM");
       killed.push(entry);
@@ -236,9 +242,20 @@ function killStrayFuseProcesses(dir: string, log?: (line: string) => void): stri
  * `fuse-overlayfs` process. Used when a daemon that died left mounts behind:
  * the FUSE process is not a child any more and keeps the mount alive.
  */
-export function unmountViewsUnder(root: string, log?: (line: string) => void): string[] {
+export function unmountViewsUnder(
+  root: string,
+  log?: (line: string) => void,
+  keep: ReadonlySet<string> = new Set(),
+): string[] {
   const unmounted: string[] = [];
   for (const mount of mountsUnder(root)) {
+    // A view that is kept (ticket 24: a background Job is still running in a
+    // Container bound to it) stays mounted, and the fuse-overlayfs process
+    // serving it is not touched either.
+    if (keep.has(mount.mountPoint)) {
+      log?.(`kept the view ${mount.mountPoint} mounted: a running Job is bound to it`);
+      continue;
+    }
     try {
       unmountView(mount.mountPoint);
       unmounted.push(mount.mountPoint);
@@ -248,6 +265,6 @@ export function unmountViewsUnder(root: string, log?: (line: string) => void): s
       );
     }
   }
-  killStrayFuseProcesses(path.resolve(root), log);
+  killStrayFuseProcesses(path.resolve(root), log, keep);
   return unmounted;
 }

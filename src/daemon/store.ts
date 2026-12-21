@@ -22,6 +22,7 @@ import {
   Plan as PlanSchema,
   TERMINAL_SESSION_STATUSES,
   UsageReport as UsageReportSchema,
+  type JobStatus,
   type ModelPricing,
   type UsageAgentTotal,
   type UsageDayTotal,
@@ -41,7 +42,7 @@ import { normalizeSessionLimits } from "../sessions/limits.ts";
 import { utcDayOf } from "../usage/cost.ts";
 
 /** Schema version written by this build. */
-export const SCHEMA_VERSION = 17;
+export const SCHEMA_VERSION = 18;
 
 const MIGRATIONS: string[] = [
   // 1: the configuration records and the Factory's own metadata.
@@ -323,6 +324,37 @@ const MIGRATIONS: string[] = [
   ALTER TABLE sessions ADD COLUMN limits TEXT NOT NULL DEFAULT '{}';
   ALTER TABLE sessions ADD COLUMN token_budget INTEGER;
   `,
+  // 18: background Jobs (ticket 24). One row per Job: a background `bash`
+  // command of one Agent (its `agent_slot` is the Agent's key — a Slot id, or
+  // `<subagentId>.<slot>` for a Subagent's Agent), which Agent it belongs to,
+  // the command and its working directory, its status (`running` until its
+  // exit file appears, then `exited`, `failed`, `killed` or `interrupted`), its
+  // exit code when it has one, and when `notice_at` is set: the time the
+  // completion message reached the Agent's transcript. `notice_at` NULL with a
+  // finished status is a completion message that is still pending — it
+  // survives a restart and is delivered exactly once, at the Agent's next turn
+  // boundary. `mount_paths` and `slot_overlay` are what the daemon needs to
+  // keep a running Job's Container alive across a restart: the host paths of
+  // its bind mounts and whether its view is the Slot's persistent Overlay.
+  `
+  CREATE TABLE jobs (
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    agent_slot TEXT NOT NULL,
+    job_id TEXT NOT NULL,
+    command TEXT NOT NULL,
+    cwd TEXT NOT NULL,
+    status TEXT NOT NULL,
+    exit_code INTEGER,
+    started_at TEXT NOT NULL,
+    finished_at TEXT,
+    notice_at TEXT,
+    mount_paths TEXT NOT NULL DEFAULT '[]',
+    slot_overlay TEXT NOT NULL DEFAULT 'persistent',
+    PRIMARY KEY (session_id, agent_slot, job_id)
+  );
+  CREATE INDEX jobs_session ON jobs(session_id);
+  CREATE INDEX jobs_status ON jobs(status);
+  `,
 ];
 
 /** One Slot's resolved binding as stored on a Session (ticket 18). */
@@ -570,6 +602,49 @@ export interface NewHumanMessage {
   sessionId: string;
   slot: string;
   text: string;
+}
+
+/**
+ * One background **Job** as stored (ticket 24). `id` is the Job's id within its
+ * Agent (`job-1`, `job-2`, …); `slot` is the Agent's key (a Slot id, or
+ * `<subagentId>.<slot>` for a Subagent's Agent). `noticeAt` is when the
+ * completion message reached the Agent's transcript — null while the Job runs,
+ * and null on a finished Job whose completion message is still pending.
+ */
+export interface JobRow {
+  sessionId: string;
+  slot: string;
+  id: string;
+  command: string;
+  cwd: string;
+  status: JobStatus;
+  exitCode: number | null;
+  startedAt: string;
+  finishedAt: string | null;
+  noticeAt: string | null;
+  /** Host paths of the Container's bind mounts when the Job started (for keeping it alive across a restart). */
+  mountPaths: string[];
+  /** The Slot's overlay kind: `persistent` is the only kind whose Container can be kept across a restart. */
+  slotOverlay: string;
+}
+
+/** What is needed to record a new Job. */
+export interface NewJob {
+  sessionId: string;
+  slot: string;
+  id: string;
+  command: string;
+  cwd: string;
+  startedAt: string;
+  mountPaths: readonly string[];
+  slotOverlay: string;
+}
+
+/** What ended a Job. */
+export interface JobFinish {
+  status: JobStatus;
+  exitCode: number | null;
+  finishedAt: string;
 }
 
 /** A Provider as stored. `limits` is the JSON text of its Provider limits. */
@@ -1268,6 +1343,53 @@ function toHumanMessageRow(row: RawHumanMessage): HumanMessageRow {
   };
 }
 
+/** One Job row as SQLite returns it (ticket 24). */
+interface RawJob {
+  session_id: string;
+  agent_slot: string;
+  job_id: string;
+  command: string;
+  cwd: string;
+  status: string;
+  exit_code: number | null;
+  started_at: string;
+  finished_at: string | null;
+  notice_at: string | null;
+  mount_paths: string;
+  slot_overlay: string;
+}
+
+function parseStringList(raw: string): string[] {
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) return parsed.filter((entry): entry is string => typeof entry === "string");
+  } catch (error) {
+    void error;
+  }
+  return [];
+}
+
+function toJobRow(row: RawJob): JobRow {
+  return {
+    sessionId: row.session_id,
+    slot: row.agent_slot,
+    id: row.job_id,
+    command: row.command,
+    cwd: row.cwd,
+    status: row.status as JobStatus,
+    exitCode: row.exit_code === null ? null : Number(row.exit_code),
+    startedAt: row.started_at,
+    finishedAt: row.finished_at,
+    noticeAt: row.notice_at,
+    mountPaths: parseStringList(row.mount_paths),
+    slotOverlay: row.slot_overlay,
+  };
+}
+
+/** The columns every Job query selects, in one place. */
+const JOB_COLUMNS =
+  "session_id, agent_slot, job_id, command, cwd, status, exit_code, started_at, finished_at, notice_at, mount_paths, slot_overlay";
+
 /** The Factory's SQLite store. Close it when the daemon stops. */
 export class FactoryStore {
   readonly file: string;
@@ -1846,6 +1968,137 @@ export class FactoryStore {
     this.#db
       .prepare("UPDATE human_messages SET delivered_at = ? WHERE id = ? AND delivered_at IS NULL")
       .run(new Date().toISOString(), id);
+  }
+
+  // -- Background Jobs (ticket 24) -----------------------------------------
+
+  /**
+   * The next Job id of one Agent: `job-1`, `job-2`, … — the highest number
+   * among the Agent's Jobs so far, plus one, so a Job id is never reused (the
+   * Agent's log files are named after it).
+   */
+  nextJobId(sessionId: string, slot: string): string {
+    const rows = this.#db
+      .prepare("SELECT job_id FROM jobs WHERE session_id = ? AND agent_slot = ?")
+      .all(sessionId, slot) as unknown as Array<{ job_id: string }>;
+    let highest = 0;
+    for (const row of rows) {
+      const match = /^job-(\d+)$/.exec(row.job_id);
+      if (match === null) continue;
+      highest = Math.max(highest, Number.parseInt(match[1] as string, 10));
+    }
+    return `job-${highest + 1}`;
+  }
+
+  /** Record a new Job, running. Its id comes from `nextJobId`. */
+  createJob(job: NewJob): JobRow {
+    this.#db
+      .prepare(
+        `INSERT INTO jobs (session_id, agent_slot, job_id, command, cwd, status, exit_code, started_at,
+                           finished_at, notice_at, mount_paths, slot_overlay)
+         VALUES (?, ?, ?, ?, ?, 'running', NULL, ?, NULL, NULL, ?, ?)`,
+      )
+      .run(
+        job.sessionId,
+        job.slot,
+        job.id,
+        job.command,
+        job.cwd,
+        job.startedAt,
+        JSON.stringify([...job.mountPaths]),
+        job.slotOverlay,
+      );
+    const row = this.getJob(job.sessionId, job.slot, job.id);
+    if (row === null) throw new Error(`the Job ${job.id} was not stored`);
+    this.#changed(job.sessionId);
+    return row;
+  }
+
+  /** Remove a Job row (a Job whose detached exec never started). */
+  deleteJob(sessionId: string, slot: string, id: string): void {
+    this.#db.prepare("DELETE FROM jobs WHERE session_id = ? AND agent_slot = ? AND job_id = ?").run(sessionId, slot, id);
+    this.#changed(sessionId);
+  }
+
+  /** One Job of one Agent, or null. */
+  getJob(sessionId: string, slot: string, id: string): JobRow | null {
+    const row = this.#db
+      .prepare(`SELECT ${JOB_COLUMNS} FROM jobs WHERE session_id = ? AND agent_slot = ? AND job_id = ?`)
+      .get(sessionId, slot, id) as unknown as RawJob | undefined;
+    return row === undefined ? null : toJobRow(row);
+  }
+
+  /** Every Job of a Session (or of one of its Agents), oldest first. */
+  listJobs(sessionId: string, slot?: string): JobRow[] {
+    const rows = (
+      slot === undefined
+        ? this.#db
+            .prepare(`SELECT ${JOB_COLUMNS} FROM jobs WHERE session_id = ? ORDER BY rowid`)
+            .all(sessionId)
+        : this.#db
+            .prepare(`SELECT ${JOB_COLUMNS} FROM jobs WHERE session_id = ? AND agent_slot = ? ORDER BY rowid`)
+            .all(sessionId, slot)
+    ) as unknown as RawJob[];
+    return rows.map(toJobRow);
+  }
+
+  /** Every Job that is still running — of one Session when `sessionId` is given. */
+  listRunningJobs(sessionId?: string): JobRow[] {
+    const rows = (
+      sessionId === undefined
+        ? this.#db.prepare(`SELECT ${JOB_COLUMNS} FROM jobs WHERE status = 'running' ORDER BY rowid`).all()
+        : this.#db
+            .prepare(`SELECT ${JOB_COLUMNS} FROM jobs WHERE session_id = ? AND status = 'running' ORDER BY rowid`)
+            .all(sessionId)
+    ) as unknown as RawJob[];
+    return rows.map(toJobRow);
+  }
+
+  /**
+   * Record that a Job ended: its status, its exit code and when. Only a
+   * running Job is finished (a second call changes nothing), so a race between
+   * the exit file and a liveness check cannot rewrite the outcome. Returns the
+   * Job as it is now, or null when it does not exist.
+   */
+  finishJob(sessionId: string, slot: string, id: string, finish: JobFinish): JobRow | null {
+    this.#db
+      .prepare(
+        `UPDATE jobs SET status = ?, exit_code = ?, finished_at = ?
+         WHERE session_id = ? AND agent_slot = ? AND job_id = ? AND status = 'running'`,
+      )
+      .run(finish.status, finish.exitCode, finish.finishedAt, sessionId, slot, id);
+    const row = this.getJob(sessionId, slot, id);
+    if (row !== null) this.#changed(sessionId);
+    return row;
+  }
+
+  /**
+   * Mark a Job's completion message delivered: its entry is in the Agent's
+   * transcript. Idempotent.
+   */
+  markJobNoticeDelivered(sessionId: string, slot: string, id: string, at = new Date().toISOString()): void {
+    this.#db
+      .prepare(
+        `UPDATE jobs SET notice_at = ? WHERE session_id = ? AND agent_slot = ? AND job_id = ? AND notice_at IS NULL`,
+      )
+      .run(at, sessionId, slot, id);
+  }
+
+  /**
+   * The Agent's Jobs whose completion message is still pending, oldest first:
+   * the Job is over (`exited`, `failed` or `interrupted`) and the Agent has not
+   * been told yet. A Job the Agent killed itself is not one of them: `job_kill`
+   * reports back in its own tool result.
+   */
+  pendingJobNotices(sessionId: string, slot: string): JobRow[] {
+    const rows = this.#db
+      .prepare(
+        `SELECT ${JOB_COLUMNS} FROM jobs
+         WHERE session_id = ? AND agent_slot = ? AND notice_at IS NULL AND status IN ('exited', 'failed', 'interrupted')
+         ORDER BY finished_at, rowid`,
+      )
+      .all(sessionId, slot) as unknown as RawJob[];
+    return rows.map(toJobRow);
   }
 
   // -- Providers ----------------------------------------------------------

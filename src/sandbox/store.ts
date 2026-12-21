@@ -555,6 +555,11 @@ export class SandboxStore {
     } else if (record.resetPending) {
       // A Checkpoint was recorded but the Overlay's reset did not finish.
       this.#resetOverlay(record);
+    } else if (isMounted(view)) {
+      // A view that is already mounted is reused as it is (ticket 24): it was
+      // kept across a restart because a background Job is still running in a
+      // Container bound to it, and unmounting it would pull the Sandbox out
+      // from under that Container. The upper directory still holds the work.
     } else {
       // Mount fresh from the recorded stack; the upper directory keeps the work.
       mountView(this.#layerTrees(record.stack), upper, work, view);
@@ -595,6 +600,21 @@ export class SandboxStore {
    * unmounted and remounted here). With `key`, calling again with the same
    * key returns the same Checkpoint instead of freezing twice (recovery).
    */
+  /**
+   * The Checkpoint an Overlay has already recorded for a key, or null when
+   * there is none yet (ticket 24): a replayed key freezes nothing and leaves
+   * the Overlay's view alone, so a Container that is up — kept across a
+   * restart for a running Job — is not removed for it.
+   */
+  checkpointForKey(overlay: Overlay | string, key: string): Checkpoint | null {
+    this.#assertOpen();
+    const overlayId = typeof overlay === "string" ? overlay : overlay.id;
+    const record = this.#state.overlays[overlayId];
+    if (record === undefined) return null;
+    const existing = record.keys[key];
+    return existing === undefined ? null : asCheckpoint(this.#recordOf(existing));
+  }
+
   checkpoint(overlay: Overlay | string, options: CheckpointOptions = {}): Checkpoint {
     this.#assertOpen();
     const overlayId = typeof overlay === "string" ? overlay : overlay.id;
@@ -1267,11 +1287,22 @@ export class SandboxStore {
    * Unmount every view this handle has open, keeping Overlay upper
    * directories and their records so a restarted Factory can resume them.
    * Review views are throw-away and are deleted.
+   *
+   * `keepViews` names host paths that stay mounted (ticket 24): a background
+   * Job that outlives the daemon is still running in a Container bound to
+   * them, and a Container whose mount was pulled out from under it would lose
+   * its `/sandbox`. The next start reuses such a mount as it finds it
+   * (`openOverlay`).
    */
-  close(): void {
+  close(options: { keepViews?: ReadonlySet<string> } = {}): void {
     if (this.#closed) return;
     this.#closed = true;
+    const keep = options.keepViews ?? new Set<string>();
     for (const [viewId, view] of [...this.#views.entries()]) {
+      if (keep.has(view.view)) {
+        this.#views.delete(viewId);
+        continue;
+      }
       try {
         unmountView(view.view);
       } catch (error) {
@@ -1281,6 +1312,7 @@ export class SandboxStore {
     }
     this.#views.clear();
     for (const overlayId of [...this.#openOverlays.keys()]) {
+      if (keep.has(overlayViewPath(this.root, overlayId))) continue;
       try {
         unmountView(overlayViewPath(this.root, overlayId));
       } catch (error) {

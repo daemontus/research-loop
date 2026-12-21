@@ -496,10 +496,19 @@ export interface NotificationEvent {
   notification: Notification;
 }
 
+/** A background Job changed (ticket 24): started, ended, delivered or interrupted. */
+export interface JobUpdatedEvent {
+  kind: "job.updated";
+  sessionId: string;
+  slot: string;
+  job: Job;
+}
+
 export type FactoryEvent =
   | SessionEvent
   | TranscriptEntryEvent
   | TranscriptDeltaEvent
+  | JobUpdatedEvent
   | NoticeEvent
   | SessionRemovedEvent
   | NotificationEvent;
@@ -897,6 +906,26 @@ export interface InboxResponse {
   count: number;
 }
 
+/** What a Job is doing, or what became of it (ticket 24). */
+export type JobStatus = "running" | "exited" | "failed" | "killed" | "interrupted";
+
+/** One background Job of an Agent (ticket 24): a detached `bash` command of its Container. */
+export interface Job {
+  id: string;
+  sessionId: string;
+  slot: string;
+  command: string;
+  cwd: string;
+  status: JobStatus;
+  /** The command's exit code once it finished; null while it runs or when it was interrupted. */
+  exitCode: number | null;
+  startedAt: string;
+  finishedAt: string | null;
+  logPath: string;
+  /** True once the Job's completion message reached the Agent's transcript. */
+  completionDelivered: boolean;
+}
+
 /** A human message the Operator sent to one Agent of a Session (ticket 12). */
 export interface HumanMessage {
   id: string;
@@ -1291,6 +1320,21 @@ export async function sendHumanMessage(
     `/api/sessions/${encodeURIComponent(sessionId)}/agents/${encodeURIComponent(slot)}/messages`,
     { method: "POST", body: JSON.stringify({ text }), ...(signal === undefined ? {} : { signal }) },
   );
+}
+
+/** `GET /api/sessions/{id}/agents/{slot}/jobs`: the Agent's background Jobs, oldest first (ticket 24). */
+export async function fetchJobs(
+  token: string,
+  sessionId: string,
+  slot: string,
+  signal?: AbortSignal,
+): Promise<Job[]> {
+  const body = await request<{ jobs: Job[] }>(
+    token,
+    `/api/sessions/${encodeURIComponent(sessionId)}/agents/${encodeURIComponent(slot)}/jobs`,
+    signal === undefined ? {} : { signal },
+  );
+  return body.jobs;
 }
 
 /** `POST /api/uploads`: send an archive's bytes and get the id to launch with. */

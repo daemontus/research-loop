@@ -880,6 +880,14 @@ async function handleApi(
       return methodNotAllowed(res, req, pathname);
     }
 
+    // /api/sessions/{id}/agents/{slot}/jobs: the Agent's background Jobs (ticket 24).
+    if (parts.length === 6 && parts[3] === "agents" && parts[5] === "jobs") {
+      if (!READ_METHODS.has(method)) return methodNotAllowed(res, req, pathname);
+      const slot = decodeSegment(parts[4] ?? "");
+      sendJson(res, 200, { jobs: factory.jobs(sessionId, slot) });
+      return;
+    }
+
     // /api/sessions/{id}/agents/{slot}/transcript
     if (parts.length === 6 && parts[3] === "agents" && parts[5] === "transcript") {
       if (!READ_METHODS.has(method)) return methodNotAllowed(res, req, pathname);

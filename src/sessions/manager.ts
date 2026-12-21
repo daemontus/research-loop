@@ -45,8 +45,8 @@ import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type { AssistantMessage, Message, ToolResultMessage } from "@earendil-works/pi-ai";
 
 import { ManagedContainer } from "../container/managed.ts";
-import { NESTED_PODMAN_CONFIG, PodmanRuntime } from "../container/podman.ts";
-import type { CacheMount, ContainerRuntime, EnvironmentImage } from "../container/types.ts";
+import { NESTED_PODMAN_CONFIG, PodmanRuntime, containerName } from "../container/podman.ts";
+import type { CacheMount, Container, ContainerRuntime, EnvironmentImage } from "../container/types.ts";
 import { prepareHarnessHelpers, nestedPodmanConfigFile, type HarnessHelpers } from "../environments/harness-helpers.ts";
 import { EnvironmentService } from "../environments/service.ts";
 import { isDerivedPath, measureDir } from "../sandbox/format.ts";
@@ -56,6 +56,7 @@ import type {
   AgentRow,
   FactoryStore,
   HumanMessageRow,
+  JobRow,
   SessionRow,
   TombstoneRow,
   UsageRow,
@@ -69,7 +70,7 @@ import { Redactor, type SecretValue } from "../secrets/redact.ts";
 import { SecretFile } from "../secrets/secrets-file.ts";
 import { SecretsService } from "../secrets/service.ts";
 import { PiAgentRuntime } from "../runtime/pi-agent-runtime.ts";
-import type { AgentConversation, AgentRuntime, ResolvedModel } from "../runtime/types.ts";
+import type { AgentConversation, AgentRuntime, ResolvedModel, RunOutcome } from "../runtime/types.ts";
 import { removeTree, unmountViewsUnder } from "../sandbox/fuse.ts";
 import { cleanupOrphanViews } from "../sandbox/orphans.ts";
 import {
@@ -108,6 +109,8 @@ import {
   type GitHazardReport,
   type HumanMessage,
   type InboxDismissResponse,
+  type Job,
+  type JobStatus,
   type InboxResponse,
   type LaunchSessionRequest,
   type Notification,
@@ -148,7 +151,27 @@ import {
   transcriptPath,
 } from "../transcripts/transcript.ts";
 import type { FactoryEventSink } from "../daemon/events.ts";
-import { makeGenericTools } from "../tools/generic.ts";
+import { failureText, makeGenericTools } from "../tools/generic.ts";
+import { makeJobTools, type JobToolAgent } from "../tools/jobs.ts";
+import {
+  JOB_ALIVE_SCRIPT,
+  JOB_KILL_WAIT_MS,
+  JOB_START_TIMEOUT_MS,
+  commandExcerpt,
+  formatJobOutput,
+  jobCompletionMessage,
+  jobContainerFile,
+  jobFiles,
+  jobLogPath,
+  jobRunnerArgv,
+  jobSignalScript,
+  jobStatusText,
+  readExitCode,
+  readJobLog,
+  readJobPid,
+  type JobLogQuery,
+} from "../jobs/jobs.ts";
+import { JobWatcher, type WatchedJob } from "../jobs/watcher.ts";
 import { bindControlTools, newControlState, type ControlState, type Handoff } from "./control-tools.ts";
 import { SessionGate } from "./gate.ts";
 import {
@@ -354,6 +377,8 @@ type PhaseStep =
       purpose: TranscriptPurpose;
       /** Set for a human message the Operator sent (ticket 12). */
       humanMessageId?: string;
+      /** Set for a Job's completion message (ticket 24). */
+      jobId?: string;
     };
 
 /** What an Agent's transcript shows about a phase. */
@@ -841,6 +866,40 @@ async function waitAtMost(promise: Promise<void>, ms: number): Promise<void> {
   if (timer !== undefined) clearTimeout(timer);
 }
 
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+/**
+ * Wait for a Job's pid file to appear (ticket 24): the runner writes it as soon
+ * as it has started the command. Null when there is still none after `ms`.
+ */
+async function waitForPid(pidFile: string, ms: number): Promise<number | null> {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const pid = readJobPid(pidFile);
+    if (pid !== null) return pid;
+    if (Date.now() >= deadline) return null;
+    await sleepMs(50);
+  }
+}
+
+/**
+ * Wait for a Job's exit file (ticket 24): the runner writes it when the command
+ * has ended. Null when there is still none after `ms`.
+ */
+async function waitForExitCode(exitFile: string, ms: number): Promise<number | null> {
+  const deadline = Date.now() + ms;
+  for (;;) {
+    const code = readExitCode(exitFile);
+    if (code !== null) return code;
+    if (Date.now() >= deadline) return null;
+    await sleepMs(50);
+  }
+}
+
 /** A cursor or limit query parameter: a non-negative integer, or a 400. */
 function integerParam(name: string, raw: string | undefined, fallback: number, min: number, max: number): number {
   if (raw === undefined || raw.trim() === "") return fallback;
@@ -1027,6 +1086,8 @@ export class Factory {
   #storage: StorageService;
   #notifications: NotificationService;
   #setup: SetupService;
+  /** The one watcher that notices when a background Job ends (ticket 24). */
+  #jobs: JobWatcher;
 
   constructor(options: FactoryOptions) {
     this.#home = path.resolve(options.home);
@@ -1134,6 +1195,21 @@ export class Factory {
     // The Workflows this Factory can run (ticket 18): the built-ins, plus any
     // a test registered. An authoring error in a definition throws here.
     this.#workflows = new WorkflowRegistry(options.workflows ?? []);
+    // Background Jobs (ticket 24): one watcher for the Factory, which notices
+    // from the exit file in the Agent's scratch space that a Job's command
+    // ended, and — much more rarely — asks the runtime whether a Job's
+    // Container is still there.
+    this.#jobs = new JobWatcher({
+      containerExists: async (name: string): Promise<boolean> =>
+        this.#containers.containerExists === undefined ? true : await this.#containers.containerExists(name),
+      onExit: (job, exitCode) => {
+        this.#jobEnded(job, exitCode);
+      },
+      onLost: (job) => {
+        this.#jobLost(job);
+      },
+      log: this.#log,
+    });
   }
 
   /** The Agent definitions: editable Markdown files with frontmatter (ticket 18). */
@@ -1956,6 +2032,382 @@ export class Factory {
       .map(toHumanMessage);
   }
 
+  // -- Background Jobs (ticket 24) -----------------------------------------
+
+  /**
+   * Every background Job of one Agent of a Session, oldest first (ticket 24).
+   * The Dashboard's agent page reads this, and so does the test of a Job that
+   * outlived a restart.
+   */
+  jobs(sessionId: string, slot: string): Job[] {
+    this.#requireAgentKey(slot);
+    this.#requireSession(sessionId);
+    if (this.#store.getAgent(sessionId, slot) === null) {
+      throw notFound(`the Session ${sessionId} has no Agent in Slot ${JSON.stringify(slot)}`);
+    }
+    return this.#store.listJobs(sessionId, slot).map((row) => this.#jobView(row));
+  }
+
+  /** One Job of one Agent, as the API reports it, or null. */
+  job(sessionId: string, slot: string, id: string): Job | null {
+    const row = this.#store.getJob(sessionId, slot, id);
+    return row === null ? null : this.#jobView(row);
+  }
+
+  /** One Job row as the API reports it. */
+  #jobView(row: JobRow): Job {
+    return {
+      id: row.id,
+      sessionId: row.sessionId,
+      slot: row.slot,
+      command: row.command,
+      cwd: row.cwd,
+      status: row.status,
+      exitCode: row.exitCode,
+      startedAt: row.startedAt,
+      finishedAt: row.finishedAt,
+      logPath: jobLogPath(row.id),
+      completionDelivered: row.noticeAt !== null,
+    };
+  }
+
+  /** Tell the live-event subscribers that one Job changed (ticket 24). */
+  #publishJob(row: JobRow): void {
+    this.#events?.jobUpdated({
+      kind: "job.updated",
+      sessionId: row.sessionId,
+      slot: row.slot,
+      job: this.#jobView(row),
+    });
+  }
+
+  /**
+   * Start one background Job of one Agent (ticket 24): a detached `bash`
+   * command in the Agent's Container, writing its output to
+   * `/scratch/jobs/<id>.log` and its exit code to `/scratch/jobs/<id>.exit`.
+   * The call returns the Job as soon as the command has started — it never
+   * waits for it. The Job is recorded first, so an idle grace period that
+   * expires while the command starts cannot stop the Container under it.
+   */
+  async #startJob(
+    running: RunningSession,
+    input: { slot: string; container: Container; command: string; cwd: string; slotOverlay: string },
+  ): Promise<Job> {
+    const sessionId = running.id;
+    this.#checkStopped(running);
+    const detached = input.container.execDetached;
+    if (detached === undefined) {
+      throw new Error("this Container runtime cannot run a command detached, so it cannot start a background Job");
+    }
+    const id = this.#store.nextJobId(sessionId, input.slot);
+    const files = jobFiles(this.#home, sessionId, input.slot, id);
+    fs.mkdirSync(files.dir, { recursive: true, mode: 0o700 });
+    const row = this.#store.createJob({
+      sessionId,
+      slot: input.slot,
+      id,
+      command: input.command,
+      cwd: input.cwd,
+      startedAt: new Date().toISOString(),
+      // What the daemon needs to keep this Job's Container alive across a
+      // restart: the host paths of its bind mounts.
+      mountPaths: input.container.mounts.map((mount) => mount.host),
+      slotOverlay: input.slotOverlay,
+    });
+    // The runner runs inside the Container, so every path it is given is a
+    // Container path: all three files are in the Agent's scratch directory,
+    // which is the host directory `files.dir` mounted at /scratch/jobs.
+    const argv = jobRunnerArgv({
+      log: jobContainerFile(id, "log"),
+      exitFile: jobContainerFile(id, "exit"),
+      pidFile: jobContainerFile(id, "pid"),
+      cwd: input.cwd,
+      command: input.command,
+    });
+    let failure: string | null = null;
+    try {
+      const result = await detached.call(input.container, argv, { timeoutMs: JOB_START_TIMEOUT_MS });
+      if (result.exitCode !== 0) failure = failureText(result);
+    } catch (error) {
+      failure = errorMessage(error);
+    }
+    if (failure !== null) {
+      this.#store.deleteJob(sessionId, input.slot, id);
+      throw new Error(`could not start the background Job: ${failure}`);
+    }
+    this.#jobs.track({
+      sessionId,
+      slot: input.slot,
+      id,
+      exitFile: files.exitFile,
+      container: input.container.name,
+    });
+    this.#log(
+      `session ${sessionId}: ${input.slot} started background job ${id} (${commandExcerpt(input.command, 60)})`,
+    );
+    this.#publishJob(row);
+    return this.#jobView(row);
+  }
+
+  /**
+   * Stop one running Job (ticket 24): SIGTERM to its whole process group
+   * inside the Container, then SIGKILL if it is still there a couple of
+   * seconds later, and `job_kill` returns once the command is gone. The Job
+   * becomes `killed` with whatever exit code the runner recorded (143 for a
+   * SIGTERM, 137 for a SIGKILL); no completion message follows, because the
+   * tool result is the report.
+   */
+  async #killJob(
+    sessionId: string,
+    slot: string,
+    container: Container,
+    job: Job,
+  ): Promise<{ ok: boolean; message: string }> {
+    if (job.status !== "running") {
+      return { ok: true, message: `${job.id} is already over: ${jobStatusText(job)}. Nothing to kill.` };
+    }
+    const files = jobFiles(this.#home, sessionId, slot, job.id);
+    // It may have ended between the Agent's read and this call.
+    const early = readExitCode(files.exitFile);
+    if (early !== null) {
+      const ended = this.#finishJob({ sessionId, slot, id: job.id }, early === 0 ? "exited" : "failed", early);
+      return {
+        ok: true,
+        message: `${job.id} had already finished before the kill: ${jobStatusText(
+          ended === null ? job : this.#jobView(ended),
+        )}.`,
+      };
+    }
+    const pid = await waitForPid(files.pidFile, 1_000);
+    if (pid === null) {
+      // No pid file: the runner never got as far as starting the command (its
+      // Container is gone, or it died before writing the file).
+      const late = readExitCode(files.exitFile);
+      if (late !== null) {
+        const ended = this.#finishJob({ sessionId, slot, id: job.id }, late === 0 ? "exited" : "failed", late);
+        return {
+          ok: true,
+          message: `${job.id} had already finished: ${jobStatusText(ended === null ? job : this.#jobView(ended))}.`,
+        };
+      }
+      return {
+        ok: false,
+        message:
+          `could not stop ${job.id}: it has no process to signal (it never wrote a pid file — its Container ` +
+          "may be gone). job_status shows what is known about it.",
+      };
+    }
+    let code: number | null = null;
+    try {
+      await container.exec(["bash", "-c", jobSignalScript("TERM"), "pat-a-mat", String(pid)], { timeoutMs: 15_000 });
+    } catch (error) {
+      this.#log(`session ${sessionId}: could not signal job ${job.id}: ${errorMessage(error)}`);
+    }
+    code = await waitForExitCode(files.exitFile, JOB_KILL_WAIT_MS);
+    if (code === null) {
+      // SIGTERM did not end it: SIGKILL the whole process group.
+      try {
+        await container.exec(["bash", "-c", jobSignalScript("KILL"), "pat-a-mat", String(pid)], { timeoutMs: 15_000 });
+      } catch (error) {
+        this.#log(`session ${sessionId}: could not SIGKILL job ${job.id}: ${errorMessage(error)}`);
+      }
+      code = await waitForExitCode(files.exitFile, JOB_KILL_WAIT_MS);
+    }
+    if (code === null) {
+      // No exit file even after SIGKILL: the runner died with the command, or
+      // the Container went away. Ask the Container whether the group is gone.
+      let alive = false;
+      try {
+        const check = await container.exec(["bash", "-c", JOB_ALIVE_SCRIPT, "pat-a-mat", String(pid)], {
+          timeoutMs: 15_000,
+        });
+        alive = check.exitCode === 0;
+      } catch {
+        alive = false;
+      }
+      if (alive) {
+        return {
+          ok: false,
+          message: `could not stop ${job.id}: its process group ${String(pid)} is still alive in the Container`,
+        };
+      }
+    }
+    this.#finishJob({ sessionId, slot, id: job.id }, "killed", code);
+    this.#log(
+      `session ${sessionId}: ${slot} killed background job ${job.id} (exit code ${code === null ? "unknown" : String(code)})`,
+    );
+    return {
+      ok: true,
+      message:
+        `killed ${job.id}` +
+        (code === null ? " (its process group is gone; no exit code was recorded)" : ` (exit code ${String(code)})`) +
+        ". Its output is still in the log; no completion message will follow.",
+    };
+  }
+
+  /**
+   * Record that a Job ended — or was declared over — and tell the Dashboard.
+   * Only a running Job is finished; a second call (a race between the exit
+   * file and a liveness check) changes nothing and returns null.
+   */
+  #finishJob(
+    job: { sessionId: string; slot: string; id: string },
+    status: JobStatus,
+    exitCode: number | null,
+  ): JobRow | null {
+    const current = this.#store.getJob(job.sessionId, job.slot, job.id);
+    this.#jobs.untrack(job.sessionId, job.slot, job.id);
+    if (current === null || current.status !== "running") return null;
+    const row = this.#store.finishJob(job.sessionId, job.slot, job.id, {
+      status,
+      exitCode,
+      finishedAt: new Date().toISOString(),
+    });
+    if (row !== null) this.#publishJob(row);
+    return row;
+  }
+
+  /** A watched Job's exit file appeared: it ended with that exit code. */
+  #jobEnded(job: WatchedJob, exitCode: number): void {
+    const row = this.#finishJob(job, exitCode === 0 ? "exited" : "failed", exitCode);
+    if (row === null) return;
+    this.#log(
+      `session ${job.sessionId}: ${job.slot} background job ${job.id} ended with exit code ${String(exitCode)}`,
+    );
+    this.#afterJobEnded(job.sessionId, job.slot);
+  }
+
+  /** A watched Job's Container is gone and no exit file ever appeared: its process died with it. */
+  #jobLost(job: WatchedJob): void {
+    const row = this.#finishJob(job, "interrupted", null);
+    if (row === null) return;
+    this.#log(
+      `session ${job.sessionId}: ${job.slot} background job ${job.id} was interrupted: its Container is gone`,
+    );
+    this.#afterJobEnded(job.sessionId, job.slot);
+  }
+
+  /**
+   * A Job ended: an Agent that was idle with a live Job may now have no live
+   * Job left, so the idle grace period starts again and its Container is
+   * stopped when it runs out — a Container is never stopped **while** a Job is
+   * alive, and it is not kept for ever once the Job is over (ticket 24).
+   */
+  #afterJobEnded(sessionId: string, slot: string): void {
+    const running = this.#running.get(sessionId);
+    if (running === undefined || running.closed || running.aborted) return;
+    const agent = running.agents.find((candidate) => candidate.slot === slot);
+    if (agent === undefined || !agent.idle) return;
+    this.#rearmIdle(running, agent);
+  }
+
+  /**
+   * One Agent's Container is gone: a Job of it that was still marked running
+   * died with it (ticket 24). Interrupted, with no exit code; the Agent is
+   * told at its next turn boundary.
+   */
+  #interruptAgentJobs(sessionId: string, slot: string, why: string): void {
+    for (const row of this.#store.listRunningJobs(sessionId)) {
+      if (row.slot !== slot) continue;
+      const ended = this.#finishJob(row, "interrupted", null);
+      if (ended === null) continue;
+      this.#log(`session ${sessionId}: background job ${row.id} was interrupted: ${why}`);
+      this.#afterJobEnded(sessionId, row.slot);
+    }
+  }
+
+  /**
+   * Every running Job of a Session is declared interrupted: its Container is
+   * being removed (or is gone), so the command died with it. Nothing is
+   * announced to an Agent of a Session that is already over.
+   */
+  #interruptSessionJobs(sessionId: string, why: string): void {
+    for (const row of this.#store.listRunningJobs(sessionId)) {
+      const ended = this.#finishJob(row, "interrupted", null);
+      if (ended === null) continue;
+      this.#log(`session ${sessionId}: background job ${row.id} was interrupted: ${why}`);
+      this.#afterJobEnded(sessionId, row.slot);
+    }
+  }
+
+  /** The Job facade one Agent's Job tools act through (ticket 24). */
+  #jobToolAgent(running: RunningSession, slot: string, container: Container, slotOverlay: string): JobToolAgent {
+    const sessionId = running.id;
+    const view = (id: string): Job | null => {
+      const row = this.#store.getJob(sessionId, slot, id);
+      return row === null ? null : this.#jobView(row);
+    };
+    return {
+      start: async (command, cwd) =>
+        await this.#startJob(running, { slot, container, command, cwd, slotOverlay }),
+      list: () => this.#store.listJobs(sessionId, slot).map((row) => this.#jobView(row)),
+      find: (id) => view(id),
+      output: (job, query: JobLogQuery) => {
+        const files = jobFiles(this.#home, sessionId, slot, job.id);
+        const read = readJobLog(files.log, query);
+        // The Session's Secrets are replaced before the text is cut into
+        // lines, and the Job tools' wrapper redacts once more on the way out.
+        return this.#secrets.redactAll(formatJobOutput(job, query, read));
+      },
+      kill: async (job) => await this.#killJob(sessionId, slot, container, job),
+    };
+  }
+
+  /**
+   * The Agent's oldest Job whose completion message has not reached its
+   * transcript, or null. A Job whose completion entry is already in the
+   * transcript was delivered before a crash: it is marked delivered and never
+   * sent a second time.
+   */
+  #pendingJobNotice(running: RunningSession, slot: string): JobRow | null {
+    if (running.closed || running.aborted) return null;
+    const agent = running.agents.find((candidate) => candidate.slot === slot);
+    if (agent === undefined) return null;
+    for (const job of this.#store.pendingJobNotices(running.id, slot)) {
+      if (agent.entries.some((entry) => entry.jobId === job.id)) {
+        this.#store.markJobNoticeDelivered(running.id, slot, job.id);
+        continue;
+      }
+      return job;
+    }
+    return null;
+  }
+
+  /** What `bash` with `background: true` returns: the Job's id and where its log is. */
+  #startedJobText(job: Job): string {
+    return (
+      `Started background job ${job.id} (log: ${job.logPath}).\n` +
+      "It runs detached in this Container, in the working directory this call used. You will get a message when it " +
+      `finishes; meanwhile job_status {"job_id": "${job.id}"} shows it, job_output reads its output and ` +
+      "job_kill stops it."
+    );
+  }
+
+  /** The completion message of one Job, as the Agent receives it (a Secret's value is redacted). */
+  #jobNoticeText(row: JobRow): string {
+    return this.#secrets.redactAll(
+      jobCompletionMessage({
+        id: row.id,
+        command: row.command,
+        status: row.status,
+        exitCode: row.exitCode,
+        startedAt: row.startedAt,
+        finishedAt: row.finishedAt,
+        logPath: jobLogPath(row.id),
+      }),
+    );
+  }
+
+  /** Throw when a `send` of an Agent failed or was aborted (the Agent's phase fails with it). */
+  #checkOutcome(agent: AgentRun, outcome: RunOutcome): void {
+    if (outcome.reason === "error") {
+      throw new Error(`${agent.slot}: the model request failed: ${outcome.error ?? "unknown error"}`);
+    }
+    if (outcome.reason === "aborted") {
+      throw new Error(`${agent.slot}: the model request was aborted`);
+    }
+  }
+
   /** Publish a Session's current record to the live-event sink (ticket 11). */
   #sessionChanged(sessionId: string): void {
     if (this.#events === undefined) return;
@@ -2333,11 +2785,65 @@ export class Factory {
    */
   async recover(): Promise<void> {
     const unfinished = this.#store.listSessions().filter((row) => !isTerminalStatus(row.status)).reverse();
+    const unfinishedIds = new Set(unfinished.map((row) => row.id));
+    // Background Jobs that were still running when the daemon stopped (ticket
+    // 24): a Job whose command ended before the stop is simply recorded, one
+    // whose Container is still there is **kept** — the process lives in the
+    // Container, so the Container is not removed, its mounts are not
+    // unmounted, and this Factory follows the Job's exit file again. Anything
+    // else lost its process and is marked interrupted (and its Agent is told
+    // at its next turn boundary).
+    const keepContainers = new Map<string, Set<string>>();
+    const keepPaths = new Set<string>();
+    for (const job of this.#store.listRunningJobs()) {
+      const files = jobFiles(this.#home, job.sessionId, job.slot, job.id);
+      const early = readExitCode(files.exitFile);
+      if (early !== null) {
+        this.#jobEnded(
+          { sessionId: job.sessionId, slot: job.slot, id: job.id, exitFile: files.exitFile, container: "" },
+          early,
+        );
+        continue;
+      }
+      const container = containerName(job.sessionId, job.slot);
+      // Only a Slot's persistent Overlay view can be kept: a scratch or review
+      // Slot's view is throw-away and a new phase replaces the Container.
+      const keepable = unfinishedIds.has(job.sessionId) && job.slotOverlay === "persistent";
+      let exists = false;
+      if (keepable) {
+        try {
+          exists =
+            this.#containers.containerExists === undefined ? false : await this.#containers.containerExists(container);
+        } catch (error) {
+          this.#log(`session ${job.sessionId}: could not check the Container of background job ${job.id}: ${errorMessage(error)}`);
+        }
+      }
+      if (keepable && exists) {
+        const names = keepContainers.get(job.sessionId) ?? new Set<string>();
+        names.add(container);
+        keepContainers.set(job.sessionId, names);
+        for (const hostPath of job.mountPaths) keepPaths.add(hostPath);
+        this.#jobs.track({ sessionId: job.sessionId, slot: job.slot, id: job.id, exitFile: files.exitFile, container });
+        this.#log(
+          `session ${job.sessionId}: background job ${job.id} is still running in the kept Container ${container}; ` +
+            "following its exit file again",
+        );
+        continue;
+      }
+      const ended = this.#finishJob(job, "interrupted", null);
+      if (ended !== null) {
+        this.#log(
+          `session ${job.sessionId}: background job ${job.id} was interrupted when the Factory stopped: ` +
+            (keepable ? "its Container is gone" : "its Container cannot be kept (a throw-away view)"),
+        );
+      }
+    }
     // A crash left fuse-overlayfs views mounted and throw-away View
     // directories behind: unmount them and reset every Sandbox store. Overlay
-    // upper directories of the Sessions about to resume are kept.
+    // upper directories of the Sessions about to resume are kept, and so is
+    // every mount a kept Container is bound to.
     try {
-      const summary = cleanupOrphanViews(this.#home, new Set(unfinished.map((row) => row.id)), this.#log);
+      const summary = cleanupOrphanViews(this.#home, unfinishedIds, this.#log, keepPaths);
       if (
         summary.unmounted.length > 0 ||
         summary.viewsRemoved > 0 ||
@@ -2357,7 +2863,7 @@ export class Factory {
     // its skills go (a completed, failed or aborted Session's view from before
     // a crash or a kill would otherwise linger).
     try {
-      const swept = sweepSessionSkillDirs(this.#home, new Set(unfinished.map((row) => row.id)));
+      const swept = sweepSessionSkillDirs(this.#home, unfinishedIds);
       if (swept.length > 0) {
         this.#log(`factory: removed the /skills view of ${swept.length} finished Session(s): ${swept.join(", ")}`);
       }
@@ -2396,8 +2902,9 @@ export class Factory {
         // A Container from before the crash may still be running, with the
         // tool call that was in flight still alive inside it. It is not
         // trusted: the call is reported as interrupted and the Container is
-        // replaced on the next tool call.
-        await this.#containers.removeSessionContainers(row.id);
+        // replaced on the next tool call. The Container of an Agent with a
+        // running Job is the exception — it is kept (ticket 24).
+        await this.#containers.removeSessionContainers(row.id, [...(keepContainers.get(row.id) ?? [])]);
       } catch (error) {
         this.#log(`session ${row.id}: could not clean up its Containers: ${errorMessage(error)}`);
       }
@@ -2649,6 +3156,9 @@ export class Factory {
     // No idle timer may fire while the Factory stops: every Container goes with
     // its run, and the next start recovers the Sessions from their transcripts.
     this.#idle.close();
+    // Nor may the Job watcher: a Job that is still running is followed again by
+    // the next start (ticket 24).
+    this.#jobs.close();
     // Nor the disk guard's timer (ticket 14): a loop that is still armed would
     // keep the daemon alive after it stopped its Sessions.
     this.#diskGuard.close();
@@ -2874,13 +3384,29 @@ export class Factory {
       // The Session is over for this run: no idle timer of its Agents may fire
       // any more (every Container goes with `#disposeContainers` below).
       this.#idle.clear(sessionId);
-      await this.#disposeContainers(running);
+      // A graceful Factory shutdown lets a Container with a running Job live
+      // on: the Job's process is inside it, and the restarted Factory adopts
+      // the Container and follows the Job from its exit file (ticket 24).
+      const keepForJobs = running.closed && !running.aborted && !completed;
+      await this.#disposeContainers(running, { keepForJobs });
+      if (!keepForJobs) {
+        // Every other way out of a run removes the Containers: a Job that was
+        // still running died with its Container.
+        this.#interruptSessionJobs(sessionId, "its Session ended");
+      }
       if (!completed) {
         if (running.closed && !running.aborted) {
           // Factory shutdown: keep the Overlay upper directories for the
-          // resumed Session; only unmount every view.
+          // resumed Session; only unmount every view — except the views of a
+          // Container that was kept for a running Job.
+          const keepViews = new Set<string>();
+          if (keepForJobs) {
+            for (const agent of running.agents) {
+              if (this.#hasLiveJobs(sessionId, agent.slot)) keepViews.add(agent.container.view.sandbox);
+            }
+          }
           try {
-            sandbox.close();
+            sandbox.close({ keepViews });
           } catch (error) {
             this.#log(`session ${sessionId}: could not close its Sandbox store: ${errorMessage(error)}`);
           }
@@ -3053,8 +3579,13 @@ export class Factory {
           );
         }
         // The worker's Container goes first: the store unmounts and remounts
-        // the Overlay's view.
-        await agent.container.remove();
+        // the Overlay's view — and a Job still running in it dies with it. A
+        // key the Overlay already holds is a **replay** (a Session resuming
+        // after a restart): nothing is frozen and the view is not touched, so
+        // a Container that is up — kept for a running Job (ticket 24) — stays.
+        if (sandbox.checkpointForKey(overlay, options.key) === null) {
+          await agent.container.remove();
+        }
         const checkpoint = sandbox.checkpoint(overlay, { label: options.label, key: options.key });
         if (scope.id !== null) {
           this.#updateSubagent(running, scope.id, (record) => {
@@ -3998,9 +4529,20 @@ export class Factory {
     if (running.closed) throw new SessionClosed();
   }
 
-  /** Dispose of every Container of a run for good. Safe to call twice. */
-  async #disposeContainers(running: RunningSession): Promise<void> {
+  /**
+   * Dispose of every Container of a run for good. Safe to call twice. With
+   * `keepForJobs`, a Container whose Agent still has a running Job is kept
+   * (ticket 24): a graceful shutdown lets the Job run on, and the restarted
+   * Factory adopts the Container and follows the Job from its exit file.
+   */
+  async #disposeContainers(running: RunningSession, options: { keepForJobs?: boolean } = {}): Promise<void> {
     for (const agent of running.agents) {
+      if (options.keepForJobs === true && this.#hasLiveJobs(running.id, agent.slot)) {
+        this.#log(
+          `session ${running.id}: keeping the ${agent.slot} Container: background job of it is still running`,
+        );
+        continue;
+      }
       try {
         await agent.container.dispose();
       } catch (error) {
@@ -4016,6 +4558,8 @@ export class Factory {
     } catch (error) {
       this.#log(`session ${sessionId}: could not remove its Containers: ${errorMessage(error)}`);
     }
+    // Its Containers are gone: any Job that was still running died with them.
+    this.#interruptSessionJobs(sessionId, "its Session was aborted");
     for (const agent of this.#store.listAgents(sessionId)) {
       if (agent.status === "working" || agent.status === "queued") {
         this.#store.setAgentStatus(sessionId, agent.slot, "idle");
@@ -4202,6 +4746,9 @@ export class Factory {
     // path out of its changes, Checkpoints and flatten.
     ensureCacheMountPoints(input.sandboxHost, environment.cachePaths);
     const helpers = this.#harnessHelpers();
+    // True when this Agent has a Job that is still running (ticket 24): its
+    // Container may be one the last daemon kept for it.
+    const keptForJob = this.#store.listRunningJobs(sessionId).some((job) => job.slot === slot);
     const container = new ManagedContainer({
       runtime: this.#containers,
       spec: {
@@ -4224,8 +4771,34 @@ export class Factory {
       },
       // A Container starting or being stopped (the idle grace period, ticket
       // 12) changes the Agent's `container` state: publish the Session.
-      onChange: () => this.#sessionChanged(sessionId),
+      onChange: () => {
+        // A Container that was **removed** took any Job still running in it
+        // with it (ticket 24): the frozen Checkpoint a submission takes, a
+        // Review view replacing the Agent's view, the end of the Session. The
+        // Job is over — interrupted, with no exit code — and its completion
+        // message says so at the Agent's next turn boundary.
+        if (!container.hasContainer) {
+          this.#interruptAgentJobs(sessionId, slot, "its Container was removed");
+        }
+        this.#sessionChanged(sessionId);
+      },
+      // A Container kept across a restart for a running Job (ticket 24) is
+      // adopted as it is; starting a new one would kill the Job.
+      adoptExisting: keptForJob,
     });
+    if (keptForJob) {
+      // Adopt it now rather than at the Agent's first tool call: the Session's
+      // `container` state has to be right from the start, and the Container
+      // must not look like one that never started.
+      void container
+        .adopt()
+        .then((adopted) => {
+          if (adopted) this.#log(`session ${sessionId}: the ${slot} Container was kept for a running Job and adopted`);
+        })
+        .catch((error: unknown) => {
+          this.#log(`session ${sessionId}: could not adopt the ${slot} Container: ${errorMessage(error)}`);
+        });
+    }
     // The Session's granted Secrets as they are right now: their values are
     // read from the owner-only secrets file, never from the Session record.
     const grantedSecrets = (): SecretValue[] => this.#secrets.values(running.grants);
@@ -4282,12 +4855,26 @@ export class Factory {
     // Workflow's control tools are always offered (an illegal one is refused
     // with a correction when it is called).
     const allowed = new Set(binding.allowedTools);
+    // The Job tools (ticket 24) and `bash`'s `background` option act on this
+    // Agent's own Jobs. They are part of every Agent's tool set — an Agent
+    // definition's `allowedTools` filters the generic tools, not these — while
+    // starting a Job still needs `bash`, which the definition does filter.
+    const jobAgent = this.#jobToolAgent(running, slot, agentToolsContainer, slotSpec.overlay);
+    const jobTools = makeJobTools({
+      agent: jobAgent,
+      redact: (): Redactor => new Redactor(grantedSecrets()),
+    });
     const genericTools = makeGenericTools({
       container: agentToolsContainer,
       log: this.#log,
       redact: (): Redactor => new Redactor(grantedSecrets()),
+      background: async (input): Promise<string> => {
+        const job = await jobAgent.start(input.command, input.cwd);
+        return this.#startedJobText(job);
+      },
     }).filter((tool) => allowed.has(tool.name));
     const tools: AgentTool[] = [
+      ...jobTools,
       ...genericTools,
       ...bindControlTools(workflow.controlTools, {
         slot,
@@ -4337,6 +4924,15 @@ export class Factory {
         // and marks it delivered without sending it again.
         if (entry.humanMessageId !== undefined) {
           this.#store.markHumanMessageDelivered(entry.humanMessageId);
+        }
+        // A Job's completion message is in the transcript now: mark the Job's
+        // notice delivered (ticket 24). A crash before this line leaves it
+        // pending, and `#pendingJobNotice` finds the entry in the transcript
+        // and marks it delivered without sending it again.
+        if (entry.jobId !== undefined) {
+          this.#store.markJobNoticeDelivered(sessionId, slot, entry.jobId);
+          const jobRow = this.#store.getJob(sessionId, slot, entry.jobId);
+          if (jobRow !== null) this.#publishJob(jobRow);
         }
         // The finalized entry goes to every client subscribed to this Agent's
         // transcript (ticket 11). Partial tokens are never recorded.
@@ -4456,17 +5052,32 @@ export class Factory {
     if (agent.idle === idle) return;
     agent.idle = idle;
     if (idle) {
-      this.#idle.markIdle({
-        sessionId: running.id,
-        slot: agent.slot,
-        stop: () => this.#stopIdleContainer(running, agent),
-        // Asked again when the grace is over: an Agent with a live Job must
-        // never lose its Container (ticket 24).
-        isIdle: () => agent.idle && !this.#hasLiveJobs(agent),
-      });
+      this.#armIdle(running, agent);
     } else {
       this.#idle.clear(running.id, agent.slot);
     }
+  }
+
+  /** Give an idle Agent's Container a fresh deadline in the idle monitor (ticket 12). */
+  #armIdle(running: RunningSession, agent: AgentRun): void {
+    this.#idle.markIdle({
+      sessionId: running.id,
+      slot: agent.slot,
+      stop: () => this.#stopIdleContainer(running, agent),
+      // Asked again when the grace is over: an Agent with a live Job must
+      // never lose its Container (ticket 24).
+      isIdle: () => agent.idle && !this.#hasLiveJobs(running.id, agent.slot),
+    });
+  }
+
+  /**
+   * Start an idle Agent's Container grace period again (ticket 24): the last
+   * of its Jobs just ended, so the grace runs from now and its Container is
+   * stopped when it runs out — unless the Agent has work again by then.
+   */
+  #rearmIdle(running: RunningSession, agent: AgentRun): void {
+    if (running.closed || running.aborted || !agent.idle) return;
+    this.#armIdle(running, agent);
   }
 
   /** `#setAgentIdle` for a Slot, for the hooks that run before the AgentRun is at hand. */
@@ -4477,12 +5088,13 @@ export class Factory {
   }
 
   /**
-   * True while the Agent has a background Job of its own that is still alive.
-   * Always false in this build: **ticket 24** (Background Jobs) hooks in here —
-   * a Container must never be stopped while any of its Agent's Jobs is alive.
+   * True while the Agent has a background Job that is still alive (ticket 24):
+   * a Container must never be stopped while any of its Agent's Jobs is
+   * running. Asked when an idle grace period runs out and again just before
+   * the Container is removed, so a Job that started in between is seen too.
    */
-  #hasLiveJobs(_agent: AgentRun): boolean {
-    return false;
+  #hasLiveJobs(sessionId: string, slot: string): boolean {
+    return this.#store.listRunningJobs(sessionId).some((job) => job.slot === slot);
   }
 
   /**
@@ -4493,7 +5105,7 @@ export class Factory {
    * Container from the same spec, so files survive and processes do not.
    */
   async #stopIdleContainer(running: RunningSession, agent: AgentRun): Promise<void> {
-    if (running.closed || running.aborted || !agent.idle || this.#hasLiveJobs(agent)) return;
+    if (running.closed || running.aborted || !agent.idle || this.#hasLiveJobs(running.id, agent.slot)) return;
     const had = agent.container.hasContainer;
     await agent.container.remove();
     if (had) {
@@ -4576,18 +5188,27 @@ export class Factory {
       // A pause may have arrived while the view was prepared: the message
       // stays pending and is delivered when the Session is resumed.
       if (running.gate.paused) return;
+      // Jobs that ended while this Agent waited (it is at
+      // `awaiting_final_approval`, say) hand their completion messages over at
+      // this turn boundary, before the Operator's own message (ticket 24).
+      for (;;) {
+        const notice = this.#pendingJobNotice(running, agent.slot);
+        if (notice === null) break;
+        this.#log(`session ${sessionId}: delivering the completion message of ${notice.id} to ${agent.slot}`);
+        const noticeOutcome = await agent.conversation.send(this.#jobNoticeText(notice), {
+          purpose: "job-completed",
+          jobId: notice.id,
+        });
+        this.#checkStopped(running);
+        this.#checkOutcome(agent, noticeOutcome);
+      }
       const outcome = await agent.conversation.send(humanMessageText(message.text), {
         purpose: "human",
         source: "operator",
         humanMessageId: message.id,
       });
       this.#checkStopped(running);
-      if (outcome.reason === "error") {
-        throw new Error(`${agent.slot}: the model request failed: ${outcome.error ?? "unknown error"}`);
-      }
-      if (outcome.reason === "aborted") {
-        throw new Error(`${agent.slot}: the model request was aborted`);
-      }
+      this.#checkOutcome(agent, outcome);
     } finally {
       running.active = null;
       state.handoff = null;
@@ -4729,22 +5350,32 @@ export class Factory {
                 ...(step.humanMessageId === undefined
                   ? {}
                   : { source: "operator" as const, humanMessageId: step.humanMessageId }),
+                ...(step.jobId === undefined ? {} : { jobId: step.jobId }),
               });
         this.#checkStopped(running);
-        if (outcome.reason === "error") {
-          throw new Error(`${agent.slot}: the model request failed: ${outcome.error ?? "unknown error"}`);
-        }
-        if (outcome.reason === "aborted") {
-          throw new Error(`${agent.slot}: the model request was aborted`);
-        }
+        this.#checkOutcome(agent, outcome);
         if (state.handoff !== null) {
           recorded = state.handoff;
           break;
         }
-        // A turn ended without a control tool. A human message the Operator
-        // sent to this Agent is delivered first: it is not a nudge and does not
-        // count as one (ticket 12). The opening message of the phase always
-        // went out before any human message (the step above).
+        // A turn ended without a control tool. This is the Agent's turn
+        // boundary: a background Job that ended since the last turn hands its
+        // completion message to the Agent here (ticket 24) — the implicit
+        // subscription, which is not a nudge and does not count as one. A Job
+        // the Agent started in this very turn is not one of them: its
+        // completion arrives at a later boundary, or the Job is still running.
+        const notice = this.#pendingJobNotice(running, agent.slot);
+        if (notice !== null) {
+          this.#log(
+            `session ${running.id}: delivering the completion message of ${notice.id} to ${agent.slot} ` +
+              `(${jobStatusText(notice)}, exit code ${notice.exitCode === null ? "none" : String(notice.exitCode)})`,
+          );
+          step = { kind: "send", text: this.#jobNoticeText(notice), purpose: "job-completed", jobId: notice.id };
+          continue;
+        }
+        // A human message the Operator sent to this Agent is delivered next: it
+        // is not a nudge and does not count as one (ticket 12). The opening
+        // message of the phase always went out before any human message.
         const human = this.#pendingHumanMessage(running, agent.slot);
         if (human !== null) {
           this.#log(`session ${running.id}: delivering a human message to ${agent.slot}`);

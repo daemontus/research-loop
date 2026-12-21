@@ -156,6 +156,7 @@ function recordingSink(): Sink {
     sessionRemoved: () => {},
     notice: () => {},
     notification: () => {},
+    jobUpdated: () => {},
   };
 }
 

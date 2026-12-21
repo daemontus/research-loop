@@ -12,9 +12,11 @@ import {
 import { useVirtualizer } from "@tanstack/react-virtual";
 
 import {
+  fetchJobs,
   fetchSession,
   fetchTranscript,
   sendHumanMessage,
+  type Job,
   type Session,
   type TranscriptDeltaEvent,
   type TranscriptEntry,
@@ -95,6 +97,39 @@ function EntryRow({ entry }: { entry: TranscriptEntry }): JSX.Element {
   );
 }
 
+/** One background Job of this Agent (ticket 24): its id, command, status and exit code. */
+function JobRow({ job }: { job: Job }): JSX.Element {
+  return (
+    <li className="job" data-testid="job" data-job-id={job.id} data-status={job.status}>
+      <span className="job-id" data-testid="job-id">
+        {job.id}
+      </span>
+      <span className={`badge job-${job.status}`} data-testid="job-status" data-status={job.status}>
+        {job.status}
+      </span>
+      <span className="job-exit" data-testid="job-exit" data-exit-code={job.exitCode === null ? "" : String(job.exitCode)}>
+        {job.exitCode === null ? "no exit code" : `exit ${job.exitCode}`}
+      </span>
+      <code className="job-command" data-testid="job-command">
+        {job.command}
+      </code>
+      <span className="muted job-time" data-testid="job-started">
+        started {job.startedAt}
+      </span>
+      {job.finishedAt === null ? null : (
+        <span className="muted job-time" data-testid="job-finished">
+          finished {job.finishedAt}
+        </span>
+      )}
+      {job.status === "running" ? null : (
+        <span className="muted" data-testid="job-log">
+          {job.logPath}
+        </span>
+      )}
+    </li>
+  );
+}
+
 /** The assistant message that is streaming right now: partial tokens, never a transcript entry. */
 function PartialRow({ partial }: { partial: PartialMessage }): JSX.Element {
   return (
@@ -145,6 +180,8 @@ export function TranscriptView({
   /** The human message the Operator is typing for this Agent (ticket 12). */
   const [humanText, setHumanText] = useState<string>("");
   const [sending, setSending] = useState(false);
+  /** This Agent's background Jobs (ticket 24), oldest first. */
+  const [jobs, setJobs] = useState<Job[]>([]);
 
   const entriesRef = useRef<TranscriptEntry[]>([]);
   const hasOlderRef = useRef(false);
@@ -161,6 +198,32 @@ export function TranscriptView({
   const commitEntries = useCallback((next: TranscriptEntry[]): void => {
     entriesRef.current = next;
     setEntries(next);
+  }, []);
+
+  /** Read this Agent's Jobs over REST (the initial load, and after a reconnect). */
+  const refreshJobs = useCallback(
+    (signal?: AbortSignal): void => {
+      fetchJobs(token, sessionId, slot, signal)
+        .then((list) => {
+          if (signal?.aborted === true) return;
+          setJobs(list);
+        })
+        .catch(() => {
+          // The transcript's own error covers a Session that cannot be read yet.
+        });
+    },
+    [sessionId, slot, token],
+  );
+
+  /** One Job changed (a `job.updated` event): replace it, or add it if it is new. */
+  const applyJob = useCallback((job: Job): void => {
+    setJobs((current) => {
+      const index = current.findIndex((entry) => entry.id === job.id);
+      if (index === -1) return [...current, job];
+      const next = current.slice();
+      next[index] = job;
+      return next;
+    });
   }, []);
 
   const refreshSession = useCallback((): void => {
@@ -318,7 +381,9 @@ export function TranscriptView({
     setPartial(null);
     loadedRef.current = false;
     setLoaded(false);
+    setJobs([]);
     refreshSession();
+    refreshJobs(controller.signal);
     loadInitial(controller.signal).catch((cause: unknown) => {
       if (controller.signal.aborted) return;
       setError(errorText(cause));
@@ -328,7 +393,7 @@ export function TranscriptView({
       controller.abort();
       generationRef.current += 1;
     };
-  }, [loadInitial, refreshSession]);
+  }, [loadInitial, refreshJobs, refreshSession]);
 
   useEventView(
     events,
@@ -343,7 +408,15 @@ export function TranscriptView({
       // 15) are not transcript events: the App's shell handles them, and a
       // removed Session simply stops producing entries.
       if (event.kind === "notice" || event.kind === "session.removed" || event.kind === "notification") return;
-      if (event.sessionId !== sessionId || event.slot !== slot) return;
+      // A background Job of this Agent changed (ticket 24): the Jobs panel
+      // follows it without polling.
+      if (event.kind === "job.updated") {
+        if (event.sessionId === sessionId && event.slot === slot) applyJob(event.job);
+        return;
+      }
+      if (event.kind === "transcript.entry" || event.kind === "transcript.delta") {
+        if (event.sessionId !== sessionId || event.slot !== slot) return;
+      }
       if (event.kind === "transcript.entry") {
         // The finalized message replaces whatever partial text the stream showed.
         if (partialRef.current !== null) {
@@ -357,6 +430,7 @@ export function TranscriptView({
     },
     (_info: ResyncInfo) => {
       refreshSession();
+      refreshJobs();
       void catchUp();
     },
   );
@@ -486,6 +560,20 @@ export function TranscriptView({
                 </button>
               ))}
             </div>
+            <section className="jobs" data-testid="jobs" data-count={jobs.length}>
+              <h3>Background jobs</h3>
+              {jobs.length === 0 ? (
+                <p className="muted" data-testid="jobs-empty">
+                  No background jobs yet. A Job starts with bash and background: true and reports back when it ends.
+                </p>
+              ) : (
+                <ul className="job-list">
+                  {jobs.map((job) => (
+                    <JobRow key={job.id} job={job} />
+                  ))}
+                </ul>
+              )}
+            </section>
             <form className="human-message" onSubmit={sendHuman}>
               <label htmlFor="human-message-text">Message this Agent</label>
               <p className="muted">

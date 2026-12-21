@@ -432,6 +432,56 @@ label.check input {
 }
 
 /* Container lifecycle (ticket 12): whether an Agent's Container is up. */
+/* Background Jobs (ticket 24): the Agent's Jobs on its page. */
+.badge.job-running {
+  background: color-mix(in srgb, var(--accent) 15%, transparent);
+}
+
+.badge.job-exited {
+  background: color-mix(in srgb, var(--accent) 25%, transparent);
+}
+
+.badge.job-failed {
+  background: color-mix(in srgb, var(--error) 20%, transparent);
+}
+
+.badge.job-killed {
+  background: color-mix(in srgb, #6c71c4 22%, transparent);
+}
+
+.badge.job-interrupted {
+  background: color-mix(in srgb, #b58900 22%, transparent);
+}
+
+.jobs {
+  margin: 0.75rem 0;
+}
+
+.job-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.35rem;
+}
+
+.job {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.5rem;
+  font-size: 0.9rem;
+}
+
+.job-command {
+  font-family: var(--mono, monospace);
+  overflow-wrap: anywhere;
+}
+
+.job-time {
+  font-variant-numeric: tabular-nums;
+}
+
 .badge.container-running {
   background: color-mix(in srgb, var(--accent) 22%, transparent);
 }

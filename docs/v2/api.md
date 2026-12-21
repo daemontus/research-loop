@@ -3762,6 +3762,327 @@ what a call of the same turn wrote belongs in the next turn.)
   turn (different tools, the same tool twice) with a `Correction:` and no
   handoff, and accepts a lone one.
 
+## Background Jobs (ticket 24)
+
+A **Job** is one background `bash` command of one Agent. `bash` with
+`background: true` returns at once with the Job's id; the command runs
+detached in the Agent's Container, its output goes to a log in the Agent's
+scratch space, and **when it ends a message is put in front of the Agent at its
+next turn boundary whether the Agent asked for one or not** — the implicit
+subscription. `job_status`, `job_output` and `job_kill` manage a Job. A
+Container is never stopped by the idle grace period while any of its Agent's
+Jobs is alive.
+
+### The Job model
+
+| Field | Meaning |
+| --- | --- |
+| `id` | the Job's id **within its Agent**: `job-1`, `job-2`, … (never reused; the Agent's log files are named after it) |
+| `sessionId` | the Session |
+| `slot` | the Agent it belongs to: a Slot id (`worker`), or `<subagentId>.<slot>` for a Subagent's Agent (`sa-1.worker`) |
+| `command` | the shell command, as the Agent wrote it |
+| `cwd` | the working directory the command runs in, inside the Container |
+| `status` | `running`, `exited`, `failed`, `killed` or `interrupted` (below) |
+| `exitCode` | the command's exit code once it ended; `null` while it runs, and `null` when it was interrupted |
+| `startedAt` / `finishedAt` | ISO times; `finishedAt` is `null` while it runs |
+| `logPath` | the Job's log **inside the Container**: `/scratch/jobs/<id>.log` |
+| `completionDelivered` | `true` once the Job's completion message reached the Agent's transcript; `false` while it is still pending (and always `false` for a Job the Agent killed itself) |
+
+`JobStatus`:
+
+- `running` — the command is executing in the Agent's Container;
+- `exited` — it finished and its exit code is 0;
+- `failed` — it finished with a non-zero exit code;
+- `killed` — the Agent's `job_kill` ended it. The exit code is the one the
+  runner recorded: `143` for a SIGTERM, `137` for a SIGKILL, or `null` when no
+  runner was left to write one;
+- `interrupted` — the Container (and so the process) went away before the
+  command finished, so there is **no** exit code. Three ways that happens: the
+  Container was removed because a Checkpoint was frozen for a submission (the
+  Overlay's view is unmounted and remounted), a phase replaced the Agent's
+  Container (a scratch or Review view), or the Session ended while the Job ran.
+  A daemon **restart** does not interrupt a Job whose Container can be kept
+  (below).
+
+A killed Job produces **no** completion message: `job_kill`'s own tool result
+is the report. Every other ending — `exited`, `failed`, `interrupted` — does.
+
+### Where a Job's files live
+
+Everything is in the **Agent's scratch space**, which is a plain host bind
+mount (`<data dir>/sessions/<sessionId>/agents/<slot>/scratch` mounted at
+`/scratch`):
+
+- `/scratch/jobs/<id>.log` — the command's stdout and stderr;
+- `/scratch/jobs/<id>.exit` — its exit code, written when the command ends;
+- `/scratch/jobs/<id>.pid` — the process group id, written when it starts.
+
+So the daemon reads all three directly from the host — no exec to read a log,
+no output to drain — and they survive a Container being stopped. The Agent can
+read them too: they are in its own `/scratch`.
+
+### How a Job runs
+
+`bash` with `background: true` runs one small **runner** in the Container with
+`podman exec -d` (detached), so the tool call returns as soon as the command has
+started and never waits for it:
+
+```
+bash -c <runner> pat-a-mat /scratch/jobs/<id>.log /scratch/jobs/<id>.exit \
+    /scratch/jobs/<id>.pid <cwd> <command>
+```
+
+The runner `cd`s to the working directory (`cwd` is resolved exactly as a
+foreground `bash` call's is, and the call remembers it too), enables job
+control (`set -m`) so the command gets a **process group of its own** whose id
+is its pid, starts `bash -lc <command>` with its output redirected to the log,
+writes the pid, `wait`s for the command and writes its exit status to the exit
+file (through a `.tmp` file and a rename, so the exit file is never half
+written). The runner never exits non-zero; the command's own status is what the
+exit file carries.
+
+A Session's granted **Secrets** reach a Job exactly as they reach any other
+exec: on that one `podman exec`'s environment (`--env NAME`), never in the
+Container's own environment.
+
+**Exit detection.** The daemon's `JobWatcher` (one `setInterval` for the whole
+Factory, 200 ms, `unref`ed, armed only while something is watched) stats every
+watched Job's exit file; when the exit file appears it parses the code and the
+Job is `exited` (0) or `failed`. A Job's process is never signalled to find
+out whether it is alive. If no exit file appears and the Job's Container is
+**gone** — asked with `podman container exists`, at most once every 5 s per
+Job — the Job is `interrupted`.
+
+**Kill.** `job_kill` reads the pid file, sends `SIGTERM` to the whole process
+group inside the Container (`kill -TERM -- -<pid>`), waits up to 2 s for the
+exit file, then sends `SIGKILL` to the group and waits up to 2 s more. If
+there is still no exit file it asks the Container whether the group is gone: a
+group that is gone is recorded as `killed` with no exit code, a group that is
+still alive leaves the Job running and `job_kill` returns an error result. A
+Job that never wrote a pid file (its Container was already gone) is an error
+result too.
+
+### The tools
+
+- `bash` gains an optional `background: boolean`. With `background: true` the
+  call returns at once with
+  `Started background job job-1 (log: /scratch/jobs/job-1.log). …`; `timeoutMs`
+  does not apply to it. Without `background` nothing changes. (The parameter
+  exists only when the runtime can start a Job; `makeGenericTools` takes a
+  `background` callback for that.)
+- `job_status {job_id?}` — with no id, a one-line listing of the Agent's Jobs
+  (`job-1  failed (exit code 7)  <command excerpt>  (started …, finished …)`);
+  with an id, that Job in detail (status, command, cwd, started, finished, log
+  path and whether the completion message has been delivered).
+- `job_output {job_id, tail?, from?, to?}` — reads the log:
+  - `tail` (default **50** lines, at most **500**) returns the last lines of
+    the log **without** line numbers. It reads the end of the file only: at
+    most the last 256 KiB (`JOB_TAIL_READ_BYTES`); a chunk that starts in the
+    middle of a line drops that partial line.
+  - `from`/`to` (1-based, inclusive, at most **500** lines per call) returns
+    the lines **numbered** `<line>	<text>`, like `read_file`. A range is
+    served from the first 1 MiB of the log (`JOB_RANGE_READ_BYTES`); a line
+    deeper than that returns no output and says so — the log file itself is in
+    the Agent's scratch space.
+  - `tail` and `from`/`to` are mutually exclusive, and `to` needs `from`.
+  - The output starts with a header naming the Job, its status, the lines and
+    the log path (`--- job-1 (failed (exit code 7)) last 2 lines of
+    /scratch/jobs/job-1.log (8 bytes) ---`), and ends with a note when the log
+    holds more than was returned. A log that does not exist yet is a sentence,
+    not an error.
+  - All of it passes the Session's **redactor** (ticket 09) twice: once before
+    the lines are cut, once in the tools' wrapper — a granted Secret's value
+    comes back as `[REDACTED:<NAME>]`.
+- `job_kill {job_id}` — stops a running Job (above) and returns
+  `killed job-1 (exit code 143). Its output is still in the log; no completion
+  message will follow.` Killing a Job that is already over is a plain result
+  (`job-1 is already over: exited (exit code 0). Nothing to kill.`).
+
+Only the Agent's **own** Jobs are addressable: a Job id belongs to the Agent
+that started it, so another Agent's id — or an id that never existed — is an
+error (`no such job "job-3": this Agent's Jobs are job-1, job-2`).
+
+The Job tools are part of **every** Agent's tool set and are not filtered by an
+Agent definition's `allowedTools` (that list names the generic tools of
+`AGENT_GENERIC_TOOLS`, and adding three names to it would change every
+definition on disk). Starting a Job still needs `bash`, which the definition
+does filter — so an orchestrator with the read-only tool list can inspect Jobs
+but cannot start one.
+
+### The completion message (implicit subscription)
+
+When a Job ends with `exited`, `failed` or `interrupted`, a completion record
+becomes **pending** on the Job row and is delivered as a Factory message at the
+Agent's **next turn boundary**: after a turn of its phase ends without a
+control tool, before any human message and before a nudge; and in a human turn
+(before the Operator's message). It is a `user` message with
+`source: "factory"`, `purpose: "job-completed"` and the Job's id in the
+transcript entry's `jobId` field. It is **not** a nudge: it never counts
+against the Workflow's nudge budget and `inspectPhase` ignores it.
+
+Its text:
+
+```
+Background job job-1 finished: status failed, exit code 7.
+Command: sh -c 'echo one; sleep 1.5; echo two; exit 7', ran for 1.5 s
+Its output is in /scratch/jobs/job-1.log: read it with job_output {"job_id": "job-1"} (a tail by default, or a line range with from/to).
+```
+
+and for an interrupted Job:
+
+```
+Background job job-3 was interrupted: its Container was removed before the command finished, so there is no exit code.
+Command: sleep 90
+The output it produced is in /scratch/jobs/job-3.log: read it with job_output {"job_id": "job-3"} (a tail by default, or a line range with from/to); job_status shows what is known about it.
+```
+
+The message carries no output itself — not even a tail excerpt: `job_output` is
+one call away, and a tail in every completion message would cost tokens the
+Agent did not ask for. Its text passes the Session's redactor before it is
+sent.
+
+Rules:
+
+- **Exactly once.** The transcript entry carries the Job's id, so a crash
+  between the transcript append and the Job's `notice_at` never delivers the
+  message twice: on recovery a pending Job whose entry is already in the
+  transcript is marked delivered and not sent again. A crash for any other
+  reason leaves it pending, and it is delivered at the next boundary after the
+  restart.
+- **Order.** Several pending Jobs of one Agent go out oldest first (by
+  `finishedAt`, then insertion order), one message each.
+- **A Job's own turn is not its boundary.** A Job that ends while the Agent is
+  mid-turn is delivered when that run's turn ends. A Job the Agent started in
+  the turn that is ending is still running when the boundary is checked (or it
+  ended after the boundary was passed). A Job that ends *and* is handed to a
+  control tool in the same turn is delivered at the Agent's next turn boundary
+  — which may be its next phase, or a human turn.
+- **An idle or parked Agent is not woken.** A Session at
+  `awaiting_final_approval`, and a paused Session, keep the completion message
+  pending; it is delivered the next time the Agent runs — for
+  `awaiting_final_approval`, when the Operator's message wakes it; for a paused
+  Session, after `POST /api/sessions/{id}/resume` and its next turn boundary.
+  Waking a sleeping Agent on a Job's completion is ticket 25's `wait` and event
+  bus: the seam is the finished Job row with `notice_at IS NULL`
+  (`FactoryStore.pendingJobNotices`), and the event the Factory publishes when
+  a Job ends.
+- **A notice that is never delivered stays pending.** An Agent that never has
+  another turn boundary never gets its completion message; the row keeps
+  `notice_at NULL` and the API reports `completionDelivered: false`.
+
+### The idle rule
+
+`Factory.#hasLiveJobs(sessionId, slot)` is true while the Agent has a Job with
+status `running`. The idle monitor asks it twice — when an idle grace period
+runs out (`isIdle`) and again in `#stopIdleContainer` just before `remove()` —
+so a Container is **never stopped while any of its Agent's Jobs is alive**, and
+a Job that started while the grace was running is seen too.
+
+When the last Job of an idle Agent ends, the grace period starts again for that
+Container (`#rearmIdle`), so a Container is not kept for ever either. It works
+the same after a restart: a Session recovered at `awaiting_final_approval` (or
+paused) with a running Job keeps its Container past the grace.
+
+### A Job across a daemon restart
+
+A Job's process lives in the Agent's Container, so keeping the Job means
+keeping the Container. On `Factory.close()` (a graceful shutdown) the Factory
+**keeps** the Container of an Agent that still has a running Job, keeps its
+bind mounts mounted, and unmounts everything else. On start, `Factory.recover()`
+does this for every Job still marked `running`:
+
+1. **Its exit file is already there** (the command ended before the crash): the
+   Job is recorded as `exited`/`failed` with that exit code, and its completion
+   message becomes pending — delivered exactly once at the Agent's next
+   boundary after recovery.
+2. **Its Container is still there and its Slot's Overlay is persistent**: the
+   Container is **kept** (not removed), its host bind paths — the Job row
+   remembers them (`mount_paths`) — are neither unmounted nor removed by the
+   orphan sweep, and the Job is watched again from its exit file. The resumed
+   Agent **adopts** the Container (`podman container exists` instead of
+   `podman run --replace`, which would kill the Job), so the Session's
+   `container: running` is right from the start. A Checkpoint whose key the
+   Overlay already holds is a replay and no longer removes the Container.
+3. **Anything else** — the Container is gone, or its Slot's view is
+   throw-away (`scratch`, `read-only`: a review view is replaced by the next
+   phase's Container): the Job is marked **`interrupted`** with no exit code,
+   and its completion message is pending. The Agent sees the interrupted
+   message at its next turn boundary.
+
+A `SIGKILL` crash needs no special case: the Containers are still running, so
+the next start finds them and treats them as case 2. A Session that is not
+resumed (terminal, aborted) has its Jobs interrupted.
+
+**What kills a Job of a running Session.** Anything that removes the Agent's
+Container: the Checkpoint freeze of a submission, a phase's throw-away or
+Review view replacing the Container (`#openScratchOverlay`), the end of the
+Session (completion, failure, abort) or an idle stop (which the rule above
+prevents while a Job is alive). Each is recorded as `interrupted` immediately —
+a Container handle that is removed tells the Factory (its `onChange` hook) —
+and the Agent is told at its next turn boundary.
+
+### The API
+
+- `GET /api/sessions/{id}/agents/{slot}/jobs` → `{ "jobs": [Job, …] }`, oldest
+  first (`JobListResponse`). 404 `not_found` for an unknown Session or an
+  unknown Agent of it; 405 for a method other than GET/HEAD. An Agent with no
+  Jobs answers `{ "jobs": [] }`.
+- The live event **`job.updated`** (`{ kind, sessionId, slot, job }`) is sent
+  whenever a Job starts, ends, has its completion message delivered, or is
+  interrupted. It reaches an `overview` subscriber, a `session` subscriber of
+  that Session and a `transcript` subscriber of that Agent (ticket 11's views),
+  so the agent page's Jobs panel follows a Job without polling.
+- A completion message is an ordinary transcript entry
+  (`purpose: "job-completed"`, `jobId`), so it arrives on the existing
+  `transcript.entry` event and through the transcript endpoint unchanged.
+
+### On the agent page
+
+The transcript page (the agent page) has a **Background jobs** panel:
+`data-testid="jobs"` (with `data-count`), `jobs-empty`, one `job` per Job
+(`data-job-id`, `data-status`) with `job-id`, `job-status` (the status badge),
+`job-exit` (`exit 7`, or `no exit code`, with `data-exit-code`), `job-command`,
+`job-started`, `job-finished` and `job-log`. The page reads the Jobs over REST
+when it opens (and after a resync) and applies `job.updated` events live.
+
+### Caps and limits
+
+| What | Value |
+| --- | --- |
+| `job_output` tail default / maximum | 50 / 500 lines |
+| `job_output` line range maximum | 500 lines per call |
+| bytes a tail reads | the last 256 KiB of the log |
+| bytes a line range reads | the first 1 MiB of the log |
+| log capture | **not** capped: the command writes to a file in the Agent's scratch space (ticket 14's disk accounting and retention cover it) |
+| watcher poll | 200 ms (`JOB_POLL_MS`) |
+| Container liveness check | every 5 s per running Job (`JOB_LIVENESS_MS`) |
+| `job_kill` waits | 2 s after SIGTERM, then 2 s after SIGKILL |
+| detached exec start timeout | 30 s |
+| command excerpt in a message, event or listing | 120 characters |
+
+### Tests (ticket 24)
+
+- `test/jobs-e2e.test.ts` (a real daemon, rootless Podman Containers and the
+  faux provider): a Job returns at once and reports its exit code at the next
+  turn boundary (ordered after the previous turn's results and before the next
+  model request, exactly once, in the faux trace too); `job_output` tail and
+  line range; `job_kill` of a `sleep 120` (exit code 143, the process gone in
+  the Container); the idle grace period not stopping a Container with a live
+  Job, at `awaiting_final_approval` and on a paused Session, and stopping it
+  once the Job is over; a completion message pending across a crash delivered
+  exactly once after recovery; a Job still running across a crash keeping its
+  Container, being watched again and reported once; a Job whose Container is
+  removed mid-run being interrupted; a granted Secret's value redacted out of
+  `job_output`.
+- `test/jobs-unit.test.ts`: the store's Job rows (ids per Agent, finished once,
+  pending notices, killed Jobs having no notice), the Job's files, the log
+  reader's caps and formats, the completion message, the Job schema, the
+  watcher (exit file, lost Container, untrack), and the tools' argument checks
+  and redaction.
+- `test/dashboard-jobs.test.ts`: the agent page's Jobs panel in Chromium — a
+  Job appears as running and flips to failed with its exit code live over the
+  WebSocket, after a reload too — and the Jobs endpoint's shapes and 404.
+
 ## Deliberately not here yet
 
 - **CLI flags for the limits and the budget**: `pat-a-mat launch` has no

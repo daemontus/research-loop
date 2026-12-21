@@ -53,5 +53,22 @@ export function containerWithSecretEnv(container: Container, env: () => Record<s
       if (names.length === 0) return await container.exec(argv, options);
       return await container.exec(argv, { ...options, env: { ...extra, ...(options.env ?? {}) } });
     },
+    // A background Job's detached exec carries the Session's granted Secrets
+    // exactly as a foreground exec does (ticket 24): the Secret's value is on
+    // that one `podman exec` and nowhere else.
+    ...(container.execDetached === undefined
+      ? {}
+      : {
+          execDetached: async (argv: string[], options: ExecOptions = {}): Promise<ExecResult> => {
+            const extra = env();
+            const names = Object.keys(extra);
+            if (names.length === 0) return await (container.execDetached as NonNullable<Container["execDetached"]>)(argv, options);
+            return await (container.execDetached as NonNullable<Container["execDetached"]>)(argv, {
+              ...options,
+              env: { ...extra, ...(options.env ?? {}) },
+            });
+          },
+        }),
+    ...(container.adoptExisting === undefined ? {} : { adoptExisting: (): Promise<boolean> => container.adoptExisting!() }),
   };
 }

@@ -48,6 +48,7 @@ import { Value } from "typebox/value";
 import type {
   EventView,
   FactoryEvent,
+  JobUpdatedEvent,
   Notification,
   OwnerNotice,
   Session,
@@ -127,6 +128,13 @@ export interface FactoryEventSink {
    * owner notice.
    */
   notification(notification: Notification): void;
+  /**
+   * A background Job changed (ticket 24): it started, it ended, its completion
+   * message reached its Agent, or it was interrupted. Sent to the `overview`,
+   * to that Session's `session` view and to the `transcript` view of the Agent
+   * that owns it — the agent page's Jobs panel follows it without polling.
+   */
+  jobUpdated(event: JobUpdatedEvent): void;
 }
 
 /** Which views name something that exists: the hub asks before subscribing. */
@@ -360,6 +368,16 @@ export class EventConnection {
         (view) => view.kind === "transcript" && view.sessionId === event.sessionId && view.slot === event.slot,
       );
     }
+    // A Job of one Agent changed (ticket 24): the Agent's own page (its
+    // transcript view), its Session's view and the overview follow it.
+    if (event.kind === "job.updated") {
+      return this.#anySubscription(
+        (view) =>
+          view.kind === "overview" ||
+          (view.kind === "session" && view.sessionId === event.sessionId) ||
+          (view.kind === "transcript" && view.sessionId === event.sessionId && view.slot === event.slot),
+      );
+    }
     // A Session's record changed, or it was removed: the overview, the inbox
     // (an item opens or clears) and that Session's own views are told.
     const sessionId = event.kind === "session" ? event.session.id : event.sessionId;
@@ -516,5 +534,9 @@ export class EventHub implements FactoryEventSink {
 
   notification(notification: Notification): void {
     this.publish({ kind: "notification", notification });
+  }
+
+  jobUpdated(event: JobUpdatedEvent): void {
+    this.publish(event);
   }
 }

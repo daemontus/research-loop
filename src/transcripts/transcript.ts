@@ -186,6 +186,7 @@ export class TranscriptWriter {
       source: record.source,
       ...(record.purpose === undefined ? {} : { purpose: record.purpose }),
       ...(record.humanMessageId === undefined ? {} : { humanMessageId: record.humanMessageId }),
+      ...(record.jobId === undefined ? {} : { jobId: record.jobId }),
       message,
     };
     fs.writeSync(this.#fd, `${JSON.stringify(entry)}\n`);

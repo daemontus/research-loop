@@ -275,6 +275,58 @@ class PodmanContainer implements Container {
     };
   }
 
+  /**
+   * One command inside the Container, **detached** (ticket 24): `podman exec -d`
+   * returns as soon as the runtime has started the process, and it keeps
+   * running in the Container afterwards. The Container's own environment is what
+   * the command inherits; a Session's granted Secrets still go on the exec
+   * (`--env NAME`), as they do for any other exec.
+   */
+  async execDetached(argv: string[], options: ExecOptions = {}): Promise<ExecResult> {
+    await this.ensureStarted();
+    const args = ["exec", "-d"];
+    if (options.cwd !== undefined) args.push("-w", options.cwd);
+    const extraEnv: Record<string, string> = {};
+    for (const [name, value] of Object.entries(options.env ?? {})) {
+      if (!ENV_NAME_PATTERN.test(name)) {
+        throw new Error(`an exec environment variable must be a plain name (got ${JSON.stringify(name)})`);
+      }
+      args.push("--env", name);
+      extraEnv[name] = value;
+    }
+    args.push(this.name, ...argv);
+    const result = await this.#podman(args, {
+      timeoutMs: options.timeoutMs ?? 60_000,
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+      ...(Object.keys(extraEnv).length === 0 ? {} : { env: { ...this.#env, ...extraEnv } }),
+    });
+    return {
+      exitCode: result.code,
+      stdout: result.stdout,
+      stderr: result.stderr,
+      timedOut: result.timedOut,
+      truncated: result.truncated,
+      aborted: result.aborted,
+      spawnError: result.spawnError,
+    };
+  }
+
+  /**
+   * Adopt a Container that already exists under this handle's name (ticket
+   * 24): the previous daemon kept it because a Job was still alive in it. The
+   * Container is not started again — `podman run --replace` would kill the Job
+   * — so `ensureStarted` becomes a no-op from here on.
+   */
+  async adoptExisting(): Promise<boolean> {
+    if (this.#removed) return false;
+    if (this.#started) return true;
+    const result = await this.#podman(["container", "exists", this.name]);
+    if (result.code !== 0) return false;
+    this.#started = true;
+    this.#log(`container ${this.name} was kept for a running Job and adopted`);
+    return true;
+  }
+
   async remove(): Promise<void> {
     if (this.#removed) return;
     this.#removed = true;
@@ -444,7 +496,12 @@ ${log}`.trim(),
     return new PodmanContainer(spec, this.#binary, this.#env, this.#log);
   }
 
-  async removeSessionContainers(sessionId: string): Promise<string[]> {
+  async containerExists(name: string): Promise<boolean> {
+    const result = await this.#podman(["container", "exists", name]);
+    return result.code === 0;
+  }
+
+  async removeSessionContainers(sessionId: string, keep: readonly string[] = []): Promise<string[]> {
     const listed = await this.#podman([
       "ps",
       "-a",
@@ -456,11 +513,16 @@ ${log}`.trim(),
     if (listed.code !== 0) {
       throw new Error(`could not list the Containers of ${sessionId}: ${describeFailure(listed)}`);
     }
-    const names = listed.stdout
+    const keepSet = new Set(keep);
+    const found = listed.stdout
       .toString("utf8")
       .split("\n")
       .map((line) => line.trim())
       .filter((line) => line !== "");
+    const names = found.filter((name) => !keepSet.has(name));
+    for (const name of found) {
+      if (keepSet.has(name)) this.#log(`kept the container ${name}: it still has a running Job (ticket 24)`);
+    }
     if (names.length === 0) return [];
     // `-t 0`: kill at once, the way a stale Container of a dead Session should go.
     const removed = await this.#podman(["rm", "-f", "-t", "0", ...names], { timeoutMs: 60_000 });

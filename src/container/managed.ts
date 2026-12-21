@@ -32,6 +32,14 @@ export interface ManagedContainerOptions {
    * publishes the Agent's `container` state to the Dashboard).
    */
   onChange?: () => void;
+  /**
+   * Take over a Container of this name that is already there instead of
+   * starting a new one (ticket 24): the Factory kept it across a restart
+   * because a background Job was still running in it. Only ever set for an
+   * Agent that has a running Job, so a stale Container of an ordinary crash is
+   * still replaced.
+   */
+  adoptExisting?: boolean;
 }
 
 export class ManagedContainer implements Container {
@@ -51,11 +59,13 @@ export class ManagedContainer implements Container {
   #starting: Promise<Container> | null = null;
   #disposed = false;
   #onChange: (() => void) | undefined;
+  #adoptExisting: boolean;
 
   constructor(options: ManagedContainerOptions) {
     this.#runtime = options.runtime;
     this.#spec = options.spec;
     this.#onChange = options.onChange;
+    this.#adoptExisting = options.adoptExisting ?? false;
   }
 
   get name(): string {
@@ -137,6 +147,20 @@ export class ManagedContainer implements Container {
     // name is created again, or the removal would kill the new one.
     if (this.#removing !== null) await this.#removing;
     const inner = this.#container();
+    // A Container the Factory kept for a live Job (ticket 24) is adopted as it
+    // is: starting a new one (`podman run --replace`) would kill the Job. Once
+    // adopted — or once there was nothing to adopt — this is never asked again.
+    if (this.#adoptExisting) {
+      this.#adoptExisting = false;
+      const adopted = (await inner.adoptExisting?.()) ?? false;
+      if (adopted) {
+        if (this.#running !== inner) {
+          this.#running = inner;
+          this.#onChange?.();
+        }
+        return inner;
+      }
+    }
     await inner.ensureStarted();
     if (this.#running !== inner) {
       this.#running = inner;
@@ -149,9 +173,44 @@ export class ManagedContainer implements Container {
     await this.#start();
   }
 
+  /**
+   * Take over a Container that already exists under this handle's name
+   * (ticket 24): a Job was still alive in it when the previous daemon stopped
+   * and the Factory kept it. Unlike `ensureStarted` this never **starts** a
+   * Container: it adopts the one that is there (so `hasContainer` is right from
+   * the start) and returns false when there is nothing to adopt.
+   */
+  async adopt(): Promise<boolean> {
+    if (this.#disposed || this.#running !== null) return this.#running !== null;
+    if (this.#removing !== null) await this.#removing;
+    const inner = this.#container();
+    const adopted = (await inner.adoptExisting?.()) ?? false;
+    if (!adopted) return false;
+    this.#adoptExisting = false;
+    if (this.#running !== inner) {
+      this.#running = inner;
+      this.#onChange?.();
+    }
+    return true;
+  }
+
   async exec(argv: string[], options?: ExecOptions): Promise<ExecResult> {
     const inner = await this.#start();
     return await inner.exec(argv, options);
+  }
+
+  /**
+   * Run one command **detached** (ticket 24): the Container is started if it
+   * is not up, then the runtime's own detached exec does the work. A runtime
+   * whose Containers cannot detach says so, and the Job is refused rather than
+   * run in the foreground.
+   */
+  async execDetached(argv: string[], options?: ExecOptions): Promise<ExecResult> {
+    const inner = await this.#start();
+    if (inner.execDetached === undefined) {
+      throw new Error(`the ${this.#runtime.name} runtime cannot run a command detached, so it cannot start a Job`);
+    }
+    return await inner.execDetached(argv, options);
   }
 
   /** Remove the running Container; a later call starts a new one with the current spec. */

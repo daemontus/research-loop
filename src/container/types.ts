@@ -124,6 +124,21 @@ export interface Container {
   ensureStarted(): Promise<void>;
   /** Run one command inside the Container. */
   exec(argv: string[], options?: ExecOptions): Promise<ExecResult>;
+  /**
+   * Run one command inside the Container **detached** (ticket 24): the call
+   * returns as soon as the command has started (`podman exec -d`) and the
+   * process keeps running in the Container afterwards. It is how a background
+   * Job is started. Absent on a `Container` that cannot detach an exec.
+   */
+  execDetached?(argv: string[], options?: ExecOptions): Promise<ExecResult>;
+  /**
+   * Take over a Container that is **already there** under this handle's name
+   * (ticket 24): a Job was still alive in it when the daemon stopped, so the
+   * Container was kept, and this handle adopts it rather than starting a new
+   * one. Returns true when it adopted one; false when there was nothing to
+   * adopt (the next `ensureStarted` then starts the Container as usual).
+   */
+  adoptExisting?(): Promise<boolean>;
   /** Remove the Container and everything left running inside it. Safe to call twice. */
   remove(): Promise<void>;
 }
@@ -260,11 +275,19 @@ export interface ContainerRuntime {
   /** Create the handle for one Agent's Container. Nothing runs until `ensureStarted`. */
   create(spec: ContainerSpec): Container;
   /**
+   * Whether a Container with this name exists right now (ticket 24): the
+   * liveness check of a background Job whose exit file has not appeared, and
+   * the check an adopted Container passes. Absent means "cannot say", and a
+   * Job is then only ever ended by its exit file.
+   */
+  containerExists?(name: string): Promise<boolean>;
+  /**
    * Remove every Container left behind for one Session — what a crash or a
    * kill leaves running, whose exec'd processes are still alive inside it. It
    * finds them by their `pat-a-mat.session` label, so it works without a
    * handle for each Slot, and it is safe (and cheap) when there is none.
-   * Returns the names it removed.
+   * Names in `keep` are left alone: those Containers hold a live Job of a
+   * Session that is being resumed (ticket 24). Returns the names it removed.
    */
-  removeSessionContainers(sessionId: string): Promise<string[]>;
+  removeSessionContainers(sessionId: string, keep?: readonly string[]): Promise<string[]>;
 }

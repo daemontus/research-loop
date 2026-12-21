@@ -57,13 +57,19 @@ function writeState(file: string, state: RawState): void {
   fs.renameSync(tmp, file);
 }
 
-/** Clean one Sandbox store root. `keepOverlays` keeps Overlay upper directories for resume. */
+/**
+ * Clean one Sandbox store root. `keepOverlays` keeps Overlay upper directories
+ * for resume; `keepPaths` names host directories that must survive untouched
+ * (ticket 24: the mounts of a Container that still runs a background Job — its
+ * view is neither unmounted nor removed).
+ */
 export function cleanupSandboxStore(
   root: string,
-  options: { keepOverlays: boolean; log?: (line: string) => void },
+  options: { keepOverlays: boolean; log?: (line: string) => void; keepPaths?: ReadonlySet<string> },
 ): OrphanCleanupSummary {
+  const keepPaths = options.keepPaths ?? new Set<string>();
   const summary: OrphanCleanupSummary = {
-    unmounted: unmountViewsUnder(root, options.log),
+    unmounted: unmountViewsUnder(root, options.log, keepPaths),
     stores: 1,
     viewsRemoved: 0,
     overlaysRemoved: 0,
@@ -72,8 +78,13 @@ export function cleanupSandboxStore(
   };
   const viewsDir = path.join(root, "views");
   if (fs.existsSync(viewsDir)) {
-    summary.viewsRemoved = safeCount(viewsDir);
-    removeTree(viewsDir);
+    for (const name of fs.readdirSync(viewsDir)) {
+      const dir = path.join(viewsDir, name);
+      if (keepPaths.has(path.join(dir, "view"))) continue;
+      summary.viewsRemoved += 1;
+      removeTree(dir);
+    }
+    if (safeCount(viewsDir) === 0) removeTree(viewsDir);
   }
   removeTree(path.join(root, "tmp"));
 
@@ -118,32 +129,45 @@ export function cleanupSandboxStore(
 export function cleanupSessionCaches(
   home: string,
   sessionId: string,
-  options: { keepShared: boolean; log?: (line: string) => void },
+  options: { keepShared: boolean; log?: (line: string) => void; keepPaths?: ReadonlySet<string> },
 ): number {
   const root = path.join(path.resolve(home), "sessions", sessionId, "caches");
   if (!fs.existsSync(root)) return 0;
+  const keepPaths = options.keepPaths ?? new Set<string>();
   const agents = path.join(root, "agents");
   let removed = 0;
   if (fs.existsSync(agents)) {
     for (const slot of fs.readdirSync(agents)) {
       for (const name of fs.readdirSync(path.join(agents, slot))) {
+        const dir = path.join(agents, slot, name);
+        const view = path.join(dir, "view");
+        // A Cache path view of a Container that still runs a Job stays
+        // mounted, with its upper and work directories (ticket 24).
+        if (keepPaths.has(view)) continue;
         try {
-          unmountView(path.join(agents, slot, name, "view"));
+          unmountView(view);
         } catch (error) {
           options.log?.(`could not unmount a Cache path view: ${String(error)}`);
         }
         removed += 1;
+        removeTree(dir);
       }
     }
-    removeTree(agents);
+    if (safeCount(agents) === 0) removeTree(agents);
   }
   if (!options.keepShared) {
-    try {
-      removed += fs.readdirSync(path.join(root, "shared")).length;
-    } catch {
-      // no shared cache directory
+    // A Cache path view kept for a running Job (ticket 24) keeps the Session's
+    // cache directory it lives in: removing it would pull the view out from
+    // under that Job's Container.
+    const keptUnderRoot = [...keepPaths].some((kept) => kept.startsWith(`${root}${path.sep}`));
+    if (!keptUnderRoot) {
+      try {
+        removed += fs.readdirSync(path.join(root, "shared")).length;
+      } catch {
+        // no shared cache directory
+      }
+      removeTree(root);
     }
-    removeTree(root);
   }
   return removed;
 }
@@ -165,10 +189,11 @@ export function cleanupOrphanViews(
   home: string,
   keep: ReadonlySet<string> = new Set(),
   log?: (line: string) => void,
+  keepPaths: ReadonlySet<string> = new Set(),
 ): OrphanCleanupSummary {
   const resolved = path.resolve(home);
   const total: OrphanCleanupSummary = {
-    unmounted: unmountViewsUnder(resolved, log),
+    unmounted: unmountViewsUnder(resolved, log, keepPaths),
     stores: 0,
     viewsRemoved: 0,
     overlaysRemoved: 0,
@@ -183,10 +208,18 @@ export function cleanupOrphanViews(
     return total;
   }
   for (const sessionId of sessions.sort()) {
-    total.cachesRemoved += cleanupSessionCaches(resolved, sessionId, { keepShared: keep.has(sessionId) });
+    total.cachesRemoved += cleanupSessionCaches(resolved, sessionId, {
+      keepShared: keep.has(sessionId),
+      ...(log === undefined ? {} : { log }),
+      keepPaths,
+    });
     const root = sandboxStoreRoot(resolved, sessionId);
     if (!fs.existsSync(root)) continue;
-    const summary = cleanupSandboxStore(root, { keepOverlays: keep.has(sessionId), ...(log === undefined ? {} : { log }) });
+    const summary = cleanupSandboxStore(root, {
+      keepOverlays: keep.has(sessionId),
+      keepPaths,
+      ...(log === undefined ? {} : { log }),
+    });
     total.stores += summary.stores;
     total.viewsRemoved += summary.viewsRemoved;
     total.overlaysRemoved += summary.overlaysRemoved;

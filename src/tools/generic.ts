@@ -25,6 +25,7 @@ import {
 } from "./grep.ts";
 import { DEFAULT_READ_LINES, MAX_TOOL_OUTPUT, formatLineRange, truncateMiddle } from "./output.ts";
 import { SKILLS_DIR, agentRoots, resolveAgentPath, type AgentPath } from "./paths.ts";
+import { withRedaction } from "./jobs.ts";
 import { defineTool, textResult, type ToolResultBody } from "./tool.ts";
 import { Redactor } from "../secrets/redact.ts";
 import type { AgentTool } from "@earendil-works/pi-agent-core";
@@ -77,7 +78,7 @@ async function probe(container: Container, containerPath: string, signal?: Abort
 }
 
 /** A short description of a failed exec, without podman's own warnings. */
-function failureText(result: { exitCode: number | null; stderr: string; timedOut: boolean; spawnError: string | null }): string {
+export function failureText(result: { exitCode: number | null; stderr: string; timedOut: boolean; spawnError: string | null }): string {
   if (result.spawnError !== null) return result.spawnError;
   if (result.timedOut) return "the command timed out";
   const stderr = result.stderr
@@ -187,6 +188,13 @@ export interface GenericToolsOptions {
    * Absent when the Session has no grants.
    */
   redact?: () => Redactor;
+  /**
+   * Starts a background Job (ticket 24): given the command and the working
+   * directory, returns the text the model gets back — the Job's id and its log
+   * path. When it is absent `bash` has no `background` parameter and every
+   * command runs in the foreground.
+   */
+  background?: (input: { command: string; cwd: string }) => Promise<string>;
 }
 
 /**
@@ -195,6 +203,7 @@ export interface GenericToolsOptions {
  */
 export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
   const { container } = options;
+  const startBackground = options.background;
   const log = options.log ?? (() => {});
   const supportsImage = options.supportsImage ?? true;
   // The Secrets granted to the Session, as they are right now.
@@ -264,7 +273,13 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
         "in one turn they run at the same time: each runs in the directory remembered when it starts, " +
         "and the last call (in the order you wrote them) that sets `cwd` is the one remembered after. " +
         "Use it for installing tools, building, running tests, git, downloading files and inspecting " +
-        `output. Output is capped. The tools' view is ${rootsText()}.`,
+        "output. Output is capped." +
+        (startBackground === undefined
+          ? ""
+          : " With `background: true` the command becomes a background Job: the call returns at once with the " +
+            "Job's id, the command's output goes to a log in your scratch space, and a message arrives when it " +
+            "finishes (job_status, job_output and job_kill manage it).") +
+        ` The tools' view is ${rootsText()}.`,
       parameters: Type.Object({
         command: Type.String({ description: "The shell command to run." }),
         cwd: Type.Optional(
@@ -275,6 +290,18 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
         timeoutMs: Type.Optional(
           Type.Number({ description: `Optional timeout in milliseconds (default ${DEFAULT_BASH_TIMEOUT_MS}).` }),
         ),
+        ...(startBackground === undefined
+          ? {}
+          : {
+              background: Type.Optional(
+                Type.Boolean({
+                  description:
+                    "Run the command as a background Job: this call returns at once with the Job's id, its " +
+                    "output goes to /scratch/jobs/<id>.log, and you get a message when it finishes. `timeoutMs` " +
+                    "does not apply to a background Job.",
+                }),
+              ),
+            }),
       }),
       execute: async (params, context): Promise<ToolResultBody> => {
         // Read once, when the call starts: a `cwd` parameter moves this call
@@ -282,6 +309,12 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
         // starts in the directory remembered now.
         const requested = params.cwd !== undefined && params.cwd.trim() !== "" ? resolve(params.cwd).container : cwd;
         cwd = requested;
+        // A background Job starts in the same directory and returns at once
+        // (ticket 24): the command runs detached in the Container and reports
+        // back when it ends.
+        if (params.background === true && startBackground !== undefined) {
+          return textResult(await startBackground({ command: params.command, cwd: requested }));
+        }
         const timeoutMs = Math.max(1, Math.floor(params.timeoutMs ?? DEFAULT_BASH_TIMEOUT_MS));
         const result = await container.exec(["bash", "-lc", params.command], {
           cwd: requested,
@@ -586,31 +619,4 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
   // more on the way out: the last thing the tools do before the text reaches
   // the Agent, the model and the transcript.
   return tools.map((tool) => withRedaction(tool, redactor));
-}
-
-/**
- * Wrap a tool so that whatever it returns or throws is redacted: the text
- * blocks of its result and the message of its error. A Session with no granted
- * Secrets (`Redactor.none`) is untouched.
- */
-function withRedaction(tool: AgentTool, redactor: () => Redactor): AgentTool {
-  const execute = tool.execute;
-  return {
-    ...tool,
-    execute: async (toolCallId, params, signal, onUpdate) => {
-      const redact = redactor();
-      if (!redact.active) return await execute(toolCallId, params, signal, onUpdate);
-      try {
-        const result = await execute(toolCallId, params, signal, onUpdate);
-        return {
-          ...result,
-          content: result.content.map((block) =>
-            block.type === "text" ? { ...block, text: redact.text(block.text) } : block,
-          ),
-        };
-      } catch (error) {
-        throw new Error(redact.text(error instanceof Error ? error.message : String(error)));
-      }
-    },
-  };
 }

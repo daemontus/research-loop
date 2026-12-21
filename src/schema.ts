@@ -1726,6 +1726,96 @@ export const SessionControlRequest = Type.Object(
 export type SessionControlRequest = Static<typeof SessionControlRequest>;
 
 // ---------------------------------------------------------------------------
+// Background Jobs (ticket 24)
+// ---------------------------------------------------------------------------
+
+/**
+ * What a **Job** is doing, or what became of it (ticket 24):
+ *
+ * - `running`: its command is executing in the Agent's Container;
+ * - `exited`: the command finished and its exit code is 0;
+ * - `failed`: the command finished with a non-zero exit code;
+ * - `killed`: the Agent's `job_kill` ended it (the exit code is the one the
+ *   runner recorded — 143 for SIGTERM, 137 for SIGKILL — or null when no
+ *   runner was left to write one);
+ * - `interrupted`: the Container (and so the process) disappeared before the
+ *   command finished — the Factory restarted and the Container could not be
+ *   kept, or the Session ended while the Job was still alive. There is no exit
+ *   code.
+ */
+export const JobStatus = Type.Union(
+  [
+    Type.Literal("running"),
+    Type.Literal("exited"),
+    Type.Literal("failed"),
+    Type.Literal("killed"),
+    Type.Literal("interrupted"),
+  ],
+  { $id: "JobStatus" },
+);
+export type JobStatus = Static<typeof JobStatus>;
+
+/**
+ * A **Job** (ticket 24): one background `bash` command of one Agent. Its
+ * command runs detached in the Agent's Container, writing its output to a log
+ * in the Agent's scratch space (`/scratch/jobs/<id>.log` inside the Container);
+ * when it ends, a completion message is put in front of the Agent at its next
+ * turn boundary, whether the Agent asked for one or not.
+ */
+export const Job = Type.Object(
+  {
+    id: Type.String({ description: "the Job's id within its Agent, e.g. `job-1`" }),
+    sessionId: Type.String(),
+    slot: Type.String({
+      description: "the Agent the Job belongs to: a Slot id, or `<subagentId>.<slot>` for a Subagent's Agent",
+    }),
+    command: Type.String({ description: "the shell command, as the Agent wrote it" }),
+    cwd: Type.String({ description: "the working directory the command runs in, inside the Container" }),
+    status: JobStatus,
+    exitCode: Type.Union([Type.Integer(), Type.Null()], {
+      description: "the command's exit code once it finished; null while it runs, or when it was interrupted",
+    }),
+    startedAt: Type.String({ format: "date-time" }),
+    finishedAt: Type.Union([Type.String({ format: "date-time" }), Type.Null()], {
+      description: "when the Job ended; null while it runs",
+    }),
+    logPath: Type.String({
+      description: "the Job's log inside the Container, e.g. `/scratch/jobs/job-1.log`",
+    }),
+    completionDelivered: Type.Boolean({
+      description:
+        "true once the completion message reached the Agent's transcript; false while it is still pending " +
+        "(and always false for a Job the Agent killed itself: `job_kill` reports back in its own tool result)",
+    }),
+  },
+  { $id: "Job", additionalProperties: false },
+);
+export type Job = Static<typeof Job>;
+
+/** `GET /api/sessions/{id}/agents/{slot}/jobs`: every Job of one Agent, oldest first. */
+export const JobListResponse = Type.Object(
+  { jobs: Type.Array(Job) },
+  { $id: "JobListResponse", additionalProperties: false },
+);
+export type JobListResponse = Static<typeof JobListResponse>;
+
+/**
+ * One Job as the Dashboard hears about it changing (a `job.updated` event): the
+ * Agent's Jobs, in the `transcript` view of that Agent (and in the Session's
+ * views), so the agent page's Jobs panel updates without polling.
+ */
+export const JobUpdatedEvent = Type.Object(
+  {
+    kind: Type.Literal("job.updated"),
+    sessionId: Type.String(),
+    slot: Type.String(),
+    job: Job,
+  },
+  { $id: "JobUpdatedEvent", additionalProperties: false },
+);
+export type JobUpdatedEvent = Static<typeof JobUpdatedEvent>;
+
+// ---------------------------------------------------------------------------
 // Transcripts
 // ---------------------------------------------------------------------------
 
@@ -1752,7 +1842,12 @@ export type TranscriptSource = Static<typeof TranscriptSource>;
  * worker's Plan phase), `plan-review` (the reviewer decides the Plan),
  * `task-review` (the reviewer decides one task's completion) and
  * `amendment-review` (the reviewer decides a proposed Plan amendment); its
- * worker task phase reuses `task`.
+ * worker task phase reuses `task`. `job-completed` is the implicit
+ * subscription of ticket 24: the Factory's message that a background Job
+ * ended, delivered at the Agent's next turn boundary whether the Agent asked
+ * for it or not. It is not a nudge: it never counts against the Workflow's
+ * nudge budget and a phase's opening message is still the one the phase is
+ * waiting for.
  */
 export const TranscriptPurpose = Type.Union(
   [
@@ -1769,6 +1864,7 @@ export const TranscriptPurpose = Type.Union(
     Type.Literal("amendment-review"),
     Type.Literal("subagent-result"),
     Type.Literal("human"),
+    Type.Literal("job-completed"),
   ],
   { $id: "TranscriptPurpose" },
 );
@@ -1801,6 +1897,13 @@ export const TranscriptEntry = Type.Object(
       Type.String({
         description:
           "for an `operator` message (ticket 12): the id of the human message this entry carries, so a " +
+          "message interrupted by a crash is delivered exactly once",
+      }),
+    ),
+    jobId: Type.Optional(
+      Type.String({
+        description:
+          "for a `job-completed` message (ticket 24): the Job the message is about, so a completion " +
           "message interrupted by a crash is delivered exactly once",
       }),
     ),
@@ -2214,7 +2317,15 @@ export type SessionRemovedEvent = Static<typeof SessionRemovedEvent>;
  * subscription.
  */
 export const FactoryEvent = Type.Union(
-  [SessionEvent, TranscriptEntryEvent, TranscriptDeltaEvent, NoticeEvent, SessionRemovedEvent, NotificationEvent],
+  [
+    SessionEvent,
+    TranscriptEntryEvent,
+    TranscriptDeltaEvent,
+    JobUpdatedEvent,
+    NoticeEvent,
+    SessionRemovedEvent,
+    NotificationEvent,
+  ],
   { $id: "FactoryEvent" },
 );
 export type FactoryEvent = Static<typeof FactoryEvent>;

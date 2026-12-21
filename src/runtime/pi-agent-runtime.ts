@@ -55,6 +55,8 @@ class PiAgentConversation implements AgentConversation {
   /** Who the message being sent is from, and the human message it carries (ticket 12). */
   #pendingSource: SendOptions["source"] | null = null;
   #pendingHumanMessageId: string | null = null;
+  /** The Job a completion message is about (ticket 24). */
+  #pendingJobId: string | null = null;
   /**
    * True when the before-request gate refused a request (the Session was
    * paused and then aborted or closed). pi ends such a run with an assistant
@@ -153,13 +155,16 @@ class PiAgentConversation implements AgentConversation {
       const purpose = this.#pendingPurpose ?? "task";
       const source = this.#pendingSource ?? "factory";
       const humanMessageId = this.#pendingHumanMessageId;
+      const jobId = this.#pendingJobId;
       this.#pendingPurpose = null;
       this.#pendingSource = null;
       this.#pendingHumanMessageId = null;
+      this.#pendingJobId = null;
       this.#record({
         source,
         purpose,
         ...(humanMessageId === null ? {} : { humanMessageId }),
+        ...(jobId === null ? {} : { jobId }),
         message,
       });
       return;
@@ -177,6 +182,7 @@ class PiAgentConversation implements AgentConversation {
         this.#pendingPurpose = null;
         this.#pendingSource = null;
         this.#pendingHumanMessageId = null;
+        this.#pendingJobId = null;
         // No entry follows a refused request: tell subscribers to drop the
         // partial text of any stream that started before the refusal.
         this.#delta({ phase: "reset" });
@@ -201,12 +207,14 @@ class PiAgentConversation implements AgentConversation {
     this.#pendingPurpose = options.purpose;
     this.#pendingSource = options.source ?? null;
     this.#pendingHumanMessageId = options.humanMessageId ?? null;
+    this.#pendingJobId = options.jobId ?? null;
     try {
       await this.#agent.prompt(message);
     } catch (error) {
       this.#pendingPurpose = null;
       this.#pendingSource = null;
       this.#pendingHumanMessageId = null;
+      this.#pendingJobId = null;
       return {
         reason: "error",
         turns: this.#requests,
@@ -216,6 +224,7 @@ class PiAgentConversation implements AgentConversation {
     this.#pendingPurpose = null;
     this.#pendingSource = null;
     this.#pendingHumanMessageId = null;
+    this.#pendingJobId = null;
     return this.#outcome();
   }
 
@@ -225,6 +234,7 @@ class PiAgentConversation implements AgentConversation {
     this.#pendingPurpose = null;
     this.#pendingSource = null;
     this.#pendingHumanMessageId = null;
+    this.#pendingJobId = null;
     try {
       await this.#agent.continue();
     } catch (error) {

@@ -43,6 +43,12 @@ export interface RecordedMessage {
    * matched up — a crash between the two never delivers the message twice.
    */
   humanMessageId?: string;
+  /**
+   * For a Job's completion message (ticket 24): the id of the Job it is about,
+   * for the same reason — a crash between the transcript append and the Job's
+   * `notice_at` never delivers the completion message twice.
+   */
+  jobId?: string;
   /** The pi-ai message object, verbatim; its `role` says what it is. */
   message: Message;
 }
@@ -74,6 +80,8 @@ export interface SendOptions {
   source?: TranscriptSource;
   /** Sets the transcript entry's `humanMessageId` (ticket 12). */
   humanMessageId?: string;
+  /** Sets the transcript entry's `jobId` (ticket 24): a Job's completion message. */
+  jobId?: string;
 }
 
 /** Why a run of the loop ended. */
