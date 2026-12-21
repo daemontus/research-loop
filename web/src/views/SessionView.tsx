@@ -13,6 +13,7 @@ import { formatBytes, reviewSummary, skipsSessionPage, timeLabel } from "../form
 import { PlanView } from "./PlanView.tsx";
 import { SessionControls } from "./SessionControls.tsx";
 import { SessionRetention } from "./SessionRetention.tsx";
+import { SubagentTree } from "./SubagentTree.tsx";
 import { TaskTree } from "./TaskTree.tsx";
 
 interface Props {
@@ -277,6 +278,9 @@ export function SessionView({ token, sessionId, events, onOpenTranscript, onBack
 
             <h3>Task tree</h3>
             <TaskTree session={session} onOpenTranscript={onOpenTranscript} />
+
+            <h3>Subagents</h3>
+            <SubagentTree session={session} onOpenTranscript={onOpenTranscript} />
 
             <h3>Plan</h3>
             <section className="plans" data-testid="plans">

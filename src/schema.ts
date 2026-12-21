@@ -185,7 +185,7 @@ export type UsageReport = Static<typeof UsageReport>;
  * `--workflow` check (`WORKFLOW_NAMES`, below) — reads it from here.
  */
 export const WorkflowName = Type.Union(
-  [Type.Literal("one-shot"), Type.Literal("planned-one-shot")],
+  [Type.Literal("one-shot"), Type.Literal("planned-one-shot"), Type.Literal("multi-task")],
   { $id: "WorkflowName" },
 );
 export type WorkflowName = Static<typeof WorkflowName>;
@@ -214,6 +214,14 @@ export const WORKFLOW_NAMES: readonly WorkflowName[] = WorkflowName.anyOf.map(
  * amendment (`reviewer_amendment_review`). It shares `awaiting_final_approval`
  * and the three terminal states with the one-shot.
  *
+ * The multi-task Workflow (ticket 20) adds `orchestrator_working`: the
+ * read-only orchestrator is splitting the work and proposes subagents. It
+ * shares `reviewer_reviewing` (its own reviewer decides the orchestrator's
+ * overall result), `awaiting_final_approval` and the terminal states with the
+ * one-shot. A **Subagent**'s own `status` is the state of its child Workflow
+ * run (its own `worker_working`, `reviewer_reviewing`, ... and `completed`,
+ * `failed` or `aborted`), not the Session's status.
+ *
  * `completed`, `failed` and `aborted` are terminal: a Session in one of them
  * never runs again. Pausing is not a status but the `paused` flag of a
  * Session, so a paused Session still says which phase it is paused in.
@@ -228,6 +236,7 @@ export const SessionStatus = Type.Union(
     Type.Literal("worker_task"),
     Type.Literal("reviewer_task_review"),
     Type.Literal("reviewer_amendment_review"),
+    Type.Literal("orchestrator_working"),
     Type.Literal("awaiting_final_approval"),
     Type.Literal("completed"),
     Type.Literal("failed"),
@@ -407,6 +416,63 @@ export const ResolvedSlotBinding = Type.Object(
 export type ResolvedSlotBinding = Static<typeof ResolvedSlotBinding>;
 
 // ---------------------------------------------------------------------------
+// Tiers (ticket 20)
+// ---------------------------------------------------------------------------
+
+/**
+ * A **Tier**'s name (ticket 20): one short, safe token, e.g. `cheap` or
+ * `strong`. A Tier is a named, alternative set of Slot bindings defined at
+ * launch; an orchestrator picks a Tier to match effort to difficulty, never a
+ * raw model.
+ */
+export const TierName = Type.String({
+  pattern: "^(?!.*\\.\\.)[a-z0-9][a-z0-9_-]{0,31}$",
+  maxLength: 32,
+  description: "the Tier's name: lower-case letters, digits, dash or underscore, at most 32 characters",
+  $id: "TierName",
+});
+
+/**
+ * One Slot's binding inside a Tier: every field is optional, and a field a
+ * Tier names replaces what the Session's own binding (or the Workflow's
+ * defaults) would have given. A Tier may name bindings for Slots of child
+ * Workflows (`worker`, `reviewer`, `orchestrator`, ...), which are not Slots
+ * of the launching Workflow.
+ */
+export const TierSlotBinding = Type.Object(
+  {
+    definition: Type.Optional(AgentDefinitionId),
+    model: Type.Optional(Type.String({ minLength: 1, description: "overrides the model for this Slot" })),
+    environment: Type.Optional(
+      Type.String({ minLength: 1, maxLength: 100, description: "overrides the Environment for this Slot" }),
+    ),
+    skills: Type.Optional(
+      Type.Array(SkillName, {
+        maxItems: 50,
+        description: "replaces the inherited skills for this Slot (the Session's launch skills are not added back)",
+      }),
+    ),
+  },
+  { $id: "TierSlotBinding", additionalProperties: false },
+);
+export type TierSlotBinding = Static<typeof TierSlotBinding>;
+
+/**
+ * A Tier (ticket 20): its name and its binding set, keyed by Slot id (a
+ * child Workflow's Slot id too: `worker`, `reviewer`, `orchestrator`, ...).
+ */
+export const Tier = Type.Object(
+  {
+    name: TierName,
+    bindings: Type.Record(Type.String({ minLength: 1, maxLength: 64 }), TierSlotBinding, {
+      description: "the Tier's binding set, keyed by Slot id",
+    }),
+  },
+  { $id: "Tier", additionalProperties: false },
+);
+export type Tier = Static<typeof Tier>;
+
+// ---------------------------------------------------------------------------
 // Plans (ticket 19)
 // ---------------------------------------------------------------------------
 
@@ -493,6 +559,94 @@ export const Plan = Type.Object(
 );
 export type Plan = Static<typeof Plan>;
 
+/**
+ * The result a Subagent handed back to its parent: the accepted result of the
+ * child Workflow (`workflow.result`, e.g. the worker's `submit_result`).
+ */
+export const SubagentResult = Type.Object(
+  {
+    summary: Type.String(),
+    report: Type.String(),
+    artifacts: Type.Array(Type.String()),
+  },
+  { $id: "SubagentResult", additionalProperties: false },
+);
+export type SubagentResult = Static<typeof SubagentResult>;
+
+/**
+ * Whether a Subagent's Checkpoints made it into the Sandbox stack (ticket 20):
+ *
+ * - `none`: the child froze no Checkpoint (or never reached Integration);
+ * - `applied`: every Checkpoint the child integrated was applied fast-forward;
+ * - `conflict`: at least one integration was a **Conflict** — nothing of that
+ *   Checkpoint was applied, and `conflictPaths` names the paths both sides
+ *   changed. The parent orchestrator is told; ticket 21 adds the integration
+ *   worker that resolves it.
+ */
+export const SubagentIntegration = Type.Union(
+  [Type.Literal("none"), Type.Literal("applied"), Type.Literal("conflict")],
+  { $id: "SubagentIntegration" },
+);
+export type SubagentIntegration = Static<typeof SubagentIntegration>;
+
+/**
+ * One **Subagent** (ticket 20): a child Workflow run the orchestrator
+ * proposed inside the same Session, recorded on the Session so the tree, the
+ * outcomes and recovery all read the same thing.
+ *
+ * - `id` is deterministic: the parent's id followed by the ordinal of the
+ *   `propose_subagent` handoff in the parent orchestrator's transcript
+ *   (`sa-1` for the root's first child, `sa-1-1` for the first child of
+ *   `sa-1`), so a replay derives the same id, the same transcript paths and
+ *   the same Checkpoint keys and can never duplicate a child run;
+ * - `parent` is the parent Subagent's id, or null for a child of the Session's
+ *   own orchestrator; `depth` is 1 for the root's children;
+ * - `status` is the child Workflow's current state id while it runs, and its
+ *   terminal status (`completed`, `failed` or `aborted`) when it ends;
+ * - `result` is the child's accepted result and `verdict` its own reviewer's
+ *   verdict; the parent's reviewer sees only these two;
+ * - `agents` are the child's own Agents (their `slot` is the Agent id
+ *   `<subagentId>.<slot>`); `bindings` are the bindings its Slots ran with
+ *   (after Tier selection and inheritance);
+ * - `checkpoints` are the Checkpoint ids the child's own Slots froze;
+ * - `plan` is a planned child's Plan (the Session's `plan` is the root
+ *   Workflow's).
+ */
+export const Subagent = Type.Object(
+  {
+    id: Type.String({ description: "deterministic id, e.g. `sa-1` or `sa-1-1`" }),
+    parent: Type.Union([Type.String(), Type.Null()], {
+      description: "the parent Subagent's id; null when the Session's own orchestrator proposed it",
+    }),
+    depth: Type.Integer({ minimum: 1, description: "1 for a child of the Session's own orchestrator" }),
+    workflow: Type.String({ description: "the child Workflow's name" }),
+    brief: Type.String({ description: "what the orchestrator asked the Subagent to do" }),
+    tier: Type.Union([Type.String(), Type.Null()], {
+      description: "the Tier the orchestrator chose for this Subagent, or null for the Session's own bindings",
+    }),
+    status: SessionStatus,
+    result: Type.Union([SubagentResult, Type.Null()], {
+      description: "the child Workflow's accepted result; null while it runs or when it failed",
+    }),
+    verdict: Type.Union([Type.String(), Type.Null()], {
+      description: "the child's own reviewer's verdict; null until it accepted (or when it failed)",
+    }),
+    integration: SubagentIntegration,
+    conflictPaths: Type.Array(Type.String(), {
+      description: "the paths of the Conflict when `integration` is `conflict`; empty otherwise",
+    }),
+    error: Type.Union([Type.String(), Type.Null()], { description: "why the child failed, when it did" }),
+    checkpoints: Type.Array(Type.String(), { description: "Checkpoint ids the child's own Slots froze" }),
+    plan: Type.Union([Plan, Type.Null()], { description: "a planned child's Plan; null otherwise" }),
+    bindings: Type.Array(ResolvedSlotBinding, { description: "the child Workflow's resolved per-Slot bindings" }),
+    agents: Type.Array(AgentSummary, { description: "the child's own Agents" }),
+    createdAt: Type.String({ format: "date-time" }),
+    updatedAt: Type.String({ format: "date-time" }),
+  },
+  { $id: "Subagent", additionalProperties: false },
+);
+export type Subagent = Static<typeof Subagent>;
+
 /** A Session: one unit of requested work. */
 export const Session = Type.Object(
   {
@@ -557,7 +711,18 @@ export const Session = Type.Object(
         "the Plan of a planned one-shot Session (ticket 19), with a status per task; null for a Workflow that has " +
         "no Plan (one-shot) and until the worker's first `begin_plan`",
     }),
-    agents: Type.Array(AgentSummary, { description: "every Agent of the Session, in Slot order" }),
+    tiers: Type.Array(Tier, {
+      description:
+        "the Tiers defined at launch (ticket 20): named alternative Slot binding sets an orchestrator picks by name; " +
+        "empty when the launch defined none",
+    }),
+    subagents: Type.Array(Subagent, {
+      description:
+        "every Subagent of the Session (ticket 20), in the order they were proposed; `parent` links a nested one " +
+        "to its parent, so the list is a tree. Each Subagent's own Agents are listed on it, while `agents` above " +
+        "keeps the Session's own Slots",
+    }),
+    agents: Type.Array(AgentSummary, { description: "every Agent of the Session's own Slots, in Slot order" }),
   },
   { $id: "Session", additionalProperties: false },
 );
@@ -969,6 +1134,15 @@ export const LaunchSessionRequest = Type.Object(
     workflow: Type.Optional(WorkflowName),
     bindings: Type.Optional(
       SlotBindings,
+    ),
+    tiers: Type.Optional(
+      Type.Array(Tier, {
+        maxItems: 20,
+        description:
+          "named, alternative Slot binding sets (ticket 20) an orchestrator picks by name for its Subagents " +
+          "(`propose_subagent {..., tier}`); a Tier's binding for a Slot id replaces what the Session's bindings " +
+          "or the child Workflow's defaults would have given",
+      }),
     ),
     autoApproveFinal: Type.Optional(
       Type.Boolean({ description: "skip waiting for Final approval (default false)" }),
@@ -1404,6 +1578,7 @@ export const TranscriptPurpose = Type.Union(
     Type.Literal("plan-review"),
     Type.Literal("task-review"),
     Type.Literal("amendment-review"),
+    Type.Literal("subagent-result"),
     Type.Literal("human"),
   ],
   { $id: "TranscriptPurpose" },

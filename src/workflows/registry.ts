@@ -6,7 +6,7 @@
  * a module like `one-shot.ts`, adding it to `BUILTIN_WORKFLOWS` and adding its
  * name to the `WorkflowName` union in `src/schema.ts` (which the API schema and
  * the CLI's `--workflow` check both read). Tickets 19, 20 and 32 add their
- * Workflows the same way.
+ * Workflows the same way (the multi-task Workflow is ticket 20's).
  *
  * Every definition is checked when the registry is built (`validateWorkflowDefinition`):
  * an authoring mistake — a state naming a Slot that does not exist, a legal
@@ -17,6 +17,7 @@
  */
 import { WORKFLOW_NAMES, type WorkflowInfo } from "../schema.ts";
 import { validateWorkflowDefinition } from "./engine.ts";
+import { MULTI_TASK_DEFINITION } from "./multi-task.ts";
 import { ONE_SHOT_DEFINITION } from "./one-shot.ts";
 import { PLANNED_ONE_SHOT_DEFINITION } from "./planned-one-shot.ts";
 import type { WorkflowDefinition } from "./types.ts";
@@ -29,7 +30,11 @@ import type { WorkflowDefinition } from "./types.ts";
 export type RegisteredWorkflow = WorkflowDefinition<any>;
 
 /** The Workflows this build ships. */
-export const BUILTIN_WORKFLOWS: readonly RegisteredWorkflow[] = [ONE_SHOT_DEFINITION, PLANNED_ONE_SHOT_DEFINITION];
+export const BUILTIN_WORKFLOWS: readonly RegisteredWorkflow[] = [
+  ONE_SHOT_DEFINITION,
+  PLANNED_ONE_SHOT_DEFINITION,
+  MULTI_TASK_DEFINITION,
+];
 
 /** What `GET /api/workflows` reports about one Workflow. */
 export function workflowInfoOf(workflow: RegisteredWorkflow): WorkflowInfo {

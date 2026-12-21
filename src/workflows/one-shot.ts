@@ -274,6 +274,8 @@ interface OneShotData {
   checkpointId: string | null;
   proposal: SkillProposal | null;
   skillOutcome: SkillOutcome | null;
+  /** The reviewer's verdict, once it accepted the result (the Subagent's verdict, ticket 20). */
+  verdict: string | null;
 }
 
 function workerOpeningMessage(data: OneShotData, prompt: string): OpeningMessage {
@@ -330,8 +332,10 @@ export const ONE_SHOT_DEFINITION: WorkflowDefinition<OneShotData> = {
     checkpointId: null,
     proposal: null,
     skillOutcome: null,
+    verdict: null,
   }),
   result: (data) => (data.submission === null ? null : resultFromHandoff(data.submission.params)),
+  verdict: (data) => data.verdict,
   states: {
     worker_working: {
       kind: "agent",
@@ -409,6 +413,7 @@ export const ONE_SHOT_DEFINITION: WorkflowDefinition<OneShotData> = {
         if (handoff.tool === ACCEPT_RESULT) {
           // The reviewer accepted: the Notes go, and every Checkpoint the
           // worker's Overlay froze is integrated fast-forward, in order.
+          data.verdict = stringParam(handoff.params.feedback, "accepted");
           await host.deleteNotes("reviewer");
           await host.integrate("worker");
           return autoApproveFinal ? "completed" : "awaiting_final_approval";

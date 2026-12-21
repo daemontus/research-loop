@@ -453,7 +453,15 @@ function applyScriptedUsage(message: AssistantMessage, scripted: FauxUsage | und
  */
 export function resolveFauxModel(
   spec: string,
-  options: { slot: string; modelId: string; env: NodeJS.ProcessEnv; consumed?: number },
+  options: {
+    /** The Agent's id: the Slot id at the root, `<subagentId>.<slot>` for a nested Agent (ticket 20). */
+    slot: string;
+    /** The Workflow Slot's name, when `slot` is a nested Agent id: the script's key for the Slot is the fallback. */
+    slotName?: string;
+    modelId: string;
+    env: NodeJS.ProcessEnv;
+    consumed?: number;
+  },
 ): ResolvedModel {
   const file = options.env[FAUX_SCRIPT_ENV];
   if (file === undefined || file.trim() === "") {
@@ -464,13 +472,20 @@ export function resolveFauxModel(
     );
   }
   const script = loadFauxScript(file.trim());
-  const turns = script.agents[options.slot];
+  // A script may name one Agent instance (`agents["sa-1.worker"]`, ticket 20)
+  // or all Agents of a Slot (`agents["worker"]`, the original key); the
+  // instance key wins, so a test can script a Subagent's Agent apart from the
+  // Session's own Slot of the same name.
+  const instanceKey = options.slot;
+  const slotKey = options.slotName ?? options.slot;
+  const turns = script.agents[instanceKey] ?? script.agents[slotKey];
   if (turns === undefined) {
     const known = Object.keys(script.agents).join(", ") || "(none)";
     throw new FactoryError(
       400,
       "faux_script_invalid",
-      `the faux script ${file} has no turns for Slot "${options.slot}" (it has: ${known})`,
+      `the faux script ${file} has no turns for Slot "${slotKey}"` +
+        `${instanceKey === slotKey ? "" : ` (or Agent "${instanceKey}")`} (it has: ${known})`,
     );
   }
   const consumed = Math.max(0, Math.floor(options.consumed ?? 0));

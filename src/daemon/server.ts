@@ -895,7 +895,12 @@ function eventViewExists(factory: Factory, view: EventView): boolean {
   try {
     const session = factory.getSession(view.sessionId);
     if (view.kind === "session") return true;
-    return session.agents.some((agent) => agent.slot === view.slot);
+    // An Agent id of the Session's own Slots, or a nested Agent of a Subagent
+    // (`<subagentId>.<slot>`, ticket 20).
+    return (
+      session.agents.some((agent) => agent.slot === view.slot) ||
+      session.subagents.some((subagent) => subagent.agents.some((agent) => agent.slot === view.slot))
+    );
   } catch {
     return false;
   }

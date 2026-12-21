@@ -969,3 +969,40 @@ button.toggle.on {
   color: #fff;
   border-color: var(--accent, #2b6cb0);
 }
+
+/* The Subagent tree (ticket 20): nested Subagents and their own Agents. */
+.subagent-tree {
+  margin-top: 12px;
+}
+.subagent-nodes,
+.subagent-children {
+  list-style: none;
+  padding-left: 0;
+  margin: 8px 0;
+}
+.subagent-children {
+  padding-left: 18px;
+  border-left: 2px solid var(--border, #2b2f36);
+  margin-left: 6px;
+}
+.subagent-tree [data-testid="subagent-node"] {
+  margin: 8px 0;
+}
+.subagent-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+.subagent-agents {
+  list-style: none;
+  padding-left: 12px;
+  margin: 4px 0;
+}
+.subagent-result p,
+.subagent-tree p {
+  margin: 4px 0;
+}
+.badge.tier-badge {
+  background: rgba(77, 141, 255, 0.15);
+}

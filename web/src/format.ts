@@ -112,6 +112,8 @@ export function progressLabel(session: Session): string {
       return "reviewer reviewing a Plan task";
     case "reviewer_amendment_review":
       return "reviewer deciding a Plan amendment";
+    case "orchestrator_working":
+      return "orchestrator splitting the work into Subagents";
     case "awaiting_final_approval":
       return "waiting for your Final approval";
     case "completed":
@@ -151,6 +153,8 @@ export function reviewSummary(session: Session): string {
       return "The reviewer is reviewing the task the worker just completed.";
     case "reviewer_amendment_review":
       return "The reviewer is deciding a Plan amendment the worker proposed.";
+    case "orchestrator_working":
+      return "Each Subagent has its own reviewer; the Session's reviewer decides the orchestrator's overall result.";
     case "awaiting_final_approval":
       return "The reviewer accepted the result; the Session waits for your Final approval.";
     case "completed":

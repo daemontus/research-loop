@@ -34,6 +34,9 @@ export type SessionStatus =
   | "worker_task"
   | "reviewer_task_review"
   | "reviewer_amendment_review"
+  // The multi-task Workflow's own state (ticket 20): its read-only
+  // orchestrator delegating to Subagents; it shares `reviewer_reviewing`.
+  | "orchestrator_working"
   | "awaiting_final_approval"
   | "completed"
   | "failed"
@@ -219,7 +222,67 @@ export interface Session {
    * first `begin_plan`.
    */
   plan: Plan | null;
+  /** The Tiers defined at launch (ticket 20). */
+  tiers: Tier[];
+  /** Every Subagent of the Session (ticket 20), in proposal order; `parent` links them into a tree. */
+  subagents: Subagent[];
+  /** The Agents of the Session's own Slots, in Slot order. */
   agents: AgentSummary[];
+}
+
+// ---------------------------------------------------------------------------
+// Tiers and Subagents (ticket 20)
+// ---------------------------------------------------------------------------
+
+/** One Slot's binding inside a Tier: every field is optional and replaces what the Session's binding gave. */
+export interface TierSlotBinding {
+  definition?: string;
+  model?: string;
+  environment?: string;
+  skills?: string[];
+}
+
+/** A Tier (ticket 20): a named alternative set of Slot bindings, defined at launch. */
+export interface Tier {
+  name: string;
+  bindings: Record<string, TierSlotBinding>;
+}
+
+/** The accepted result a Subagent handed back to its parent. */
+export interface SubagentResult {
+  summary: string;
+  report: string;
+  artifacts: string[];
+}
+
+/** Whether a Subagent's Checkpoints made it into the Sandbox stack (ticket 20). */
+export type SubagentIntegration = "none" | "applied" | "conflict";
+
+/** One Subagent (ticket 20): a child Workflow run the orchestrator proposed inside the Session. */
+export interface Subagent {
+  /** Deterministic id: `sa-1` for the root's first child, `sa-1-1` for the first child of `sa-1`. */
+  id: string;
+  /** The parent Subagent's id; null when the Session's own orchestrator proposed it. */
+  parent: string | null;
+  /** 1 for a child of the Session's own orchestrator. */
+  depth: number;
+  workflow: string;
+  brief: string;
+  tier: string | null;
+  /** The child Workflow's state id while it runs; `completed`, `failed` or `aborted` when it ends. */
+  status: SessionStatus;
+  result: SubagentResult | null;
+  verdict: string | null;
+  integration: SubagentIntegration;
+  conflictPaths: string[];
+  error: string | null;
+  checkpoints: string[];
+  plan: Plan | null;
+  bindings: ResolvedSlotBinding[];
+  /** The Subagent's own Agents: their `slot` is the Agent id `<subagentId>.<slot>`. */
+  agents: AgentSummary[];
+  createdAt: string;
+  updatedAt: string;
 }
 
 // ---------------------------------------------------------------------------
@@ -1056,6 +1119,8 @@ export async function launchSession(
     workflow?: string;
     /** One binding per Slot of the Workflow, keyed by Slot id (ticket 18). */
     bindings?: Record<string, SlotBindingRequest>;
+    /** The Tiers an orchestrator may pick for its Subagents (ticket 20). */
+    tiers?: Tier[];
     autoApproveFinal?: boolean;
     source?: SandboxSourceSpec;
     environment?: string;

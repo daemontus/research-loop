@@ -14,10 +14,10 @@
  * See `docs/v2/workflows.md` for the guide, and `one-shot.ts` for the worked
  * example.
  */
+import type { AcceptedResult } from "../notifications/content.ts";
 import type { AgentRole, Plan, Skill, TranscriptPurpose } from "../schema.ts";
 import type { Handoff } from "../sessions/control-tools.ts";
 import type { ControlToolSpec } from "../sessions/control-tools.ts";
-import type { AcceptedResult } from "../notifications/content.ts";
 
 /**
  * One Slot of a Workflow: a named position that requires a Role and is filled
@@ -34,9 +34,12 @@ export interface SlotSpec {
    * How the Slot's Agent sees the Sandbox when it is not reviewing a
    * Checkpoint: `persistent` gives it one Overlay of its own for the whole
    * Session (its work is checkpointed from it); `scratch` gives it a fresh
-   * throw-away view whenever it acts (its writes vanish).
+   * throw-away view whenever it acts (its writes vanish); `read-only` mounts
+   * a fresh throw-away view of the current Sandbox stack **read-only** on
+   * every phase, so the Agent can read the Sandbox (ticket 20: the multi-task
+   * orchestrator) and cannot change it — whatever its definition allows.
    */
-  overlay: "persistent" | "scratch";
+  overlay: "persistent" | "scratch" | "read-only";
   /** The name of the Notes directory the Slot's Agent gets at `/notes`, if any. */
   notes?: string;
 }
@@ -61,6 +64,51 @@ export interface SkillProposalContext {
   inSession: boolean;
 }
 
+/** What an orchestrator asks a Workflow effect to run: one Subagent (ticket 20). */
+export interface SubagentRequest {
+  /**
+   * The Subagent's local key inside its parent, chosen deterministically by
+   * the Workflow (the multi-task Workflow passes the ordinal of the
+   * `propose_subagent` handoff): the Factory builds the Subagent id as
+   * `${parentId}-${key}`, or `sa-${key}` for a child of the Session's own
+   * orchestrator. A replay therefore derives the same id.
+   */
+  key: string;
+  /** The child Workflow's name (a Workflow of this build). */
+  workflow: string;
+  /** What the Subagent must do: it is the child Workflow run's prompt. */
+  brief: string;
+  /** The Tier of the Session's launch configuration to bind the child's Slots with, if any. */
+  tier?: string;
+}
+
+/**
+ * What a finished (or resumed and finished) Subagent hands back to its parent
+ * orchestrator: its status, its accepted result and reviewer verdict, and
+ * whether its Checkpoints were integrated into the Sandbox.
+ */
+export interface SubagentOutcome {
+  /** The Subagent's id (`sa-1`, `sa-1-1`, ...). */
+  id: string;
+  /** The parent Subagent's id, or null for a child of the Session's own orchestrator. */
+  parent: string | null;
+  depth: number;
+  workflow: string;
+  brief: string;
+  tier: string | null;
+  /** The child Workflow's terminal state: `completed`, `failed` or `aborted`. */
+  status: "completed" | "failed" | "aborted";
+  /** The child Workflow's accepted result, when it completed. */
+  result: AcceptedResult | null;
+  /** The child's own reviewer's verdict, when it completed. */
+  verdict: string | null;
+  integration: "none" | "applied" | "conflict";
+  /** The paths of the Integration Conflict, when `integration` is `conflict`. */
+  conflictPaths: readonly string[];
+  /** Why the child failed or was aborted, when it did. */
+  error: string | null;
+}
+
 /** The Sandbox view an Agent acts in during one state. */
 export type ViewRequest =
   /** The Slot's own overlay: persistent, or a throw-away scratch view. */
@@ -68,7 +116,13 @@ export type ViewRequest =
   /** A throw-away Overlay over the current Sandbox stack; its writes vanish. */
   | { kind: "scratch"; id: string; label: string }
   /** A fresh Review view on a Checkpoint, with the Slot's Notes when it has any. */
-  | { kind: "review"; checkpoint: string; notes?: string };
+  | { kind: "review"; checkpoint: string; notes?: string }
+  /**
+   * A fresh throw-away view of the current Sandbox stack, mounted read-only
+   * (ticket 20): the Agent reads the Sandbox's integrated state and cannot
+   * change it. The Slot's Notes, when it has any, are mounted beside it.
+   */
+  | { kind: "read-only" };
 
 /**
  * The actions a Workflow author may call: the Factory's effects. Every one is
@@ -111,6 +165,24 @@ export interface WorkflowHost {
    * skills.sh source. Returns why the call is refused, or null when it is fine.
    */
   validateSkillProposal(params: Record<string, unknown>): string | null;
+  /**
+   * The Factory's own check of a `propose_subagent` call (ticket 20): the
+   * Workflow exists, the brief is not blank, a named Tier exists in the
+   * Session's launch configuration, and the child's Slots can be bound
+   * (definition exists and has the Slot's Role, model string, Environment,
+   * skills). Returns why the call is refused, or null when it is fine.
+   */
+  validateSubagentProposal(params: Record<string, unknown>): string | null;
+  /**
+   * Run one Subagent (ticket 20): a child Workflow run in the same Session
+   * with its own Agents, Checkpoints, reviewer and Notes. The child runs to a
+   * terminal state (one at a time; ticket 21 adds parallel Subagents) and
+   * returns its outcome. Idempotent by the child's deterministic id: a
+   * replay returns the recorded outcome of a finished Subagent, and resumes
+   * one that was interrupted. An Integration Conflict does not throw: it is
+   * reported in `integration`/`conflictPaths`.
+   */
+  runSubagent(request: SubagentRequest): Promise<SubagentOutcome>;
 }
 
 /** What a state's opening message is: the Factory message that starts a visit to the state. */
@@ -225,4 +297,10 @@ export interface WorkflowDefinition<D = unknown> {
   states: Readonly<Record<string, WorkflowState<D>>>;
   /** The accepted result a notification carries inline, read from the data (ticket 15). */
   result?: (data: D) => AcceptedResult | null;
+  /**
+   * The reviewer's verdict on the accepted result (ticket 20): what a
+   * Subagent's parent orchestrator is told beside the child's report. Read
+   * from the data once the child's own reviewer accepted; null before that.
+   */
+  verdict?: (data: D) => string | null;
 }

@@ -326,6 +326,8 @@ export interface PlannedOneShotData {
   reviewingTaskId: string | null;
   /** The last approved task's completion: the Session's accepted result. */
   acceptedCompletion: Handoff | null;
+  /** The reviewer's verdict on the last approved task (the Subagent's verdict, ticket 20). */
+  verdict: string | null;
 }
 
 /** The message that starts the Plan phase. */
@@ -754,8 +756,10 @@ export const PLANNED_ONE_SHOT_DEFINITION: WorkflowDefinition<PlannedOneShotData>
     checkpointId: null,
     reviewingTaskId: null,
     acceptedCompletion: null,
+    verdict: null,
   }),
   result: (data) => (data.acceptedCompletion === null ? null : resultFromHandoff(data.acceptedCompletion.params)),
+  verdict: (data) => data.verdict,
   states: {
     worker_planning: {
       kind: "agent",
@@ -889,6 +893,7 @@ export const PLANNED_ONE_SHOT_DEFINITION: WorkflowDefinition<PlannedOneShotData>
           task.status = "done";
           data.taskRounds = 0;
           data.acceptedCompletion = data.completion;
+          data.verdict = textOf(handoff.params.feedback) || "approved";
           const next = startNextTask(plan);
           host.savePlan(plan);
           host.log(`the reviewer approved task ${task.id}${next === null ? "" : `; the worker moves on to ${next.id}`}`);

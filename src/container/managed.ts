@@ -97,11 +97,11 @@ export class ManagedContainer implements Container {
    * Container is running: a running Container's bind mount references the old
    * view. Callers `remove` first.
    */
-  setSandboxHost(host: string): void {
+  setSandboxHost(host: string, readOnly = false): void {
     if (this.#inner !== null || this.#removing !== null) {
       throw new Error(`the Container ${this.name} is running; remove it before changing its Sandbox view`);
     }
-    this.#spec = { ...this.#spec, sandbox: { ...this.#spec.sandbox, host } };
+    this.#spec = { ...this.#spec, sandbox: { ...this.#spec.sandbox, host, readOnly } };
   }
 
   #container(): Container {

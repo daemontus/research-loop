@@ -61,7 +61,7 @@ import type {
   UsageRow,
 } from "../daemon/store.ts";
 import { conflict, errorMessage, notFound, FactoryError } from "../errors.ts";
-import { resolveModel } from "../models/model.ts";
+import { parseModelSpec, resolveModel } from "../models/model.ts";
 import type { AgentHooks } from "../providers/limits.ts";
 import { ProviderService } from "../providers/service.ts";
 import { containerWithSecretEnv, secretEnvOf } from "../secrets/exec-env.ts";
@@ -118,6 +118,9 @@ import {
   type Session,
   type SlotBinding,
   type SessionStatus,
+  type Subagent,
+  type Tier,
+  type TierSlotBinding,
   type StorageReport,
   type Tombstone,
   type TranscriptEntry,
@@ -160,6 +163,8 @@ import { ONE_SHOT_WORKFLOW } from "../workflows/one-shot.ts";
 import type {
   SkillProposal,
   SlotSpec,
+  SubagentOutcome,
+  SubagentRequest,
   ViewRequest,
   WorkflowHost,
 } from "../workflows/types.ts";
@@ -183,10 +188,19 @@ class SessionAborted extends Error {}
 
 /** One Agent of a running Session. */
 interface AgentRun {
+  /**
+   * The Agent's id: its Slot id for an Agent of the Session's own Workflow
+   * (`worker`, `orchestrator`, ...), `<subagentId>.<slot>` for a Subagent's
+   * Agent (ticket 20). It is the Agent's directory under
+   * `sessions/<id>/agents/`, its row's `slot` in the store, the `slot` of its
+   * transcript entries and the key a human message names.
+   */
   slot: string;
   role: AgentRole;
   /** The Slot of the Workflow this Agent fills: its overlay kind and Notes name. */
   spec: SlotSpec;
+  /** The name of the Notes directory this Agent was given (already scoped to its Subagent), if any. */
+  notesName?: string;
   agentId: string;
   /** The Environment this Agent's Container runs in (per-Slot, ticket 18). */
   environment: Environment;
@@ -216,6 +230,30 @@ interface RunningSlot {
   image: EnvironmentImage;
 }
 
+/**
+ * One Workflow run inside a Session (ticket 20): the Session's own run (id
+ * null) or a Subagent's child run (id `sa-1`, `sa-1-1`, ...). A child run has
+ * its own Slots, Agents, persistent Overlays and Workflow data inside the
+ * same Session and Sandbox; its Agents' ids are `<subagentId>.<slot>` and its
+ * Notes and persistent Overlays are named with the same prefix, so a nested
+ * Subagent of the same Workflow never collides with its parent.
+ */
+interface RunScope {
+  /** null for the Session's own Workflow run; the Subagent's id for a child. */
+  id: string | null;
+  workflow: RegisteredWorkflow;
+  /** What each of this run's Slots runs with. */
+  slots: Map<string, RunningSlot>;
+  /** Each Slot's Agent of this run, by Slot id. */
+  agents: Map<string, AgentRun>;
+  /** Each persistent Slot's Overlay of this run, by Slot id. */
+  overlays: Map<string, Overlay>;
+  /** The run's Workflow data (rebuilt by replaying its transitions). */
+  data: unknown;
+  /** The run's prompt: the Session's prompt at the root, the brief of a Subagent. */
+  prompt: string;
+}
+
 /** A Session the daemon is running now. */
 interface RunningSession {
   id: string;
@@ -235,10 +273,14 @@ interface RunningSession {
   wake: (() => void) | null;
   /** The conversation whose turn is running, for an abort on shutdown. */
   active: AgentConversation | null;
-  /** What each Slot was launched with: its binding, model, Environment and image (ticket 18). */
+  /** What each Slot of the Session's own Workflow was launched with (ticket 18). */
   slots: Map<string, RunningSlot>;
-  /** Each persistent Slot's Overlay, by Slot id: the Agent works in it and Checkpoints freeze from it. */
-  overlays: Map<string, Overlay>;
+  /** The Session's own Workflow run and every Subagent's child run, by Subagent id (null = root). */
+  scopes: Map<string | null, RunScope>;
+  /** Every Subagent record of the Session, in proposal order (persisted on the Session, ticket 20). */
+  subagents: Subagent[];
+  /** The Notes names opened for this Session (scoped to Subagents), to clean up on failure or abort. */
+  notes: Set<string>;
   /** Every Slot Environment's Cache paths, as the Sandbox store's derived paths. */
   derivedPaths: string[];
   agents: AgentRun[];
@@ -255,6 +297,8 @@ interface RunningSession {
 interface PhaseSpec {
   /** The Agent whose turn it is. */
   agent: AgentRun;
+  /** The Subagent the phase belongs to, or null for the Session's own Workflow run (ticket 20). */
+  scopeId: string | null;
   /** The Session status the phase runs in (also the Workflow's state name). */
   status: string;
   /** The control tools the Agent may call in this phase. */
@@ -286,6 +330,82 @@ interface PhaseInspection {
   next: "send" | "continue" | "nudge";
   /** Nudges already delivered in this phase. */
   nudges: number;
+}
+
+/**
+ * An Agent id as it addresses a transcript, a human message or a live-event
+ * view (ticket 20): a Slot id at the root (`worker`), `<subagentId>.<slot>`
+ * in a Subagent (`sa-1.worker`). It is a host directory name under
+ * `sessions/<id>/agents/`, so it may not hold a path separator or `..`, and
+ * it stays inside one URL segment.
+ */
+const AGENT_KEY_PATTERN = /^[A-Za-z0-9][A-Za-z0-9_-]{0,63}(?:\.[A-Za-z0-9][A-Za-z0-9_-]{0,63})?$/;
+
+/** Why an Agent id is not usable as a transcript key or URL segment, or null when it is. */
+function agentKeyProblem(value: string): string | null {
+  if (value === "") return "the Agent id is empty";
+  if (value.length > 129) return "the Agent id is longer than 129 characters";
+  if (value.includes("/") || value.includes("\\")) return "the Agent id may not hold a path separator";
+  if (value.includes("..")) return "the Agent id may not hold \"..\"";
+  if (!AGENT_KEY_PATTERN.test(value)) {
+    return (
+      "the Agent id may only hold letters, digits, underscore and dash, with at most one dot between the " +
+      "Subagent id and the Slot id"
+    );
+  }
+  return null;
+}
+
+/**
+ * The deterministic id of a Subagent's own Agent row (ticket 20): the same
+ * Agent id of the same Session always gets the same row id, so a replay after
+ * a crash keeps one identity for its usage rows and never creates a second
+ * Agent for the same transcript.
+ */
+function nestedAgentId(sessionId: string, agentKey: string): string {
+  const digest = crypto.createHash("sha256").update(`${sessionId}:${agentKey}`).digest("hex").slice(0, 8);
+  return `agt_${digest}`;
+}
+
+/** A fresh Workflow run scope (the root run, or a Subagent's child run). */
+function newRunScope(
+  id: string | null,
+  workflow: RegisteredWorkflow,
+  slots: Map<string, RunningSlot>,
+  data: unknown,
+  prompt: string,
+): RunScope {
+  return { id, workflow, slots, agents: new Map(), overlays: new Map(), data, prompt };
+}
+
+/** The Agent id of a Slot of a run (ticket 20): `<subagentId>.<slot>` in a Subagent, the Slot id at the root. */
+function agentKeyOf(scopeId: string | null, slotId: string): string {
+  return scopeId === null ? slotId : `${scopeId}.${slotId}`;
+}
+
+/** The Notes name a Slot of a run uses: `<subagentId>.<name>` in a Subagent, the name at the root. */
+function scopedNameOf(scopeId: string | null, name: string): string {
+  return scopeId === null ? name : `${scopeId}.${name}`;
+}
+
+/** The outcome a finished Subagent record hands back to its parent orchestrator (ticket 20). */
+function outcomeOfSubagent(record: Subagent): SubagentOutcome {
+  const status: SubagentOutcome["status"] =
+    record.status === "completed" ? "completed" : record.status === "aborted" ? "aborted" : "failed";
+  return {
+    id: record.id,
+    parent: record.parent,
+    depth: record.depth,
+    workflow: record.workflow,
+    brief: record.brief,
+    tier: record.tier,
+    status,
+    result: record.result,
+    verdict: record.verdict,
+    integration: record.integration,
+    conflictPaths: [...record.conflictPaths],
+    error: record.error,
+  };
 }
 
 /** Options for the Factory's Session manager. */
@@ -475,7 +595,12 @@ function toAgentSummary(row: AgentRow, container: ContainerState, usage: UsageTo
   };
 }
 
-function toSession(row: SessionRow, agents: AgentSummary[], usage: UsageTotals): Session {
+function toSession(
+  row: SessionRow,
+  agents: AgentSummary[],
+  subagents: Subagent[],
+  usage: UsageTotals,
+): Session {
   return {
     id: row.id,
     workflow: row.workflow as WorkflowName,
@@ -499,6 +624,8 @@ function toSession(row: SessionRow, agents: AgentSummary[], usage: UsageTotals):
     updatedAt: row.updatedAt,
     bindings: row.bindings,
     plan: row.plan,
+    tiers: row.tiers,
+    subagents,
     agents,
   };
 }
@@ -942,26 +1069,52 @@ export class Factory {
     return this.#sessionOf(row);
   }
 
-  /** One stored Session as the API reports it, with its Agents and its usage (ticket 13). */
+  /** One stored Session as the API reports it, with its Agents, Subagents and usage (tickets 13, 20). */
   #sessionOf(row: SessionRow): Session {
-    return toSession(
-      row,
-      this.#agentsOf(row.id),
-      this.#store.usageTotalsForSession(row.id),
-    );
+    const { agents, nested } = this.#agentViews(row.id);
+    const subagents = row.subagents.map((subagent) => ({
+      ...subagent,
+      agents: nested.get(subagent.id) ?? [],
+    }));
+    return toSession(row, agents, subagents, this.#store.usageTotalsForSession(row.id));
   }
 
-  /** A Session's Agents as the API reports them, with whether a Container is up right now. */
-  #agentsOf(sessionId: string): AgentSummary[] {
+  /**
+   * A Session's Agents as the API reports them, with whether a Container is up
+   * right now: the Session's own Slots (`agents`) and, keyed by Subagent id,
+   * each Subagent's own Agents (ticket 20).
+   */
+  #agentViews(sessionId: string): { agents: AgentSummary[]; nested: Map<string, AgentSummary[]> } {
     const usage = this.#store.usageTotalsByAgentInSession(sessionId);
-    return this.#store.listAgents(sessionId).map((row) => {
-      const live = this.#running.get(sessionId)?.agents.find((agent) => agent.slot === row.slot);
-      return toAgentSummary(
+    const live = this.#running.get(sessionId);
+    const agents: AgentSummary[] = [];
+    const nested = new Map<string, AgentSummary[]>();
+    for (const row of this.#store.listAgents(sessionId)) {
+      const agent = live?.agents.find((candidate) => candidate.slot === row.slot);
+      const summary = toAgentSummary(
         row,
-        live?.container.hasContainer === true ? "running" : "stopped",
+        agent?.container.hasContainer === true ? "running" : "stopped",
         usage.get(row.id) ?? emptyUsageTotals(),
       );
-    });
+      if (row.subagentId === null) {
+        agents.push(summary);
+        continue;
+      }
+      const list = nested.get(row.subagentId) ?? [];
+      list.push(summary);
+      nested.set(row.subagentId, list);
+    }
+    return { agents, nested };
+  }
+
+  /**
+   * Refuse an Agent id that is not a safe key (ticket 20): it becomes a
+   * directory name under the Session's data and a URL segment, so a path
+   * separator, `..` or anything outside the documented charset is a `400`.
+   */
+  #requireAgentKey(slot: string): void {
+    const problem = agentKeyProblem(slot);
+    if (problem !== null) throw invalid(`invalid Agent id ${JSON.stringify(slot)}: ${problem}`);
   }
 
   #requireSession(id: string): SessionRow {
@@ -1499,6 +1652,7 @@ export class Factory {
     slot: string,
     query: { after?: string; before?: string; limit?: string } = {},
   ): TranscriptPage {
+    this.#requireAgentKey(slot);
     if (this.#store.getSession(sessionId) === null) throw notFound(`no Session ${sessionId}`);
     const agent = this.#store.getAgent(sessionId, slot);
     if (agent === null) {
@@ -1536,6 +1690,7 @@ export class Factory {
    * An empty (or blank) message is `400 invalid_request`.
    */
   sendHumanMessage(sessionId: string, slot: string, text: string): HumanMessage {
+    this.#requireAgentKey(slot);
     const row = this.#requireSession(sessionId);
     this.#requireNotArchived(row, "sent a human message");
     if (this.#store.getAgent(sessionId, slot) === null) {
@@ -1557,6 +1712,7 @@ export class Factory {
 
   /** Every human message the Operator sent to one Agent, oldest first (pending and delivered). */
   humanMessages(sessionId: string, slot: string): HumanMessage[] {
+    this.#requireAgentKey(slot);
     this.#requireSession(sessionId);
     if (this.#store.getAgent(sessionId, slot) === null) {
       throw notFound(`the Session ${sessionId} has no Agent in Slot ${JSON.stringify(slot)}`);
@@ -1632,6 +1788,9 @@ export class Factory {
     // cannot be used or an unknown/unbuilt Environment is a 400 here, leaving
     // no Session, no Sandbox, no consumed upload and no Container behind.
     const { bindings, slots } = await this.#resolveBindings(workflow, request);
+    // The Tiers defined at launch (ticket 20): their names, binding keys and
+    // what the bindings name are checked before anything is created too.
+    const tiers = await this.#resolveTiers(request.tiers ?? []);
 
     // The Session's `/skills` view holds every skill any Slot was given: the
     // launch's own skills and each Slot's definition defaults (or binding
@@ -1678,6 +1837,7 @@ export class Factory {
         secrets: grants,
         skills: verifiedSkills.map((skill) => ({ name: skill.name, contentHash: skill.contentHash })),
         bindings,
+        tiers,
         recipients,
       });
       for (const binding of bindings) {
@@ -1703,7 +1863,8 @@ export class Factory {
         `source ${request.source?.kind ?? "empty"}` +
         `${grants.length === 0 ? "" : `, Secrets granted: ${grants.join(", ")}`}` +
         `${verifiedSkills.length === 0 ? "" : `, skills: ${verifiedSkills.map((skill) => skill.name).join(", ")}`}` +
-        `${autoApproveFinal ? ", final approval auto-approved" : ""}; slots ${bindingLog})` +
+        `${autoApproveFinal ? ", final approval auto-approved" : ""}; slots ${bindingLog}` +
+        `${tiers.length === 0 ? "" : `; Tiers: ${tiers.map((tier) => tier.name).join(", ")}`})` +
         `${recipients.length === 0 ? "" : `; notifications go to ${recipients.join(", ")}`}`,
     );
     this.#startRun(sessionId, new SessionGate(false), slots, grants);
@@ -1793,6 +1954,54 @@ export class Factory {
       slots.set(slot.id, { binding: resolvedBinding, environment: resolved.environment, image: resolved.image });
     }
     return { bindings, slots };
+  }
+
+  /**
+   * Validate the Tiers a launch defines (ticket 20) before anything is
+   * created: each name, each binding's Slot-id key, and every definition,
+   * model, Environment and skill a binding names. A Tier binding's Role can
+   * only be checked against the child Slot whose Workflow an orchestrator
+   * proposes later; that refusal is a `Correction:` on the proposal.
+   */
+  async #resolveTiers(raw: readonly Tier[]): Promise<Tier[]> {
+    const out: Tier[] = [];
+    const seen = new Set<string>();
+    for (const tier of raw) {
+      const name = typeof tier.name === "string" ? tier.name : "";
+      if (!/^(?!.*\.\.)[a-z0-9][a-z0-9_-]{0,31}$/.test(name)) {
+        throw invalid(
+          `invalid Tier name ${JSON.stringify(name)}: use lower-case letters, digits, dash or underscore, ` +
+            'at most 32 characters, and no ".."',
+        );
+      }
+      if (seen.has(name)) throw invalid(`the launch names the Tier ${JSON.stringify(name)} twice`);
+      seen.add(name);
+      const bindings: Record<string, TierSlotBinding> = {};
+      for (const [slotId, binding] of Object.entries(tier.bindings ?? {})) {
+        if (!/^(?!.*\.\.)[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(slotId)) {
+          throw invalid(
+            `the Tier ${name} has an unusable binding key ${JSON.stringify(slotId)}: it must be a Slot id ` +
+              "(letters, digits, underscore or dash)",
+          );
+        }
+        if (binding.definition !== undefined) this.#definitions.resolveForLaunch(binding.definition);
+        if (binding.model !== undefined) {
+          const parsed = parseModelSpec(binding.model);
+          if (parsed === null) {
+            throw invalid(
+              `invalid model string ${JSON.stringify(binding.model)} in the Tier ${name}: it must look like ` +
+                "`<provider>/<model>`",
+            );
+          }
+          if (parsed.provider !== "faux") this.#providers.endpoint(parsed.provider, parsed.modelId);
+        }
+        if (binding.environment !== undefined) await this.#environments.resolveForLaunch(binding.environment);
+        if (binding.skills !== undefined) this.#skills.requireForLaunch(binding.skills);
+        bindings[slotId] = { ...binding };
+      }
+      out.push({ name, bindings });
+    }
+    return out;
   }
 
   /** Turn the API's source into the store's: an archive names an upload, the store a file. */
@@ -2209,7 +2418,9 @@ export class Factory {
       wake: null,
       active: null,
       slots,
-      overlays: new Map(),
+      scopes: new Map(),
+      subagents: [],
+      notes: new Set(),
       derivedPaths: [],
       agents: [],
       store: null,
@@ -2238,7 +2449,9 @@ export class Factory {
    * Agents (each in its own Environment, with its Agent definition's tools)
    * and the persistent views, then hand the state machine to the generic
    * engine (`runWorkflow`). Everything after the engine — disposal, flatten,
-   * cleanup — is the same for every Workflow.
+   * cleanup — is the same for every Workflow. A Subagent's child run (ticket
+   * 20) is opened, executed and cleaned up inside `#runSubagent`, in the same
+   * Sandbox store.
    */
   async #run(running: RunningSession): Promise<void> {
     const sessionId = running.id;
@@ -2250,6 +2463,7 @@ export class Factory {
         `the Session ${sessionId} runs the Workflow ${JSON.stringify(row.workflow)}, which this build does not have`,
       );
     }
+    running.subagents = row.subagents.map((subagent) => ({ ...subagent, agents: [] }));
     // The Slots of the Workflow, each with its launch binding, Environment and
     // image: the bindings were resolved at launch and stored on the Session,
     // so recovery rebuilds exactly the Agents the Session had.
@@ -2282,14 +2496,15 @@ export class Factory {
       this.#checkStopped(running);
       // Nothing of a previous run's per-Agent caches may survive into this one.
       caches.discardAgents();
+      const rootScope = newRunScope(null, workflow, running.slots, workflow.initialData(), row.prompt);
+      running.scopes.set(null, rootScope);
       // Each persistent Slot works in its own Overlay over the Sandbox stack
       // (a resumed Session re-attaches the same Overlay, upper directory
       // included); each Slot with Notes gets its Notes directory.
       for (const { slot } of slotList) {
         if (slot.overlay === "persistent") {
-          running.overlays.set(slot.id, sandbox.openOverlay({ id: slot.id, label: slot.id }));
+          rootScope.overlays.set(slot.id, sandbox.openOverlay({ id: slot.id, label: slot.id }));
         }
-        if (slot.notes !== undefined) sandbox.openNotes(slot.notes);
       }
       // The skills this Session's `/skills` view holds (the ones chosen at
       // launch and any the reviewer has approved since): a copy that is missing
@@ -2298,14 +2513,14 @@ export class Factory {
       // to what its Slot was bound with (plus anything installed at runtime).
       const sessionSkills = this.#skills.ensureSessionSkills(sessionId, row.skills);
       const bindings = slotList.map((entry) => entry.binding);
-      const agents = new Map<string, AgentRun>();
-      const data: unknown = workflow.initialData();
-      const host = this.#workflowHost(running, workflow, agents, data);
+      const effects = this.#scopeEffects(running, rootScope);
+      const host = this.#rootHost(running, rootScope, effects);
       for (const { slot, binding, environment, image } of slotList) {
         const agentRow = this.#store.getAgent(sessionId, slot.id);
         if (agentRow === null) throw new Error(`the Slot ${slot.id} has no Agent`);
-        const overlay = running.overlays.get(slot.id);
-        agents.set(
+        const overlay = rootScope.overlays.get(slot.id);
+        const notesHost = slot.notes === undefined ? undefined : this.#openNotes(running, null, slot.notes);
+        rootScope.agents.set(
           slot.id,
           this.#openAgent(running, {
             agentRow,
@@ -2316,12 +2531,13 @@ export class Factory {
             image,
             caches,
             workflow,
-            host,
-            data,
+            effects,
+            prompt: row.prompt,
+            data: rootScope.data,
             // The Slot's persistent Overlay view; a scratch or review Slot's
             // Container is pointed at the phase's view before its turn.
             sandboxHost: overlay === undefined ? path.join(root, "views", "pending") : overlay.view,
-            ...(slot.notes === undefined ? {} : { notesHost: sandbox.openNotes(slot.notes) }),
+            ...(notesHost === undefined ? {} : { notesHost }),
             definitionBody: this.#definitionBody(binding.definition),
             skillsListing: slotSkillListing(binding, bindings, sessionSkills),
           }),
@@ -2332,21 +2548,34 @@ export class Factory {
       // recovery replays it from the initial state; every phase whose handoff
       // is already in the transcript is answered from there, every effect is
       // idempotent, and the data is rebuilt by the transitions on the way.
-      const outcome = await runWorkflow(workflow, host, data);
+      const outcome = await runWorkflow(workflow, host, rootScope.data);
       this.#checkStopped(running);
       if (outcome.outcome === "aborted") throw new SessionAborted();
       if (outcome.outcome === "failed") {
         throw new Error(outcome.message ?? `the ${workflow.name} Workflow ended in state ${outcome.state}`);
       }
       // A completed Session has nothing left running: the Containers go
-      // first, then every persistent Overlay is discarded, the stack is
-      // flattened (a safe point: no view is mounted) and the status moves on.
+      // first, then every persistent Overlay (of the Session's own run and of
+      // its Subagents) is discarded, the stack is flattened (a safe point: no
+      // view is mounted) and the status moves on.
       await this.#disposeContainers(running);
-      for (const overlay of running.overlays.values()) sandbox.discardOverlay(overlay);
+      for (const scope of running.scopes.values()) {
+        for (const overlay of scope.overlays.values()) sandbox.discardOverlay(overlay);
+      }
+      for (const name of [...running.notes]) {
+        try {
+          sandbox.deleteNotes(name);
+        } catch (error) {
+          this.#log(`session ${sessionId}: could not delete the Notes ${name}: ${errorMessage(error)}`);
+        }
+      }
+      running.notes.clear();
       sandbox.flatten();
       sandbox.close();
       completed = true;
-      for (const agent of agents.values()) this.#store.setAgentStatus(sessionId, agent.slot, "done");
+      for (const agent of rootScope.agents.values()) {
+        this.#store.setAgentStatus(sessionId, agent.slot, "done");
+      }
       this.#setStatus(running, "completed");
       this.#log(`session ${sessionId}: ${outcome.log}`);
       this.#notifyForTransition(sessionId, "session_finished", {
@@ -2383,23 +2612,25 @@ export class Factory {
           } catch (error) {
             this.#log(`session ${sessionId}: could not discard a Review view: ${errorMessage(error)}`);
           }
-          for (const overlay of running.overlays.values()) {
-            try {
-              sandbox.discardOverlay(overlay);
-            } catch (error) {
-              this.#log(`session ${sessionId}: could not discard the ${overlay.id} Overlay: ${errorMessage(error)}`);
+          for (const scope of running.scopes.values()) {
+            for (const overlay of scope.overlays.values()) {
+              try {
+                sandbox.discardOverlay(overlay);
+              } catch (error) {
+                this.#log(`session ${sessionId}: could not discard the ${overlay.id} Overlay: ${errorMessage(error)}`);
+              }
             }
           }
           // A failed or aborted Session was never accepted: its Notes must not
           // pile up until the next daemon start sweeps them.
-          for (const { slot } of slotList) {
-            if (slot.notes === undefined) continue;
+          for (const name of [...running.notes]) {
             try {
-              sandbox.deleteNotes(slot.notes);
+              sandbox.deleteNotes(name);
             } catch (error) {
-              this.#log(`session ${sessionId}: could not delete the ${slot.id} Notes: ${errorMessage(error)}`);
+              this.#log(`session ${sessionId}: could not delete the Notes ${name}: ${errorMessage(error)}`);
             }
           }
+          running.notes.clear();
           try {
             sandbox.close();
           } catch (error) {
@@ -2448,23 +2679,50 @@ export class Factory {
     }
   }
 
-  /** The Factory side of the Workflow engine: phases, status, Final approval, effects and logging. */
-  #workflowHost(
-    running: RunningSession,
-    workflow: RegisteredWorkflow,
-    agents: Map<string, AgentRun>,
-    data: unknown,
-  ): WorkflowEngineHost<unknown> {
+  /** Open a Notes directory for a Slot of a run (scoped to its Subagent) and remember it for cleanup. */
+  #openNotes(running: RunningSession, scopeId: string | null, name: string): string | undefined {
+    const sandbox = running.store;
+    if (sandbox === null) return undefined;
+    const scoped = scopedNameOf(scopeId, name);
+    const host = sandbox.openNotes(scoped);
+    running.notes.add(scoped);
+    return host;
+  }
+
+  /** Persist the Session's Subagent records (ticket 20). Their Agents stay rows of the agents table. */
+  #saveSubagents(running: RunningSession): void {
+    this.#store.setSessionSubagents(
+      running.id,
+      running.subagents.map((record) => ({ ...record, agents: [] })),
+    );
+  }
+
+  /** Change one Subagent record and persist it (a no-op when the Session has no such Subagent). */
+  #updateSubagent(running: RunningSession, id: string, mutate: (record: Subagent) => void): void {
+    const record = running.subagents.find((entry) => entry.id === id);
+    if (record === undefined) return;
+    mutate(record);
+    record.updatedAt = new Date().toISOString();
+    this.#saveSubagents(running);
+  }
+
+  /**
+   * The Factory's side of one run's Workflow host: the effects a transition
+   * may call (checkpoint, integrate, delete notes, install a skill, save the
+   * Plan, propose a Subagent) scoped to the run — a Subagent's Checkpoints,
+   * Notes and Overlays are its own, while the Sandbox, the skills and the
+   * Secrets are the Session's.
+   */
+  #scopeEffects(running: RunningSession, scope: RunScope): WorkflowHost {
     const sessionId = running.id;
-    const row = this.#store.getSession(sessionId);
-    if (row === null) throw new Error(`the Session ${sessionId} disappeared from the store`);
+    const workflow = scope.workflow;
     const sandbox = running.store;
     if (sandbox === null) throw new Error(`the Session ${sessionId} has no Sandbox store open`);
-    const effects: WorkflowHost = {
-      log: (line) => this.#log(`session ${sessionId}: ${line}`),
+    return {
+      log: (line) => this.#log(`session ${sessionId}${scope.id === null ? "" : `: ${scope.id}`}: ${line}`),
       checkpoint: async (slotId, options) => {
-        const agent = agents.get(slotId);
-        const overlay = running.overlays.get(slotId);
+        const agent = scope.agents.get(slotId);
+        const overlay = scope.overlays.get(slotId);
         if (agent === undefined || overlay === undefined) {
           throw new Error(
             `the ${workflow.name} Workflow asked to checkpoint the Slot ${JSON.stringify(slotId)}, which has no persistent Overlay`,
@@ -2473,10 +2731,18 @@ export class Factory {
         // The worker's Container goes first: the store unmounts and remounts
         // the Overlay's view.
         await agent.container.remove();
-        return sandbox.checkpoint(overlay, { label: options.label, key: options.key });
+        const checkpoint = sandbox.checkpoint(overlay, { label: options.label, key: options.key });
+        if (scope.id !== null) {
+          this.#updateSubagent(running, scope.id, (record) => {
+            if (!record.checkpoints.includes(checkpoint.id)) {
+              record.checkpoints = [...record.checkpoints, checkpoint.id];
+            }
+          });
+        }
+        return { id: checkpoint.id };
       },
       integrate: async (slotId) => {
-        const overlay = running.overlays.get(slotId);
+        const overlay = scope.overlays.get(slotId);
         if (overlay === undefined) {
           throw new Error(
             `the ${workflow.name} Workflow asked to integrate the Slot ${JSON.stringify(slotId)}, which has no persistent Overlay`,
@@ -2487,22 +2753,46 @@ export class Factory {
             exclude: (path) => isDerivedPath(path, running.derivedPaths),
           });
           if (result.status === "conflict") {
-            throw new Error(
-              `Integration Conflict: the Checkpoint ${checkpointId} changes paths that moved in the Sandbox ` +
-                `since its base: ${result.paths.join(", ")}`,
+            if (scope.id === null) {
+              throw new Error(
+                `Integration Conflict: the Checkpoint ${checkpointId} changes paths that moved in the Sandbox ` +
+                  `since its base: ${result.paths.join(", ")}`,
+              );
+            }
+            // A Subagent's Conflict is not fatal (ticket 20): the Checkpoint
+            // is not applied, the remaining Checkpoints are left alone, and
+            // the orchestrator is told which paths both sides changed.
+            const paths = [...result.paths].sort();
+            this.#log(
+              `session ${sessionId}: ${scope.id}: Integration Conflict: the Checkpoint ${checkpointId} changes ` +
+                `paths that moved in the Sandbox since its base: ${paths.join(", ")}`,
             );
+            this.#updateSubagent(running, scope.id, (record) => {
+              record.integration = "conflict";
+              record.conflictPaths = [...new Set([...record.conflictPaths, ...paths])].sort();
+            });
+            break;
+          }
+          if (scope.id !== null) {
+            this.#updateSubagent(running, scope.id, (record) => {
+              if (record.integration === "none") record.integration = "applied";
+            });
           }
         }
       },
       deleteNotes: async (name) => {
-        sandbox.deleteNotes(name);
+        const scoped = scopedNameOf(scope.id, name);
+        sandbox.deleteNotes(scoped);
+        running.notes.delete(scoped);
       },
       installSkill: async (proposal) => await this.#installSkillForSession(running, proposal),
       // The Plan of a planned one-shot Session (ticket 19): saved on the
-      // Session whenever the Workflow changes it, so `Session.plan`, the API
-      // and the Dashboard show it live and a restart rebuilds the same Plan.
+      // Session whenever the root Workflow changes it, and on the Subagent
+      // record when a Subagent's own Workflow has a Plan (ticket 20), so the
+      // API and the Dashboard show it live and a restart rebuilds the same one.
       savePlan: (plan) => {
-        this.#store.setSessionPlan(sessionId, plan);
+        if (scope.id === null) this.#store.setSessionPlan(sessionId, plan);
+        else this.#updateSubagent(running, scope.id, (record) => { record.plan = plan; });
       },
       skillLookup: (name) => {
         const current = this.#store.getSession(sessionId);
@@ -2512,19 +2802,29 @@ export class Factory {
         };
       },
       validateSkillProposal: (params) => this.#validateSkillProposal(running, params),
+      validateSubagentProposal: (params) => this.#validateSubagentProposal(running, params),
+      runSubagent: async (request) => await this.#runSubagent(running, scope, request),
     };
+  }
+
+  /** The engine host of the Session's own Workflow run: its phases, status, Final approval and log. */
+  #rootHost(running: RunningSession, scope: RunScope, effects: WorkflowHost): WorkflowEngineHost<unknown> {
+    const sessionId = running.id;
+    const workflow = scope.workflow;
+    const row = this.#store.getSession(sessionId);
+    if (row === null) throw new Error(`the Session ${sessionId} disappeared from the store`);
     return {
-      prompt: row.prompt,
+      prompt: scope.prompt,
       autoApproveFinal: row.autoApproveFinal,
-      data: () => data,
+      data: () => scope.data,
       runPhase: async (request: PhaseRequest) => {
-        const agent = agents.get(request.slot);
+        const agent = scope.agents.get(request.slot);
         if (agent === undefined) {
           throw new Error(
             `the ${workflow.name} Workflow asked the Slot ${JSON.stringify(request.slot)} to act, but it has no Agent`,
           );
         }
-        return await this.#runPhase(running, workflow, agent, request);
+        return await this.#runPhase(running, scope, agent, request);
       },
       setStatus: (state) => this.#setStatus(running, state),
       awaitFinalApproval: async (_state, result) => {
@@ -2542,18 +2842,389 @@ export class Factory {
   }
 
   /**
+   * A Workflow-level check of one `propose_subagent` call (ticket 20): the
+   * child Workflow exists, the brief is not blank, a named Tier exists in the
+   * Session's launch configuration and the child's Slots can be bound (a
+   * definition of the Slot's Role, a model, an Environment with an image and
+   * skills). A refusal is a `Correction:` tool result and changes nothing.
+   */
+  #validateSubagentProposal(running: RunningSession, params: Record<string, unknown>): string | null {
+    const row = this.#store.getSession(running.id);
+    if (row === null) return "the Session is gone.";
+    const sentence = (text: string): string => (/[.!?]$/.test(text) ? text : `${text}.`);
+    const workflowName = typeof params.workflow === "string" ? params.workflow.trim() : "";
+    if (workflowName === "") {
+      return `give the child Workflow's name in \`workflow\` (this build runs: ${this.#workflows.names().join(", ")}).`;
+    }
+    const workflow = this.#workflows.get(workflowName);
+    if (workflow === null) {
+      return (
+        `there is no Workflow ${JSON.stringify(workflowName)}: ` +
+        `this build runs ${this.#workflows.names().map((name) => JSON.stringify(name)).join(", ")}.`
+      );
+    }
+    const brief = typeof params.brief === "string" ? params.brief.trim() : "";
+    if (brief === "") return "say what the Subagent should do in `brief`.";
+    let tierName: string | null = null;
+    if (params.tier !== undefined) {
+      if (typeof params.tier !== "string" || params.tier.trim() === "") {
+        return "`tier`, when given, must name a Tier of this Session's launch configuration.";
+      }
+      tierName = params.tier.trim();
+    }
+    try {
+      this.#childBindings(row, workflow, tierName);
+    } catch (error) {
+      if (error instanceof FactoryError) return sentence(error.message);
+      throw error;
+    }
+    return null;
+  }
+
+  /**
+   * Resolve the bindings of a child Workflow run (ticket 20). Precedence,
+   * field by field:
+   *
+   * 1. the selected Tier's binding for the child Slot's id (`tier.bindings[slot]`);
+   * 2. the Session's own binding for the same Slot id;
+   * 3. the Session's binding with the same Role;
+   * 4. the child Workflow's default binding for the Slot, else the bundled
+   *    definition named after the Slot's Role;
+   * 5. the definition's own defaults (`model`, `environment`, `skills`);
+   * 6. the Session's launch model and Environment.
+   *
+   * `definition` comes from steps 1-4; `model`, `environment` and `skills`
+   * take the first step that names them (with the definition's defaults and
+   * the Session's launch values last). An unknown Tier, an unknown definition,
+   * a Role mismatch, a malformed or unknown model, an unknown or unbuilt
+   * Environment and an unknown skill throw a `FactoryError`.
+   */
+  #childBindings(
+    row: SessionRow,
+    workflow: RegisteredWorkflow,
+    tierName: string | null,
+  ): { bindings: ResolvedSlotBinding[]; slots: Map<string, RunningSlot> } {
+    let tier: Tier | null = null;
+    if (tierName !== null) {
+      tier = row.tiers.find((entry) => entry.name === tierName) ?? null;
+      if (tier === null) {
+        const names = row.tiers.map((entry) => entry.name);
+        throw new FactoryError(
+          400,
+          "unknown_tier",
+          `this Session has no Tier ${JSON.stringify(tierName)}: ` +
+            (names.length === 0 ? "it defines no Tiers" : `its Tiers are ${names.map((name) => JSON.stringify(name)).join(", ")}`),
+        );
+      }
+    }
+    const bindings: ResolvedSlotBinding[] = [];
+    const slots = new Map<string, RunningSlot>();
+    for (const slot of workflow.slots) {
+      const tierBinding = tier?.bindings[slot.id];
+      const sessionSlot = row.bindings.find((binding) => binding.slot === slot.id);
+      const sessionRole = row.bindings.find((binding) => binding.role === slot.role);
+      const definitionId =
+        tierBinding?.definition ??
+        sessionSlot?.definition ??
+        sessionRole?.definition ??
+        workflow.defaultBindings?.[slot.id]?.definition ??
+        slot.role;
+      const definition = this.#definitions.resolveForLaunch(definitionId);
+      if (definition.role !== slot.role) {
+        throw new FactoryError(
+          400,
+          "role_mismatch",
+          `the Agent definition ${JSON.stringify(definition.id)} has the Role ${definition.role}, but the Slot ` +
+            `${JSON.stringify(slot.id)} of the ${workflow.name} Workflow requires a ${slot.role}` +
+            `${tier === null ? "" : ` (Tier ${tier.name})`}`,
+        );
+      }
+      const model = tierBinding?.model ?? sessionSlot?.model ?? sessionRole?.model ?? definition.model ?? row.model;
+      const parsed = parseModelSpec(model);
+      if (parsed === null) {
+        throw invalid(
+          `invalid model string ${JSON.stringify(model)} for Slot ${slot.id}: it must look like ` +
+            "`<provider>/<model>`, e.g. `faux/m1`",
+        );
+      }
+      if (parsed.provider !== "faux") this.#providers.endpoint(parsed.provider, parsed.modelId);
+      const environmentId =
+        tierBinding?.environment ??
+        sessionSlot?.environment ??
+        sessionRole?.environment ??
+        definition.environment ??
+        row.environment;
+      if (this.#store.getEnvironment(environmentId) === null) {
+        throw new FactoryError(
+          400,
+          "unknown_environment",
+          `there is no Environment ${JSON.stringify(environmentId)}; GET /api/environments lists them`,
+        );
+      }
+      const environment = this.#environments.get(environmentId);
+      if (!environment.built || environment.image === null) {
+        throw new FactoryError(
+          400,
+          "environment_not_built",
+          `the Environment ${environmentId} has no image for its Dockerfile yet; build it first ` +
+            `(POST /api/environments/${environmentId}/build)`,
+        );
+      }
+      const extraSkills = tierBinding?.skills ?? sessionSlot?.skills ?? sessionRole?.skills ?? definition.skills;
+      this.#skills.requireForLaunch(extraSkills);
+      const skills: string[] = [];
+      for (const name of extraSkills) if (!skills.includes(name)) skills.push(name);
+      const resolved: ResolvedSlotBinding = {
+        slot: slot.id,
+        role: slot.role,
+        definition: definition.id,
+        model,
+        environment: environment.id,
+        image: environment.image,
+        skills,
+        allowedTools: [...definition.allowedTools],
+      };
+      bindings.push(resolved);
+      slots.set(slot.id, {
+        binding: resolved,
+        environment,
+        image: { tag: environment.image, hash: environment.dockerfileHash, built: environment.built },
+      });
+    }
+    return { bindings, slots };
+  }
+
+  /** Record a nested Agent's row idempotently: a replay finds the row of the same Agent id. */
+  #ensureNestedAgent(
+    sessionId: string,
+    agentKey: string,
+    slot: SlotSpec,
+    binding: ResolvedSlotBinding,
+    subagentId: string,
+  ): AgentRow {
+    const existing = this.#store.getAgent(sessionId, agentKey);
+    if (existing !== null) return existing;
+    return this.#store.createAgent({
+      id: nestedAgentId(sessionId, agentKey),
+      sessionId,
+      slot: agentKey,
+      role: slot.role,
+      model: binding.model,
+      status: "idle",
+      subagentId,
+    });
+  }
+
+  /**
+   * Run one Subagent (ticket 20): a child Workflow run in the same Session.
+   *
+   * The child's id is deterministic (the parent's id plus the ordinal of the
+   * `propose_subagent` handoff): a replay finds the recorded Subagent. A
+   * finished Subagent returns its recorded outcome and runs nothing; an
+   * interrupted one is resumed exactly as the Session's own run is (its
+   * Agents' transcripts answer the phases already answered, its Checkpoints
+   * and Notes are reopened by name). The child's own reviewer's acceptance
+   * completes it (`autoApproveFinal` is on for a child run; the Session's
+   * Final approval belongs to the Session's own Workflow).
+   *
+   * A child that fails does not fail the Session: its record says `failed`
+   * with the redacted reason and the orchestrator is told. Only aborting or
+   * closing the Factory stops a child run half-way.
+   */
+  async #runSubagent(
+    running: RunningSession,
+    parentScope: RunScope,
+    request: SubagentRequest,
+  ): Promise<SubagentOutcome> {
+    this.#checkStopped(running);
+    const sessionId = running.id;
+    const sandbox = running.store;
+    if (sandbox === null) throw new Error(`the Session ${sessionId} has no Sandbox store open`);
+    const row = this.#store.getSession(sessionId);
+    if (row === null) throw new Error(`the Session ${sessionId} disappeared from the store`);
+    const childWorkflow = this.#workflows.get(request.workflow);
+    if (childWorkflow === null) {
+      throw new Error(
+        `the Subagent asked for the Workflow ${JSON.stringify(request.workflow)}, which this build does not have`,
+      );
+    }
+    const id = parentScope.id === null ? `sa-${request.key}` : `${parentScope.id}-${request.key}`;
+    const problem = agentKeyProblem(`${id}.slot`);
+    if (problem !== null) throw new Error(`the Subagent id ${JSON.stringify(id)} cannot name its Agents: ${problem}`);
+    const existing = running.subagents.find((entry) => entry.id === id);
+    if (
+      existing !== undefined &&
+      (existing.status === "completed" || existing.status === "failed" || existing.status === "aborted")
+    ) {
+      return outcomeOfSubagent(existing);
+    }
+    const brief = request.brief;
+    const tierName = request.tier === undefined || request.tier === "" ? null : request.tier;
+    const { bindings, slots } = this.#childBindings(row, childWorkflow, tierName);
+    if (existing === undefined) {
+      const parent = parentScope.id === null ? null : running.subagents.find((entry) => entry.id === parentScope.id);
+      const now = new Date().toISOString();
+      const record: Subagent = {
+        id,
+        parent: parentScope.id,
+        depth: parentScope.id === null ? 1 : (parent?.depth ?? 0) + 1,
+        workflow: childWorkflow.name,
+        brief,
+        tier: tierName,
+        status: childWorkflow.initialState as SessionStatus,
+        result: null,
+        verdict: null,
+        integration: "none",
+        conflictPaths: [],
+        error: null,
+        checkpoints: [],
+        plan: null,
+        bindings,
+        agents: [],
+        createdAt: now,
+        updatedAt: now,
+      };
+      running.subagents.push(record);
+      this.#saveSubagents(running);
+      this.#log(
+        `session ${sessionId}: Subagent ${id} (${childWorkflow.name}, depth ${record.depth}` +
+          `${tierName === null ? "" : `, Tier ${tierName}`}) starts: ${brief}`,
+      );
+    }
+    const scope = newRunScope(id, childWorkflow, slots, childWorkflow.initialData(), brief);
+    running.scopes.set(id, scope);
+    const effects = this.#scopeEffects(running, scope);
+    for (const slot of childWorkflow.slots) {
+      if (slot.overlay === "persistent") {
+        scope.overlays.set(slot.id, sandbox.openOverlay({ id: `${id}.${slot.id}`, label: `${id}.${slot.id}` }));
+      }
+    }
+    const sessionSkills = this.#skills.ensureSessionSkills(sessionId, row.skills);
+    const root = sandboxStoreRoot(this.#home, sessionId);
+    const caches = running.caches;
+    if (caches === null) throw new Error(`the Session ${sessionId} has no Cache path views`);
+    for (const slot of childWorkflow.slots) {
+      const slotRun = slots.get(slot.id) as RunningSlot;
+      const agentKey = agentKeyOf(id, slot.id);
+      const agentRow = this.#ensureNestedAgent(sessionId, agentKey, slot, slotRun.binding, id);
+      const overlay = scope.overlays.get(slot.id);
+      const notesHost = slot.notes === undefined ? undefined : this.#openNotes(running, id, slot.notes);
+      scope.agents.set(
+        slot.id,
+        this.#openAgent(running, {
+          agentRow,
+          slot,
+          binding: slotRun.binding,
+          modelSpec: slotRun.binding.model,
+          environment: slotRun.environment,
+          image: slotRun.image,
+          caches,
+          workflow: childWorkflow,
+          effects,
+          prompt: brief,
+          data: scope.data,
+          sandboxHost: overlay === undefined ? path.join(root, "views", "pending") : overlay.view,
+          ...(notesHost === undefined ? {} : { notesHost }),
+          definitionBody: this.#definitionBody(slotRun.binding.definition),
+          skillsListing: slotSkillListing(slotRun.binding, bindings, sessionSkills),
+        }),
+      );
+    }
+    const host: WorkflowEngineHost<unknown> = {
+      prompt: brief,
+      // A Subagent's own reviewer acceptance completes it: the Final approval
+      // gate belongs to the Session's own Workflow.
+      autoApproveFinal: true,
+      data: () => scope.data,
+      runPhase: async (req: PhaseRequest) => {
+        const agent = scope.agents.get(req.slot);
+        if (agent === undefined) {
+          throw new Error(
+            `the ${childWorkflow.name} Workflow asked the Slot ${JSON.stringify(req.slot)} to act, but it has no Agent`,
+          );
+        }
+        return await this.#runPhase(running, scope, agent, req);
+      },
+      setStatus: (state) => {
+        this.#updateSubagent(running, id, (record) => {
+          record.status = state as SessionStatus;
+        });
+      },
+      awaitFinalApproval: async () => {
+        // Nothing to wait for: an approved child completes (see above).
+      },
+      effects,
+      log: (line) => this.#log(`session ${sessionId}: ${id}: ${line}`),
+    };
+    try {
+      const result = await runWorkflow(childWorkflow, host, scope.data);
+      this.#checkStopped(running);
+      if (result.outcome === "completed") {
+        const report = childWorkflow.result?.(result.data) ?? null;
+        const verdict = childWorkflow.verdict?.(result.data) ?? null;
+        this.#updateSubagent(running, id, (record) => {
+          record.status = "completed";
+          record.result = report;
+          record.verdict = verdict;
+          record.error = null;
+        });
+        this.#log(
+          `session ${sessionId}: Subagent ${id} completed` +
+            `${verdict === null ? "" : `: ${verdict}`}`,
+        );
+      } else if (result.outcome === "failed") {
+        const message = this.#secrets.redactAll(
+          result.message ?? `the ${childWorkflow.name} Workflow ended in state ${result.state}`,
+        );
+        this.#updateSubagent(running, id, (record) => {
+          record.status = "failed";
+          record.error = message;
+        });
+        this.#log(`session ${sessionId}: Subagent ${id} failed: ${message}`);
+      } else {
+        this.#updateSubagent(running, id, (record) => {
+          record.status = "aborted";
+          record.error = null;
+        });
+        this.#log(`session ${sessionId}: Subagent ${id} ended aborted`);
+      }
+    } catch (error) {
+      if (running.aborted) throw new SessionAborted();
+      if (running.closed) throw new SessionClosed();
+      if (error instanceof SessionAborted || error instanceof SessionClosed) throw error;
+      // A Subagent that fails or throws does not fail the Session: the
+      // orchestrator is told why, and decides what to do about it.
+      const message = this.#secrets.redactAll(errorMessage(error));
+      this.#updateSubagent(running, id, (record) => {
+        record.status = "failed";
+        record.error = message;
+      });
+      this.#log(`session ${sessionId}: Subagent ${id} failed: ${message}`);
+    }
+    const record = running.subagents.find((entry) => entry.id === id) as Subagent;
+    const agentStatus: AgentStatus =
+      record.status === "completed" ? "done" : record.status === "failed" ? "failed" : "idle";
+    for (const agent of scope.agents.values()) {
+      this.#store.setAgentStatus(sessionId, agent.slot, agentStatus);
+      this.#setAgentIdle(running, agent, true);
+    }
+    return outcomeOfSubagent(record);
+  }
+
+  /**
    * Run one Agent phase of a Workflow state: open the state's view (unless
    * the transcript already holds the phase's handoff), run the phase, and
    * release the view afterwards.
    */
   async #runPhase(
     running: RunningSession,
-    workflow: RegisteredWorkflow,
+    scope: RunScope,
     agent: AgentRun,
     request: PhaseRequest,
   ): Promise<Handoff> {
     const spec: PhaseSpec = {
       agent,
+      scopeId: scope.id,
       status: request.state,
       legal: request.legal,
       purpose: request.purpose,
@@ -2569,7 +3240,7 @@ export class Factory {
     // A phase the transcript already holds is answered from there: no view is
     // opened and no model is asked.
     if (inspection.handoff !== null) return await this.#phase(running, spec);
-    const view = await this.#openPhaseView(running, workflow, agent, request.view);
+    const view = await this.#openPhaseView(running, scope, agent, request.view);
     try {
       return await this.#phase(running, spec);
     } finally {
@@ -2579,29 +3250,51 @@ export class Factory {
 
   /**
    * Put an Agent's `/sandbox` at the view a state asks for: its Slot's own
-   * Overlay (persistent) or a throw-away one (scratch), or a fresh Review
-   * view on a Checkpoint. Returns what to release when the phase is over;
-   * a persistent Overlay's view needs nothing.
+   * Overlay (persistent), a throw-away one (scratch), a read-only throw-away
+   * view of the current stack (ticket 20: the multi-task orchestrator and
+   * reviewer), or a fresh Review view on a Checkpoint. Returns what to release
+   * when the phase is over; a persistent Overlay's view needs nothing.
    */
   async #openPhaseView(
     running: RunningSession,
-    workflow: RegisteredWorkflow,
+    scope: RunScope,
     agent: AgentRun,
     viewRequest: ViewRequest | null,
   ): Promise<{ release: () => Promise<void> } | null> {
     const sandbox = running.store;
     if (sandbox === null) return null;
+    const workflow = scope.workflow;
     const request: ViewRequest = viewRequest ?? { kind: "slot" };
-    const overlay = running.overlays.get(agent.slot);
+    const slotId = agent.spec.id;
     if (request.kind === "slot") {
-      if (overlay !== undefined) {
-        ensureCacheMountPoints(overlay.view, agent.environment.cachePaths);
-        return null;
+      if (agent.spec.overlay === "persistent") {
+        const overlay = scope.overlays.get(slotId);
+        if (overlay !== undefined) {
+          ensureCacheMountPoints(overlay.view, agent.environment.cachePaths);
+          return null;
+        }
+      }
+      if (agent.spec.overlay === "read-only") {
+        return await this.#openScratchOverlay(
+          running,
+          agent,
+          { id: `${agent.slot}-readonly`, label: `${agent.slot} read-only view` },
+          true,
+        );
       }
       return await this.#openScratchOverlay(running, agent, { id: agent.slot, label: agent.slot });
     }
     if (request.kind === "scratch") {
-      return await this.#openScratchOverlay(running, agent, { id: request.id, label: request.label });
+      const id = scope.id === null ? request.id : `${scope.id}.${request.id}`;
+      return await this.#openScratchOverlay(running, agent, { id, label: request.label });
+    }
+    if (request.kind === "read-only") {
+      return await this.#openScratchOverlay(
+        running,
+        agent,
+        { id: `${agent.slot}-readonly`, label: `${agent.slot} read-only view` },
+        true,
+      );
     }
     const checkpointId = request.checkpoint;
     if (checkpointId.trim() === "") {
@@ -2609,7 +3302,8 @@ export class Factory {
         `the ${workflow.name} state ${JSON.stringify(agent.control.status)} asked for a Review view with no Checkpoint`,
       );
     }
-    const review = sandbox.openReviewView(checkpointId, request.notes === undefined ? {} : { notes: request.notes });
+    const notesName = request.notes === undefined ? undefined : scopedNameOf(scope.id, request.notes);
+    const review = sandbox.openReviewView(checkpointId, notesName === undefined ? {} : { notes: notesName });
     await agent.container.remove();
     this.#pointSandboxAt(agent, review.view, agent.environment);
     return {
@@ -2622,17 +3316,23 @@ export class Factory {
     };
   }
 
-  /** A throw-away Overlay over the current Sandbox stack for one phase; its writes vanish. */
+  /**
+   * A throw-away Overlay over the current Sandbox stack for one phase; its
+   * writes vanish. With `readOnly`, the Container mounts the view read-only,
+   * so an Agent of the Slot cannot change the Sandbox whatever its Agent
+   * definition allows (ticket 20: the read-only orchestrator).
+   */
   async #openScratchOverlay(
     running: RunningSession,
     agent: AgentRun,
     options: { id: string; label: string },
+    readOnly = false,
   ): Promise<{ release: () => Promise<void> }> {
     const sandbox = running.store;
     if (sandbox === null) throw new Error(`the Session ${running.id} has no Sandbox store open`);
     const overlay = sandbox.openOverlay(options);
     await agent.container.remove();
-    this.#pointSandboxAt(agent, overlay.view, agent.environment);
+    this.#pointSandboxAt(agent, overlay.view, agent.environment, readOnly);
     return {
       release: async (): Promise<void> => {
         await agent.container.remove();
@@ -2818,7 +3518,10 @@ export class Factory {
       image: EnvironmentImage;
       caches: SessionCaches;
       workflow: RegisteredWorkflow;
-      host: WorkflowEngineHost<unknown>;
+      /** The run's Workflow effects (for a state's own `validate` of a control tool call). */
+      effects: WorkflowHost;
+      /** The run's prompt, for a state's own `validate` of a control tool call. */
+      prompt: string;
       data: unknown;
       sandboxHost: string;
       notesHost?: string;
@@ -2826,10 +3529,19 @@ export class Factory {
       skillsListing: readonly SkillListing[];
     },
   ): AgentRun {
-    const { agentRow, slot: slotSpec, binding, modelSpec, environment, image, caches, workflow, host, data } = input;
+    const { agentRow, slot: slotSpec, binding, modelSpec, environment, image, caches, workflow, effects, data } =
+      input;
     const sessionId = running.id;
-    const slot = slotSpec.id;
+    // The Agent's id: its Slot id for the Session's own Workflow, or
+    // `<subagentId>.<slot>` for a Subagent's Agent (ticket 20).
+    const slot = agentRow.slot;
     const role = slotSpec.role;
+    const notesName =
+      slotSpec.notes === undefined
+        ? undefined
+        : agentRow.subagentId === null
+          ? slotSpec.notes
+          : `${agentRow.subagentId}.${slotSpec.notes}`;
     const agentDir = path.join(this.#home, "sessions", sessionId, "agents", slot);
     fs.mkdirSync(agentDir, { recursive: true, mode: 0o700 });
     // This Agent's own Cache path views, over the Session's shared caches.
@@ -2902,6 +3614,7 @@ export class Factory {
     const consumed = entries.filter((entry) => entry.role === "assistant").length;
     const model = resolveModel(modelSpec, {
       slot,
+      slotName: slotSpec.id,
       env: this.#env,
       consumed,
       providers: this.#providers,
@@ -2936,7 +3649,7 @@ export class Factory {
         validateTool: (tool, params) => {
           const state = workflow.states[control.status];
           if (state === undefined || state.kind !== "agent" || state.validate === undefined) return null;
-          return state.validate(tool, params, { data, prompt: host.prompt, host: host.effects });
+          return state.validate(tool, params, { data, prompt: input.prompt, host: effects });
         },
       }),
     ];
@@ -2949,7 +3662,7 @@ export class Factory {
     } else {
       if (input.definitionBody === null) {
         throw new Error(
-          `the Agent definition ${JSON.stringify(binding.definition)} of Slot ${slot} is missing or unreadable, ` +
+          `the Agent definition ${JSON.stringify(binding.definition)} of Slot ${slotSpec.id} is missing or unreadable, ` +
             "and the Agent has no system prompt in its transcript yet",
         );
       }
@@ -3005,6 +3718,7 @@ export class Factory {
       slot,
       role,
       spec: slotSpec,
+      ...(notesName === undefined ? {} : { notesName }),
       environment,
       image,
       agentId: agentRow.id,
@@ -3028,8 +3742,8 @@ export class Factory {
    * Review view every round) and make sure the Cache paths' mount points exist
    * in it: the Container is removed first, so a running mount never moves.
    */
-  #pointSandboxAt(agent: AgentRun, host: string, environment: Environment): void {
-    agent.container.setSandboxHost(host);
+  #pointSandboxAt(agent: AgentRun, host: string, environment: Environment, readOnly = false): void {
+    agent.container.setSandboxHost(host, readOnly);
     ensureCacheMountPoints(host, environment.cachePaths);
   }
 
@@ -3260,11 +3974,16 @@ export class Factory {
       ensureCacheMountPoints(agent.container.spec.sandbox.host, agent.environment.cachePaths);
       return null;
     }
-    const notesName = agent.spec.notes;
-    if (notesName !== undefined) sandbox.openNotes(notesName);
+    const notesName = agent.notesName;
+    if (notesName !== undefined) {
+      sandbox.openNotes(notesName);
+      running.notes.add(notesName);
+    }
     const overlay = sandbox.openOverlay({ label: "operator message" });
     await agent.container.remove();
-    this.#pointSandboxAt(agent, overlay.view, agent.environment);
+    // A read-only Slot keeps its read-only view for the turn: the Operator's
+    // message never turns an orchestrator into a writer.
+    this.#pointSandboxAt(agent, overlay.view, agent.environment, agent.spec.overlay === "read-only");
     return {
       release: async (): Promise<void> => {
         try {
@@ -3279,6 +3998,7 @@ export class Factory {
                 `session ${running.id}: could not delete the ${agent.slot} Notes after a human-message turn: ${errorMessage(error)}`,
               );
             }
+            running.notes.delete(notesName);
           }
         }
       },
@@ -3333,7 +4053,15 @@ export class Factory {
       step = { kind: "send", text: spec.opening(), purpose };
     }
 
-    this.#setStatus(running, status);
+    // The state's id is the status the Session (root run) or the Subagent
+    // (child run) is in: a child's phase never overwrites the Session's
+    // status, which stays its own Workflow's state.
+    if (spec.scopeId === null) this.#setStatus(running, status);
+    else {
+      this.#updateSubagent(running, spec.scopeId, (record) => {
+        record.status = status as SessionStatus;
+      });
+    }
     this.#store.setAgentStatus(running.id, agent.slot, "working");
     // A turn is running: the Agent is not idle, whatever becomes of its Container.
     this.#setAgentIdle(running, agent, false);

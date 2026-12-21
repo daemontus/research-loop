@@ -52,7 +52,13 @@ export function parseModelSpec(spec: string): ModelSpec | null {
 export function resolveModel(
   spec: string,
   options: {
+    /**
+     * The Agent's id: its Slot id at the root, `<subagentId>.<slot>` for a
+     * Subagent's Agent (ticket 20). The faux script is keyed by it first.
+     */
     slot: string;
+    /** The Workflow Slot's name, when `slot` is a nested Agent id (ticket 20); the faux script falls back to it. */
+    slotName?: string;
     env: NodeJS.ProcessEnv;
     consumed?: number;
     providers?: ProviderService;
@@ -71,6 +77,7 @@ export function resolveModel(
   if (parsed.provider === FAUX_PROVIDER) {
     const base = resolveFauxModel(spec.trim(), {
       slot: options.slot,
+      ...(options.slotName === undefined ? {} : { slotName: options.slotName }),
       modelId: parsed.modelId,
       env: options.env,
       ...(options.consumed === undefined ? {} : { consumed: options.consumed }),

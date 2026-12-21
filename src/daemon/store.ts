@@ -29,13 +29,17 @@ import {
   type UsageReport,
   type UsageSessionTotal,
   type UsageTotals,
+  Subagent as SubagentSchema,
+  Tier as TierSchema,
   type Plan,
   type ResolvedSlotBinding,
+  type Subagent,
+  type Tier,
 } from "../schema.ts";
 import { utcDayOf } from "../usage/cost.ts";
 
 /** Schema version written by this build. */
-export const SCHEMA_VERSION = 14;
+export const SCHEMA_VERSION = 15;
 
 const MIGRATIONS: string[] = [
   // 1: the configuration records and the Factory's own metadata.
@@ -292,6 +296,15 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE sessions ADD COLUMN plan TEXT;
   `,
+  // 15: multi-task (ticket 20). A Session records the Tiers defined at launch
+  // and its Subagents (child Workflow runs the orchestrator proposed); an
+  // Agent row that belongs to a Subagent names it in `subagent_id`, while a
+  // Session's own Slots keep `subagent_id` NULL.
+  `
+  ALTER TABLE sessions ADD COLUMN tiers TEXT NOT NULL DEFAULT '[]';
+  ALTER TABLE sessions ADD COLUMN subagents TEXT NOT NULL DEFAULT '[]';
+  ALTER TABLE agents ADD COLUMN subagent_id TEXT;
+  `,
 ];
 
 /** One Slot's resolved binding as stored on a Session (ticket 18). */
@@ -322,6 +335,10 @@ export interface SessionRow {
   bindings: ResolvedSlotBindingRow[];
   /** The Session's Plan (ticket 19), or null for a Workflow that has no Plan. */
   plan: Plan | null;
+  /** The Tiers defined at launch (ticket 20), by name. */
+  tiers: Tier[];
+  /** The Session's Subagents (ticket 20), in proposal order; their Agents are read from the agents table. */
+  subagents: Subagent[];
   error: string | null;
   /** True once the Session was archived (ticket 14): its Layers, caches and scratch are gone. */
   archived: boolean;
@@ -505,6 +522,8 @@ export interface AgentRow {
   role: string;
   model: string;
   status: string;
+  /** The Subagent this Agent belongs to (ticket 20); null for a Slot of the Session's own Workflow. */
+  subagentId: string | null;
   createdAt: string;
   updatedAt: string;
 }
@@ -596,6 +615,8 @@ export interface NewSession {
   skills?: readonly SessionSkillRow[];
   /** The resolved per-Slot bindings (ticket 18), in Slot order. */
   bindings?: readonly ResolvedSlotBindingRow[];
+  /** The Tiers defined at launch (ticket 20). */
+  tiers?: readonly Tier[];
   /** The email addresses the Session's notifications go to (ticket 15). */
   recipients?: readonly string[];
 }
@@ -608,6 +629,8 @@ export interface NewAgent {
   role: string;
   model: string;
   status: string;
+  /** The Subagent the Agent belongs to (ticket 20); absent or null for a Slot of the Session's own Workflow. */
+  subagentId?: string | null;
 }
 
 /** A configuration record as stored. */
@@ -633,6 +656,8 @@ interface RawSession {
   skills: string;
   bindings: string;
   plan: string | null;
+  tiers: string;
+  subagents: string;
   error: string | null;
   archived: number;
   archived_at: string | null;
@@ -709,6 +734,7 @@ interface RawAgent {
   role: string;
   model: string;
   status: string;
+  subagent_id: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -927,7 +953,7 @@ function toProviderModelRow(row: RawProviderModel): ProviderModelRow {
 }
 
 const SESSION_COLUMNS =
-  "SELECT id, workflow, prompt, model, auto_approve_final, status, paused, pause_reason, recipients, environment, image, secrets, skills, bindings, plan, error, archived, archived_at, finished_at, created_at, updated_at";
+  "SELECT id, workflow, prompt, model, auto_approve_final, status, paused, pause_reason, recipients, environment, image, secrets, skills, bindings, plan, tiers, subagents, error, archived, archived_at, finished_at, created_at, updated_at";
 const TOMBSTONE_COLUMNS =
   "SELECT session_id, workflow, model, title, project, created_at, finished_at, archived_at, deleted_at, outcome_status, outcome_error, usage, pr_links";
 const NOTIFICATION_COLUMNS =
@@ -936,7 +962,7 @@ const SKILL_COLUMNS =
   "SELECT name, description, source_kind, source_ref, source_skill, version, content_hash, pinned, installed_at, updated_at";
 const ENVIRONMENT_COLUMNS =
   "SELECT id, name, description, cache_paths, nested_podman, built_in, image, image_id, built_hash, built_at, build_log, build_error, created_at, updated_at";
-const AGENT_COLUMNS = "SELECT id, session_id, slot, role, model, status, created_at, updated_at";
+const AGENT_COLUMNS = "SELECT id, session_id, slot, role, model, status, subagent_id, created_at, updated_at";
 
 function parseSecretNames(raw: string | null | undefined): string[] {
   if (raw === null || raw === undefined || raw.trim() === "") return [];
@@ -1022,6 +1048,30 @@ function parsePlan(raw: string | null | undefined): Plan | null {
   }
 }
 
+/** Parse stored Tiers (ticket 20); anything unreadable is dropped rather than crashing the daemon. */
+function parseTiers(raw: string | null | undefined): Tier[] {
+  if (raw === null || raw === undefined || raw.trim() === "") return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((entry): entry is Tier => Value.Check(TierSchema, entry));
+  } catch {
+    return [];
+  }
+}
+
+/** Parse stored Subagent records (ticket 20); anything unreadable is dropped rather than crashing the daemon. */
+function parseSubagents(raw: string | null | undefined): Subagent[] {
+  if (raw === null || raw === undefined || raw.trim() === "") return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((entry): entry is Subagent => Value.Check(SubagentSchema, entry));
+  } catch {
+    return [];
+  }
+}
+
 function toSkillRow(row: RawSkill): SkillRow {
   return {
     name: row.name,
@@ -1054,6 +1104,8 @@ function toSessionRow(row: RawSession): SessionRow {
     skills: parseSessionSkills(row.skills),
     bindings: parseBindings(row.bindings),
     plan: parsePlan(row.plan),
+    tiers: parseTiers(row.tiers),
+    subagents: parseSubagents(row.subagents),
     error: row.error,
     archived: row.archived === 1,
     archivedAt: row.archived_at ?? null,
@@ -1137,6 +1189,7 @@ function toAgentRow(row: RawAgent): AgentRow {
     role: row.role,
     model: row.model,
     status: row.status,
+    subagentId: row.subagent_id ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -1316,8 +1369,9 @@ export class FactoryStore {
       .prepare(
         `INSERT INTO sessions
            (id, workflow, prompt, model, auto_approve_final, status, paused, pause_reason, recipients, environment,
-            image, secrets, skills, bindings, error, archived, archived_at, finished_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, 0, NULL, ?, ?, ?)`,
+            image, secrets, skills, bindings, tiers, subagents, error, archived, archived_at, finished_at,
+            created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, '[]', NULL, 0, NULL, ?, ?, ?)`,
       )
       .run(
         session.id,
@@ -1333,6 +1387,7 @@ export class FactoryStore {
         JSON.stringify([...(session.secrets ?? [])]),
         JSON.stringify([...(session.skills ?? [])]),
         JSON.stringify([...(session.bindings ?? [])]),
+        JSON.stringify([...(session.tiers ?? [])]),
         finished,
         now,
         now,
@@ -1594,6 +1649,18 @@ export class FactoryStore {
     this.#changed(id);
   }
 
+  /**
+   * Save a Session's Subagent records (ticket 20). Writing them publishes the
+   * Session (the change listener), so the Dashboard's Session page shows the
+   * Subagent tree move with the Session.
+   */
+  setSessionSubagents(id: string, subagents: readonly Subagent[]): void {
+    this.#db
+      .prepare("UPDATE sessions SET subagents = ?, updated_at = ? WHERE id = ?")
+      .run(JSON.stringify([...subagents]), new Date().toISOString(), id);
+    this.#changed(id);
+  }
+
   // -- Agents -------------------------------------------------------------
 
   /** Record a new Agent. */
@@ -1601,10 +1668,20 @@ export class FactoryStore {
     const now = new Date().toISOString();
     this.#db
       .prepare(
-        `INSERT INTO agents (id, session_id, slot, role, model, status, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO agents (id, session_id, slot, role, model, status, subagent_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
-      .run(agent.id, agent.sessionId, agent.slot, agent.role, agent.model, agent.status, now, now);
+      .run(
+        agent.id,
+        agent.sessionId,
+        agent.slot,
+        agent.role,
+        agent.model,
+        agent.status,
+        agent.subagentId ?? null,
+        now,
+        now,
+      );
     const row = this.getAgent(agent.sessionId, agent.slot);
     if (row === null) throw new Error(`the Agent ${agent.slot} of ${agent.sessionId} was not stored`);
     this.#changed(agent.sessionId);
