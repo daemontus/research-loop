@@ -126,6 +126,12 @@ export function invalidReason(
   if (state.handoff !== null) {
     return `you already called ${state.handoff.tool} in this turn; a turn takes one control tool call.`;
   }
+  // A `wait` call ends the turn like a handoff does (ticket 25): a second
+  // control tool in the same turn — another `wait`, or a Workflow's own — is
+  // refused, and nothing changes.
+  if (state.wait !== null) {
+    return `you already called ${spec.sleep === true ? spec.name : "wait"} in this turn; a turn takes one control tool call.`;
+  }
   if (state.activeSlot !== slot) {
     return `it is not the ${slot}'s turn (${state.activeSlot === null ? "nothing is running" : `${state.activeSlot} is working`}).`;
   }

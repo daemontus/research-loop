@@ -420,6 +420,33 @@ test("the wait tool obeys the control-tool rules: alone in its turn, one per tur
   assert.match((twice.content[0] as { text: string }).text, /^Correction: you already called submit_result in this turn/);
   state.handoff = null;
 
+  // Two `wait` calls in one turn: a turn with two tool calls, so both get the
+  // alone-in-turn correction and no wait is recorded.
+  callsInTurn = 2;
+  const firstOfTwo = await wait.execute("c2a", { for: ["timer"], timeout: 100 });
+  const secondOfTwo = await wait.execute("c2b", { for: ["human_message"] });
+  for (const result of [firstOfTwo, secondOfTwo]) {
+    assert.equal(result.isError, true);
+    assert.match(
+      (result.content[0] as { text: string }).text,
+      /^Correction: a control tool must be the only tool call in its turn, and this turn calls 2 tools/,
+    );
+  }
+  assert.equal(state.wait, null, "no wait was recorded");
+
+  // A control tool call after an accepted `wait` in the same turn is refused as
+  // well, and the wait that stands is the first one.
+  callsInTurn = 1;
+  state.wait = planWait({ kinds: ["timer"], timeoutMs: 100 });
+  const afterWait = await wait.execute("c2c", { for: ["human_message"] });
+  assert.equal(afterWait.isError, true);
+  assert.match(
+    (afterWait.content[0] as { text: string }).text,
+    /^Correction: you already called wait in this turn; a turn takes one control tool call/,
+  );
+  assert.deepEqual((state.wait as { kinds: string[] } | null)?.kinds, ["timer"], "the first wait stands");
+  state.wait = null;
+
   // Illegal arguments are a `Correction:` too, and change nothing.
   for (const params of [{ for: [] }, { for: ["nope"] }, { for: ["timer"] }, { for: ["timer"], timeout: 0 }]) {
     const refused = await wait.execute("c4", params);

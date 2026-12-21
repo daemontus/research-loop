@@ -2867,7 +2867,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
   - **For 14 (disk):** `agent_waits`/`wait_wakes` rows are tiny and cascade with the Session; a Session that is over keeps none. `archive`/`delete`/`purge` leave nothing behind (`delete`/`purge` cascade). No timer outlives the Session or the Factory (`#bus.close()` in `Factory.close()`).
   - **For 16 (CLI):** no CLI surface (`wait` is an Agent tool); `--json` on a Session shows `agents[].status: "waiting"`; a new `TranscriptPurpose` value appears in transcript pages (`wait-wake`, `subagent-spawned`).
   - **For 11 (Dashboard):** `.status-waiting` CSS, the Session page's `agent-status-<slot>` badge says `waiting`, `session-active-agents` (overview) says `worker (waiting)`, `primaryAgentSlot` picks a waiting Agent too. `test/dashboard-waiting.test.ts` is the Playwright test.
-  - **Tests added (20; suite is 519 before the parallel-subagents fix + 1 new there = 522: 499 + 22 + 1).** `test/wait-factory.test.ts` (14: 8 unit + 6 in-process Factory/store), `test/wait-e2e.test.ts` (6, real daemon + rootless Podman), `test/wait-container-e2e.test.ts` (2), `test/dashboard-waiting.test.ts` (1, Chromium), `test/parallel-subagents.test.ts` (+1 for `wait: false`). Additive fixture edits: `test/jobs-unit.test.ts` + `test/usage-cost.test.ts` (`SCHEMA_VERSION` 18 → 19), `test/parallel-subagents.test.ts` (`parseSubagentProposals` expectations gained `wait`, the fake host's `subagentOutcomes`), `test/multi-task.test.ts`, `test/planned-one-shot.test.ts`, `test/tree-limits.test.ts`, `test/workflow-engine.test.ts`, `test/workflow-author-api.test.ts` (fake hosts gained `startSubagents` + `subagentOutcomes`). **One pre-existing flake fixed on the way:** `test/jobs-e2e.test.ts`'s `job_kill` test could see the Job marked `failed` instead of `killed` when the Job watcher's 200 ms tick landed between the runner's exit file and the kill's own read; `#killJob` now `untrack`s the Job before it signals and tracks it again if the Job survives.
+  - **Tests added (24; suite is 523 = 499 + 24).** `test/wait-factory.test.ts` (14: 8 unit + 6 in-process Factory), `test/wait-e2e.test.ts` (6, real daemon + rootless Podman), `test/wait-container-e2e.test.ts` (2), `test/dashboard-waiting.test.ts` (1, Chromium), `test/parallel-subagents.test.ts` (+1 for `wait: false`). Additive fixture edits: `test/jobs-unit.test.ts` + `test/usage-cost.test.ts` (`SCHEMA_VERSION` 18 → 19), `test/parallel-subagents.test.ts` (`parseSubagentProposals` expectations gained `wait`, the fake host's `subagentOutcomes`), `test/multi-task.test.ts`, `test/planned-one-shot.test.ts`, `test/tree-limits.test.ts`, `test/workflow-engine.test.ts`, `test/workflow-author-api.test.ts` (fake hosts gained `startSubagents` + `subagentOutcomes`). **One pre-existing flake fixed on the way:** `test/jobs-e2e.test.ts`'s `job_kill` test could see the Job marked `failed` instead of `killed` when the Job watcher's 200 ms tick landed between the runner's exit file and the kill's own read; `#killJob` now `untrack`s the Job before it signals and tracks it again if the Job survives.
   - **Gotchas:** (1) The faux script is read when an **Agent** is opened, so a test with two daemons/Sessions in one daemon can rewrite the script file between the launches to give each its own turns (that is how the concurrency-1 slot test does it). (2) An in-process `Factory` has no faux Provider row until `factory.providers.ensureBuiltinProviders()` is called — without it `limiterFor("faux")` is null and no limit applies. (3) `inspectPhase`'s `wait` reading needs the wait tool result to be the **effective tail** of the phase: a wake message after it makes it `continue`. (4) `#putToWait` is awaited inside `#phase`'s loop, so a `Factory.close()` while an Agent waits releases the sleeper and the phase's `finally` sets the Agent idle; the wait row is deliberately **kept** for the resume (only `!running.closed` clears it). (5) A conversational `wait` inside `#runHumanTurn` is refused (`Correction: it is not the …'s turn`): `state.activeSlot` is null there. (6) Two `wait` calls in one turn → the second gets the usual "you already called wait in this turn" Correction. (7) `test/parallel-subagents.test.ts`'s `fakeEffects` now hands out `sa-1`/`sa-2` ids from `startSubagents`. (8) `WAIT_EVENT_KINDS` is the single list for validation; the timer kind is added to a wait's kinds whenever a `timeout` is given.
   - **Environment/timings:** host Pop!_OS, Node 26.15.1, rootless Podman 4.9.3, `/dev/shm` 62 GiB, load 1.3–2.9, all runs `TMPDIR=/dev/shm/tmp`. `test/wait-factory.test.ts` alone ~1.5 s; `test/wait-e2e.test.ts` alone (with the global setup) ~17 s (the SIGKILL test alone 6 s); `test/wait-container-e2e.test.ts` alone ~12 s; `test/dashboard-waiting.test.ts` alone ~1 s. Full-suite numbers are in the acceptance demo below.
 
@@ -6201,6 +6201,63 @@ After every run: `podman ps -a` and `podman images` empty, no `pat-a-mat-*` dire
 | Test: the idle grace period does not stop a Container with a live Job | `test/jobs-e2e.test.ts` tests 3 and 4 (grace 0.5 s, asserted past it): (3) a Job started in a human turn at `awaiting_final_approval` — 1.5 s past the grace the Container is still `running` and the daemon logged no stop; once the Job ends the grace runs out and the Container is stopped; a second human message then delivers the pending completion message before the Operator's message, once. (4) a **paused** Session — its parked Agent's Container survives 3 s past the grace with its Job running, and stops once the Job ends. Test 6 adds the recovery case: the restarted daemon does not stop a kept Container with a live Job. |
 | `npm test` (v2) and the v1 suite pass; at least one commit starting `T24: ` on branch `v2`; working tree clean | Four green full runs above (499/499 each); v1 229/229; commits `20fe23d`, `44edfec`, `6154e59`, `d1d6901`, `92faf8d` (code) and the docs commits after them all start `T24: ` on `v2`; tree clean, no Container, image, FUSE mount, temp directory or daemon left behind. |
 
+
+### 25 acceptance demo
+
+The acceptance criteria measured on the submitted tree (branch `v2`, `TMPDIR=/dev/shm/tmp`, host Pop!_OS 24.04, Node 26.15.1, rootless Podman 4.9.3, `/dev/shm` 62 GiB, load 1.9–2.9):
+
+```
+$ npm run typecheck                                       # clean
+$ npx tsc -p tsconfig.json --noEmit --noUnusedLocals      # clean
+$ npx tsc -p web/tsconfig.json --noEmit --noUnusedLocals  # clean
+$ bash scripts/v2/check-glossary.sh                       # 255 files checked, no avoided term found
+
+$ TMPDIR=/dev/shm/tmp node --test test/wait-factory.test.ts                     # 14 pass, 0 fail, ~1.5 s
+$ TMPDIR=/dev/shm/tmp node --test --test-global-setup=test/global-setup.ts test/wait-e2e.test.ts
+  # 6 pass, 0 fail, ~17 s (timer 1.2 s, job 4.1 s, human 0.9 s, child_finished 2.4 s, slot 1.0 s, SIGKILL 6.2 s)
+$ TMPDIR=/dev/shm/tmp node --test --test-global-setup=test/global-setup.ts test/wait-container-e2e.test.ts
+  # 2 pass, 0 fail, ~12 s (Container stop/restart 6.4 s, live Job keeps it 5.2 s)
+$ TMPDIR=/dev/shm/tmp node --test --test-global-setup=test/global-setup.ts test/dashboard-waiting.test.ts
+  # 1 pass, 0 fail, ~1 s (Chromium)
+
+$ TMPDIR=/dev/shm/tmp npm test
+  run 1: 523 pass, 0 fail — 251.0 s at load 1.2   (commit e25f493's tree; before the recovery-test wait below)
+  run 2: 522 pass, 1 fail — 251.9 s at load 2.7   (commit e25f493; the failure was the pre-existing
+                                                   `recovery.test.ts` fixed-time settle recorded under
+                                                   tickets 12/13/19 — it waited 2.5 s for a turn that
+                                                   holds a 2 s `bash` beside a write; see below)
+  run 3: 523 pass, 0 fail — 252.2 s at load 1.9   (commit 15a7133's tree: HEAD's code)
+  run 4: 523 pass, 0 fail — 249.2 s at load 2.9   (commit 15a7133's tree: HEAD's code)
+  (ticket 24's 499 tests took 231–235 s at load 1.3–2.6, so ~+15 s added at concurrency 2:
+   the new files' own wall time is ~30 s, and two of them run beside other files. No existing
+   assertion changed.)
+
+$ cd v1 && npm test                                       # 229 pass, 0 fail
+$ TMPDIR=/dev/shm/tmp node scripts/v2/smoke-run.mjs       # exit 0 (the three Sessions, the Conflict, the Plan)
+```
+
+**The one test change to an existing file** (commit `15a7133`, `test/recovery.test.ts`): its
+"a paused Session stays paused across a crash" test waited a fixed `settle(2_500)` for the
+worker's first turn — a turn that holds a `write_file` beside a `bash sleep 2` — to settle
+before crashing the daemon. On a loaded host the turn takes longer than 2.5 s and the write
+is reported as interrupted, which is exactly what run 2 hit. It now waits for the thing it
+expects (the `write_file` result in the worker's transcript, up to 60 s) and keeps a 1 s
+settle afterwards for the "no new model request while paused" assertion. No assertion was
+removed or loosened; the test is deterministic now (3/3 in isolation and green in runs 3–4).
+
+After every run: `podman ps -a` and `podman images` empty, no `pat-a-mat-*` directory in
+`/dev/shm/tmp`, no FUSE mount, no daemon process, `git status` clean. (One `localhost/pat-a-mat/env:*`
+and `debian:stable-slim` pair left by an interrupted earlier single-file run was removed with
+`podman rmi -f`; a full run from an empty image store leaves the store empty, verified.)
+
+**Acceptance criteria**
+
+| Criterion | Evidence |
+| --- | --- |
+| End-to-end tests for each wake source | `test/wait-e2e.test.ts`, a real daemon with rootless Podman Containers and faux turns — one test per source. **Job completed**: the worker starts `sh -c 'echo one; sleep 2; echo two; exit 3'` with `bash {background: true}`, calls `wait { for: ["job_completed"], timeout: 30000 }` (the Agent shows as `waiting` while the Job runs), and is woken with **one** message: the Job's completion message (`purpose: "job-completed"`, `jobId: "job-1"`, `waitWakeId` set, `Background job job-1 finished: status failed, exit code 3.`), no second notice and no `wait-wake`; the model answers it with `job_output` and reads `one`/`two`. **Human message**: `wait { for: ["human_message"] }` → the Operator posts `POST …/agents/worker/messages`; while waiting the faux trace shows no new request (checked twice, 500 ms apart) and the wake is the Operator's message itself (`purpose: "human"`, `source: "operator"`, `humanMessageId`), exactly once, no `wait-wake`. **Timer**: `wait { for: ["timer"], timeout: 700 }` → the tool result is recorded at once and the turn ends with it; the wake message `Your wait is over: 700 ms passed, the timeout you set. …` (`wait-wake`), and the next model request comes ≥ 650 ms after the wait's result while the total is 2 requests. **Child finished**: a multi-task Session whose orchestrator calls `propose_subagent { workflow: "one-shot", brief: "write notes.txt", wait: false }`, then `wait { for: ["child_finished"], timeout: 120000 }`; the child (real Container, `write_file notes.txt`, its own reviewer) completes, and the orchestrator is woken with `## Subagent sa-1 finished (completed)` carrying the child's report, its reviewer's verdict and `Integration: applied`; the orchestrator then reads `notes.txt` (`written by the child`) **after** the wake — the Checkpoint was integrated while it waited and its read-only view was refreshed — and the reviewer's opening lists `sa-1 (one-shot, depth 1): completed` because `data.outcomes` is refreshed from `host.subagentOutcomes()`. The SIGKILL test adds durability: a 5 s timer wait whose daemon is killed and restarted after the deadline wakes at once (elapsed ≥ 5000 ms and < 8500 ms), with one wake. |
+| Test: no Provider slot is held while waiting | `test/wait-e2e.test.ts` "no Provider slot is held": the faux Provider is capped at `concurrency: 1` (`PUT /api/providers/faux/limits`), Session A waits for a human message, then Session B runs three model requests (three turns with a `bash` call each) and completes while A is still `waiting`; the faux trace shows `maxInFlight(spans) === 1` throughout and exactly 4 worker requests (A's one wait call + B's three); A's answering request is the fifth after its wake. `test/wait-factory.test.ts` adds the unit side: `ProviderLimiter.inFlight()` is `{provider: 0, models: {…0}}` while the Agent waits, and a paused/waiting Agent makes no request at all. |
+| Test: the Container stops while waiting with no Jobs, and restarts on wake | `test/wait-container-e2e.test.ts` test 1 (idle grace 1.5 s): the worker writes `notes.txt`, calls `wait { for: ["human_message"] }`; its Container is captured with `containerId`/`containerMountsOf` while up, then `AgentSummary.container` goes `stopped` and `containersWithLabel('pat-a-mat.session=<id>')` is empty while the Agent is still `waiting`; the Operator's message wakes it, a Container with the same name starts again, `containerMountsOf` is **deep-equal** to the list captured before, and the worker's `bash cat notes.txt` afterwards returns `kept while waiting`. Test 2 is the other direction: the same grace, a `sleep 4` Job started in the background, then `wait { for: ["job_completed"] }` — 1.5 s later (more than two grace periods) `AgentSummary.container` is still `running` and `containerId` is the same Container, and the Job's completion message then wakes the Agent and completes the Session. |
+| `npm test` (v2) and the v1 suite pass; at least one commit starting `T25: ` on branch `v2`; working tree clean | Two consecutive green full runs on HEAD's code (runs 3 and 4 above, 523/523); v1 229/229; commits `e25f493` and `15a7133` (and the docs commits after them) all start `T25: ` on `v2`; tree clean, no Container, image, FUSE mount, temp directory or daemon left behind. |
 
 ## Milestone summaries
 
