@@ -137,6 +137,7 @@ function entryOf(sessionId: string, slot: string, seq: number): TranscriptEntry 
 const ALL_VIEWS: EventViewLookup = {
   exists: (view: EventView): boolean =>
     view.kind === "overview" ||
+    view.kind === "inbox" ||
     (view.kind === "session" && (view.sessionId === "ses_a" || view.sessionId === "ses_b")) ||
     (view.kind === "transcript" &&
       (view.sessionId === "ses_a" || view.sessionId === "ses_b") &&
@@ -410,18 +411,20 @@ test("a client frame larger than the schema or garbage never crashes the hub", (
   assert.equal(connection.authenticated, true);
 });
 
-test("an owner notice reaches every subscription, and a removed Session only its own views (ticket 14)", () => {
+test("an owner notice reaches the inbox view alone, and a removed Session only its own views (ticket 14)", () => {
   const hub = makeHub();
   const overview = connected(hub);
   const sessionA = connected(hub);
   const sessionB = connected(hub);
   const transcriptA = connected(hub);
+  const inbox = connected(hub);
   overview.connection.receive(JSON.stringify({ type: "subscribe", view: { kind: "overview" } }));
   sessionA.connection.receive(JSON.stringify({ type: "subscribe", view: { kind: "session", sessionId: "ses_a" } }));
   sessionB.connection.receive(JSON.stringify({ type: "subscribe", view: { kind: "session", sessionId: "ses_b" } }));
   transcriptA.connection.receive(
     JSON.stringify({ type: "subscribe", view: { kind: "transcript", sessionId: "ses_a", slot: "worker" } }),
   );
+  inbox.connection.receive(JSON.stringify({ type: "subscribe", view: { kind: "inbox" } }));
 
   const notice = {
     id: "ntc_000000000001",
@@ -433,15 +436,18 @@ test("an owner notice reaches every subscription, and a removed Session only its
     readAt: null,
   };
   hub.notice(notice);
-  // A notice is about the Factory, not one view: every subscription gets it.
+  // A notice is about the Factory, not one view: it reaches the `inbox` view,
+  // which the Dashboard subscribes to beside the view of the page it shows.
+  assert.equal(inbox.sink.events().length, 1, "the notice reached the inbox subscription");
+  assert.deepEqual(inbox.sink.events()[0]?.event, { kind: "notice", notice });
   for (const client of [overview, sessionA, sessionB, transcriptA]) {
-    assert.equal(client.sink.events().length, 1, "the notice reached every subscription");
-    assert.deepEqual(client.sink.events()[0]?.event, { kind: "notice", notice });
+    assert.deepEqual(client.sink.events(), [], "a Session or transcript subscription is told nothing about the Factory");
   }
-  // A connection with no subscription at all gets nothing.
+  // A connection with no subscription at all gets nothing either.
   const idle = connected(hub);
   hub.notice({ ...notice, id: "ntc_000000000002" });
   assert.deepEqual(idle.sink.events(), []);
+  assert.equal(inbox.sink.events().length, 2, "the inbox subscription is still the one that hears about notices");
 
   // A removed Session is dropped by the overview, by its own Session view and
   // by its Agents' transcripts — and by nobody else.
@@ -451,26 +457,32 @@ test("an owner notice reaches every subscription, and a removed Session only its
     sessionA: seqBefore(sessionA),
     sessionB: seqBefore(sessionB),
     transcriptA: seqBefore(transcriptA),
+    inbox: seqBefore(inbox),
   };
   hub.sessionRemoved("ses_a");
   assert.equal(seqBefore(overview), before.overview + 1);
   assert.equal(seqBefore(sessionA), before.sessionA + 1);
   assert.equal(seqBefore(transcriptA), before.transcriptA + 1);
+  assert.equal(seqBefore(inbox), before.inbox + 1, "an inbox item about the Session clears itself");
   assert.equal(seqBefore(sessionB), before.sessionB, "another Session's view is not told");
   assert.deepEqual(sessionA.sink.events().at(-1)?.event, { kind: "session.removed", sessionId: "ses_a" });
   assert.deepEqual(transcriptA.sink.events().at(-1)?.event, { kind: "session.removed", sessionId: "ses_a" });
 });
 
-test("a notification reaches every subscription too, like an owner notice (ticket 15)", () => {
+test("a notification reaches the inbox view alone, like an owner notice (ticket 15, revised by R1)", () => {
   const hub = makeHub();
   const overview = connected(hub);
   const sessionA = connected(hub);
+  const sessionB = connected(hub);
   const transcriptA = connected(hub);
+  const inbox = connected(hub);
   overview.connection.receive(JSON.stringify({ type: "subscribe", view: { kind: "overview" } }));
   sessionA.connection.receive(JSON.stringify({ type: "subscribe", view: { kind: "session", sessionId: "ses_a" } }));
+  sessionB.connection.receive(JSON.stringify({ type: "subscribe", view: { kind: "session", sessionId: "ses_b" } }));
   transcriptA.connection.receive(
     JSON.stringify({ type: "subscribe", view: { kind: "transcript", sessionId: "ses_a", slot: "worker" } }),
   );
+  inbox.connection.receive(JSON.stringify({ type: "subscribe", view: { kind: "inbox" } }));
 
   const notification = {
     id: "ntc_0000000000aa",
@@ -485,12 +497,18 @@ test("a notification reaches every subscription too, like an owner notice (ticke
   hub.notification(notification);
   // A notification is about the Factory, not about one view: the needs-you
   // badge and the browser notifications are not tied to the page that is open.
-  for (const client of [overview, sessionA, transcriptA]) {
-    assert.equal(client.sink.events().length, 1, "the notification reached every subscription");
-    assert.deepEqual(client.sink.events()[0]?.event, { kind: "notification", notification });
+  // The Dashboard subscribes to `inbox` beside the page's own view, so the
+  // Factory's news still arrives everywhere — and a connection subscribed to
+  // one Session's views learns nothing about another Session (ticket 15
+  // broadcast the record to every subscription; R1 gave it a view of its own).
+  assert.equal(inbox.sink.events().length, 1, "the notification reached the inbox subscription");
+  assert.deepEqual(inbox.sink.events()[0]?.event, { kind: "notification", notification });
+  for (const client of [overview, sessionA, sessionB, transcriptA]) {
+    assert.deepEqual(client.sink.events(), [], "a Session or transcript subscription gets no notification");
   }
   // A connection with no subscription at all gets nothing.
   const idle = connected(hub);
   hub.notification({ ...notification, id: "ntc_0000000000ab" });
   assert.deepEqual(idle.sink.events(), []);
+  assert.equal(inbox.sink.events().length, 2, "the inbox subscription keeps receiving them");
 });

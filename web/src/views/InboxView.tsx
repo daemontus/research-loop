@@ -101,11 +101,11 @@ export function InboxView({ token, events, onOpenSession, onChanged }: Props): J
 
   useEventView(
     events,
-    { kind: "overview" },
+    { kind: "inbox" },
     (event) => {
       // A notification, a Session's change (a Final approval given or a
       // Session resumed elsewhere) or a removed Session can all change the
-      // inbox: refetch, coalesced.
+      // inbox: refetch, coalesced. The `inbox` view carries all four.
       if (event.kind === "notification" || event.kind === "session" || event.kind === "session.removed" || event.kind === "notice") {
         refreshSoon();
       }

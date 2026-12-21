@@ -15,6 +15,7 @@ import { WebSocket } from "ws";
 import type {
   EventView,
   FactoryEvent,
+  NotificationEvent,
   Session,
   SessionEvent,
   TranscriptDeltaEvent,
@@ -26,9 +27,9 @@ import { waitForStatus, writeScript } from "./helpers/session.ts";
 type Frame = Record<string, unknown> & { type?: string };
 
 /**
- * Is this raw frame a `notification` event (ticket 15)? Those are broadcast to
- * every subscription on purpose; every other event kind stays scoped to the
- * views that cover it.
+ * Is this raw frame a `notification` event (ticket 15)? Notifications reach the
+ * `inbox` view and nobody else: a client subscribed to one Session's transcript
+ * or to the overview must not receive news about another Session.
  */
 function isNotificationFrame(frame: string): boolean {
   try {
@@ -247,12 +248,20 @@ test("a client subscribed to one Agent receives no events from other Sessions", 
   const clientB = new WsClient(wsUrl(daemon));
   const overview = new WsClient(wsUrl(daemon));
   const sessionViewA = new WsClient(wsUrl(daemon));
-  clients.push(clientA, clientB, overview, sessionViewA);
-  await Promise.all([clientA.auth(daemon.token), clientB.auth(daemon.token), overview.auth(daemon.token), sessionViewA.auth(daemon.token)]);
+  const inboxClient = new WsClient(wsUrl(daemon));
+  clients.push(clientA, clientB, overview, sessionViewA, inboxClient);
+  await Promise.all([
+    clientA.auth(daemon.token),
+    clientB.auth(daemon.token),
+    overview.auth(daemon.token),
+    sessionViewA.auth(daemon.token),
+    inboxClient.auth(daemon.token),
+  ]);
   await clientA.subscribe({ kind: "transcript", sessionId: sessionA.id, slot: "worker" });
   await clientB.subscribe({ kind: "transcript", sessionId: sessionB.id, slot: "worker" });
   await overview.subscribe({ kind: "overview" });
   await sessionViewA.subscribe({ kind: "session", sessionId: sessionA.id });
+  await inboxClient.subscribe({ kind: "inbox" });
 
   await waitForStatus(daemon, sessionA.id, ["awaiting_final_approval"], 90_000);
   await waitForStatus(daemon, sessionB.id, ["awaiting_final_approval"], 90_000);
@@ -283,45 +292,79 @@ test("a client subscribed to one Agent receives no events from other Sessions", 
     sessionEventsA.every((event) => event.session.id === sessionA.id),
     true,
   );
-  // Raw frames: not one frame mentions the other Session — ids, entries or
-  // anything else (this is asserted on the socket's own bytes, not the UI).
-  // The one exception is a `notification` event (ticket 15): a notification is
-  // a Factory-level announcement, broadcast to every subscription like an owner
-  // notice, so the Dashboard's badge and browser notifications work on whatever
-  // page is open — and it names the Session it is about. It carries the
-  // notification record and nothing of any transcript.
+  // Raw frames: not one frame mentions the other Session — ids, entries,
+  // notifications or anything else (this is asserted on the socket's own
+  // bytes, not the UI). Notifications reach the `inbox` view only, so a client
+  // subscribed to Session A's transcript learns nothing about Session B.
   assert.equal(
-    clientA.raw.filter((frame) => frame.includes(sessionB.id) && !isNotificationFrame(frame)).length,
+    clientA.raw.filter((frame) => frame.includes(sessionB.id)).length,
     0,
-    "no raw frame of client A carries Session B's id, except a notification",
+    "no raw frame of client A carries Session B's id",
   );
-  const foreignNotifications = clientA.raw.filter(
-    (frame) => isNotificationFrame(frame) && frame.includes(sessionB.id),
+  assert.equal(
+    clientA.raw.filter((frame) => isNotificationFrame(frame)).length,
+    0,
+    "notifications are not broadcast to a transcript subscription",
   );
-  assert.ok(foreignNotifications.length >= 1, "Session B's notifications reached the broadcast (non-vacuous)");
-  for (const frame of foreignNotifications) {
-    const notification = (JSON.parse(frame) as { event: { notification: Record<string, unknown> } }).event.notification;
-    assert.deepEqual(
-      Object.keys(notification).sort(),
-      ["createdAt", "delivery", "id", "kind", "message", "readAt", "sessionId", "title"],
-      "a notification carries the notification record and no transcript content",
-    );
-    assert.equal(notification.kind, "final_approval_needed");
-    assert.equal(notification.title, "Final approval needed: Session B: the second Session.");
-  }
   assert.equal(
     eventsA.some((event) => event.kind === "transcript.entry" && event.slot === "reviewer"),
     false,
     "the reviewer's transcript is a different view",
   );
 
+  // --- the inbox subscriber: what the Dashboard's badge and the inbox page
+  // follow. It is the view that receives notifications (ticket 15), including
+  // the ones about both Sessions — asserted here so the isolation above is not
+  // vacuous.
+  const inboxRaw = inboxClient.raw.filter((frame) => isNotificationFrame(frame));
+  const inboxNotifications = inboxClient
+    .events()
+    .filter((event): event is NotificationEvent => event.kind === "notification");
+  assert.ok(inboxNotifications.length >= 2, `the inbox view received the notifications: ${inboxNotifications.length}`);
+  assert.deepEqual(
+    [...new Set(inboxNotifications.map((event) => event.notification.sessionId))].sort(),
+    [sessionA.id, sessionB.id].sort(),
+    "the inbox view hears about every Session",
+  );
+  for (const frame of inboxRaw) {
+    const notification = (JSON.parse(frame) as { event: { notification: Record<string, unknown> } }).event.notification;
+    assert.deepEqual(
+      Object.keys(notification).sort(),
+      ["createdAt", "delivery", "id", "kind", "message", "readAt", "sessionId", "title"],
+      "a notification carries the notification record and no transcript content",
+    );
+  }
+  const notificationB = inboxNotifications.find((event) => event.notification.sessionId === sessionB.id);
+  assert.ok(notificationB !== undefined, "Session B's notification reached the inbox view");
+  assert.equal(notificationB.notification.kind, "final_approval_needed");
+  assert.equal(notificationB.notification.title, "Final approval needed: Session B: the second Session.");
+  assert.equal(
+    inboxNotifications.some((event) => event.notification.kind === "final_approval_needed" && event.notification.sessionId === sessionA.id),
+    true,
+    "and Session A's",
+  );
+  // The inbox view carries the Factory's news and the Session records that can
+  // open or clear an inbox item — never transcript content.
+  assert.equal(
+    inboxClient
+      .events()
+      .some((event) => event.kind === "transcript.entry" || event.kind === "transcript.delta"),
+    false,
+    "the inbox subscription never receives transcript content",
+  );
+  assert.equal(
+    inboxClient.events().every((event) => ["notification", "notice", "session", "session.removed"].includes(event.kind)),
+    true,
+    "the inbox subscription receives notifications, notices and Session records only",
+  );
+
   // --- the control client on Session B: non-vacuous, and nothing from A
   const eventsB = clientB.events();
   assert.ok(eventsB.some((event) => event.kind === "transcript.entry" && event.sessionId === sessionB.id), "client B got B's entries");
   assert.equal(
-    clientB.raw.filter((frame) => frame.includes(sessionA.id) && !isNotificationFrame(frame)).length,
+    clientB.raw.filter((frame) => frame.includes(sessionA.id)).length,
     0,
-    "no raw frame of client B carries Session A's id, except a notification",
+    "no raw frame of client B carries Session A's id",
   );
 
   // --- the overview subscriber: Sessions change, no transcript content
@@ -332,18 +375,18 @@ test("a client subscribed to one Agent receives no events from other Sessions", 
   assert.equal(overviewIds.has(sessionA.id), true, "the overview hears about Session A");
   assert.equal(overviewIds.has(sessionB.id), true, "the overview hears about Session B");
   assert.equal(
-    eventsOverview.some((event) => event.kind !== "session" && event.kind !== "notification"),
+    eventsOverview.some((event) => event.kind !== "session"),
     false,
-    "the overview subscription never receives transcript entries or deltas",
+    "the overview subscription receives Session records and nothing else: no transcript, no notifications",
   );
 
   // --- the session-page subscriber: only its Session's records, no transcript
   const eventsSessionA = sessionViewA.events();
   assert.ok(eventsSessionA.length >= 1, "the session view received events");
   assert.equal(
-    eventsSessionA.every((event) => event.kind === "session" || event.kind === "notification"),
+    eventsSessionA.every((event) => event.kind === "session"),
     true,
-    "the session view receives its Session's records and the broadcast notifications, nothing else",
+    "the session view receives its Session's records alone: notifications go to the inbox view",
   );
   assert.equal(
     eventsSessionA
@@ -352,13 +395,13 @@ test("a client subscribed to one Agent receives no events from other Sessions", 
     true,
   );
   assert.equal(
-    sessionViewA.raw.filter((frame) => frame.includes(sessionB.id) && !isNotificationFrame(frame)).length,
+    sessionViewA.raw.filter((frame) => frame.includes(sessionB.id)).length,
     0,
-    "the session view of A never sees B, except through a broadcast notification",
+    "the session view of A never sees B",
   );
 
   // Every connection numbers its event frames from 1 without a gap.
-  for (const client of [clientA, clientB, overview, sessionViewA]) {
+  for (const client of [clientA, clientB, overview, sessionViewA, inboxClient]) {
     assert.deepEqual(
       client.seqs(),
       client.seqs().map((_, index) => index + 1),

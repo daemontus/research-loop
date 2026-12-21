@@ -212,6 +212,7 @@ export interface TranscriptPage {
 /** What a Dashboard client subscribes to on the WebSocket: one subscription per view. */
 export type EventView =
   | { kind: "overview" }
+  | { kind: "inbox" }
   | { kind: "session"; sessionId: string }
   | { kind: "transcript"; sessionId: string; slot: string };
 

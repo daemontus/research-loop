@@ -1161,11 +1161,18 @@ export type TranscriptPage = Static<typeof TranscriptPage>;
  *   Session only;
  * - `transcript`: one Agent's transcript — `transcript.entry` and
  *   `transcript.delta` events for that Agent, plus `session` events for the
- *   Session it belongs to (its status badge and controls).
+ *   Session it belongs to (its status badge and controls);
+ * - `inbox`: what the header's needs-you badge, the owner-notice banner and
+ *   the inbox page follow — every `notification` and `notice` (ticket 15) and
+ *   the `session` and `session.removed` events that can open or clear an
+ *   inbox item. A client that wants notifications subscribed to a view of its
+ *   own rather than having them broadcast to every subscription, so the
+ *   Dashboard subscribes to `inbox` beside the view of the page it is showing.
  */
 export const EventView = Type.Union(
   [
     Type.Object({ kind: Type.Literal("overview") }, { additionalProperties: false }),
+    Type.Object({ kind: Type.Literal("inbox") }, { additionalProperties: false }),
     Type.Object(
       { kind: Type.Literal("session"), sessionId: Type.String({ minLength: 1 }) },
       { additionalProperties: false },

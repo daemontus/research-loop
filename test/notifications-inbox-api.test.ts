@@ -13,9 +13,9 @@
  *   Session that finished while the daemon was down has no item at all;
  * - `POST /api/inbox/{id}/dismiss` dismisses an owner notice and refuses a
  *   derived item with `409 invalid_state`;
- * - `notification` events reach every subscription (the overview and a single
- *   Session's view alike), which is what the badge and the browser
- *   notifications follow;
+ * - `notification` events reach the `inbox` view — the subscription the
+ *   Dashboard's badge and its browser notifications follow — and no other view
+ *   (R1: a notification is no longer broadcast to every subscription);
  * - a **delete** removes the Session's notification rows, a **purge** removes
  *   any that are left, and an **archive** keeps them while the inbox shows
  *   nothing actionable for the archived Session.
@@ -27,7 +27,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { WebSocket } from "ws";
 
-import type { EventView, FactoryEvent, InboxItem, Notification, Session } from "../src/schema.ts";
+import type { EventView, FactoryEvent, InboxItem, Notification } from "../src/schema.ts";
 import {
   getJson,
   postJson,
@@ -176,7 +176,10 @@ test("the inbox lists and clears items, survives a restart without stale items, 
   assert.equal(firstItem?.kind, "final_approval_needed");
   assert.match(firstItem?.title ?? "", /The first Session — Final approval needed/);
 
-  // -- a WebSocket subscriber of one Session's view sees the notifications --
+  // -- two WebSocket subscribers: the inbox view and one Session's own view --
+  const inboxView = new Events(`${daemon.url.replace(/^http/, "ws")}/api/events`);
+  t.after(() => inboxView.close());
+  await inboxView.start(daemon.token, { kind: "inbox" });
   const sessionView = new Events(`${daemon.url.replace(/^http/, "ws")}/api/events`);
   t.after(() => sessionView.close());
   await sessionView.start(daemon.token, { kind: "session", sessionId: firstId });
@@ -189,24 +192,37 @@ test("the inbox lists and clears items, survives a restart without stale items, 
   assert.equal(afterApproval.count, 1);
   assert.deepEqual(afterApproval.items.map((item) => item.id), [`approval:${secondId}`]);
 
-  // The `notification` event reaches the single-Session subscription too: a
-  // notification is about the Factory, not about the view it was raised in.
-  const notificationKinds = (): string[] =>
-    sessionView
+  // The `notification` event reaches the `inbox` view — the subscription the
+  // Dashboard's needs-you badge and its browser notifications follow — and not
+  // the Session's own view (R1: a notification used to be broadcast to every
+  // subscription; it now has a view of its own, so a connection subscribed to
+  // one Session learns nothing about another).
+  const notificationsOn = (client: Events): Notification[] =>
+    client
       .events()
       .filter((event): event is FactoryEvent & { kind: "notification" } => event.kind === "notification")
-      .map((event) => event.notification.kind);
+      .map((event) => event.notification);
   await waitFor(
-    "the finish notification event on the Session's own subscription",
-    async () => (notificationKinds().includes("session_finished") ? true : null),
+    "the finish notification event on the inbox view",
+    async () => (notificationsOn(inboxView).some((item) => item.kind === "session_finished") ? true : null),
     { timeoutMs: 30_000, intervalMs: 50 },
   );
-  const finishEvent = sessionView
-    .events()
-    .filter((event): event is FactoryEvent & { kind: "notification" } => event.kind === "notification")
-    .find((event) => event.notification.kind === "session_finished");
-  assert.equal(finishEvent?.notification.sessionId, firstId);
-  assert.equal(finishEvent?.notification.title, "Session finished: The first Session");
+  const finishEvent = notificationsOn(inboxView).find(
+    (item) => item.kind === "session_finished" && item.sessionId === firstId,
+  );
+  assert.equal(finishEvent?.title, "Session finished: The first Session");
+  assert.equal(
+    notificationsOn(sessionView).length,
+    0,
+    "the Session's own view receives no notification at all",
+  );
+  assert.equal(
+    sessionView
+      .events()
+      .every((event) => event.kind === "session" || event.kind === "session.removed"),
+    true,
+    "the Session's own view receives its Session's records and nothing else",
+  );
 
   // -- a restart: the pending Final approval item is still there, no stale ones --
   await daemon.stop();
@@ -229,8 +245,12 @@ test("the inbox lists and clears items, survives a restart without stale items, 
   await waitForStatus(daemon, secondId, ["completed"]);
   assert.equal((await inboxOf(daemon)).count, 0);
 
-  // A `notification` reaches a subscription of an unrelated view too: the
-  // second Session's finish notification arrives on the first one's view.
+  // A fresh subscriber after the restart: the third Session's finish
+  // notification reaches the inbox view, and the second Session's own view is
+  // told nothing about it.
+  const inboxAfterRestart = new Events(`${daemon.url.replace(/^http/, "ws")}/api/events`);
+  t.after(() => inboxAfterRestart.close());
+  await inboxAfterRestart.start(daemon.token, { kind: "inbox" });
   const secondView = new Events(`${daemon.url.replace(/^http/, "ws")}/api/events`);
   t.after(() => secondView.close());
   await secondView.start(daemon.token, { kind: "session", sessionId: secondId });
@@ -244,19 +264,24 @@ test("the inbox lists and clears items, survives a restart without stale items, 
   const thirdId = sessionOf(third.body).id;
   await waitForStatus(daemon, thirdId, ["completed"]);
   await waitFor(
-    "the third Session's notification event on the second Session's subscription",
+    "the third Session's notification event on the inbox view",
     async () =>
-      secondView
-        .events()
-        .some(
-          (event) =>
-            event.kind === "notification" &&
-            event.notification.sessionId === thirdId &&
-            event.notification.kind === "session_finished",
-        )
+      notificationsOn(inboxAfterRestart).some(
+        (item) => item.sessionId === thirdId && item.kind === "session_finished",
+      )
         ? true
         : null,
     { timeoutMs: 30_000, intervalMs: 50 },
+  );
+  assert.equal(
+    notificationsOn(secondView).length,
+    0,
+    "and the second Session's own view is told nothing about the third Session",
+  );
+  assert.equal(
+    secondView.events().some((event) => JSON.stringify(event).includes(thirdId)),
+    false,
+    "no event of the second Session's view mentions the third Session",
   );
 
   // -- delete removes the Session's notifications; archive keeps them ------

@@ -175,8 +175,8 @@ export function App(): JSX.Element {
   }, [token, health]);
 
   // Unread owner notices come from REST when the page unlocks, then from the
-  // page's one WebSocket: a `notice` event is delivered to every subscription
-  // (ticket 14), and a resync refetches the list.
+  // page's one WebSocket: a `notice` event reaches the `inbox` view (ticket 14,
+  // ticket 15), and a resync refetches the list.
   useEffect(() => {
     if (token === "" || health === null) {
       setNotices([]);
@@ -251,6 +251,16 @@ export function App(): JSX.Element {
       });
     return () => controller.abort();
   }, [health, navigate, token]);
+
+  // The shell follows the Factory's own news on every page: the needs-you
+  // badge, the owner-notice banner and the browser notifications are not tied
+  // to the page the Operator happens to be on, so the page subscribes to the
+  // `inbox` view beside whatever view its content uses (ticket 15; the inbox
+  // view is R1's — notifications used to be broadcast to every subscription).
+  useEffect(() => {
+    if (events === null) return;
+    return events.subscribe({ kind: "inbox" });
+  }, [events]);
 
   useEffect(() => {
     if (events === null) return;

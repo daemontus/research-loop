@@ -11,14 +11,24 @@
  * code `4401`.
  *
  * After `auth.ok` the client sends `{ type: "subscribe", view }` for the view it
- * is showing (`overview`, one `session`, or one Agent `transcript`). The server
- * sends an event only to clients with a subscription that covers it:
+ * is showing (`overview`, one `session`, one Agent `transcript`, or the
+ * `inbox` that carries the Factory's own news). The server sends an event only
+ * to clients with a subscription that covers it:
  *
- * - `session`: an `overview` subscription (every Session), the matching
- *   `session` subscription, or a `transcript` subscription of an Agent of that
- *   Session;
+ * - `session`: an `overview` subscription (every Session), an `inbox`
+ *   subscription, the matching `session` subscription, or a `transcript`
+ *   subscription of an Agent of that Session;
+ * - `session.removed`: an `overview` subscription, an `inbox` subscription, the
+ *   removed Session's `session` subscription, or a `transcript` subscription
+ *   of one of its Agents;
  * - `transcript.entry` / `transcript.delta`: only the `transcript` subscription
- *   of that exact Agent (Session and Slot).
+ *   of that exact Agent (Session and Slot);
+ * - `notification` and `notice`: only an `inbox` subscription. They are about
+ *   the Factory rather than about one view, so they are not tied to the page
+ *   the Operator is on — but a connection subscribed to one Session still
+ *   never learns about another (ticket 15 broadcast them to every
+ *   subscription; R1 moved them to the `inbox` view the Dashboard subscribes to
+ *   beside the page's own).
  *
  * Events are published by the Factory through `FactoryEventSink`. Each
  * connection numbers the event frames it sends from 1 (`seq`). A client whose
@@ -46,9 +56,6 @@ import type {
 } from "../schema.ts";
 import { EventClientMessage } from "../schema.ts";
 import { tokenMatches } from "./token.ts";
-
-/** The event frame numbers of one connection start here. */
-export const FIRST_EVENT_SEQ = 1;
 
 /** WebSocket close code: the connection did not authenticate (or sent a bad token). */
 export const WS_CLOSE_UNAUTHORIZED = 4401;
@@ -339,25 +346,35 @@ export class EventConnection {
   }
 
   #matches(event: FactoryEvent): boolean {
-    // A notice is about the Factory, not about one view: every subscription
-    // (of any kind) receives it, so the Operator sees a disk guard's notice
-    // wherever they are in the Dashboard (ticket 14). A notification is the
-    // same (ticket 15): the needs-you badge and the browser notifications are
-    // not tied to the page the Operator happens to be on.
-    if (event.kind === "notice") return this.#subscriptions.size > 0;
-    if (event.kind === "notification") return this.#subscriptions.size > 0;
+    // A notice (ticket 14) and a notification (ticket 15) are about the Factory
+    // rather than about one view: the Operator must see a disk guard's notice
+    // and the needs-you badge wherever they are in the Dashboard. They reach
+    // the **`inbox` view** only — the Dashboard subscribes to it beside the
+    // view of the page it is showing — so a connection subscribed to one
+    // Session still receives nothing about another.
+    if (event.kind === "notice" || event.kind === "notification") {
+      return this.#anySubscription((view) => view.kind === "inbox");
+    }
+    if (event.kind === "transcript.entry" || event.kind === "transcript.delta") {
+      return this.#anySubscription(
+        (view) => view.kind === "transcript" && view.sessionId === event.sessionId && view.slot === event.slot,
+      );
+    }
+    // A Session's record changed, or it was removed: the overview, the inbox
+    // (an item opens or clears) and that Session's own views are told.
+    const sessionId = event.kind === "session" ? event.session.id : event.sessionId;
+    return this.#anySubscription(
+      (view) =>
+        view.kind === "overview" ||
+        view.kind === "inbox" ||
+        ((view.kind === "session" || view.kind === "transcript") && view.sessionId === sessionId),
+    );
+  }
+
+  /** True when any subscription of this connection satisfies `test`. */
+  #anySubscription(test: (view: EventView) => boolean): boolean {
     for (const view of this.#subscriptions.values()) {
-      if (event.kind === "session") {
-        if (view.kind === "overview") return true;
-        if (view.sessionId === event.session.id) return true;
-        continue;
-      }
-      if (event.kind === "session.removed") {
-        if (view.kind === "overview") return true;
-        if (view.sessionId === event.sessionId) return true;
-        continue;
-      }
-      if (view.kind === "transcript" && view.sessionId === event.sessionId && view.slot === event.slot) return true;
+      if (test(view)) return true;
     }
     return false;
   }
@@ -418,6 +435,7 @@ export class EventConnection {
 /** A stable key for one view, used to keep subscriptions unique. */
 export function keyOf(view: EventView): string {
   if (view.kind === "overview") return "overview";
+  if (view.kind === "inbox") return "inbox";
   if (view.kind === "session") return `session:${view.sessionId}`;
   return `transcript:${view.sessionId}:${view.slot}`;
 }

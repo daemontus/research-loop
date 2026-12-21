@@ -800,7 +800,7 @@ async function handleApi(
 
 /** True when a client may subscribe to this view: its Session (and Slot) exists now. */
 function eventViewExists(factory: Factory, view: EventView): boolean {
-  if (view.kind === "overview") return true;
+  if (view.kind === "overview" || view.kind === "inbox") return true;
   try {
     const session = factory.getSession(view.sessionId);
     if (view.kind === "session") return true;
@@ -966,7 +966,8 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
   // This run's marker: written now that the port is open (a start that failed
   // before this point leaves nothing behind to mistake for a crash), and
   // removed by `close()` as the last thing a clean shutdown does.
-  writeRunningMarker(paths.running, { pid: process.pid, startedAt: startedAt.toISOString(), version: VERSION });
+  const marker: RunningMarker = { pid: process.pid, startedAt: startedAt.toISOString(), version: VERSION };
+  writeRunningMarker(paths.running, marker);
   if (staleMarker !== null) {
     log(
       `crash: the previous run did not shut down cleanly (the running marker ${paths.running} was left behind` +
@@ -1007,9 +1008,10 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
       await stopped;
       await factory.close();
       store.close();
-      // The last thing a clean shutdown does: its marker goes, so the next
-      // start is not reported as a crash.
-      removeRunningMarker(paths.running);
+      // The last thing a clean shutdown does: its own marker goes, so the next
+      // start is not reported as a crash. A marker another daemon wrote in the
+      // meantime (a second daemon on the same data directory) is left alone.
+      removeRunningMarker(paths.running, marker);
     },
   };
 }

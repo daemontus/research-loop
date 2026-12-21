@@ -32,6 +32,7 @@ const MAX_RETRY_MS = 4000;
 /** A stable string key for one view. */
 export function viewKeyOf(view: EventView): string {
   if (view.kind === "overview") return "overview";
+  if (view.kind === "inbox") return "inbox";
   if (view.kind === "session") return `session:${view.sessionId}`;
   return `transcript:${view.sessionId}:${view.slot}`;
 }
@@ -55,8 +56,8 @@ export class EventClient {
   #handlers: ClientHandlers;
   #eventListeners = new Set<EventListener>();
   #resyncListeners = new Set<ResyncListener>();
-  /** The views the page wants subscribed right now. */
-  #wanted = new Map<string, EventView>();
+  /** The views the page wants subscribed right now, with how many callers want each. */
+  #wanted = new Map<string, { view: EventView; callers: number }>();
   /** The views sent to the current socket (reset on every reconnect). */
   #sent = new Set<string>();
   #ws: WebSocket | null = null;
@@ -99,15 +100,31 @@ export class EventClient {
     for (const listener of [...this.#resyncListeners]) listener(info);
   }
 
-  /** Subscribe to a view; returns a function that unsubscribes. */
+  /**
+   * Subscribe to a view; returns a function that unsubscribes. Two parts of the
+   * page may want the same view (the shell always wants `inbox`; the inbox
+   * page wants it too): the server is told once, and the view stays subscribed
+   * until the last caller has let go.
+   */
   subscribe(view: EventView): () => void {
     const key = viewKeyOf(view);
-    this.#wanted.set(key, view);
-    this.#sendSubscribe(key, view);
+    const wanted = this.#wanted.get(key);
+    if (wanted !== undefined) {
+      wanted.callers += 1;
+    } else {
+      this.#wanted.set(key, { view, callers: 1 });
+      this.#sendSubscribe(key, view);
+    }
+    let released = false;
     return () => {
-      if (this.#wanted.get(key) === undefined) return;
+      if (released) return;
+      released = true;
+      const current = this.#wanted.get(key);
+      if (current === undefined) return;
+      current.callers -= 1;
+      if (current.callers > 0) return;
       this.#wanted.delete(key);
-      if (this.#sent.delete(key)) this.#send({ type: "unsubscribe", view });
+      if (this.#sent.delete(key)) this.#send({ type: "unsubscribe", view: current.view });
     };
   }
 
@@ -194,7 +211,7 @@ export class EventClient {
       this.#retry = 0;
       this.#handlers.onStatus("live");
       // Re-send every subscription the page wants on this fresh socket.
-      for (const [key, view] of this.#wanted) this.#sendSubscribe(key, view);
+      for (const [key, entry] of this.#wanted) this.#sendSubscribe(key, entry.view);
       if (this.#everLive) this.#emitResync({ reason: "reconnected" });
       this.#everLive = true;
       return;
