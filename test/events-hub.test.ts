@@ -87,6 +87,8 @@ function sessionOf(id: string, status = "worker_working"): Session {
     image: null,
     secrets: [],
     skills: [],
+    // The per-Slot bindings are ticket 18's field; the hub only carries them along.
+    bindings: [],
     error: null,
     usage: NO_USAGE,
     createdAt: "2026-01-01T00:00:00.000Z",
