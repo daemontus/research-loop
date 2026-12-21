@@ -5946,7 +5946,7 @@ stderr), no pat-a-mat-* directory left under /dev/shm/tmp, git status clean
 | batch proposal check | the multi-task Workflow looped `validateSubagentProposal(child, { index, batchSize })` by hand | `validateSubagentProposals(host, children)` does the loop; the multi-task `validate` calls it |
 | engine host callback | `reviewRejectionLimit` (read like a getter) | `blockForReviewRejectionLimit` (it blocks the Session) |
 | authoring checks | duplicate legal tools and shared legal tools per Slot were prose only | `validateWorkflowDefinition` refuses both at start-up |
-| dead exports | 4 unused exports (`SubagentProposalParse`, `amendmentOf`, `reviewerAmendmentMessage`, `reviewerPlanMessage`) | unexported; the export scan is clean |
+| dead exports | 6 unused exports (`SubagentProposalParse`, `amendmentOf`, `reviewerAmendmentMessage`, `reviewerPlanMessage`, `INTEGRATION_TIER_NAME`, `skillProposalOf`) | unexported (the first four in the API refactor, the last two after the export scan); the export scan is clean |
 | docs | `workflows.md` described the pre-review names; the smoke run covered M1 only | `workflows.md` matches the code symbol by symbol (checked by a test), an author checklist and API table added; the smoke run covers the planned one-shot and the multi-task Conflict |
 | tests | 467 | 475 (`test/workflow-author-api.test.ts`: the guide's example compiled and run, the doc drift check, the new validator rules, the batch helper, the param helpers) |
 
@@ -6384,7 +6384,7 @@ LLM, no GitHub.
   the budget clears it.
 - **R2** added no capability: it gave the authoring API one entry point and
   uniform effects, named its context types, enforced two documented authoring
-  rules, removed four dead exports, fixed one test fixture, and extended the
+  rules, removed six dead exports, fixed one test fixture, and extended the
   smoke run and the guide (see the R2 decision bullet).
 
 #### Tests, timings and flakiness

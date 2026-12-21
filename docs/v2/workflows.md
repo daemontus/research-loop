@@ -241,7 +241,8 @@ const workflow: WorkflowDefinition<MyData> = {
   starts each visit: `{ purpose, text }`. `purpose` is one of the transcript
   purposes (`task`, `review`, `changes-requested`, `nudge`, `skill-review`,
   `skill-approved`, `skill-rejected`, `plan`, `plan-review`, `task-review`,
-  `amendment-review`, `human`) and is what transcript recovery looks for.
+  `amendment-review`, `subagent-result`, `human`) and is what transcript
+  recovery looks for.
   `visit` is 1-based: the nth time this state is entered in the run.
   `OpeningMessage.purpose` is an `OpeningPurpose` — a `TranscriptPurpose`
   without `nudge` (the engine's) and `human` (the Operator's).
@@ -251,7 +252,8 @@ const workflow: WorkflowDefinition<MyData> = {
   state's legal tools in the Slot's whole transcript, so the nth visit of a
   state is the nth accepted call of its legal tools. `validateWorkflowDefinition`
   refuses a definition that lists a tool twice in one state or shares one
-  between two states of a Slot, so both rules fail at start-up.
+  between two states of a Slot, so the legal-tool rules fail at start-up; the
+  purpose rule cannot be checked there and is yours to keep.
 - **`view(data)`** (optional) picks the Sandbox view the Agent acts in:
   - `{ kind: "slot" }` (the default) — the Slot's own Overlay: its persistent
     one, or a throw-away scratch view for a `scratch` Slot;
@@ -404,22 +406,30 @@ transcript).
 
 ## Author checklist
 
-What a new Workflow must get right — the sections above explain each. The
-first four are enforced by `validateWorkflowDefinition` when the registry is
-built, so a mistake is a start-up error and not a Session that misbehaves:
+What a new Workflow must get right — the sections above explain each.
+**Items 1–3 are enforced by `validateWorkflowDefinition` when the registry is
+built**, so a mistake there is a start-up error and not a Session that
+misbehaves. **Items 4–9 are the author's responsibility**: nothing checks them
+at start-up (the validator cannot see inside an `opening()` function or across
+a replay), and a Workflow that gets one wrong misbehaves or mis-replays
+silently.
 
 1. **State ids are Session statuses.** A new state id is a new `SessionStatus`
-   (`src/schema.ts`); `initialState` exists; there is a terminal state and it
-   is called `completed` (`outcome: "completed"`).
+   (`src/schema.ts`); the validator checks that `initialState` exists and that
+   the terminal state with outcome `completed` is called `completed`. It
+   cannot check the `SessionStatus` union — adding a new state's id there is
+   your job.
 2. **Slots, Roles and legal tools line up.** Every `agent` state names a
    declared Slot, its `legal` tools are declared in `controlTools` with a Role
    the Slot has, each is listed once, and **no legal tool is shared by two
-   states of the same Slot**.
+   states of the same Slot**. (The validator checks all of this.)
 3. **Options and names are declared.** `overlayWhen.option` is declared in
    `options`; a Slot's `notes` name is `[A-Za-z0-9][A-Za-z0-9_-]{0,63}`; Slot
-   ids, option names and control tool names are unique.
+   ids, option names and control tool names are unique. (The validator checks
+   all of this, and that the default bindings name declared Slots.)
 4. **A state's `opening().purpose` is the same on every visit** (it is an
-   `OpeningPurpose`).
+   `OpeningPurpose`). Not checked: a Workflow whose purpose changes between
+   visits mis-replays after a restart.
 5. **`data` is the only run state.** `initialData()` returns a fresh value,
    transitions mutate `data` and nothing else, and the same transitions rebuild
    it on a replay.
@@ -601,10 +611,13 @@ Plan as Markdown for a prompt; its output is pinned in
 | `completed` / `failed` / `aborted` | — | — | — | terminal. |
 
 **`propose_subagent { workflow, brief, tier? }`** runs a child Workflow of
-the same Session: a Subagent (below). The state's `validate` asks
-`host.validateSubagentProposal(params)` — and checks that `summary` and
-`report` of `submit_result` are not blank — so a refusal is a `Correction:`
-and changes nothing at all (no Subagent, no Checkpoint, no turn).
+the same Session: a Subagent (below). The state's `validate` parses the call
+with `parseSubagentProposals` and checks every child through
+`validateSubagentProposals(host, parsed.children)` — which calls
+`host.validateSubagentProposal(child, { index, batchSize })` for each — and
+checks that `summary` and `report` of `submit_result` are not blank, so a
+refusal is a `Correction:` and changes nothing at all (no Subagent, no
+Checkpoint, no turn).
 
 **The orchestrator is read-only by construction.** Its Slot's overlay is
 `read-only`: every phase mounts a fresh throw-away view of the current
