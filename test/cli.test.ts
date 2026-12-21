@@ -239,6 +239,24 @@ test("every Workflow name the CLI accepts is one the API schema knows", () => {
   for (const name of WORKFLOW_NAMES) assert.equal(typeof name, "string");
 });
 
+test("every documented option of the client commands is exercised in the tests", () => {
+  // The flag has to appear in a test, not only in the help: the help tests
+  // iterate the command table, so they would pass for an untested flag.
+  // (`serve`'s own --home/--port/--host are the daemon's: they are exercised by
+  // the daemon tests and by ticket 02's help test.)
+  const testDir = path.join(REPO_ROOT, "test");
+  const sources = fs
+    .readdirSync(testDir)
+    .filter((name) => name.endsWith(".test.ts"))
+    .map((name) => fs.readFileSync(path.join(testDir, name), "utf8"))
+    .join("\n");
+  for (const spec of COMMANDS.filter((command) => command.daemon)) {
+    for (const option of optionsOf(spec)) {
+      assert.ok(sources.includes(`"${option.flag}"`), `${spec.name}'s ${option.flag} is exercised by a test`);
+    }
+  }
+});
+
 // ---------------------------------------------------------------------------
 // The connection: URL and token resolution, with the token never in argv
 // ---------------------------------------------------------------------------

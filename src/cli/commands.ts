@@ -167,17 +167,19 @@ function sourceKindOf(parsed: ParsedArgs): SourceKind {
   if (explicit !== undefined && !(SOURCE_KINDS as readonly string[]).includes(explicit)) {
     throw new UsageError(`unknown --source kind: ${explicit} (one of ${SOURCE_KINDS.join(", ")})`);
   }
-  const kind = (explicit ?? (clone !== undefined ? "clone" : hostPath !== undefined ? "host-path" : archive !== undefined ? "archive" : "empty")) as SourceKind;
+  // Without --source the kind is the one whose flag was given; none is `empty`.
+  const inferred: SourceKind =
+    clone !== undefined ? "clone" : hostPath !== undefined ? "host-path" : archive !== undefined ? "archive" : "empty";
+  const kind: SourceKind = explicit === undefined ? inferred : (explicit as SourceKind);
 
-  const given: string[] = [];
-  if (clone !== undefined || branch !== undefined) given.push("--clone-url/--clone-branch");
-  if (hostPath !== undefined) given.push("--host-path");
-  if (archive !== undefined) given.push("--archive");
-  const expected = kind === "clone" ? "--clone-url/--clone-branch" : kind === "empty" ? "" : `--${kind}`;
-  for (const flag of given) {
-    if (flag !== expected) {
-      throw new UsageError(`${flag} does not go with --source ${kind}`);
-    }
+  // No flag of another kind may come along.
+  const GIVEN: Array<[string, boolean, SourceKind]> = [
+    ["--clone-url/--clone-branch", clone !== undefined || branch !== undefined, "clone"],
+    ["--host-path", hostPath !== undefined, "host-path"],
+    ["--archive", archive !== undefined, "archive"],
+  ];
+  for (const [flag, present, belongsTo] of GIVEN) {
+    if (present && kind !== belongsTo) throw new UsageError(`${flag} does not go with --source ${kind}`);
   }
   if (kind === "clone" && clone === undefined) throw new UsageError("--source clone needs --clone-url <url>");
   if (kind === "host-path" && hostPath === undefined) throw new UsageError("--source host-path needs --host-path <path>");
@@ -348,10 +350,11 @@ export function exportFileName(sessionId: string): string {
   return `pat-a-mat-${sessionId.replace(/[^A-Za-z0-9._-]/g, "_")}.tar`;
 }
 
-/** A pass-through stream that hashes every byte on its way to the file. */
-function hashingTap(hash: crypto.Hash): Transform {
+/** A pass-through stream that counts and hashes every byte on its way to the file. */
+function tap(hash: crypto.Hash, counter: { bytes: number }): Transform {
   return new Transform({
     transform(chunk: Buffer, _encoding, callback) {
+      counter.bytes += chunk.length;
       hash.update(chunk);
       callback(null, chunk);
     },
@@ -379,18 +382,14 @@ async function runExport(context: RunContext): Promise<void> {
 
   const expected = response.headers.get("x-export-sha256");
   const hash = crypto.createHash("sha256");
-  const bytes = { count: 0 };
-  const counting = new Transform({
-    transform(chunk: Buffer, _encoding, callback) {
-      bytes.count += chunk.length;
-      callback(null, chunk);
-    },
-  });
+  const counter = { bytes: 0 };
   try {
+    // The bytes go straight from the response into the file: they are never
+    // decoded as text, so any archive (symlinks, modes, binary content) is
+    // written exactly as the daemon sent it.
     await pipeline(
       Readable.fromWeb(response.body as Parameters<typeof Readable.fromWeb>[0]),
-      counting,
-      hashingTap(hash),
+      tap(hash, counter),
       fs.createWriteStream(target),
     );
   } catch (error) {
@@ -405,10 +404,10 @@ async function runExport(context: RunContext): Promise<void> {
     );
   }
   if (context.json) {
-    printJson(context.io, { sessionId, file: target, bytes: bytes.count, sha256 });
+    printJson(context.io, { sessionId, file: target, bytes: counter.bytes, sha256 });
     return;
   }
-  context.io.out(`exported ${target}: ${bytes.count} bytes, sha256 ${sha256}`);
+  context.io.out(`exported ${target}: ${counter.bytes} bytes, sha256 ${sha256}`);
 }
 
 /** Delete a file we just wrote, without masking the error that made us do it. */

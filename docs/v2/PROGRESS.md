@@ -2418,8 +2418,8 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
 - **16 (read before 17, 19, 20, 21, 22, 30, 31, 32, R1; the commands are in
   `README.md` → "The command line"):** the `pat-a-mat` command now has, beside
   `serve`, the seven client commands `launch`, `ls`, `pause`, `resume`, `abort`,
-  `message`, `export` (and `help [command]`). `npm test` = **317 tests** (15 new:
-  11 in `test/cli.test.ts`, 4 in the new `test/cli-e2e.test.ts`); `cd v1 && npm
+  `message`, `export` (and `help [command]`). `npm test` = **318 tests** (16 new:
+  12 in `test/cli.test.ts`, 4 in the new `test/cli-e2e.test.ts`); `cd v1 && npm
   test` still 229. No existing test was weakened; the five ticket 02 CLI tests
   are unchanged and still pass.
   - **Where the code is:** `src/cli.ts` (dispatch, `EXIT_*`, `serve`),
@@ -4556,5 +4556,105 @@ podman inspect --format '{{json .Mounts}}' pat-a-mat-<id>-worker -> same Destina
   - **No new ADR.** ADR-0001…0006 are untouched: the CLI is a client of the
     documented REST API (SPEC's "The CLI uses the same API"), introduces no
     state, no route and no service.
+
+### 16 acceptance demo
+
+Run by `npm test` (and by hand against the sandbox). Observed on this host
+(`Pop!_OS 24.04`, Node 26.15.1, rootless Podman 4.9.3, the faux Provider only,
+a temporary `PAT_A_MAT_HOME`):
+
+```
+$ node --test test/cli.test.ts
+  17 tests pass (~12 s): the five ticket 02 tests unchanged, the command table
+  pinned to the documented command set, --help / <command> --help / help
+  <command> covering every command, argument, option and description, argument
+  parsing (inline `=`, `--`, repeatable options), 21 wrong-command-line cases
+  (exit 2, nothing on stdout), URL and token resolution, the cost and prompt
+  formatting and the export file name
+
+$ node --test test/cli-e2e.test.ts
+  4 tests pass (~17 s quiet, ~80 s at load 6):
+  - a faux Session driven entirely through the CLI: launch --prompt-file →
+    `launched ses_…: status=worker_working paused=no`; ls (table + --json);
+    pause while the worker's first model request is in flight (`paused …:
+    paused=yes`, the faux trace still shows exactly one request and no
+    submit_result while paused); message (201, deliveredAt null: pending);
+    resume; awaiting_final_approval with the pending message delivered
+    (transcript entry source operator / purpose human, deliveredAt set);
+    a second message that wakes the idle worker; export (SHA-256 equal to the
+    CLI's printed hash, to the file's hash and to the daemon's
+    X-Export-Sha256, tar holds notes.txt; the default pat-a-mat-<id>.tar in
+    cwd is the same archive, and both files are removed); abort (`aborted …`,
+    no Container left, pausing it afterwards is exit 1 invalid_state);
+  - launch with --source empty | clone (--clone-url/--clone-branch) | host-path
+    (inside the Import roots; outside is exit 1 import_root_denied) | archive
+    (uploaded by the CLI, `uploaded N bytes as upl_…` on stderr, upload
+    consumed), --skill, --secret, --recipient ×2, --environment default,
+    --workflow one-shot, --auto-approve, --json (one JSON document), and the
+    refusals unknown_secret / unknown_skill / invalid_recipient /
+    environment_not_built / unknown_environment / a missing prompt file, none
+    of which creates a Session (exactly 6 Sessions exist);
+  - exit 1 for not_found (404), unauthorized (401, the bad token echoed nowhere),
+    a missing token, an unreachable Factory, and exit 2 for an ambiguous
+    Session id prefix (both candidates named) — while the shortest
+    distinguishing prefix resolves to exactly one Session; PAT_A_MAT_TOKEN and
+    the --url/--home flags work as well as the environment;
+  - ls with no Sessions prints `no Sessions`; a failed export writes no file;
+  - every run of every test: the token is in no argv, no stdout and no stderr
+```
+
+The same path by hand (the output below is the real thing):
+
+```
+$ pat-a-mat ls
+no Sessions
+  (exit 0)
+$ pat-a-mat launch --prompt Write notes.txt --model faux/m1
+launched ses_af3add5e4a9b: status=worker_working paused=no
+  (exit 0)
+$ pat-a-mat ls
+ID                STATUS                   PAUSED  MODEL    COST      TOKENS  PROMPT
+ses_af3add5e4a9b  awaiting_final_approval  no      faux/m1  unpriced  7825    Write notes.txt
+  (exit 0)
+$ pat-a-mat pause ses_af3a
+paused ses_af3add5e4a9b: status=awaiting_final_approval paused=yes
+  (exit 0)
+$ pat-a-mat ls
+ID                STATUS                   PAUSED  MODEL    COST      TOKENS  PROMPT
+ses_af3add5e4a9b  awaiting_final_approval  yes     faux/m1  unpriced  7825    Write notes.txt
+  (exit 0)
+$ pat-a-mat resume ses_af3a
+resumed ses_af3add5e4a9b: status=awaiting_final_approval paused=no
+  (exit 0)
+$ pat-a-mat message ses_af3a worker Please add more.txt
+sent hmsg_7a8f3e4fd6ec to ses_af3add5e4a9b/worker: delivered=no
+  (exit 0)
+$ pat-a-mat ls
+ID                STATUS                   PAUSED  MODEL    COST      TOKENS  PROMPT
+ses_af3add5e4a9b  awaiting_final_approval  no      faux/m1  unpriced  10559   Write notes.txt
+  (exit 0)
+$ pat-a-mat export ses_af3a --out sandbox.tar
+exported /tmp/pat-a-mat-demo-s5Su/sandbox.tar: 2048 bytes, sha256 928b2b228d554828f088ca06e2f0275a02eaf402a64bfce74261515c8f9ae340
+  (exit 0)
+notes.txt
+$ pat-a-mat abort ses_af3add5e4a9b
+aborted ses_af3add5e4a9b: status=aborted paused=no
+  (exit 0)
+$ pat-a-mat ls
+ID                STATUS   PAUSED  MODEL    COST      TOKENS  PROMPT
+ses_af3add5e4a9b  aborted  no      faux/m1  unpriced  10559   Write notes.txt
+  (exit 0)
+$ pat-a-mat pause ses_000000000000
+pat-a-mat: not_found: no Session ses_000000000000 (HTTP 404)
+  (exit 1)
+$ pat-a-mat launch --prompt No model.
+pat-a-mat: launch needs --model <provider/model> (e.g. --model faux/m1)
+Usage: pat-a-mat launch (--prompt <text> | --prompt-file <file>) --model <provider/model> [options]
+  (exit 2)
+$ pat-a-mat ls --json
+{"sessions":[{"id":"ses_af3add5e4a9b","workflow":"one-shot", … the whole Session record …}]}
+  (exit 0)
+```
+
 
 ## Milestone summaries

@@ -61,9 +61,8 @@ export function resolveToken(home: string, env: NodeJS.ProcessEnv = process.env)
   const tokenPath = resolvePaths(home).token;
   let raw: string;
   try {
-    raw = readTokenFile(tokenPath);
+    raw = fs.readFileSync(tokenPath, "utf8");
   } catch (error) {
-    if (error instanceof CliError) throw error;
     throw new CliError(
       `no API token: set PAT_A_MAT_TOKEN or start the Factory once so that it writes ${tokenPath} ` +
         `(${errorMessage(error)})`,
@@ -74,10 +73,6 @@ export function resolveToken(home: string, env: NodeJS.ProcessEnv = process.env)
     throw new CliError(`the token file ${tokenPath} is empty: set PAT_A_MAT_TOKEN or restart the Factory`);
   }
   return token;
-}
-
-function readTokenFile(tokenPath: string): string {
-  return fs.readFileSync(tokenPath, "utf8");
 }
 
 /** Where a client command reaches the Factory and how it authenticates. */

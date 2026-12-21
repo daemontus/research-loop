@@ -101,8 +101,9 @@ test("a faux Session is driven entirely through the CLI: launch, ls, pause, mess
     agents: {
       worker: [
         // 1: a slow turn, so the test can pause while a request is in flight
+        // (5 s is generous: the pause has to land before this turn ends)
         {
-          delayMs: 3000,
+          delayMs: 5000,
           text: "Writing notes.txt.",
           toolCalls: [{ name: "write_file", arguments: { path: "notes.txt", content: "hello from the CLI\n" } }],
         },
