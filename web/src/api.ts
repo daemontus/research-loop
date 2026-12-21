@@ -224,6 +224,12 @@ export interface Session {
   plan: Plan | null;
   /** The Tiers defined at launch (ticket 20). */
   tiers: Tier[];
+  /**
+   * The effective options of the Session's Workflow (ticket 21), by name: the
+   * Workflow's declared defaults with the launch's values applied
+   * (`orchestratorWrites` is the multi-task Workflow's option).
+   */
+  options: Record<string, boolean>;
   /** Every Subagent of the Session (ticket 20), in proposal order; `parent` links them into a tree. */
   subagents: Subagent[];
   /** The Agents of the Session's own Slots, in Slot order. */
@@ -338,11 +344,23 @@ export interface WorkflowSlotInfo {
 }
 
 /** One Workflow this build runs, with the Slots a launch must bind. */
+/** One Workflow option a launch may set (ticket 21). */
+export interface WorkflowOptionInfo {
+  name: string;
+  type: "boolean";
+  default: boolean;
+  description: string;
+  /** The Slots whose Overlay the option changes, when it changes any. */
+  slots: string[];
+}
+
 export interface WorkflowInfo {
   name: string;
   title: string;
   slots: WorkflowSlotInfo[];
   defaultBindings: Record<string, string>;
+  /** The options a launch may set for this Workflow (ticket 21); empty when it declares none. */
+  options: WorkflowOptionInfo[];
 }
 
 export interface TranscriptEntry {
@@ -1121,6 +1139,8 @@ export async function launchSession(
     bindings?: Record<string, SlotBindingRequest>;
     /** The Tiers an orchestrator may pick for its Subagents (ticket 20). */
     tiers?: Tier[];
+    /** The Workflow's options (ticket 21), e.g. `{ orchestratorWrites: true }`. */
+    options?: Record<string, boolean>;
     autoApproveFinal?: boolean;
     source?: SandboxSourceSpec;
     environment?: string;

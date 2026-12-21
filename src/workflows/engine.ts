@@ -34,6 +34,7 @@ import type { AcceptedResult } from "../notifications/content.ts";
 import type {
   AgentState,
   OpeningMessage,
+  SlotOverlay,
   SlotSpec,
   TerminalState,
   ViewRequest,
@@ -43,6 +44,28 @@ import type {
 
 /** How many turns in a row may end without a control tool before a phase fails. */
 export const MAX_NUDGES = 3;
+
+/** Every overlay a Slot may name. */
+const SLOT_OVERLAYS: readonly string[] = ["persistent", "scratch", "read-only"];
+
+/**
+ * The overlay a Slot really uses for a Session's effective options
+ * (ticket 21): its declared `overlay`, or `overlayWhen.overlay` when the
+ * option `overlayWhen` names is true.
+ */
+export function slotOverlayFor(
+  slot: SlotSpec,
+  options: Readonly<Record<string, boolean>> | undefined,
+): SlotOverlay {
+  if (slot.overlayWhen !== undefined && options?.[slot.overlayWhen.option] === true) return slot.overlayWhen.overlay;
+  return slot.overlay;
+}
+
+/** A Slot as a Session with these options runs it: the same Slot with its effective overlay. */
+export function effectiveSlot(slot: SlotSpec, options: Readonly<Record<string, boolean>> | undefined): SlotSpec {
+  const overlay = slotOverlayFor(slot, options);
+  return overlay === slot.overlay ? slot : { ...slot, overlay };
+}
 
 /** The message injected when a turn ends without a control tool. */
 export function nudgeMessage(status: string, legal: readonly string[]): string {
@@ -191,6 +214,13 @@ export function validateWorkflowDefinition<D>(workflow: WorkflowDefinition<D>): 
   };
   if (workflow.name.trim() === "") fail("has no name");
   if (workflow.slots.length === 0) fail("declares no Slots");
+  const options = workflow.options ?? {};
+  for (const [name, spec] of Object.entries(options)) {
+    if (name.trim() === "" || name !== name.trim()) fail(`declares an option with an unusable name ${JSON.stringify(name)}`);
+    if (spec.type !== "boolean") fail(`declares the option ${name} with the unknown type ${JSON.stringify(spec.type)}`);
+    if (typeof spec.default !== "boolean") fail(`declares the option ${name} with a non-boolean default`);
+    if (spec.description.trim() === "") fail(`declares the option ${name} with no description`);
+  }
   const slots = new Map(workflow.slots.map((slot) => [slot.id, slot]));
   if (slots.size !== workflow.slots.length) fail("declares the same Slot id twice");
   for (const slot of workflow.slots) {
@@ -202,6 +232,23 @@ export function validateWorkflowDefinition<D>(workflow: WorkflowDefinition<D>): 
   for (const slot of workflow.slots) {
     if (slot.notes !== undefined && !/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}$/.test(slot.notes)) {
       fail(`Slot ${slot.id} has an unusable Notes name ${JSON.stringify(slot.notes)}`);
+    }
+    if (!SLOT_OVERLAYS.includes(slot.overlay)) {
+      fail(`Slot ${slot.id} has an unknown overlay ${JSON.stringify(slot.overlay)}`);
+    }
+    if (slot.overlayWhen !== undefined) {
+      if (options[slot.overlayWhen.option] === undefined) {
+        fail(
+          `Slot ${slot.id} uses the overlay of the option ${JSON.stringify(slot.overlayWhen.option)}, which the Workflow ` +
+            `does not declare (its options: ${Object.keys(options).join(", ") || "none"})`,
+        );
+      }
+      if (!SLOT_OVERLAYS.includes(slot.overlayWhen.overlay)) {
+        fail(`Slot ${slot.id} has an unknown overlayWhen overlay ${JSON.stringify(slot.overlayWhen.overlay)}`);
+      }
+      if (slot.overlayWhen.overlay === slot.overlay) {
+        fail(`Slot ${slot.id} has an overlayWhen that names its own overlay ${JSON.stringify(slot.overlay)}`);
+      }
     }
   }
   const states = Object.entries(workflow.states);

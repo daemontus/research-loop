@@ -1,44 +1,95 @@
 /**
- * The multi-task Workflow (ticket 20): a read-only orchestrator splits the
- * work into **Subagents** and a reviewer decides the orchestrator's overall
- * result.
+ * The multi-task Workflow (tickets 20 and 21): an orchestrator splits the work
+ * into **Subagents** and a reviewer decides the orchestrator's overall result.
  *
- * The orchestrator's Slot is `read-only`: every one of its phases sees the
- * current Sandbox stack through a throw-away view mounted read-only, whatever
- * its Agent definition allows, so it reads what the Subagents produced and
- * cannot change it. It calls `propose_subagent { workflow, brief, tier? }`;
- * the child is a Workflow run of its own (one-shot, planned one-shot or
- * multi-task, recursively) in the same Session, with its own Agents,
- * Checkpoints, reviewer and Notes. In this ticket Subagents run **one at a
- * time**: the child runs to a terminal state inside the transition, and its
- * report, its own reviewer's verdict and whether its Checkpoints integrated
- * come back to the orchestrator in the opening message of its next visit.
+ * By default the orchestrator's Slot is `read-only`: every one of its phases
+ * sees the current Sandbox stack through a throw-away view mounted read-only,
+ * whatever its Agent definition allows, so it reads what the Subagents produced
+ * and cannot change it. With the Workflow option **`orchestratorWrites`** the
+ * Slot's overlay becomes `persistent` instead: the orchestrator gets an
+ * Overlay of its own over the Sandbox, its tools write there and nowhere else,
+ * and that Overlay is checkpointed and integrated fast-forward when the
+ * reviewer accepts the orchestrator's result (before Final approval).
+ *
+ * It calls `propose_subagent` with either one Subagent (`workflow`, `brief`,
+ * optional `tier`) or **several at once** (`subagents: [...]`): a batch runs in
+ * parallel, each child in its own Overlay over the Sandbox as it is at
+ * proposal time, with its own Agents, Checkpoints, reviewer and Notes. The
+ * child is a Workflow run of its own (one-shot, planned one-shot or multi-task,
+ * recursively) in the same Session. Subagent ids come from the ordinal of the
+ * proposal (`sa-1`, `sa-2`, ...; `sa-1-1` for the first child of `sa-1`), taken
+ * in proposal order before any child starts, so a replay derives the same ids,
+ * transcripts and Checkpoint keys.
+ *
+ * Integration is fast-forward only and happens where a child's own Workflow
+ * integrates its Slots; within a batch the Factory applies the children's
+ * Integrations when the whole batch is over, in proposal order (see
+ * `WorkflowHost.runSubagents`). A **Conflict** applies nothing of that
+ * Checkpoint: the orchestrator is told the paths **and both versions**, and can
+ * propose an integration worker — `propose_subagent { workflow, brief, tier:
+ * "integration" }`, the Workflow's implicit Tier that binds the child's worker
+ * Slot to the bundled `integration-worker` definition.
  *
  * The orchestrator finishes with `submit_result`; the Workflow's own reviewer
- * (a fresh Agent of the Session's reviewer Slot, or of the parent Subagent's)
- * sees the prompt, the orchestrator's submission and the recorded Subagents'
- * reports and verdicts — and nothing else of them: no transcript, no Notes and
- * no Overlay. It accepts (`accept_result`) or asks for changes
- * (`request_result_changes`, at most `MAX_REVIEW_ROUNDS` rounds).
- *
- * Integration happens where each Subagent is accepted: the child Workflow's
- * own transitions call `host.integrate` on its Slots, fast-forward only. An
- * Integration Conflict does not fail the Session: the conflicting Checkpoint
- * is not applied and the orchestrator is told the paths (ticket 21 adds an
- * integration worker for them). The orchestrator itself owns no Overlay, so
- * acceptance has nothing to integrate.
+ * (a fresh Agent of the Session's reviewer Slot) sees the prompt, the
+ * orchestrator's submission and the recorded Subagents' reports and verdicts —
+ * and nothing else of them: no transcript, no Notes and no Overlay. It accepts
+ * (`accept_result`) or asks for changes (`request_result_changes`, at most
+ * `MAX_REVIEW_ROUNDS` rounds).
  */
 import { Type } from "typebox";
 
 import { resultFromHandoff } from "../notifications/content.ts";
 import type { ControlToolSpec, Handoff } from "../sessions/control-tools.ts";
+import type { Tier } from "../schema.ts";
 import { ONE_SHOT_CONTROL_TOOLS, stringParam } from "./one-shot.ts";
-import type { OpeningMessage, SubagentOutcome, WorkflowDefinition } from "./types.ts";
+import type {
+  OpeningMessage,
+  SubagentOutcome,
+  SubagentRequest,
+  WorkflowDefinition,
+  WorkflowOptionSpec,
+} from "./types.ts";
 
 /** The multi-task Workflow's name. */
 const MULTI_TASK_WORKFLOW = "multi-task";
 /** How many times the reviewer may send the orchestrator's result back before the Session fails. */
 const MAX_ORCHESTRATOR_ROUNDS = 25;
+/** How many Subagents one `propose_subagent` call may propose (ticket 21). */
+export const MAX_SUBAGENTS_PER_BATCH = 8;
+
+/**
+ * The Workflow option that gives the orchestrator its own Overlay to write in
+ * (ticket 21), instead of a read-only view of the Sandbox.
+ */
+export const ORCHESTRATOR_WRITES_OPTION = "orchestratorWrites";
+
+/** The multi-task Workflow's options (ticket 21). */
+export const MULTI_TASK_OPTIONS: Readonly<Record<string, WorkflowOptionSpec>> = {
+  [ORCHESTRATOR_WRITES_OPTION]: {
+    type: "boolean",
+    default: false,
+    description:
+      "give the orchestrator its own Overlay over the Sandbox to write in (integrated fast-forward when its " +
+      "result is accepted), instead of a read-only view of the Sandbox",
+  },
+};
+
+/** The name of the multi-task Workflow's implicit Tier that binds a child's worker to the integration worker. */
+export const INTEGRATION_TIER_NAME = "integration";
+
+/**
+ * The multi-task Workflow's implicit Tier (ticket 21): `propose_subagent
+ * { workflow: "one-shot", brief, tier: "integration" }` binds the child's
+ * worker Slot to the bundled `integration-worker` definition and leaves every
+ * other Slot to the Session's own bindings (so its reviewer is the bundled
+ * `reviewer` unless the launch's Tiers override it). A Tier the launch itself
+ * defines under this name wins over the implicit one.
+ */
+export const INTEGRATION_TIER: Tier = {
+  name: INTEGRATION_TIER_NAME,
+  bindings: { worker: { definition: "integration-worker" } },
+};
 
 /** The orchestrator's control tools, plus the reviewer's, of the multi-task Workflow. */
 export const PROPOSE_SUBAGENT = "propose_subagent";
@@ -66,34 +117,145 @@ const submitResultTool: ControlToolSpec = {
   accepted: "Your result was submitted to the reviewer. End your turn and wait for its verdict.",
 };
 
+/** One Subagent a `propose_subagent` call names. */
+export interface SubagentProposal {
+  workflow: string;
+  brief: string;
+  tier?: string;
+}
+
+/** What one `propose_subagent` call's arguments came to: one or more Subagents, or why not. */
+export type SubagentProposalParse =
+  | { ok: true; children: SubagentProposal[] }
+  | { ok: false; reason: string };
+
+/**
+ * Read the arguments of a `propose_subagent` call (ticket 21): either the
+ * single form `{ workflow, brief, tier? }` or the batch form
+ * `{ subagents: [{ workflow, brief, tier? }, ...] }` — never both. An empty or
+ * oversized batch, an item that is not an object, and a blank workflow or brief
+ * come back as a reason for the agent, which the state returns as a
+ * `Correction:` (nothing changes).
+ */
+export function parseSubagentProposals(params: Record<string, unknown>): SubagentProposalParse {
+  const readOne = (raw: unknown, where: string): SubagentProposal | string => {
+    const at = where === "" ? "" : `${where}: `;
+    if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+      return `${where === "" ? "the call" : where} must be an object with \`workflow\`, \`brief\` and optionally \`tier\`.`;
+    }
+    const item = raw as Record<string, unknown>;
+    const workflow = typeof item.workflow === "string" ? item.workflow.trim() : "";
+    if (workflow === "") {
+      return `${at}give the child Workflow's name in \`workflow\` (this build runs: ${thisWorkflows()}).`;
+    }
+    const brief = typeof item.brief === "string" ? item.brief.trim() : "";
+    if (brief === "") return `${at}say what the Subagent should do in \`brief\`.`;
+    if (item.tier !== undefined && (typeof item.tier !== "string" || item.tier.trim() === "")) {
+      return `${at}\`tier\`, when given, must name a Tier (or the Tier \`${INTEGRATION_TIER_NAME}\`).`;
+    }
+    const tier = typeof item.tier === "string" ? item.tier.trim() : "";
+    return { workflow, brief, ...(tier === "" ? {} : { tier }) };
+  };
+  const single = params.workflow !== undefined || params.brief !== undefined || params.tier !== undefined;
+  if (params.subagents !== undefined) {
+    if (single) {
+      return {
+        ok: false,
+        reason:
+          "give either \`workflow\` and \`brief\` for one Subagent, or \`subagents\` for several at once, not both.",
+      };
+    }
+    if (!Array.isArray(params.subagents)) {
+      return { ok: false, reason: "\`subagents\` must be a list of `{ workflow, brief, tier? }` objects." };
+    }
+    if (params.subagents.length === 0) return { ok: false, reason: "list at least one Subagent in \`subagents\`." };
+    if (params.subagents.length > MAX_SUBAGENTS_PER_BATCH) {
+      return {
+        ok: false,
+        reason:
+          `propose at most ${MAX_SUBAGENTS_PER_BATCH} Subagents in one call; you proposed ` +
+          `${params.subagents.length}. Split them into batches.`,
+      };
+    }
+    const children: SubagentProposal[] = [];
+    for (let index = 0; index < params.subagents.length; index += 1) {
+      const parsed = readOne(params.subagents[index], `\`subagents[${index}]\``);
+      if (typeof parsed === "string") return { ok: false, reason: parsed };
+      children.push(parsed);
+    }
+    return { ok: true, children };
+  }
+  if (!single) {
+    return {
+      ok: false,
+      reason:
+        "say what to delegate: \`workflow\` and \`brief\` for one Subagent, or \`subagents: [{ workflow, brief }, ...]\` " +
+        "for several at once.",
+    };
+  }
+  const parsed = readOne(params, "");
+  if (typeof parsed === "string") return { ok: false, reason: parsed };
+  return { ok: true, children: [parsed] };
+}
+
+/** The Workflow names a brief may name (for the refusal message). */
+function thisWorkflows(): string {
+  return "`one-shot`, `planned-one-shot`, `multi-task`";
+}
+
 const proposeSubagentTool: ControlToolSpec = {
   name: PROPOSE_SUBAGENT,
-  label: "Propose Subagent",
+  label: "Propose Subagents",
   description:
-    "Delegate one unit of work to a Subagent: a child Workflow run in this Session with its own Agents, " +
-    "reviewer and Checkpoints. Give the child Workflow's name (`one-shot`, `planned-one-shot` or `multi-task`), " +
-    "a clear brief (a goal, the paths it owns and its acceptance criteria), and optionally the name of a Tier " +
-    "from this Session's launch configuration instead of the Session's own bindings. The Subagent runs to " +
-    "completion before you act again; its report, its own reviewer's verdict and whether it integrated are " +
-    "handed back to you. A control tool must be the only tool call in its turn.",
+    "Delegate work to one Subagent, or to several at once. A Subagent is a child Workflow run in this Session " +
+    "with its own Agents, reviewer, Checkpoints and Notes: give the child Workflow's name (`one-shot`, " +
+    "`planned-one-shot` or `multi-task`), a clear brief (a goal, the paths it owns and its acceptance criteria), " +
+    "and optionally the name of a Tier of this Session instead of the Session's own bindings. " +
+    "Name one Subagent with `workflow` and `brief`; name several with `subagents: [{ workflow, brief, tier? }, " +
+    "…]` (at most 8): they run in parallel, each in its own Overlay over the Sandbox as it is now, and their " +
+    "results come back to you together. When they are all over you get each one's report, its own reviewer's " +
+    "verdict and whether its Checkpoints were integrated. Integration is fast-forward only and never merges " +
+    `content: a Checkpoint whose paths moved since its base is not applied, and you get those paths with both ` +
+    `versions — then propose an integration worker with \`tier: \"${INTEGRATION_TIER_NAME}\"\` whose brief carries ` +
+    "both versions and what the combined result must be. A control tool must be the only tool call in its turn.",
   roles: ["orchestrator"],
   parameters: Type.Object({
-    workflow: Type.String({
-      minLength: 1,
-      description: "the child Workflow's name: `one-shot`, `planned-one-shot` or `multi-task`",
-    }),
-    brief: Type.String({
-      minLength: 1,
-      description: "what the Subagent must do: the goal, the paths it owns, and its acceptance criteria",
-    }),
+    workflow: Type.Optional(
+      Type.String({
+        minLength: 1,
+        description: "one Subagent's child Workflow: `one-shot`, `planned-one-shot` or `multi-task`",
+      }),
+    ),
+    brief: Type.Optional(
+      Type.String({
+        minLength: 1,
+        description: "one Subagent: what it must do — the goal, the paths it owns, its acceptance criteria",
+      }),
+    ),
     tier: Type.Optional(
       Type.String({
         minLength: 1,
-        description: "the name of a Tier from this Session's launch configuration, or omit it for the Session's own bindings",
+        description:
+          "the name of a Tier from this Session's launch configuration (or the Tier " +
+          `\`${INTEGRATION_TIER_NAME}\` for the bundled integration worker), or omit it for the Session's own bindings`,
       }),
     ),
+    subagents: Type.Optional(
+      Type.Array(
+        Type.Object({
+          workflow: Type.String({ minLength: 1, description: "the child Workflow's name" }),
+          brief: Type.String({ minLength: 1, description: "what this Subagent must do" }),
+          tier: Type.Optional(Type.String({ minLength: 1, description: "the Tier to bind this Subagent's Slots with" })),
+        }),
+        {
+          description:
+            "several Subagents proposed at once: they run in parallel in separate Overlays and their outcomes come " +
+            `back together. At most ${MAX_SUBAGENTS_PER_BATCH} per call`,
+        },
+      ),
+    ),
   }),
-  accepted: "The Subagent will run now; its outcome comes back to you on your next turn.",
+  accepted: "The Subagent or Subagents will run now; their outcomes come back to you on your next turn.",
 };
 
 const reviewerTools = ONE_SHOT_CONTROL_TOOLS.filter(
@@ -112,10 +274,10 @@ type OrchestratorOpening = "task" | "subagent-result" | "changes-requested";
 /** What a transition carries from one state to the next: rebuilt by replaying the transitions. */
 export interface MultiTaskData {
   opening: OrchestratorOpening;
-  /** How many `propose_subagent` handoffs were accepted: the Subagent keys count from 1. */
+  /** How many Subagents were proposed so far (one handoff may propose several): the Subagent keys count from 1. */
   proposed: number;
-  /** The outcome of the last Subagent the orchestrator proposed. */
-  lastOutcome: SubagentOutcome | null;
+  /** The outcomes of the last `propose_subagent` call: one for the single form, one per child for a batch. */
+  lastOutcomes: SubagentOutcome[];
   /** Every Subagent outcome so far, in the order they were proposed (what the reviewer is shown). */
   outcomes: SubagentOutcome[];
   /** The submission under review (or the last one rejected). */
@@ -131,21 +293,41 @@ export interface MultiTaskData {
 }
 
 /** The message that starts the orchestrator's work. */
-function orchestratorTaskMessage(prompt: string): string {
-  return [
-    "## Task",
-    prompt,
-    "",
-    "You are the orchestrator of this multi-task Session: you are read-only, and you split the work into Subagents.",
+function orchestratorTaskMessage(prompt: string, writes: boolean): string {
+  const lines = ["## Task", prompt, ""];
+  if (writes) {
+    lines.push(
+      "You are the orchestrator of this multi-task Session: you split the work into Subagents, and this Session " +
+        "was launched with `orchestratorWrites`, so /sandbox is **your own Overlay** of the Sandbox: what you " +
+        "write there is yours alone until it is integrated. Nothing merges automatically, so your Overlay is " +
+        "integrated fast-forward when the reviewer accepts your result, and a path a Subagent changed in the " +
+        "meantime that you also changed is a Conflict (nothing of yours is applied and the Session fails). " +
+        "Prefer writing the files no Subagent owns.",
+    );
+  } else {
+    lines.push(
+      "You are the orchestrator of this multi-task Session: you are read-only, and you split the work into " +
+        "Subagents. /sandbox is a read-only view of the Sandbox as it stands, refreshed for every turn of yours.",
+    );
+  }
+  lines.push(
     "",
     `- Call ${PROPOSE_SUBAGENT} with a child workflow (\`one-shot\`, \`planned-one-shot\` or \`multi-task\`), a clear ` +
       "brief (the goal, the paths it owns, its acceptance criteria) and optionally the name of a Tier of this " +
-      "Session. One Subagent runs at a time; its report, its own reviewer's verdict and whether its Checkpoints " +
-      "integrated come back to you on your next turn.",
+      "Session. One call may propose several Subagents at once (`subagents: [{ workflow, brief, tier? }, …]`, at " +
+      `most ${MAX_SUBAGENTS_PER_BATCH}): they run in parallel, each in its own Overlay over the Sandbox as it is ` +
+      "now, and their outcomes come back to you together.",
+    `- Each outcome carries the Subagent's report, its own reviewer's verdict and whether its Checkpoints were ` +
+      "integrated. Integration is fast-forward only: a Checkpoint whose changed paths moved in the Sandbox since " +
+      `its base is not applied, and you are given those paths with both versions. That is not an error — propose ` +
+      `an integration worker for it: ${PROPOSE_SUBAGENT} { workflow: "one-shot", brief: <both versions and what the ` +
+      `combined result must be>, tier: "${INTEGRATION_TIER_NAME}" } — its worker is the bundled Integration Worker ` +
+      "definition and its reviewer is the Session's reviewer.",
     "- Check what each Subagent really produced in /sandbox before you decide what happens next.",
     `- When the whole task is done, call ${MT_SUBMIT_RESULT} with a summary, a report and the artifacts.`,
     "- A control tool must be the only tool call in its turn.",
-  ].join("\n");
+  );
+  return lines.join("\n");
 }
 
 function outcomeLines(outcome: SubagentOutcome): string[] {
@@ -167,12 +349,15 @@ function outcomeLines(outcome: SubagentOutcome): string[] {
       `  - Conflict: its Checkpoint was not applied; both sides changed: ` +
         `${outcome.conflictPaths.length === 0 ? "(no paths reported)" : outcome.conflictPaths.join(", ")}`,
     );
+    if (outcome.conflictReport !== null) {
+      for (const line of outcome.conflictReport.split("\n")) lines.push(`    ${line}`);
+    }
   }
   if (outcome.error !== null) lines.push(`  - Why it did not complete: ${outcome.error}`);
   return lines;
 }
 
-/** The opening that hands a Subagent's outcome back to the orchestrator. */
+/** The opening that hands one Subagent's outcome back to the orchestrator. */
 function subagentOutcomeMessage(outcome: SubagentOutcome): string {
   return [
     `## Subagent ${outcome.id} is over (${outcome.status})`,
@@ -182,6 +367,24 @@ function subagentOutcomeMessage(outcome: SubagentOutcome): string {
     "Decide what happens next: propose another Subagent, or finish the work with " +
       `${MT_SUBMIT_RESULT} { summary, report, artifacts? }.`,
   ].join("\n");
+}
+
+/**
+ * The opening that hands a proposal's outcomes back to the orchestrator: the
+ * single form's one Subagent reads exactly as in ticket 20; a batch lists every
+ * child of the batch, in the order they were proposed.
+ */
+function subagentOutcomesMessage(outcomes: readonly SubagentOutcome[]): string {
+  if (outcomes.length === 1) return subagentOutcomeMessage(outcomes[0] as SubagentOutcome);
+  const ids = outcomes.map((outcome) => outcome.id).join(", ");
+  const lines = [`## Subagents ${ids} are over (proposed together, integrated in this order)`, ""];
+  for (const outcome of outcomes) lines.push(...outcomeLines(outcome), "");
+  lines.push(
+    "Decide what happens next: propose more Subagents (for a Conflict, an integration worker with the Tier " +
+      `\`${INTEGRATION_TIER_NAME}\`), or finish the work with ` +
+      `${MT_SUBMIT_RESULT} { summary, report, artifacts? }.`,
+  );
+  return lines.join("\n");
 }
 
 /** The opening that sends the orchestrator back with the reviewer's required changes. */
@@ -246,9 +449,19 @@ function reviewerOverallMessage(
 export const MULTI_TASK_DEFINITION: WorkflowDefinition<MultiTaskData> = {
   name: MULTI_TASK_WORKFLOW,
   title:
-    "Multi-task: a read-only orchestrator delegates to Subagents one at a time, and a reviewer accepts its overall result.",
+    "Multi-task: an orchestrator delegates to Subagents (one at a time or several in parallel) and a reviewer " +
+    "accepts its overall result; the option orchestratorWrites gives the orchestrator its own Overlay to write in.",
+  options: MULTI_TASK_OPTIONS,
   slots: [
-    { id: "orchestrator", role: "orchestrator", name: "Orchestrator", overlay: "read-only" },
+    {
+      id: "orchestrator",
+      role: "orchestrator",
+      name: "Orchestrator",
+      overlay: "read-only",
+      // With the `orchestratorWrites` option the orchestrator writes in an
+      // Overlay of its own, integrated fast-forward when its result is accepted.
+      overlayWhen: { option: ORCHESTRATOR_WRITES_OPTION, overlay: "persistent" },
+    },
     { id: "reviewer", role: "reviewer", name: "Reviewer", overlay: "scratch", notes: "reviewer" },
   ],
   controlTools: MULTI_TASK_CONTROL_TOOLS,
@@ -257,7 +470,7 @@ export const MULTI_TASK_DEFINITION: WorkflowDefinition<MultiTaskData> = {
   initialData: (): MultiTaskData => ({
     opening: "task",
     proposed: 0,
-    lastOutcome: null,
+    lastOutcomes: [],
     outcomes: [],
     submission: null,
     acceptedSubmission: null,
@@ -275,17 +488,31 @@ export const MULTI_TASK_DEFINITION: WorkflowDefinition<MultiTaskData> = {
       legal: [PROPOSE_SUBAGENT, MT_SUBMIT_RESULT],
       // The read-only default view: `overlay: "read-only"` on the Slot mounts
       // the current Sandbox stack read-only for every one of its phases.
-      opening: ({ data, prompt }): OpeningMessage => {
-        if (data.opening === "subagent-result" && data.lastOutcome !== null) {
-          return { purpose: "subagent-result", text: subagentOutcomeMessage(data.lastOutcome) };
+      opening: ({ data, prompt, host }): OpeningMessage => {
+        if (data.opening === "subagent-result" && data.lastOutcomes.length > 0) {
+          return { purpose: "subagent-result", text: subagentOutcomesMessage(data.lastOutcomes) };
         }
         if (data.opening === "changes-requested" && data.changes !== null) {
           return { purpose: "changes-requested", text: orchestratorChangesRequestedMessage(data.changes) };
         }
-        return { purpose: "task", text: orchestratorTaskMessage(prompt) };
+        return {
+          purpose: "task",
+          text: orchestratorTaskMessage(prompt, host.options[ORCHESTRATOR_WRITES_OPTION] === true),
+        };
       },
       validate: (tool, params, context) => {
-        if (tool === PROPOSE_SUBAGENT) return context.host.validateSubagentProposal(params);
+        if (tool === PROPOSE_SUBAGENT) {
+          // One call may name one Subagent or a batch: read the arguments
+          // first, then let the Factory check each child (its Workflow, its
+          // Tier, its bindings). A refusal changes nothing.
+          const parsed = parseSubagentProposals(params);
+          if (!parsed.ok) return parsed.reason;
+          for (const child of parsed.children) {
+            const reason = context.host.validateSubagentProposal({ ...child });
+            if (reason !== null) return reason;
+          }
+          return null;
+        }
         if (tool === MT_SUBMIT_RESULT) {
           if (stringParam(params.summary, "") === "") return "give a one-line summary in `summary`.";
           if (stringParam(params.report, "") === "") return "say what was done and verified in `report`.";
@@ -299,27 +526,35 @@ export const MULTI_TASK_DEFINITION: WorkflowDefinition<MultiTaskData> = {
           host.log("the orchestrator submitted its result");
           return "reviewer_reviewing";
         }
-        // propose_subagent: the accepted call's ordinal is the Subagent's
-        // deterministic key, so a replay names the same child, transcripts
-        // and Checkpoint keys.
-        const workflow = stringParam(handoff.params.workflow, "");
-        const brief = typeof handoff.params.brief === "string" ? handoff.params.brief.trim() : "";
-        const tier = stringParam(handoff.params.tier, "");
-        data.proposed += 1;
-        const outcome = await host.runSubagent({
-          key: String(data.proposed),
-          workflow,
-          brief,
-          ...(tier === "" ? {} : { tier }),
-        });
-        data.lastOutcome = outcome;
-        data.outcomes.push(outcome);
+        // propose_subagent: the Subagent keys are the ordinals of the children
+        // in proposal order, allocated before any child starts, so a replay
+        // names the same children, transcripts and Checkpoint keys.
+        const parsed = parseSubagentProposals(handoff.params);
+        if (!parsed.ok) throw new Error(`the orchestrator's proposal was accepted but cannot be read: ${parsed.reason}`);
+        const requests: SubagentRequest[] = parsed.children.map((child, index) => ({
+          key: String(data.proposed + index + 1),
+          workflow: child.workflow,
+          brief: child.brief,
+          ...(child.tier === undefined ? {} : { tier: child.tier }),
+        }));
+        data.proposed += requests.length;
+        // One Subagent runs through `runSubagent`; a batch runs in parallel
+        // through `runSubagents`, which applies their Integrations in proposal
+        // order once they are all over.
+        const outcomes =
+          requests.length === 1
+            ? [await host.runSubagent(requests[0] as SubagentRequest)]
+            : await host.runSubagents(requests);
+        data.lastOutcomes = outcomes;
+        data.outcomes.push(...outcomes);
         data.opening = "subagent-result";
-        host.log(
-          `the Subagent ${outcome.id} (${outcome.workflow}) ended ${outcome.status}` +
-            `, integration ${outcome.integration}` +
-            `${outcome.conflictPaths.length === 0 ? "" : `: ${outcome.conflictPaths.join(", ")}`}`,
-        );
+        for (const outcome of outcomes) {
+          host.log(
+            `the Subagent ${outcome.id} (${outcome.workflow}) ended ${outcome.status}` +
+              `, integration ${outcome.integration}` +
+              `${outcome.conflictPaths.length === 0 ? "" : `: ${outcome.conflictPaths.join(", ")}`}`,
+          );
+        }
         return "orchestrator_working";
       },
     },
@@ -339,6 +574,21 @@ export const MULTI_TASK_DEFINITION: WorkflowDefinition<MultiTaskData> = {
         if (handoff.tool === MT_ACCEPT_RESULT) {
           data.acceptedSubmission = data.submission;
           data.verdict = stringParam(handoff.params.feedback, "accepted");
+          if (host.options[ORCHESTRATOR_WRITES_OPTION] === true) {
+            // With `orchestratorWrites` the orchestrator wrote in an Overlay of
+            // its own: freeze it and integrate it fast-forward now, before the
+            // Session's Final approval. Nothing merges automatically, so a path
+            // a Subagent changed since the orchestrator's Overlay was opened that
+            // the orchestrator also changed throws here (the Session fails with
+            // the paths) and nothing of the orchestrator's Overlay is applied.
+            const checkpoint = await host.checkpoint("orchestrator", {
+              key: `orchestrator:${data.rounds}`,
+              label: "the orchestrator's own work",
+            });
+            host.log(`the orchestrator's own Overlay was frozen into Checkpoint ${checkpoint.id}`);
+            await host.integrate("orchestrator");
+            host.log("the orchestrator's own Checkpoint was integrated");
+          }
           await host.deleteNotes("reviewer");
           host.log(`the reviewer accepted the orchestrator's result: ${data.verdict}`);
           return autoApproveFinal ? "completed" : "awaiting_final_approval";

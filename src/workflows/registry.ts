@@ -45,6 +45,13 @@ export function workflowInfoOf(workflow: RegisteredWorkflow): WorkflowInfo {
     defaultBindings: Object.fromEntries(
       Object.entries(workflow.defaultBindings ?? {}).map(([slot, binding]) => [slot, binding.definition]),
     ),
+    options: Object.entries(workflow.options ?? {}).map(([name, spec]) => ({
+      name,
+      type: spec.type,
+      default: spec.default,
+      description: spec.description,
+      slots: workflow.slots.filter((slot) => slot.overlayWhen?.option === name).map((slot) => slot.id),
+    })),
   };
 }
 

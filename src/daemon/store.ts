@@ -39,7 +39,7 @@ import {
 import { utcDayOf } from "../usage/cost.ts";
 
 /** Schema version written by this build. */
-export const SCHEMA_VERSION = 15;
+export const SCHEMA_VERSION = 16;
 
 const MIGRATIONS: string[] = [
   // 1: the configuration records and the Factory's own metadata.
@@ -305,6 +305,13 @@ const MIGRATIONS: string[] = [
   ALTER TABLE sessions ADD COLUMN subagents TEXT NOT NULL DEFAULT '[]';
   ALTER TABLE agents ADD COLUMN subagent_id TEXT;
   `,
+  // 16: Workflow options (ticket 21): the effective options of the Session's
+  // Workflow, by name (`{"orchestratorWrites": true}`), as JSON. `{}` for a
+  // Workflow that declares none. Persisted so a resumed Session runs with the
+  // options it was launched with.
+  `
+  ALTER TABLE sessions ADD COLUMN options TEXT NOT NULL DEFAULT '{}';
+  `,
 ];
 
 /** One Slot's resolved binding as stored on a Session (ticket 18). */
@@ -339,6 +346,8 @@ export interface SessionRow {
   tiers: Tier[];
   /** The Session's Subagents (ticket 20), in proposal order; their Agents are read from the agents table. */
   subagents: Subagent[];
+  /** The effective Workflow options of the Session (ticket 21), by name; `{}` when its Workflow declares none. */
+  options: Record<string, boolean>;
   error: string | null;
   /** True once the Session was archived (ticket 14): its Layers, caches and scratch are gone. */
   archived: boolean;
@@ -617,6 +626,8 @@ export interface NewSession {
   bindings?: readonly ResolvedSlotBindingRow[];
   /** The Tiers defined at launch (ticket 20). */
   tiers?: readonly Tier[];
+  /** The effective Workflow options of the Session (ticket 21). */
+  options?: Readonly<Record<string, boolean>>;
   /** The email addresses the Session's notifications go to (ticket 15). */
   recipients?: readonly string[];
 }
@@ -658,6 +669,7 @@ interface RawSession {
   plan: string | null;
   tiers: string;
   subagents: string;
+  options: string;
   error: string | null;
   archived: number;
   archived_at: string | null;
@@ -953,7 +965,7 @@ function toProviderModelRow(row: RawProviderModel): ProviderModelRow {
 }
 
 const SESSION_COLUMNS =
-  "SELECT id, workflow, prompt, model, auto_approve_final, status, paused, pause_reason, recipients, environment, image, secrets, skills, bindings, plan, tiers, subagents, error, archived, archived_at, finished_at, created_at, updated_at";
+  "SELECT id, workflow, prompt, model, auto_approve_final, status, paused, pause_reason, recipients, environment, image, secrets, skills, bindings, plan, tiers, subagents, options, error, archived, archived_at, finished_at, created_at, updated_at";
 const TOMBSTONE_COLUMNS =
   "SELECT session_id, workflow, model, title, project, created_at, finished_at, archived_at, deleted_at, outcome_status, outcome_error, usage, pr_links";
 const NOTIFICATION_COLUMNS =
@@ -1072,6 +1084,22 @@ function parseSubagents(raw: string | null | undefined): Subagent[] {
   }
 }
 
+/** Parse stored Workflow options (ticket 21); anything unreadable is dropped rather than crashing the daemon. */
+function parseOptions(raw: string | null | undefined): Record<string, boolean> {
+  if (raw === null || raw === undefined || raw.trim() === "") return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const out: Record<string, boolean> = {};
+    for (const [key, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof value === "boolean") out[key] = value;
+    }
+    return out;
+  } catch {
+    return {};
+  }
+}
+
 function toSkillRow(row: RawSkill): SkillRow {
   return {
     name: row.name,
@@ -1106,6 +1134,7 @@ function toSessionRow(row: RawSession): SessionRow {
     plan: parsePlan(row.plan),
     tiers: parseTiers(row.tiers),
     subagents: parseSubagents(row.subagents),
+    options: parseOptions(row.options),
     error: row.error,
     archived: row.archived === 1,
     archivedAt: row.archived_at ?? null,
@@ -1369,9 +1398,9 @@ export class FactoryStore {
       .prepare(
         `INSERT INTO sessions
            (id, workflow, prompt, model, auto_approve_final, status, paused, pause_reason, recipients, environment,
-            image, secrets, skills, bindings, tiers, subagents, error, archived, archived_at, finished_at,
+            image, secrets, skills, bindings, tiers, subagents, options, error, archived, archived_at, finished_at,
             created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, '[]', NULL, 0, NULL, ?, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, '[]', ?, NULL, 0, NULL, ?, ?, ?)`,
       )
       .run(
         session.id,
@@ -1388,6 +1417,7 @@ export class FactoryStore {
         JSON.stringify([...(session.skills ?? [])]),
         JSON.stringify([...(session.bindings ?? [])]),
         JSON.stringify([...(session.tiers ?? [])]),
+        JSON.stringify({ ...(session.options ?? {}) }),
         finished,
         now,
         now,

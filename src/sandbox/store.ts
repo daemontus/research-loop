@@ -36,6 +36,7 @@ import { spawnSync } from "node:child_process";
 import { errorMessage } from "../errors.ts";
 import {
   copyDeltaTree,
+  copyLayerPaths,
   copyMergedView,
   detectChanges,
   manifestOf,
@@ -228,12 +229,23 @@ export interface ReviewViewOptions {
 
 export interface IntegrateOptions {
   /**
-   * Paths to leave out of the Conflict check: Cache paths and files matched
-   * by `.gitignore` (tickets 08 and 21 pass a predicate; one-shot passes
-   * none). Exclusion never applies to integration itself, only to Conflict
-   * detection.
+   * Paths this Integration leaves out (tickets 08 and 21): a Cache path, or a
+   * file matched by a `.gitignore` of a repository in the Sandbox. The Factory
+   * passes one predicate for both (`isDerivedPath` plus the `.gitignore`
+   * matcher); a caller that passes none excludes nothing.
+   *
+   * An excluded path is left out of the **Conflict check** (it can neither
+   * cause one nor be named by one) **and out of the integrated Layer**: it is
+   * dropped — not copied into a new top Layer — so two Subagents that both
+   * build a `target/` directory never collide, and the build output never
+   * reaches the Sandbox's Layers or a flattened Sandbox. A dropped deletion is
+   * dropped too: nothing of the Checkpoint ever removes a file that is not in
+   * the integrated Layer.
+   *
+   * `isDirectory` says whether the path is a directory in the Checkpoint's own
+   * tree, which a `.gitignore` rule ending in `/` needs.
    */
-  exclude?: (path: string) => boolean;
+  exclude?: (path: string, isDirectory: boolean) => boolean;
 }
 
 export interface SandboxStoreOptions {
@@ -400,6 +412,18 @@ export class SandboxStore {
   getLayer(id: string): LayerInfo | null {
     const record = this.#state.layers[id];
     return record === undefined ? null : asLayerInfo(record);
+  }
+
+  /**
+   * The Layer trees behind a stack of Layer ids **top first** — the order
+   * `readStackPath` and `ignoreRulesOfLayers` take — for reading paths on the
+   * host without mounting a view (ticket 21: the Integration's `.gitignore`
+   * matcher and the Conflict report read a few files out of a stack). Note
+   * that `stack()` is bottom first: reverse it, or the bottom Layer wins.
+   * Reads nothing and changes nothing.
+   */
+  lowersOf(ids: readonly string[]): LowerLayer[] {
+    return this.#lowersOf(ids);
   }
 
   /** One Checkpoint's metadata. */
@@ -646,6 +670,14 @@ export class SandboxStore {
    *
    * Idempotent: integrating a Checkpoint that is already in the stack is
    * `applied` and changes nothing. No content is ever combined.
+   *
+   * `options.exclude` leaves paths out of both the Conflict check and the
+   * integrated Layer (ticket 21): when any change of the Checkpoint is
+   * excluded, the Layer that becomes the new top is a **filtered copy** of the
+   * Checkpoint holding only its kept changes, and a Checkpoint whose every
+   * change is excluded adds no Layer at all (it is `applied`, and the Sandbox
+   * is unchanged). The Checkpoint itself is untouched — it is immutable, and a
+   * Review view of it still shows what its Agent produced.
    */
   integrate(checkpoint: Checkpoint | string, options: IntegrateOptions = {}): IntegrationResult {
     this.#assertOpen();
@@ -658,39 +690,122 @@ export class SandboxStore {
       return { status: "applied", layer: asLayerInfo(record) };
     }
     const exclude = options.exclude ?? (() => false);
+    // Whether a changed path is a directory in the Layer that holds it: what a
+    // `.gitignore` rule ending in `/` needs to know. Read once per path.
+    const dirCache = new Map<string, boolean>();
+    const isDirIn = (layerId: string, rel: string): boolean => {
+      const key = `${layerId}\u0000${rel}`;
+      const cached = dirCache.get(key);
+      if (cached !== undefined) return cached;
+      let dir = false;
+      try {
+        dir = fs.lstatSync(path.join(layerTreePath(this.root, layerId), ...rel.split("/"))).isDirectory();
+      } catch {
+        dir = false;
+      }
+      dirCache.set(key, dir);
+      return dir;
+    };
     const base = record.base;
     const stack = this.#state.stack;
     const isPrefix = base.length <= stack.length && base.every((id, index) => stack[index] === id);
     if (!isPrefix) {
       // The stack was replaced (flattened) or reordered since the Checkpoint's base.
       const paths = record.changes
+        .filter((change) => !exclude(change.path, isDirIn(cpId, change.path)))
         .map((change) => change.path)
-        .filter((p) => !exclude(p))
         .sort();
       return { status: "conflict", checkpointId: cpId, paths };
     }
 
     const aboveChanges = stack
       .slice(base.length)
-      .flatMap((id) => this.#recordOf(id).changes)
-      .filter((change) => !exclude(change.path));
+      .flatMap((id) => this.#recordOf(id).changes.map((change) => ({ layer: id, change })))
+      .filter(({ layer, change }) => !exclude(change.path, isDirIn(layer, change.path)));
     const conflicts = new Set<string>();
     for (const change of record.changes) {
-      if (exclude(change.path)) continue;
+      if (exclude(change.path, isDirIn(cpId, change.path))) continue;
       for (const other of aboveChanges) {
-        if (pathsOverlap(change.path, other.path)) {
+        if (pathsOverlap(change.path, other.change.path)) {
           conflicts.add(change.path);
-          conflicts.add(other.path);
+          conflicts.add(other.change.path);
         }
       }
     }
     if (conflicts.size > 0) {
       return { status: "conflict", checkpointId: cpId, paths: [...conflicts].sort() };
     }
-    this.#state.stack.push(cpId);
-    this.#persist();
-    this.#log(`sandbox ${this.root}: integrated Checkpoint ${cpId} as the new top Layer`);
-    return { status: "applied", layer: asLayerInfo(record) };
+
+    // Everything kept: the Checkpoint becomes the new top Layer as it is.
+    const keptChanges = record.changes.filter((change) => !exclude(change.path, isDirIn(cpId, change.path)));
+    if (keptChanges.length === record.changes.length) {
+      this.#state.stack.push(cpId);
+      this.#persist();
+      this.#log(`sandbox ${this.root}: integrated Checkpoint ${cpId} as the new top Layer`);
+      return { status: "applied", layer: asLayerInfo(record) };
+    }
+    // Some changes are excluded: the new top Layer holds only the kept ones.
+    const dropped = record.changes.length - keptChanges.length;
+    const keptPaths = new Set(keptChanges.map((change) => change.path));
+    const droppedPaths = record.changes
+      .filter((change) => !keptPaths.has(change.path))
+      .map((change) => change.path);
+    const finalChanges = keptChanges.filter((change) => {
+      if (!isDirIn(cpId, change.path)) return true;
+      // A directory that exists only to hold excluded files is dropped with them.
+      const holdsDropped = droppedPaths.some((path_) => path_.startsWith(`${change.path}/`));
+      const holdsKept = [...keptPaths].some((path_) => path_.startsWith(`${change.path}/`));
+      return !(holdsDropped && !holdsKept);
+    });
+    if (finalChanges.length === 0) {
+      this.#log(
+        `sandbox ${this.root}: integrated Checkpoint ${cpId}: all ${dropped} of its changed paths are excluded ` +
+          "(Cache paths or files matched by .gitignore); nothing was added to the stack",
+      );
+      return { status: "applied", layer: asLayerInfo(record) };
+    }
+    const newId = `L${String(this.#state.nextLayer).padStart(4, "0")}`;
+    const tmpDir = path.join(this.root, "tmp", `integrate-${newId}-${crypto.randomBytes(4).toString("hex")}`);
+    const tmpTree = path.join(tmpDir, "tree");
+    let copied: { entries: number; opaqueDirs: string[] };
+    try {
+      copied = copyLayerPaths(
+        layerTreePath(this.root, cpId),
+        tmpTree,
+        finalChanges.map((change) => change.path),
+        newId,
+      );
+      const manifest = manifestOf(tmpTree);
+      const layerDir = path.join(this.root, "layers", newId);
+      if (fs.existsSync(layerDir)) removeTree(layerDir);
+      fs.mkdirSync(layerDir, { recursive: true, mode: 0o700 });
+      fs.renameSync(tmpTree, layerTreePath(this.root, newId));
+      const integrated: LayerRecord = {
+        id: newId,
+        kind: "checkpoint",
+        label: `${record.label} (integrated without ${dropped} excluded path${dropped === 1 ? "" : "s"})`,
+        createdAt: now(),
+        base: [...record.base],
+        changes: finalChanges.map((change) => ({ ...change })),
+        opaqueDirs: copied.opaqueDirs,
+        manifestHash: manifest.hash,
+        bytes: manifest.bytes,
+        diskBytes: manifest.diskBytes,
+        entries: manifest.entries,
+        ...(record.origin === undefined ? {} : { origin: record.origin }),
+      };
+      this.#state.layers[newId] = integrated;
+      this.#state.nextLayer += 1;
+      this.#state.stack.push(newId);
+      this.#persist();
+      this.#log(
+        `sandbox ${this.root}: integrated Checkpoint ${cpId} as ${newId} without ${dropped} excluded ` +
+          `path${dropped === 1 ? "" : "s"} (${finalChanges.length} kept)`,
+      );
+      return { status: "applied", layer: asLayerInfo(integrated) };
+    } finally {
+      removeTree(tmpDir);
+    }
   }
 
   // -------------------------------------------------------------------------

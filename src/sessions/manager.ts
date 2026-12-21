@@ -157,9 +157,19 @@ import type { MailTransport } from "../notifications/mail.ts";
 import { normalizeEmailRecipients } from "../notifications/recipients.ts";
 import { IdleMonitor } from "./idle.ts";
 import { AgentDefinitionService } from "../agents/definitions.ts";
-import { MAX_NUDGES, nudgeMessage, runWorkflow, type PhaseRequest, type WorkflowEngineHost } from "../workflows/engine.ts";
+import {
+  MAX_NUDGES,
+  effectiveSlot,
+  nudgeMessage,
+  runWorkflow,
+  type PhaseRequest,
+  type WorkflowEngineHost,
+} from "../workflows/engine.ts";
 import { WorkflowRegistry, type RegisteredWorkflow } from "../workflows/registry.ts";
 import { ONE_SHOT_WORKFLOW } from "../workflows/one-shot.ts";
+import { INTEGRATION_TIER } from "../workflows/multi-task.ts";
+import { conflictEntries, renderConflictReport } from "../sandbox/conflicts.ts";
+import { ignoreRulesOfLayers } from "../sandbox/gitignore.ts";
 import type {
   SkillProposal,
   SlotSpec,
@@ -279,6 +289,15 @@ interface RunningSession {
   scopes: Map<string | null, RunScope>;
   /** Every Subagent record of the Session, in proposal order (persisted on the Session, ticket 20). */
   subagents: Subagent[];
+  /** The effective Workflow options of the Session (ticket 21), by name. */
+  options: Record<string, boolean>;
+  /**
+   * Integrations a Subagent's own Workflow asked for while it ran inside a
+   * batch (ticket 21): `subagentId -> Slot ids`, in the order they were asked
+   * for. They are applied when the whole batch is over, in proposal order, so
+   * the Layer order of siblings is deterministic under replay.
+   */
+  pendingIntegrations: Map<string, string[]>;
   /** The Notes names opened for this Session (scoped to Subagents), to clean up on failure or abort. */
   notes: Set<string>;
   /** Every Slot Environment's Cache paths, as the Sandbox store's derived paths. */
@@ -388,8 +407,12 @@ function scopedNameOf(scopeId: string | null, name: string): string {
   return scopeId === null ? name : `${scopeId}.${name}`;
 }
 
-/** The outcome a finished Subagent record hands back to its parent orchestrator (ticket 20). */
-function outcomeOfSubagent(record: Subagent): SubagentOutcome {
+/**
+ * The outcome a finished Subagent record hands back to its parent orchestrator
+ * (ticket 20). `conflictReport` is the both-versions text of a Conflict
+ * (ticket 21), read from the Session's data directory by the caller.
+ */
+function outcomeOfSubagent(record: Subagent, conflictReport: string | null = null): SubagentOutcome {
   const status: SubagentOutcome["status"] =
     record.status === "completed" ? "completed" : record.status === "aborted" ? "aborted" : "failed";
   return {
@@ -404,8 +427,42 @@ function outcomeOfSubagent(record: Subagent): SubagentOutcome {
     verdict: record.verdict,
     integration: record.integration,
     conflictPaths: [...record.conflictPaths],
+    conflictReport: record.integration === "conflict" ? conflictReport : null,
     error: record.error,
   };
+}
+
+/**
+ * Where the Conflict report of one Subagent's Checkpoint is kept (ticket 21):
+ * `<home>/sessions/<sessionId>/subagents/<subagentId>/conflict-<checkpoint>.md`.
+ * It is written once, when the Conflict happens, and read back whenever the
+ * Subagent's outcome is handed to its parent — so a restart that replays the
+ * transition hands the orchestrator the same text it would have got before the
+ * crash.
+ */
+function conflictReportFile(home: string, sessionId: string, subagentId: string, checkpointId: string): string {
+  return path.join(home, "sessions", sessionId, "subagents", subagentId, `conflict-${checkpointId}.md`);
+}
+
+/** The Conflict reports of one Subagent, in Checkpoint order, or null when it had no Conflict. */
+function readConflictReport(home: string, sessionId: string, subagentId: string): string | null {
+  const dir = path.join(home, "sessions", sessionId, "subagents", subagentId);
+  let names: string[];
+  try {
+    names = fs.readdirSync(dir).sort();
+  } catch {
+    return null;
+  }
+  const reports: string[] = [];
+  for (const name of names) {
+    if (!name.startsWith("conflict-") || !name.endsWith(".md")) continue;
+    try {
+      reports.push(fs.readFileSync(path.join(dir, name), "utf8"));
+    } catch {
+      continue;
+    }
+  }
+  return reports.length === 0 ? null : reports.join("\n\n");
 }
 
 /** Options for the Factory's Session manager. */
@@ -625,6 +682,7 @@ function toSession(
     bindings: row.bindings,
     plan: row.plan,
     tiers: row.tiers,
+    options: { ...row.options },
     subagents,
     agents,
   };
@@ -632,6 +690,61 @@ function toSession(
 
 function invalid(message: string): FactoryError {
   return new FactoryError(400, "invalid_request", message);
+}
+
+/**
+ * The generic tools a Slot's Agent is actually given (ticket 21): its Agent
+ * definition's `allowedTools`, except that a Slot its Workflow declares
+ * `read-only` and a Workflow option turns into a writer (`SlotSpec.overlayWhen`)
+ * gets **every** generic tool the Factory offers. The definition of a
+ * read-only Slot — the bundled `orchestrator`, say — lists read tools because
+ * the Slot is read-only; when the Session is launched with `orchestratorWrites`
+ * the orchestrator has an Overlay of its own to write in, and a tool list that
+ * cannot write would make the option useless.
+ */
+function allowedToolsFor(
+  slot: SlotSpec,
+  declaration: SlotSpec,
+  definition: { allowedTools: readonly string[] },
+  options: Readonly<Record<string, boolean>> | undefined,
+): string[] {
+  if (declaration.overlay === "read-only" && slot.overlay !== "read-only") return [...AGENT_GENERIC_TOOLS];
+  return [...definition.allowedTools];
+}
+
+/**
+ * Resolve a launch's Workflow options (ticket 21): the effective set is the
+ * Workflow's declared defaults with the launch's `options` applied. A key the
+ * Workflow does not declare, or a value that is not a boolean, is a
+ * `400 invalid_request` — raised before the Session, its Sandbox or its Agents
+ * exist.
+ */
+function resolveWorkflowOptions(
+  workflow: RegisteredWorkflow,
+  requested: Readonly<Record<string, boolean>> | undefined,
+): Record<string, boolean> {
+  const declared = workflow.options ?? {};
+  const names = Object.keys(declared);
+  const effective: Record<string, boolean> = {};
+  for (const [name, spec] of Object.entries(declared)) effective[name] = spec.default;
+  for (const [name, value] of Object.entries(requested ?? {})) {
+    if (declared[name] === undefined) {
+      throw invalid(
+        `the ${workflow.name} Workflow has no option ${JSON.stringify(name)}: ` +
+          (names.length === 0
+            ? "it declares no options"
+            : `its options are ${names.map((entry) => JSON.stringify(entry)).join(", ")}`),
+      );
+    }
+    if (typeof value !== "boolean") {
+      throw invalid(
+        `the option ${JSON.stringify(name)} of the ${workflow.name} Workflow is a ${declared[name]?.type ?? "boolean"}: ` +
+          "give `true` or `false`",
+      );
+    }
+    effective[name] = value;
+  }
+  return effective;
 }
 
 /** The text of a replayed system-prompt entry, or null when there is none. */
@@ -1787,7 +1900,8 @@ export class Factory {
     // an unknown definition, a missing binding, an unknown skill, a model that
     // cannot be used or an unknown/unbuilt Environment is a 400 here, leaving
     // no Session, no Sandbox, no consumed upload and no Container behind.
-    const { bindings, slots } = await this.#resolveBindings(workflow, request);
+    const options = resolveWorkflowOptions(workflow, request.options);
+    const { bindings, slots } = await this.#resolveBindings(workflow, request, options);
     // The Tiers defined at launch (ticket 20): their names, binding keys and
     // what the bindings name are checked before anything is created too.
     const tiers = await this.#resolveTiers(request.tiers ?? []);
@@ -1838,6 +1952,7 @@ export class Factory {
         skills: verifiedSkills.map((skill) => ({ name: skill.name, contentHash: skill.contentHash })),
         bindings,
         tiers,
+        options,
         recipients,
       });
       for (const binding of bindings) {
@@ -1864,7 +1979,8 @@ export class Factory {
         `${grants.length === 0 ? "" : `, Secrets granted: ${grants.join(", ")}`}` +
         `${verifiedSkills.length === 0 ? "" : `, skills: ${verifiedSkills.map((skill) => skill.name).join(", ")}`}` +
         `${autoApproveFinal ? ", final approval auto-approved" : ""}; slots ${bindingLog}` +
-        `${tiers.length === 0 ? "" : `; Tiers: ${tiers.map((tier) => tier.name).join(", ")}`})` +
+        `${tiers.length === 0 ? "" : `; Tiers: ${tiers.map((tier) => tier.name).join(", ")}`}` +
+        `${Object.keys(options).length === 0 ? "" : `; options ${JSON.stringify(options)}`})` +
         `${recipients.length === 0 ? "" : `; notifications go to ${recipients.join(", ")}`}`,
     );
     this.#startRun(sessionId, new SessionGate(false), slots, grants);
@@ -1886,6 +2002,7 @@ export class Factory {
   async #resolveBindings(
     workflow: RegisteredWorkflow,
     request: LaunchSessionRequest,
+    options: Readonly<Record<string, boolean>>,
   ): Promise<{ bindings: ResolvedSlotBinding[]; slots: Map<string, RunningSlot> }> {
     const requested = (request.bindings ?? {}) as Record<string, SlotBinding | undefined>;
     const slotIds = workflow.slots.map((slot) => slot.id);
@@ -1948,7 +2065,7 @@ export class Factory {
         environment: resolved.environment.id,
         image: resolved.image.tag,
         skills,
-        allowedTools: [...definition.allowedTools],
+        allowedTools: allowedToolsFor(effectiveSlot(slot, options), slot, definition, options),
       };
       bindings.push(resolvedBinding);
       slots.set(slot.id, { binding: resolvedBinding, environment: resolved.environment, image: resolved.image });
@@ -2422,6 +2539,8 @@ export class Factory {
       slots,
       scopes: new Map(),
       subagents: [],
+      options: {},
+      pendingIntegrations: new Map(),
       notes: new Set(),
       derivedPaths: [],
       agents: [],
@@ -2467,9 +2586,14 @@ export class Factory {
       );
     }
     running.subagents = row.subagents.map((subagent) => ({ ...subagent, agents: [] }));
+    // The Workflow options the Session was launched with (ticket 21): the
+    // effective set was stored on the Session, so a resumed Session runs with
+    // the same options (the orchestrator's Overlay included).
+    running.options = { ...row.options };
     // The Slots of the Workflow, each with its launch binding, Environment and
     // image: the bindings were resolved at launch and stored on the Session,
-    // so recovery rebuilds exactly the Agents the Session had.
+    // so recovery rebuilds exactly the Agents the Session had. A Slot's
+    // overlay is the one its Workflow's option selects for this Session.
     const slotList = workflow.slots.map((slot) => {
       const slotRun = running.slots.get(slot.id);
       if (slotRun === undefined) {
@@ -2477,7 +2601,12 @@ export class Factory {
           `the Session ${sessionId} has no binding for the ${workflow.name} Slot ${JSON.stringify(slot.id)} (${slot.role})`,
         );
       }
-      return { slot, binding: slotRun.binding, environment: slotRun.environment, image: slotRun.image };
+      return {
+        slot: effectiveSlot(slot, running.options),
+        binding: slotRun.binding,
+        environment: slotRun.environment,
+        image: slotRun.image,
+      };
     });
     const environments = [...new Map(slotList.map((entry) => [entry.environment.id, entry.environment])).values()];
     running.derivedPaths = [...new Set(environments.flatMap((environment) => derivedPathsOf(environment)))];
@@ -2765,6 +2894,7 @@ export class Factory {
     const sandbox = running.store;
     if (sandbox === null) throw new Error(`the Session ${sessionId} has no Sandbox store open`);
     return {
+      options: running.options,
       log: (line) => this.#log(`session ${sessionId}${scope.id === null ? "" : `: ${scope.id}`}: ${line}`),
       checkpoint: async (slotId, options) => {
         const agent = scope.agents.get(slotId);
@@ -2794,37 +2924,20 @@ export class Factory {
             `the ${workflow.name} Workflow asked to integrate the Slot ${JSON.stringify(slotId)}, which has no persistent Overlay`,
           );
         }
-        for (const checkpointId of overlay.checkpoints) {
-          const result = sandbox.integrate(sandbox.checkpointInfo(checkpointId), {
-            exclude: (path) => isDerivedPath(path, running.derivedPaths),
-          });
-          if (result.status === "conflict") {
-            if (scope.id === null) {
-              throw new Error(
-                `Integration Conflict: the Checkpoint ${checkpointId} changes paths that moved in the Sandbox ` +
-                  `since its base: ${result.paths.join(", ")}`,
-              );
-            }
-            // A Subagent's Conflict is not fatal (ticket 20): the Checkpoint
-            // is not applied, the remaining Checkpoints are left alone, and
-            // the orchestrator is told which paths both sides changed.
-            const paths = [...result.paths].sort();
-            this.#log(
-              `session ${sessionId}: ${scope.id}: Integration Conflict: the Checkpoint ${checkpointId} changes ` +
-                `paths that moved in the Sandbox since its base: ${paths.join(", ")}`,
-            );
-            this.#updateSubagent(running, scope.id, (record) => {
-              record.integration = "conflict";
-              record.conflictPaths = [...new Set([...record.conflictPaths, ...paths])].sort();
-            });
-            break;
-          }
-          if (scope.id !== null) {
-            this.#updateSubagent(running, scope.id, (record) => {
-              if (record.integration === "none") record.integration = "applied";
-            });
-          }
+        if (scope.id !== null) {
+          // A Subagent's Integrations are applied when its whole batch of
+          // siblings is over, in proposal order (ticket 21): which sibling
+          // becomes the Layer below the other is then the same on a replay
+          // after a crash, whatever order the children resumed in.
+          const queued = running.pendingIntegrations.get(scope.id) ?? [];
+          if (!queued.includes(slotId)) queued.push(slotId);
+          running.pendingIntegrations.set(scope.id, queued);
+          this.#log(
+            `session ${sessionId}: ${scope.id}: the ${slotId} Overlay's Checkpoints integrate when the batch is over`,
+          );
+          return;
         }
+        await this.#integrateOverlay(running, scope, slotId);
       },
       deleteNotes: async (name) => {
         const scoped = scopedNameOf(scope.id, name);
@@ -2850,7 +2963,143 @@ export class Factory {
       validateSkillProposal: (params) => this.#validateSkillProposal(running, params),
       validateSubagentProposal: (params) => this.#validateSubagentProposal(running, params),
       runSubagent: async (request) => await this.#runSubagent(running, scope, request),
+      runSubagents: async (requests) => await this.#runSubagents(running, scope, requests),
     };
+  }
+
+  /**
+   * The predicate an Integration excludes paths with (ticket 21): the Session's
+   * Cache paths (`isDerivedPath`), and every file matched by a `.gitignore` of
+   * a repository in the Sandbox — a repository's build output — evaluated
+   * against the tree the Checkpoint would leave behind (the Sandbox stack with
+   * the Checkpoint on top) so a `.gitignore` the Checkpoint itself adds,
+   * changes or deletes counts too.
+   *
+   * The store leaves excluded paths out of the Conflict check **and** out of
+   * the Layer it integrates: they never reach the Sandbox's Layers or a
+   * flattened Sandbox, and a dropped deletion can never remove a file.
+   */
+  #integrationExclude(
+    running: RunningSession,
+    checkpointId: string,
+    changedPaths: number,
+  ): (path: string, isDirectory: boolean) => boolean {
+    const derived = running.derivedPaths;
+    const sandbox = running.store;
+    let matcher: ((path: string, isDirectory: boolean) => boolean) | null = null;
+    if (changedPaths > 0 && sandbox !== null) {
+      try {
+        // Top first, as `readStackPath` takes a stack: the Checkpoint on top of the Sandbox as it stands.
+        const lowers = sandbox.lowersOf([...sandbox.stack(), checkpointId].reverse());
+        const ignore = ignoreRulesOfLayers(lowers);
+        matcher = (path, isDirectory) => ignore.isIgnored(path, isDirectory);
+      } catch (error) {
+        this.#log(
+          `session ${running.id}: could not read the .gitignore rules of the Sandbox for Checkpoint ${checkpointId}: ` +
+            `${errorMessage(error)}; only Cache paths are excluded from this Integration`,
+        );
+      }
+    }
+    return (path: string, isDirectory: boolean): boolean =>
+      isDerivedPath(path, derived) || (matcher !== null && matcher(path, isDirectory));
+  }
+
+  /**
+   * Integrate every Checkpoint of one Slot's persistent Overlay into the
+   * Sandbox stack, fast-forward only, with the Integration's exclusions.
+   *
+   * At the Session's own Workflow run a Conflict throws (the Session fails
+   * naming the paths). Inside a Subagent it is not fatal (ticket 20): nothing
+   * of that Checkpoint is applied, the later Checkpoints of the same Overlay
+   * are left alone, the Subagent's record says `conflict` with the paths, and
+   * the both-versions report is written for the orchestrator (ticket 21).
+   */
+  async #integrateOverlay(running: RunningSession, scope: RunScope, slotId: string): Promise<void> {
+    const sessionId = running.id;
+    const sandbox = running.store;
+    if (sandbox === null) throw new Error(`the Session ${sessionId} has no Sandbox store open`);
+    const overlay = scope.overlays.get(slotId);
+    if (overlay === undefined) {
+      throw new Error(
+        `the ${scope.workflow.name} Workflow asked to integrate the Slot ${JSON.stringify(slotId)}, which has no persistent Overlay`,
+      );
+    }
+    for (const checkpointId of overlay.checkpoints) {
+      const checkpoint = sandbox.checkpointInfo(checkpointId);
+      const exclude = this.#integrationExclude(running, checkpointId, checkpoint.changes.length);
+      const result = sandbox.integrate(checkpoint, { exclude });
+      if (result.status === "conflict") {
+        if (scope.id === null) {
+          throw new Error(
+            `Integration Conflict: the Checkpoint ${checkpointId} changes paths that moved in the Sandbox ` +
+              `since its base: ${result.paths.join(", ")}`,
+          );
+        }
+        const paths = [...result.paths].sort();
+        this.#log(
+          `session ${sessionId}: ${scope.id}: Integration Conflict: the Checkpoint ${checkpointId} changes ` +
+            `paths that moved in the Sandbox since its base: ${paths.join(", ")}`,
+        );
+        this.#writeConflictReport(running, scope.id, checkpointId, paths);
+        this.#updateSubagent(running, scope.id, (record) => {
+          record.integration = "conflict";
+          record.conflictPaths = [...new Set([...record.conflictPaths, ...paths])].sort();
+        });
+        break;
+      }
+      if (scope.id !== null) {
+        this.#updateSubagent(running, scope.id, (record) => {
+          if (record.integration === "none") record.integration = "applied";
+        });
+      }
+    }
+  }
+
+  /**
+   * Write the Conflict report of one Subagent's Checkpoint (ticket 21): the
+   * conflicting paths with **both versions** — what the Sandbox holds now and
+   * what the Subagent produced — as bounded text, redacted of Secret values.
+   * It is written once: a replay of the same Conflict reads the text the
+   * orchestrator was given before the crash.
+   */
+  #writeConflictReport(running: RunningSession, subagentId: string, checkpointId: string, paths: readonly string[]): void {
+    const sandbox = running.store;
+    if (sandbox === null || paths.length === 0) return;
+    const file = conflictReportFile(this.#home, running.id, subagentId, checkpointId);
+    if (fs.existsSync(file)) return;
+    try {
+      const checkpoint = sandbox.checkpointInfo(checkpointId);
+      // Both stacks top first (`lowersOf` takes them the way `readStackPath` does).
+      const sandboxLowers = sandbox.lowersOf([...sandbox.stack()].reverse());
+      const subagentLowers = sandbox.lowersOf([...checkpoint.base, checkpointId].reverse());
+      const entries = conflictEntries(sandboxLowers, subagentLowers, paths);
+      const text = this.#secrets.redactAll(renderConflictReport(checkpointId, entries));
+      fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(file, `${text}\n`, { mode: 0o600 });
+    } catch (error) {
+      this.#log(
+        `session ${running.id}: could not write the Conflict report of ${subagentId} (${checkpointId}): ` +
+          `${errorMessage(error)}`,
+      );
+    }
+  }
+
+  /**
+   * Apply the Integrations a batch of Subagents queued, in the order their
+   * Subagents were proposed (ticket 21) — never in the order they finished.
+   */
+  async #applyPendingIntegrations(running: RunningSession, subagentIds: readonly string[]): Promise<void> {
+    for (const id of subagentIds) {
+      const slots = running.pendingIntegrations.get(id) ?? [];
+      running.pendingIntegrations.delete(id);
+      if (slots.length === 0) continue;
+      const scope = running.scopes.get(id);
+      if (scope === undefined) continue;
+      for (const slotId of slots) {
+        this.#checkStopped(running);
+        await this.#integrateOverlay(running, scope, slotId);
+      }
+    }
   }
 
   /** The engine host of the Session's own Workflow run: its phases, status, Final approval and log. */
@@ -2944,6 +3193,12 @@ export class Factory {
    * the Session's launch values last). An unknown Tier, an unknown definition,
    * a Role mismatch, a malformed or unknown model, an unknown or unbuilt
    * Environment and an unknown skill throw a `FactoryError`.
+   *
+   * The Tier name `integration` always resolves (ticket 21): a launch's own
+   * Tier of that name wins, and otherwise the multi-task Workflow's implicit
+   * Tier binds the child's worker Slot to the bundled `integration-worker`
+   * definition — the integration worker an orchestrator proposes for a
+   * Conflict.
    */
   #childBindings(
     row: SessionRow,
@@ -2952,14 +3207,19 @@ export class Factory {
   ): { bindings: ResolvedSlotBinding[]; slots: Map<string, RunningSlot> } {
     let tier: Tier | null = null;
     if (tierName !== null) {
+      // A Tier the launch defined wins; otherwise the multi-task Workflow's
+      // implicit `integration` Tier (ticket 21) binds an integration worker.
       tier = row.tiers.find((entry) => entry.name === tierName) ?? null;
+      if (tier === null && tierName === INTEGRATION_TIER.name) tier = INTEGRATION_TIER;
       if (tier === null) {
         const names = row.tiers.map((entry) => entry.name);
         throw new FactoryError(
           400,
           "unknown_tier",
           `this Session has no Tier ${JSON.stringify(tierName)}: ` +
-            (names.length === 0 ? "it defines no Tiers" : `its Tiers are ${names.map((name) => JSON.stringify(name)).join(", ")}`),
+            (names.length === 0 ? "it defines no Tiers" : `its Tiers are ${names.map((name) => JSON.stringify(name)).join(", ")}`) +
+            `. The Tier \`${INTEGRATION_TIER.name}\` is always available: it binds a child's worker Slot to the ` +
+            "bundled integration worker",
         );
       }
     }
@@ -3028,7 +3288,7 @@ export class Factory {
         environment: environment.id,
         image: environment.image,
         skills,
-        allowedTools: [...definition.allowedTools],
+        allowedTools: allowedToolsFor(effectiveSlot(slot, row.options), slot, definition, row.options),
       };
       bindings.push(resolved);
       slots.set(slot.id, {
@@ -3062,26 +3322,84 @@ export class Factory {
   }
 
   /**
+   * The deterministic id of one Subagent of a proposal (tickets 20 and 21):
+   * `sa-<key>` at the root, `<parentId>-<key>` nested. The multi-task Workflow
+   * gives the `key` as the child's ordinal in proposal order, allocated before
+   * any child starts, so a replay derives the same id — and with it the same
+   * transcript paths, Agent rows, Overlay names and Checkpoint keys — whatever
+   * order the children finish in.
+   */
+  #subagentIdOf(parentScope: RunScope, request: SubagentRequest): string {
+    const id = parentScope.id === null ? `sa-${request.key}` : `${parentScope.id}-${request.key}`;
+    const problem = agentKeyProblem(`${id}.slot`);
+    if (problem !== null) throw new Error(`the Subagent id ${JSON.stringify(id)} cannot name its Agents: ${problem}`);
+    return id;
+  }
+
+  /**
    * Run one Subagent (ticket 20): a child Workflow run in the same Session.
-   *
-   * The child's id is deterministic (the parent's id plus the ordinal of the
-   * `propose_subagent` handoff): a replay finds the recorded Subagent. A
-   * finished Subagent returns its recorded outcome and runs nothing; an
-   * interrupted one is resumed exactly as the Session's own run is (its
-   * Agents' transcripts answer the phases already answered, its Checkpoints
-   * and Notes are reopened by name). The child's own reviewer's acceptance
-   * completes it (`autoApproveFinal` is on for a child run; the Session's
-   * Final approval belongs to the Session's own Workflow).
-   *
-   * A child that fails does not fail the Session: its record says `failed`
-   * with the redacted reason and the orchestrator is told. Only aborting or
-   * closing the Factory stops a child run half-way.
+   * The single-proposal form of `propose_subagent` goes through here; it is a
+   * batch of one.
    */
   async #runSubagent(
     running: RunningSession,
     parentScope: RunScope,
     request: SubagentRequest,
   ): Promise<SubagentOutcome> {
+    const [outcome] = await this.#runSubagents(running, parentScope, [request]);
+    return outcome as SubagentOutcome;
+  }
+
+  /**
+   * Run a batch of Subagents **in parallel** (ticket 21): every child starts
+   * at once, each in its own Overlay over the Sandbox as it is at proposal
+   * time, and each has its own Agents, transcripts, reviewer and Notes.
+   *
+   * The outcomes come back in the order the Subagents were proposed, whatever
+   * order the children finished in, and their Integrations are applied when
+   * the whole batch is over — also in proposal order, so the Layer order is
+   * the same on a replay after a crash. A batch in which any child was
+   * aborted, closed or threw applies no pending Integration and rethrows: the
+   * Session's run is stopping.
+   */
+  async #runSubagents(
+    running: RunningSession,
+    parentScope: RunScope,
+    requests: readonly SubagentRequest[],
+  ): Promise<SubagentOutcome[]> {
+    this.#checkStopped(running);
+    const ids = requests.map((request) => this.#subagentIdOf(parentScope, request));
+    const settled = await Promise.allSettled(
+      requests.map((request) => this.#runOneSubagent(running, parentScope, request)),
+    );
+    const rejected = settled.find((entry): entry is PromiseRejectedResult => entry.status === "rejected");
+    if (rejected !== undefined) throw rejected.reason;
+    await this.#applyPendingIntegrations(running, ids);
+    return ids.map((id) => {
+      const record = running.subagents.find((entry) => entry.id === id);
+      if (record === undefined) throw new Error(`the Subagent ${id} disappeared from the Session`);
+      return outcomeOfSubagent(record, readConflictReport(this.#home, running.id, id));
+    });
+  }
+
+  /**
+   * Run one child Workflow of a proposal to its terminal state and record what
+   * it came to. A finished Subagent returns at once without running anything;
+   * an interrupted one is resumed exactly as the Session's own run is (its
+   * Agents' transcripts answer the phases already answered, its Checkpoints
+   * and Notes are reopened by name). The child's own reviewer's acceptance
+   * completes it (`autoApproveFinal` is on for a child run; the Session's Final
+   * approval belongs to the Session's own Workflow).
+   *
+   * A child that fails does not fail the Session: its record says `failed` with
+   * the redacted reason and the orchestrator is told. Only aborting or closing
+   * the Factory stops a child run half-way.
+   */
+  async #runOneSubagent(
+    running: RunningSession,
+    parentScope: RunScope,
+    request: SubagentRequest,
+  ): Promise<void> {
     this.#checkStopped(running);
     const sessionId = running.id;
     const sandbox = running.store;
@@ -3094,15 +3412,20 @@ export class Factory {
         `the Subagent asked for the Workflow ${JSON.stringify(request.workflow)}, which this build does not have`,
       );
     }
-    const id = parentScope.id === null ? `sa-${request.key}` : `${parentScope.id}-${request.key}`;
-    const problem = agentKeyProblem(`${id}.slot`);
-    if (problem !== null) throw new Error(`the Subagent id ${JSON.stringify(id)} cannot name its Agents: ${problem}`);
+    const id = this.#subagentIdOf(parentScope, request);
     const existing = running.subagents.find((entry) => entry.id === id);
-    if (
-      existing !== undefined &&
-      (existing.status === "completed" || existing.status === "failed" || existing.status === "aborted")
-    ) {
-      return outcomeOfSubagent(existing);
+    if (existing !== undefined) {
+      const terminal = existing.status === "completed" || existing.status === "failed" || existing.status === "aborted";
+      // A Subagent that already ended is not run again. One exception: it
+      // completed, but its Checkpoints were frozen and never integrated — the
+      // Factory stopped between the child's completion and the end of its
+      // batch (ticket 21 applies a batch's Integrations only when the whole
+      // batch is over). Its own Workflow is replayed once so its Integration is
+      // asked for again: the transcripts answer every phase, so no model is
+      // asked, and the Integration is idempotent.
+      const integrationLost =
+        existing.status === "completed" && existing.integration === "none" && existing.checkpoints.length > 0;
+      if (terminal && !integrationLost) return;
     }
     const brief = request.brief;
     const tierName = request.tier === undefined || request.tier === "" ? null : request.tier;
@@ -3140,7 +3463,11 @@ export class Factory {
     const scope = newRunScope(id, childWorkflow, slots, childWorkflow.initialData(), brief);
     running.scopes.set(id, scope);
     const effects = this.#scopeEffects(running, scope);
-    for (const slot of childWorkflow.slots) {
+    // The child Workflow's Slots as this Session's options select them (ticket
+    // 21): a nested multi-task child's orchestrator writes in its own Overlay
+    // too when the Session was launched with `orchestratorWrites`.
+    const childSlots = childWorkflow.slots.map((slot) => effectiveSlot(slot, running.options));
+    for (const slot of childSlots) {
       if (slot.overlay === "persistent") {
         scope.overlays.set(slot.id, sandbox.openOverlay({ id: `${id}.${slot.id}`, label: `${id}.${slot.id}` }));
       }
@@ -3149,7 +3476,7 @@ export class Factory {
     const root = sandboxStoreRoot(this.#home, sessionId);
     const caches = running.caches;
     if (caches === null) throw new Error(`the Session ${sessionId} has no Cache path views`);
-    for (const slot of childWorkflow.slots) {
+    for (const slot of childSlots) {
       const slotRun = slots.get(slot.id) as RunningSlot;
       const agentKey = agentKeyOf(id, slot.id);
       const agentRow = this.#ensureNestedAgent(sessionId, agentKey, slot, slotRun.binding, id);
@@ -3254,7 +3581,6 @@ export class Factory {
       this.#store.setAgentStatus(sessionId, agent.slot, agentStatus);
       this.#setAgentIdle(running, agent, true);
     }
-    return outcomeOfSubagent(record);
   }
 
   /**

@@ -25,7 +25,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 
 import { SandboxError, type Change, type LayerInfo } from "./types.ts";
-import { applyXattrOps, type XattrOp } from "./xattr.ts";
+import { applyXattrOps, readXattr, type XattrOp } from "./xattr.ts";
 
 export type { Change, LayerInfo };
 
@@ -243,6 +243,73 @@ function createWhiteout(dst: string, mode: number, source: string): void {
   }
 }
 
+/** What a path resolves to in a stack of Layers (top first). */
+export type StackPathVersion =
+  /** Nothing of the path is there, and no Layer holds a whiteout for it. */
+  | { kind: "absent" }
+  /** The topmost Layer that has the path holds a whiteout node: it was deleted. */
+  | { kind: "deleted" }
+  | { kind: "dir" }
+  | { kind: "symlink"; target: string }
+  | { kind: "other"; mode: number }
+  | { kind: "file"; bytes: Buffer; mode: number };
+
+/**
+ * Read one path out of a stack of Layers **on the host**, without mounting a
+ * view (ticket 21): the Integration's `.gitignore` matcher and the Conflict
+ * report both need the content of a few paths in a stack, and a Layer tree is a
+ * plain directory.
+ *
+ * `lowers` is top first, exactly as `lookupLower` takes it, and the answer
+ * follows the same rules: the first Layer that has the path wins, a whiteout
+ * node deletes it, an opaque directory hides every Layer below the one that
+ * holds it and a path under a non-directory is absent.
+ */
+export function readStackPath(lowers: readonly LowerLayer[], rel: string): StackPathVersion {
+  if (rel === "") return { kind: "absent" };
+  const parts = rel.split("/");
+  let candidates = lowers;
+  let prefix = "";
+  for (let index = 0; index < parts.length; index += 1) {
+    const part = parts[index] as string;
+    prefix = prefix === "" ? part : `${prefix}/${part}`;
+    let hit: { layer: LowerLayer; st: fs.Stats; tree: string } | null = null;
+    for (const candidate of candidates) {
+      const at = path.join(candidate.tree, prefix);
+      let st: fs.Stats;
+      try {
+        st = fs.lstatSync(at);
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+        throw error;
+      }
+      hit = { layer: candidate, st, tree: at };
+      break;
+    }
+    if (hit === null) return { kind: "absent" };
+    if (isWhiteout(hit.st)) return index === parts.length - 1 ? { kind: "deleted" } : { kind: "absent" };
+    const last = index === parts.length - 1;
+    if (!last) {
+      if (!hit.st.isDirectory()) return { kind: "absent" };
+      if (hit.layer.opaqueDirs.has(prefix)) candidates = candidates.slice(0, candidates.indexOf(hit.layer) + 1);
+      continue;
+    }
+    if (hit.st.isDirectory()) return { kind: "dir" };
+    if (hit.st.isSymbolicLink()) {
+      try {
+        return { kind: "symlink", target: fs.readlinkSync(hit.tree) };
+      } catch {
+        return { kind: "other", mode: hit.st.mode & 0o7777 };
+      }
+    }
+    if (hit.st.isFile()) {
+      return { kind: "file", bytes: fs.readFileSync(hit.tree), mode: hit.st.mode & 0o7777 };
+    }
+    return { kind: "other", mode: hit.st.mode & 0o7777 };
+  }
+  return { kind: "absent" };
+}
+
 /** What copying a delta directory produced. */
 export interface CopiedDelta {
   entries: number;
@@ -326,6 +393,84 @@ export function copyDeltaTree(
     fs.chmodSync(dst, fs.statSync(src).mode & 0o7777);
   } catch {
     // keep the default mode
+  }
+  applyXattrOps(xattrOps, layerId);
+  return { entries, opaqueDirs };
+}
+
+/** What copying a set of paths out of one Layer tree produced. */
+export interface CopiedPaths {
+  entries: number;
+  /** Directories of the copied set that carry `user.overlay.opaque=y`. */
+  opaqueDirs: string[];
+}
+
+/**
+ * Copy a **set of changed paths** out of one Layer tree into a new, clean Layer
+ * tree (ticket 21): what `SandboxStore.integrate` keeps of a Checkpoint whose
+ * other changes are excluded (Cache paths, files matched by `.gitignore`).
+ *
+ * Only the named paths are copied, with whatever parents they need: a file is
+ * copied with its mode, a symlink as a symlink, a whiteout node as a whiteout
+ * node, and a directory as a directory that keeps the kernel
+ * `user.overlay.opaque=y` marker it had. Nothing else of the source Layer is
+ * carried over, so an excluded file cannot reach the new Layer.
+ */
+export function copyLayerPaths(srcTree: string, dstTree: string, paths: readonly string[], layerId: string): CopiedPaths {
+  fs.mkdirSync(dstTree, { recursive: true, mode: 0o700 });
+  const xattrOps: XattrOp[] = [];
+  const opaqueDirs: string[] = [];
+  let entries = 0;
+  const ensureParents = (rel: string): string => {
+    const parts = rel.split("/");
+    let prefix = "";
+    let dir = dstTree;
+    for (const part of parts.slice(0, -1)) {
+      prefix = prefix === "" ? part : `${prefix}/${part}`;
+      dir = path.join(dir, part);
+      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { mode: 0o700 });
+    }
+    return path.join(dir, parts[parts.length - 1] as string);
+  };
+  const ordered = [...new Set(paths)].sort();
+  for (const rel of ordered) {
+    const sabs = path.join(srcTree, ...rel.split("/"));
+    let st: fs.Stats;
+    try {
+      st = fs.lstatSync(sabs);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") continue;
+      throw error;
+    }
+    const dabs = ensureParents(rel);
+    entries += 1;
+    if (isWhiteout(st)) {
+      createWhiteout(dabs, st.mode, sabs);
+      continue;
+    }
+    if (st.isDirectory()) {
+      if (!fs.existsSync(dabs)) fs.mkdirSync(dabs, { mode: 0o700 });
+      if (fs.existsSync(dabs) && !fs.statSync(dabs).isDirectory()) fs.rmSync(dabs, { recursive: true, force: true });
+      fs.chmodSync(dabs, st.mode & 0o7777);
+      if ((readXattr(sabs, "user.overlay.opaque") ?? "") !== "") {
+        xattrOps.push({ path: dabs, name: "user.overlay.opaque", value: "y" });
+        opaqueDirs.push(rel);
+      }
+      continue;
+    }
+    if (st.isFile()) {
+      fs.copyFileSync(sabs, dabs);
+      fs.chmodSync(dabs, st.mode & 0o7777);
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      fs.symlinkSync(fs.readlinkSync(sabs), dabs);
+      continue;
+    }
+    throw new SandboxError(
+      "unsupported_entry",
+      `the Checkpoint being integrated holds an entry the store cannot copy: ${rel} (${entryKind(st)})`,
+    );
   }
   applyXattrOps(xattrOps, layerId);
   return { entries, opaqueDirs };

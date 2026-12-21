@@ -19,6 +19,26 @@ import type { AgentRole, Plan, Skill, TranscriptPurpose } from "../schema.ts";
 import type { Handoff } from "../sessions/control-tools.ts";
 import type { ControlToolSpec } from "../sessions/control-tools.ts";
 
+/** How a Slot's Agent sees the Sandbox when it is not reviewing a Checkpoint. */
+export type SlotOverlay = "persistent" | "scratch" | "read-only";
+
+/**
+ * A Workflow option (ticket 21): a named switch a launch may set in
+ * `LaunchSessionRequest.options` (`Session.options` holds the effective set:
+ * declared defaults with the launch's values applied). Options are declared by
+ * the Workflow — they are code, like everything else a Workflow says — and a
+ * launch that names an option the Workflow does not declare, or gives it a
+ * value of the wrong type, is refused with `400` before anything exists.
+ */
+export interface WorkflowOptionSpec {
+  /** `boolean` is the only option type today. */
+  type: "boolean";
+  /** The value the Workflow uses when a launch names no value. */
+  default: boolean;
+  /** What the option changes, in one sentence, for `GET /api/workflows`. */
+  description: string;
+}
+
 /**
  * One Slot of a Workflow: a named position that requires a Role and is filled
  * at launch by an Agent definition whose Role matches.
@@ -39,7 +59,15 @@ export interface SlotSpec {
    * every phase, so the Agent can read the Sandbox (ticket 20: the multi-task
    * orchestrator) and cannot change it — whatever its definition allows.
    */
-  overlay: "persistent" | "scratch" | "read-only";
+  overlay: SlotOverlay;
+  /**
+   * The Overlay this Slot uses instead when a Workflow option is on
+   * (ticket 21): `{ option: "orchestratorWrites", overlay: "persistent" }`
+   * gives the multi-task orchestrator its own Overlay to write in when the
+   * Session was launched with `options: { orchestratorWrites: true }`. The
+   * option must be declared in the Workflow's `options`.
+   */
+  overlayWhen?: { option: string; overlay: SlotOverlay };
   /** The name of the Notes directory the Slot's Agent gets at `/notes`, if any. */
   notes?: string;
 }
@@ -105,6 +133,12 @@ export interface SubagentOutcome {
   integration: "none" | "applied" | "conflict";
   /** The paths of the Integration Conflict, when `integration` is `conflict`. */
   conflictPaths: readonly string[];
+  /**
+   * Both versions of every conflicting path, rendered as bounded text for the
+   * orchestrator (ticket 21: what the Sandbox holds now and what the Subagent
+   * produced); null unless `integration` is `conflict`.
+   */
+  conflictReport: string | null;
   /** Why the child failed or was aborted, when it did. */
   error: string | null;
 }
@@ -132,6 +166,14 @@ export type ViewRequest =
  * Session skill that is already there is a no-op).
  */
 export interface WorkflowHost {
+  /**
+   * The Session's effective Workflow options (ticket 21), by name: the
+   * Workflow's declared defaults with the launch's values applied. Empty when
+   * the Workflow declares none. Read them to change what a transition does —
+   * the multi-task Workflow checkpoints and integrates the orchestrator's own
+   * Overlay when `orchestratorWrites` is on.
+   */
+  options: Readonly<Record<string, boolean>>;
   /** A log line for the daemon log; the Factory prefixes the Session id. */
   log(line: string): void;
   /**
@@ -176,13 +218,27 @@ export interface WorkflowHost {
   /**
    * Run one Subagent (ticket 20): a child Workflow run in the same Session
    * with its own Agents, Checkpoints, reviewer and Notes. The child runs to a
-   * terminal state (one at a time; ticket 21 adds parallel Subagents) and
-   * returns its outcome. Idempotent by the child's deterministic id: a
-   * replay returns the recorded outcome of a finished Subagent, and resumes
-   * one that was interrupted. An Integration Conflict does not throw: it is
-   * reported in `integration`/`conflictPaths`.
+   * terminal state and returns its outcome. Idempotent by the child's
+   * deterministic id: a replay returns the recorded outcome of a finished
+   * Subagent, and resumes one that was interrupted. An Integration Conflict
+   * does not throw: it is reported in `integration`/`conflictPaths`.
    */
   runSubagent(request: SubagentRequest): Promise<SubagentOutcome>;
+  /**
+   * Run several Subagents of one proposal **in parallel** (ticket 21), each in
+   * its own Overlay over the Sandbox as it is at proposal time, and return
+   * their outcomes **in the order they were proposed** whatever order they
+   * finished in.
+   *
+   * Their Integrations are applied when the whole batch is over, in proposal
+   * order, so which of two siblings becomes the Layer below the other is
+   * deterministic — the same on a replay after a crash, whichever child
+   * resumed last. Nothing throws for a Conflict: it is named in that child's
+   * `integration`/`conflictPaths`/`conflictReport`. Each request needs its own
+   * `key` (the ids are allocated from the keys before any child starts, so a
+   * replay derives the same ids, transcripts and Checkpoint keys).
+   */
+  runSubagents(requests: readonly SubagentRequest[]): Promise<SubagentOutcome[]>;
 }
 
 /** What a state's opening message is: the Factory message that starts a visit to the state. */
@@ -280,6 +336,13 @@ export interface WorkflowDefinition<D = unknown> {
   name: string;
   /** One line describing the Workflow, for `GET /api/workflows`. */
   title: string;
+  /**
+   * The options a launch may set for this Workflow (ticket 21), by name. A
+   * launch's `options` may only name declared options; `Session.options` holds
+   * the effective set (these defaults with the launch's values applied). Omit
+   * when the Workflow has none.
+   */
+  options?: Readonly<Record<string, WorkflowOptionSpec>>;
   /** The Workflow's Slots, in the order a launch binds them. */
   slots: readonly SlotSpec[];
   /** Every Control tool the Workflow offers, its Roles and its parameters. */

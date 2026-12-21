@@ -706,6 +706,12 @@ export const Session = Type.Object(
         "the resolved per-Slot bindings of this Session (ticket 18), in Slot order: which Agent definition fills " +
         "each Slot and the model, Environment and skills that Slot was launched with",
     }),
+    options: Type.Record(Type.String({ minLength: 1, maxLength: 64 }), Type.Boolean(), {
+      description:
+        "the effective options of this Session's Workflow (ticket 21), by name: the Workflow's declared defaults " +
+        "with the launch's `options` applied. `orchestratorWrites` is the multi-task Workflow's option; a " +
+        "Workflow that declares none has an empty object",
+    }),
     plan: Type.Union([Plan, Type.Null()], {
       description:
         "the Plan of a planned one-shot Session (ticket 19), with a status per task; null for a Workflow that has " +
@@ -864,7 +870,28 @@ export const WorkflowSlotInfo = Type.Object(
 );
 export type WorkflowSlotInfo = Static<typeof WorkflowSlotInfo>;
 
-/** One Workflow this build runs, with the Slots a launch must bind. */
+/**
+ * One **Workflow option** (ticket 21), as `GET /api/workflows` reports it: a
+ * named switch a launch may set in `options` to change how the Workflow runs.
+ * Options are declared by the Workflow (they are code, not data); a launch that
+ * names an option the chosen Workflow does not declare, or gives it a value of
+ * the wrong type, is refused with `400` before anything is created.
+ */
+export const WorkflowOptionInfo = Type.Object(
+  {
+    name: Type.String({ description: "the option's key in `options`, e.g. `orchestratorWrites`" }),
+    type: Type.Literal("boolean", { description: "the option's value type; `boolean` is the only one today" }),
+    default: Type.Boolean({ description: "the value the Workflow uses when a launch names no value" }),
+    description: Type.String({ description: "what the option changes, in one sentence" }),
+    slots: Type.Array(Type.String(), {
+      description: "the Slots of the Workflow whose Overlay the option changes, when it changes any",
+    }),
+  },
+  { $id: "WorkflowOptionInfo", additionalProperties: false },
+);
+export type WorkflowOptionInfo = Static<typeof WorkflowOptionInfo>;
+
+/** One Workflow this build runs, with the Slots a launch must bind and the options it accepts. */
 export const WorkflowInfo = Type.Object(
   {
     name: Type.String(),
@@ -872,6 +899,9 @@ export const WorkflowInfo = Type.Object(
     slots: Type.Array(WorkflowSlotInfo),
     defaultBindings: Type.Record(Type.String(), Type.String(), {
       description: "the Agent definition id each Slot is bound to when a launch names none",
+    }),
+    options: Type.Array(WorkflowOptionInfo, {
+      description: "the options a launch may set for this Workflow (ticket 21); empty when it declares none",
     }),
   },
   { $id: "WorkflowInfo", additionalProperties: false },
@@ -1142,6 +1172,15 @@ export const LaunchSessionRequest = Type.Object(
           "named, alternative Slot binding sets (ticket 20) an orchestrator picks by name for its Subagents " +
           "(`propose_subagent {..., tier}`); a Tier's binding for a Slot id replaces what the Session's bindings " +
           "or the child Workflow's defaults would have given",
+      }),
+    ),
+    options: Type.Optional(
+      Type.Record(Type.String({ minLength: 1, maxLength: 64 }), Type.Boolean(), {
+        description:
+          "Workflow options (ticket 21): a named switch the chosen Workflow declares (see GET /api/workflows). " +
+          "An option the Workflow does not declare, or a value that is not a boolean, is `400 invalid_request` " +
+          "before anything is created. The multi-task Workflow's `orchestratorWrites` gives its orchestrator its " +
+          "own Overlay to write in instead of a read-only view",
       }),
     ),
     autoApproveFinal: Type.Optional(
