@@ -63,6 +63,9 @@ test("a multi-task Session delegates to a one-shot child and a nested multi-task
             },
           ],
         },
+        // After the one-shot child integrated, the read-only orchestrator
+        // reads the child's file in its fresh read-only view.
+        { toolCalls: [{ name: "read_file", arguments: { path: "notes.txt" } }] },
         {
           toolCalls: [
             {
@@ -373,6 +376,13 @@ test("a multi-task Session delegates to a one-shot child and a nested multi-task
   assert.match(textOf(orchestratorOpenings[1] as TranscriptEntry), /VERDICT-SA1 notes\.txt has one line/);
   assert.match(textOf(orchestratorOpenings[1] as TranscriptEntry), /Integration: applied/);
   assert.match(textOf(orchestratorOpenings[2] as TranscriptEntry), /Subagent sa-2 is over \(completed\)/);
+  // The orchestrator's read-only view showed the child's integrated result:
+  // its read_file after the child's acceptance returned notes.txt's content.
+  const orchestratorReads = toolResults(transcripts.get("orchestrator") as TranscriptEntry[], "read_file").filter(
+    (entry) => (entry.message as { isError?: boolean }).isError !== true,
+  );
+  assert.equal(orchestratorReads.length, 1, "the orchestrator read the integrated child result once");
+  assert.match(textOf(orchestratorReads[0] as TranscriptEntry), /one/);
 
   // The reviewer inspected the integrated Sandbox: both children's files are
   // there in its read-only view.

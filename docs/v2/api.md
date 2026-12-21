@@ -3125,7 +3125,7 @@ nested one to its parent, so the list is the tree. Each `Subagent`:
 | `parent` | the parent Subagent's id, or `null` for a child of the Session's own orchestrator |
 | `depth` | 1 for the root's children, +1 per nesting level |
 | `workflow`, `brief`, `tier` | what the orchestrator proposed (`tier` is `null` when it named none) |
-| `status` | the child Workflow's current state id while it runs (`worker_working`, `reviewer_reviewing`, …); `completed`, `failed` or `aborted` once it is over |
+| `status` | the child Workflow's current state id while it runs (`worker_working`, `reviewer_reviewing`, …); `completed`, `failed` or `aborted` once it is over. `completed` and `failed` come from the child Workflow's own terminal state (or a child that threw); `aborted` is set by the Factory when the Operator aborts the Session (`POST .../abort`) — no built-in Workflow transitions into its own `aborted` terminal state |
 | `result` | the child Workflow's accepted result (`{ summary, report, artifacts }`) or `null` |
 | `verdict` | the child's **own** reviewer's verdict (`accept_result`'s `feedback`, or the planned one-shot's last `approve_task` feedback), or `null` |
 | `integration` | `none` (no Checkpoint integrated), `applied` (all it integrated were applied fast-forward) or `conflict` |
@@ -3141,12 +3141,21 @@ in Slot order. A Subagent's Agents are listed under its record.
 
 **A failing Subagent does not fail the Session.** If a child ends `failed`
 (a terminal failed state, an Agent that never hands over, a model request that
-errors, no scripted turn left) or `aborted`, its record says `failed` with the
-redacted `error`, its Agents' `status` is `failed`, and the orchestrator is
-told in its next opening; the Session carries on and the orchestrator decides
-what to do (propose another Subagent, or submit and report). Aborting or
-closing the Factory is different: it stops the whole Session, and the child
-resumes on the next start.
+errors, no scripted turn left) or reaches its own `aborted` terminal state,
+its record says `failed` with the redacted `error`, its Agents' `status` is
+`failed`, and the orchestrator is told in its next opening; the Session
+carries on and the orchestrator decides what to do (propose another Subagent,
+or submit and report).
+
+**Abort, close and crash differ for the children of a Session.**
+*Aborting* the Session (`POST /api/sessions/{id}/abort`) makes it terminal:
+every non-terminal Subagent record becomes `status: "aborted"` (with
+`error: null`, its Agents left `idle`) and nothing of it ever runs or resumes
+again — the Subagent tree shows a terminal outcome. *Closing* the Factory (a
+graceful shutdown) or a *crash* stops the run with the child in flight: its
+record keeps its current state (`worker_working`, …) and the next start on the
+same data directory resumes the Session and its Subagent exactly (same id,
+same Agents, same Checkpoint keys).
 
 ### Nested Agents: ids, transcripts, messages and usage
 

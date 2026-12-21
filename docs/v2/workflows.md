@@ -516,8 +516,10 @@ says `integration: "conflict"` with the paths, and the orchestrator gets them
 in its `subagent-result` opening. At the root a Conflict still fails the
 Session. **A child that fails does not fail the Session**: its record says
 `failed` with the reason (`error`), its Agents' status is `failed`, the
-orchestrator is told, and the Session carries on. Aborting or closing the
-Factory stops the whole Session; the child resumes on the next start.
+orchestrator is told, and the Session carries on. **Aborting** the Session
+makes every non-terminal Subagent record `aborted` (its Agents left idle): an
+aborted Session is terminal and nothing resumes. **Closing or crashing** the
+Factory leaves the child in flight; the next start resumes it exactly.
 
 **Tiers and binding inheritance.** A launch may define `tiers` (named,
 partial binding sets; `Session.tiers`). The selected Tier's binding for the

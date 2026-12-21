@@ -2315,6 +2315,7 @@ export class Factory {
       // No run in this process: end the Session here.
       await this.#discardRun(sessionId);
       this.#skills.removeSessionSkills(sessionId);
+      this.#abortStoredSubagents(sessionId);
       this.#store.setSessionStatus(sessionId, "aborted", null);
       return this.getSession(sessionId);
     }
@@ -2327,6 +2328,7 @@ export class Factory {
     if (settled !== null && settled.status !== "aborted") {
       // The run did not settle in time; the Session is over all the same.
       this.#log(`session ${sessionId}: its run did not stop in time; ending it anyway`);
+      this.#abortStoredSubagents(sessionId);
       this.#store.setSessionStatus(sessionId, "aborted", null);
     }
     return this.getSession(sessionId);
@@ -2434,6 +2436,7 @@ export class Factory {
         // `#run` reports its own failures; this is the last line of defence.
         if (error instanceof SessionAborted || running.aborted) {
           this.#store.setSessionPaused(sessionId, false);
+          this.#abortSubagents(running);
           this.#setStatus(running, "aborted");
         } else if (!(error instanceof SessionClosed) && !running.closed) {
           this.#fail(running, errorMessage(error));
@@ -2584,6 +2587,7 @@ export class Factory {
     } catch (error) {
       if (error instanceof SessionAborted || running.aborted) {
         this.#store.setSessionPaused(sessionId, false);
+        this.#abortSubagents(running);
         this.#setStatus(running, "aborted");
       } else if (error instanceof SessionClosed || running.closed) {
         this.#log(`session ${sessionId}: stopped because the Factory is shutting down`);
@@ -2694,6 +2698,48 @@ export class Factory {
     this.#store.setSessionSubagents(
       running.id,
       running.subagents.map((record) => ({ ...record, agents: [] })),
+    );
+  }
+
+  /**
+   * An Operator abort ends every Subagent of the Session too (ticket 20): a
+   * non-terminal Subagent record becomes `aborted` (nothing of it resumes — an
+   * aborted Session is terminal) and its Agents are left idle, like the root
+   * Agents. Closing or crashing the Factory is different: it leaves the records
+   * in flight so the next start resumes the child.
+   */
+  #abortSubagents(running: RunningSession): void {
+    let changed = false;
+    const now = new Date().toISOString();
+    for (const record of running.subagents) {
+      if (isTerminalStatus(record.status)) continue;
+      record.status = "aborted";
+      record.error = null;
+      record.updatedAt = now;
+      changed = true;
+    }
+    if (changed) this.#saveSubagents(running);
+    for (const agent of running.agents) {
+      const current = this.#store.getAgent(running.id, agent.slot);
+      if (current?.status === "working" || current?.status === "queued") {
+        this.#store.setAgentStatus(running.id, agent.slot, "idle");
+      }
+    }
+  }
+
+  /** Mark a stored Session's non-terminal Subagents `aborted` (an abort with no live run). */
+  #abortStoredSubagents(sessionId: string): void {
+    const row = this.#store.getSession(sessionId);
+    if (row === null) return;
+    if (!row.subagents.some((subagent) => !isTerminalStatus(subagent.status))) return;
+    const now = new Date().toISOString();
+    this.#store.setSessionSubagents(
+      sessionId,
+      row.subagents.map((subagent) =>
+        isTerminalStatus(subagent.status)
+          ? subagent
+          : { ...subagent, status: "aborted" as SessionStatus, error: null, updatedAt: now, agents: [] },
+      ),
     );
   }
 

@@ -505,3 +505,192 @@ test("nested multi-task Subagents compose recursively to depth 3 with determinis
   assert.deepEqual(view.agents.map((agent) => agent.slot), ["orchestrator", "reviewer"]);
   assert.equal(view.usage.requests > 0, true);
 });
+
+
+test("aborting a Session in the middle of a child marks its Subagent aborted, leaves its Agents idle, and a restart resumes neither", async (t) => {
+  const dir = tempDir(t, "pat-a-mat-multi-abort-");
+  const home = path.join(dir, "home");
+  const store = new FactoryStore(path.join(home, "factory.db"));
+  const scriptFile = path.join(dir, "faux-script.json");
+  fs.writeFileSync(
+    scriptFile,
+    JSON.stringify({
+      agents: {
+        orchestrator: [
+          { toolCalls: [{ name: "propose_subagent", arguments: { workflow: "one-shot", brief: "a slow child" } }] },
+          { toolCalls: [{ name: "submit_result", arguments: { summary: "never", report: "never" } }] },
+        ],
+        // The child's worker is mid-turn when the Operator aborts.
+        "sa-1.worker": [
+          { text: "working", toolCalls: [{ name: "submit_result", arguments: { summary: "w", report: "r" } }], delayMs: 1500 },
+          { toolCalls: [{ name: "submit_result", arguments: { summary: "w", report: "r" } }] },
+        ],
+        "sa-1.reviewer": [{ toolCalls: [{ name: "accept_result", arguments: { feedback: "never" } }] }],
+        reviewer: [{ toolCalls: [{ name: "accept_result", arguments: { feedback: "never" } }] }],
+      },
+    }),
+  );
+  const env: NodeJS.ProcessEnv = { ...process.env, [FAUX_SCRIPT_ENV]: scriptFile };
+  const logs: string[] = [];
+  const first = new Factory({ home, store, env, containers: fakeRuntime, log: (line) => logs.push(line) });
+  const launched = await first.launch({
+    prompt: "Run a multi-task Session and abort it mid-child.",
+    model: "faux/m1",
+    workflow: "multi-task",
+    autoApproveFinal: true,
+  });
+  await waitFor(
+    "the child sa-1 to be in its worker's phase",
+    async () => {
+      const row = store.getSession(launched.id);
+      const sa1 = row?.subagents[0];
+      return sa1?.status === "worker_working" && store.getAgent(launched.id, "sa-1.worker")?.status === "working"
+        ? true
+        : null;
+    },
+    { timeoutMs: 30_000, intervalMs: 10 },
+  );
+
+  const aborted = await first.abort(launched.id);
+  assert.equal(aborted.status, "aborted");
+  assert.equal(aborted.subagents.length, 1);
+  assert.equal(aborted.subagents[0]?.status, "aborted", "the in-flight Subagent ends aborted, not dangling");
+  assert.equal(aborted.subagents[0]?.error, null);
+  assert.equal(aborted.subagents[0]?.result, null);
+  assert.equal(aborted.subagents[0]?.verdict, null);
+  assert.equal(aborted.subagents[0]?.integration, "none");
+  assert.deepEqual(
+    aborted.subagents[0]?.agents.map((agent) => `${agent.slot}:${agent.status}`),
+    ["sa-1.worker:idle", "sa-1.reviewer:idle"],
+    "no Agent of the Subagent is left working",
+  );
+  assert.deepEqual(
+    aborted.agents.map((agent) => `${agent.slot}:${agent.status}`),
+    ["orchestrator:idle", "reviewer:idle"],
+  );
+  const stored = store.getSession(launched.id);
+  assert.equal(stored?.status, "aborted", "the stored record is terminal too");
+  assert.equal(stored?.subagents[0]?.status, "aborted");
+  const workerLines = transcriptLines(home, launched.id, "sa-1.worker").length;
+  await first.close();
+
+  // A restart on the same data directory resumes neither the Session nor the
+  // Subagent: an aborted Session is terminal.
+  const recoveredLogs: string[] = [];
+  const second = new Factory({ home, store, env, containers: fakeRuntime, log: (line) => recoveredLogs.push(line) });
+  t.after(async () => {
+    await second.close();
+    store.close();
+    removeTestHome(home);
+  });
+  await second.recover();
+  const after = second.getSession(launched.id);
+  assert.equal(after.status, "aborted");
+  assert.equal(after.subagents[0]?.status, "aborted");
+  assert.deepEqual(
+    after.subagents[0]?.agents.map((agent) => `${agent.slot}:${agent.status}`),
+    ["sa-1.worker:idle", "sa-1.reviewer:idle"],
+  );
+  assert.equal(transcriptLines(home, launched.id, "sa-1.worker").length, workerLines, "nothing ran for the aborted child");
+  assert.equal(
+    transcriptLines(home, launched.id, "orchestrator").filter((entry) => entry.role === "assistant").length,
+    1,
+    "the abort did not repeat the orchestrator's turn",
+  );
+  assert.equal(recoveredLogs.some((line) => /resum/.test(line)), false, `nothing resumed:\n${recoveredLogs.join("\n")}`);
+});
+
+test("a planned one-shot Subagent keeps its Plan on its own record and its verdict from the last approved task", async (t) => {
+  const dir = tempDir(t, "pat-a-mat-multi-planned-");
+  const home = path.join(dir, "home");
+  const store = new FactoryStore(path.join(home, "factory.db"));
+  const task = {
+    id: "t1",
+    title: "Write notes.txt",
+    description: "Create /sandbox/notes.txt.",
+    acceptanceCriteria: ["notes.txt exists"],
+  };
+  const scriptFile = path.join(dir, "faux-script.json");
+  fs.writeFileSync(
+    scriptFile,
+    JSON.stringify({
+      agents: {
+        orchestrator: [
+          {
+            toolCalls: [
+              { name: "propose_subagent", arguments: { workflow: "planned-one-shot", brief: "plan the notes" } },
+            ],
+          },
+          { toolCalls: [{ name: "submit_result", arguments: { summary: "planned child done", report: "The planned child finished." } }] },
+        ],
+        "sa-1.worker": [
+          { toolCalls: [{ name: "begin_plan", arguments: { title: "Ship the notes", summary: "One task." } }] },
+          { toolCalls: [{ name: "add_plan_tasks", arguments: { tasks: [task] } }] },
+          { toolCalls: [{ name: "submit_plan", arguments: {} }] },
+          {
+            toolCalls: [
+              {
+                name: "complete_task",
+                arguments: { taskId: "t1", summary: "Wrote notes.txt", report: "Did t1.", artifacts: ["notes.txt"] },
+              },
+            ],
+          },
+        ],
+        "sa-1.reviewer": [
+          { toolCalls: [{ name: "approve_plan", arguments: { feedback: "clear" } }] },
+          { toolCalls: [{ name: "approve_task", arguments: { taskId: "t1", feedback: "task t1 verdict" } }] },
+        ],
+        reviewer: [{ toolCalls: [{ name: "accept_result", arguments: { feedback: "root ok" } }] }],
+      },
+    }),
+  );
+  const env: NodeJS.ProcessEnv = { ...process.env, [FAUX_SCRIPT_ENV]: scriptFile };
+  const logs: string[] = [];
+  const factory = new Factory({ home, store, env, containers: fakeRuntime, log: (line) => logs.push(line) });
+  t.after(async () => {
+    await factory.close();
+    store.close();
+    removeTestHome(home);
+  });
+  const launched = await factory.launch({
+    prompt: "Run a multi-task Session with a planned child.",
+    model: "faux/m1",
+    workflow: "multi-task",
+    autoApproveFinal: true,
+  });
+  await waitFor(
+    "the Session with the planned child to complete",
+    async () => {
+      const row = store.getSession(launched.id);
+      if (row === null) return null;
+      if (row.status === "failed") throw new Error(`the Session failed: ${row.error ?? ""}\n${logs.join("\n")}`);
+      return row.status === "completed" ? true : null;
+    },
+    { timeoutMs: 30_000, intervalMs: 25 },
+  );
+  const view = factory.getSession(launched.id);
+  assert.equal(view.plan, null, "a multi-task Session has no Session-level Plan");
+  const sa1 = view.subagents[0];
+  assert.ok(sa1 !== undefined);
+  assert.equal(sa1.workflow, "planned-one-shot");
+  assert.equal(sa1.status, "completed");
+  assert.equal(sa1.plan?.status, "approved");
+  assert.equal(sa1.plan?.title, "Ship the notes");
+  assert.deepEqual(
+    sa1.plan?.tasks.map((entry) => `${entry.id}:${entry.status}`),
+    ["t1:done"],
+  );
+  assert.equal(sa1.verdict, "task t1 verdict", "the verdict is the last approved task's feedback");
+  assert.equal(sa1.result?.report, "Did t1.");
+  assert.deepEqual(sa1.result?.artifacts, ["notes.txt"]);
+  assert.equal(sa1.integration, "applied");
+  assert.equal(sa1.checkpoints.length, 1, "the planned child's completion froze one Checkpoint");
+  assert.deepEqual(
+    sa1.agents.map((agent) => `${agent.slot}:${agent.status}`),
+    ["sa-1.worker:done", "sa-1.reviewer:done"],
+  );
+  assert.deepEqual(
+    sa1.bindings.map((binding) => `${binding.slot}=${binding.definition}`),
+    ["worker=worker", "reviewer=reviewer"],
+  );
+});
