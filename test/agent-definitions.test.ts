@@ -420,6 +420,8 @@ test("the API lists, edits, resets and deletes definitions, and serves the Workf
           { id: "reviewer", role: "reviewer", name: "Reviewer" },
         ],
         defaultBindings: { worker: "worker", reviewer: "reviewer" },
+        // Ticket 21: the options a launch may set for this Workflow (none here).
+        options: [],
       },
       {
         name: "planned-one-shot",
@@ -430,16 +432,30 @@ test("the API lists, edits, resets and deletes definitions, and serves the Workf
           { id: "reviewer", role: "reviewer", name: "Reviewer" },
         ],
         defaultBindings: { worker: "worker", reviewer: "reviewer" },
+        options: [],
       },
       {
         name: "multi-task",
         title:
-          "Multi-task: a read-only orchestrator delegates to Subagents one at a time, and a reviewer accepts its overall result.",
+          "Multi-task: an orchestrator delegates to Subagents (one at a time or several in parallel) and a reviewer " +
+          "accepts its overall result; the option orchestratorWrites gives the orchestrator its own Overlay to write in.",
         slots: [
           { id: "orchestrator", role: "orchestrator", name: "Orchestrator" },
           { id: "reviewer", role: "reviewer", name: "Reviewer" },
         ],
         defaultBindings: { orchestrator: "orchestrator", reviewer: "reviewer" },
+        // Ticket 21: the multi-task Workflow's option, and the Slot it changes.
+        options: [
+          {
+            name: "orchestratorWrites",
+            type: "boolean",
+            default: false,
+            description:
+              "give the orchestrator its own Overlay over the Sandbox to write in (integrated fast-forward when its " +
+              "result is accepted), instead of a read-only view of the Sandbox",
+            slots: ["orchestrator"],
+          },
+        ],
       },
     ],
   });

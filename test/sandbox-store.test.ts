@@ -690,14 +690,81 @@ test("Integration Conflicts cover deletions, opaque directories and ancestor pat
   store.flatten();
 
   // An exclusion predicate keeps given paths out of Conflict detection (the
-  // hook tickets 08 and 21 use for Cache paths and .gitignored files).
+  // hook tickets 08 and 21 use for Cache paths and .gitignored files) AND out
+  // of the integrated Layer (ticket 21): a Checkpoint whose every change is
+  // excluded adds no Layer at all.
   const e1 = branch(store, "excl-1", (view) => put(view, "keep.txt", "one\n"));
   const e2 = branch(store, "excl-2", (view) => put(view, "keep.txt", "two\n"));
   assert.equal(store.integrate(e1).status, "applied");
   assert.equal(store.integrate(e2).status, "conflict", "without an exclusion the overlap conflicts");
-  const excludedResult = store.integrate(e2, { exclude: (p) => p === "keep.txt" });
+  const stackBefore = store.stack();
+  const excludedResult = store.integrate(e2, { exclude: (path) => path === "keep.txt" });
   assert.equal(excludedResult.status, "applied", "an excluded path never causes a Conflict");
-  assert.equal(store.stack().includes(e2.id), true);
+  assert.deepEqual(store.stack(), stackBefore, "a Checkpoint whose every change is excluded adds no Layer");
+  assert.equal(store.stack().includes(e2.id), false);
+  // The Checkpoint itself is untouched: a Review view of it still shows its side.
+  assert.deepEqual(
+    e2.changes.map((change) => change.path),
+    ["keep.txt"],
+  );
+});
+
+test("excluded paths are dropped at Integration: they never conflict, never land in a Layer and never delete a file", (t) => {
+  if (!requireMechanism(t)) return;
+  const { store } = newStore(t);
+  seedBase(store, (view) => {
+    put(view, "keep.txt", "base keep\n");
+    put(view, "target/old.o", "base output\n");
+    put(view, "build.log", "base log\n");
+  });
+  // What the Factory passes for a repository's build output (ticket 21): here
+  // a plain predicate, so the store's own rules are what is under test.
+  const exclude = (path: string): boolean => path === "target" || path.startsWith("target/") || path.endsWith(".log");
+
+  // Two branches that both build into target/ and both touch a log file.
+  const a = branch(store, "output-a", (view) => {
+    put(view, "target/a.o", "A's output\n");
+    put(view, "real-a.txt", "a\n");
+    put(view, "build.log", "A's log\n");
+  });
+  const b = branch(store, "output-b", (view) => {
+    put(view, "target/b.o", "B's output\n");
+    put(view, "real-b.txt", "b\n");
+    fs.rmSync(path.join(view, "build.log"));
+  });
+
+  // A integrates: the Layer is a filtered copy holding only the kept change.
+  const appliedA = store.integrate(a, { exclude });
+  assert.equal(appliedA.status, "applied");
+  const topA = store.stack().at(-1) as string;
+  assert.notEqual(topA, a.id, "the integrated Layer is a filtered copy of the Checkpoint");
+  assert.deepEqual(store.getLayer(topA)?.changes.map((change) => change.path), ["real-a.txt"]);
+  assert.equal(store.verifyLayer(topA).ok, true, "the filtered Layer's manifest hash is its own");
+  assert.equal(store.verifyLayer(a.id).ok, true, "and the Checkpoint itself is untouched");
+
+  // B integrates too: no Conflict, because every path both sides changed is excluded.
+  const appliedB = store.integrate(b, { exclude });
+  assert.equal(appliedB.status, "applied", "two children's gitignored build output never conflicts");
+  const topB = store.stack().at(-1) as string;
+  assert.deepEqual(store.getLayer(topB)?.changes.map((change) => change.path), ["real-b.txt"]);
+
+  // Neither the new output nor a deletion of an ignored file reaches the Sandbox.
+  store.flatten();
+  const view = store.openOverlay({ id: "check-output" });
+  assert.equal(has(view.view, "real-a.txt"), true);
+  assert.equal(has(view.view, "real-b.txt"), true);
+  assert.equal(has(view.view, "target/a.o"), false, "A's build output was dropped");
+  assert.equal(has(view.view, "target/b.o"), false, "B's build output was dropped");
+  assert.equal(get(view.view, "target/old.o"), "base output\n", "the file that was already there is untouched");
+  assert.equal(get(view.view, "build.log"), "base log\n", "a dropped deletion never removes a file");
+  store.discardOverlay(view)
+
+  // A Checkpoint whose every change is excluded adds no Layer at all.
+  const onlyOutput = branch(store, "only-output", (view) => put(view, "target/c.o", "C's output\n"));
+  const before = store.stack();
+  assert.equal(store.integrate(onlyOutput, { exclude }).status, "applied");
+  assert.deepEqual(store.stack(), before, "nothing was added to the stack");
+  assert.equal(store.integrate(onlyOutput, { exclude }).status, "applied", "and integrating again is still applied");
 });
 
 // ---------------------------------------------------------------------------

@@ -44,6 +44,7 @@ function outcome(overrides: Partial<SubagentOutcome> & { id: string }): Subagent
     verdict: "looks good",
     integration: "applied",
     conflictPaths: [],
+    conflictReport: null,
     error: null,
     ...overrides,
   };
@@ -66,6 +67,7 @@ function fakeHost(options: {
   autoApproveFinal?: boolean;
   validateSubagentProposal?: (params: Record<string, unknown>) => string | null;
   prompt?: string;
+  workflowOptions?: Readonly<Record<string, boolean>>;
 }): Recorded {
   const phases: PhaseRequest[] = [];
   const statuses: string[] = [];
@@ -76,6 +78,7 @@ function fakeHost(options: {
   const approvals: Array<{ state: string; result: unknown }> = [];
   const outcomes = [...(options.outcomes ?? [])];
   const effectsHost: WorkflowHost = {
+    options: options.workflowOptions ?? {},
     log: (line) => logs.push(line),
     checkpoint: async (slot, checkpointOptions) => {
       effects.push({ effect: "checkpoint", args: [slot, checkpointOptions] });
@@ -109,6 +112,17 @@ function fakeHost(options: {
       effects.push({ effect: "runSubagent", args: [request] });
       const next = outcomes.shift();
       if (next === undefined) throw new Error("the fake host has no Subagent outcome left");
+      return next;
+    },
+    runSubagents: async (requests) => {
+      for (const request of requests) subagents.push(request);
+      effects.push({ effect: "runSubagents", args: [requests] });
+      const next: SubagentOutcome[] = [];
+      for (let index = 0; index < requests.length; index += 1) {
+        const outcome = outcomes.shift();
+        if (outcome === undefined) throw new Error("the fake host has no Subagent outcome left");
+        next.push(outcome);
+      }
       return next;
     },
   };
@@ -262,6 +276,7 @@ test("an orchestrator's illegal and refused control tool calls change nothing an
         data: MULTI_TASK_DEFINITION.initialData(),
         prompt: "p",
         host: {
+          options: {},
           log: () => {},
           checkpoint: async () => ({ id: "L1" }),
           integrate: async () => {},
@@ -277,6 +292,7 @@ test("an orchestrator's illegal and refused control tool calls change nothing an
                 ? "say what the Subagent should do in `brief`."
                 : null,
           runSubagent: async () => outcome({ id: "sa-1" }),
+          runSubagents: async () => [outcome({ id: "sa-1" })],
         },
       });
     },

@@ -164,6 +164,7 @@ function fakeHost(options: {
       logs.push(line);
     },
     effects: {
+      options: {},
       log: (line) => {
         logs.push(line);
       },
@@ -193,6 +194,9 @@ function fakeHost(options: {
         return null;
       },
       validateSubagentProposal: () => null,
+      runSubagents: async () => {
+        throw new Error("this test's fake host has no Subagents");
+      },
       runSubagent: async () => {
         throw new Error("this test's fake host has no Subagents");
       },
