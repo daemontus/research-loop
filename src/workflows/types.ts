@@ -15,7 +15,7 @@
  * example.
  */
 import type { AcceptedResult } from "../notifications/content.ts";
-import type { AgentRole, Plan, Skill, TranscriptPurpose } from "../schema.ts";
+import type { AgentRole, Plan, SessionLimits, Skill, TranscriptPurpose } from "../schema.ts";
 import type { Handoff } from "../sessions/control-tools.ts";
 import type { ControlToolSpec } from "../sessions/control-tools.ts";
 
@@ -165,6 +165,18 @@ export type ViewRequest =
  * froze, `integrate` of an integrated Checkpoint changes nothing, installing a
  * Session skill that is already there is a no-op).
  */
+/**
+ * What a `propose_subagent` check needs to know about the proposal it is part
+ * of (ticket 22): the Session's tree limits are checked once for the whole
+ * call, so a batch is counted as the batch it is.
+ */
+export interface SubagentProposalContext {
+  /** Where this child sits in the proposal, 0-based. */
+  index: number;
+  /** How many Subagents the proposal names (one for the single form). */
+  batchSize: number;
+}
+
 export interface WorkflowHost {
   /**
    * The Session's effective Workflow options (ticket 21), by name: the
@@ -174,6 +186,14 @@ export interface WorkflowHost {
    * Overlay when `orchestratorWrites` is on.
    */
   options: Readonly<Record<string, boolean>>;
+  /**
+   * The Session's effective tree limits (ticket 22): depth, concurrent active
+   * Agents, total spawned and review rejections, `null` for unlimited. Read
+   * them to see what the Operator allows: the engine enforces the review
+   * rejection cap itself, and a Workflow's own per-loop guard defers to a
+   * limit the Session set (see `docs/v2/workflows.md` → "Tree limits").
+   */
+  limits: Readonly<SessionLimits>;
   /** A log line for the daemon log; the Factory prefixes the Session id. */
   log(line: string): void;
   /**
@@ -210,11 +230,17 @@ export interface WorkflowHost {
   /**
    * The Factory's own check of a `propose_subagent` call (ticket 20): the
    * Workflow exists, the brief is not blank, a named Tier exists in the
-   * Session's launch configuration, and the child's Slots can be bound
-   * (definition exists and has the Slot's Role, model string, Environment,
-   * skills). Returns why the call is refused, or null when it is fine.
+   * Session's launch configuration, the Session's tree limits allow the
+   * proposal (ticket 22: depth, concurrent active Agents, total spawned) and
+   * the child's Slots can be bound (definition exists and has the Slot's
+   * Role, model string, Environment, skills). Returns why the call is
+   * refused, or null when it is fine.
+   *
+   * `context` says where the child sits in the proposal (ticket 22): the
+   * limits are checked once for the whole call, on the first child, with
+   * `batchSize` saying how many Subagents the call names.
    */
-  validateSubagentProposal(params: Record<string, unknown>): string | null;
+  validateSubagentProposal(params: Record<string, unknown>, context?: SubagentProposalContext): string | null;
   /**
    * Run one Subagent (ticket 20): a child Workflow run in the same Session
    * with its own Agents, Checkpoints, reviewer and Notes. The child runs to a

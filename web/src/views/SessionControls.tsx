@@ -84,7 +84,9 @@ export function SessionControls({ token, session, onChange, onError, className }
               ? "paused by the disk guard"
               : session.pauseReason === "token_budget"
                 ? "paused by the token budget"
-                : "paused"}
+                : session.pauseReason === "review_limit"
+                  ? "paused by the review-rejection limit"
+                  : "paused"}
           </span>
         ) : null}
         <span className="muted session-id">{session.id}</span>

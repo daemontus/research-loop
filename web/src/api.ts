@@ -21,8 +21,31 @@ export interface ApiError {
   error: { code: string; message: string };
 }
 
-/** Why a Session is paused (ticket 15). Only a Factory-imposed pause blocks it. */
-export type PauseReason = "operator" | "disk_guard" | "token_budget";
+/**
+ * Why a Session is paused (ticket 15). Only a Factory-imposed pause blocks it;
+ * `token_budget` and `review_limit` come with ticket 22.
+ */
+export type PauseReason = "operator" | "disk_guard" | "token_budget" | "review_limit";
+
+/**
+ * A Session's tree limits (ticket 22): `null` is unlimited. The daemon's
+ * defaults are 6 for `maxDepth`, 16 for `maxConcurrentActiveAgents`, and no
+ * cap on `maxTotalSpawned` or `maxReviewRejections`.
+ */
+export interface SessionLimits {
+  maxDepth: number | null;
+  maxConcurrentActiveAgents: number | null;
+  maxTotalSpawned: number | null;
+  maxReviewRejections: number | null;
+}
+
+/** `POST /api/sessions`'s `limits`: every field optional (absent = the daemon's default), `null` = unlimited. */
+export interface SessionLimitsRequest {
+  maxDepth?: number | null;
+  maxConcurrentActiveAgents?: number | null;
+  maxTotalSpawned?: number | null;
+  maxReviewRejections?: number | null;
+}
 
 export type SessionStatus =
   | "worker_working"
@@ -230,6 +253,14 @@ export interface Session {
    * (`orchestratorWrites` is the multi-task Workflow's option).
    */
   options: Record<string, boolean>;
+  /** The Session's effective tree limits (ticket 22): `null` is unlimited. */
+  limits: SessionLimits;
+  /**
+   * The Session's token budget in tokens (ticket 22), or null for no budget.
+   * When the Session's usage reaches it the Factory pauses the Session
+   * (`pauseReason` `token_budget`); `setTokenBudget` raises it.
+   */
+  tokenBudget: number | null;
   /** Every Subagent of the Session (ticket 20), in proposal order; `parent` links them into a tree. */
   subagents: Subagent[];
   /** The Agents of the Session's own Slots, in Slot order. */
@@ -1149,6 +1180,10 @@ export async function launchSession(
     skills?: string[];
     /** The email addresses this Session's notifications go to (default: the Operator's address). */
     recipients?: string[];
+    /** The tree limits (ticket 22): absent fields take the daemon's defaults, `null` is unlimited. */
+    limits?: SessionLimitsRequest;
+    /** The token budget in tokens (ticket 22); absent or null means no budget. */
+    tokenBudget?: number | null;
   },
   signal?: AbortSignal,
 ): Promise<Session> {
@@ -1305,6 +1340,24 @@ export async function pauseSession(token: string, id: string, signal?: AbortSign
 /** `POST /api/sessions/{id}/resume`: let a paused Session carry on. */
 export async function resumeSession(token: string, id: string, signal?: AbortSignal): Promise<Session> {
   return await sessionControl(token, id, "resume", signal);
+}
+
+/**
+ * `PUT /api/sessions/{id}/budget`: set (or clear, with null) a Session's token
+ * budget (ticket 22). Raising it above what the Session has used clears a
+ * `token_budget` block and lets the Session carry on.
+ */
+export async function setTokenBudget(
+  token: string,
+  id: string,
+  tokenBudget: number | null,
+  signal?: AbortSignal,
+): Promise<Session> {
+  return await request<Session>(token, `/api/sessions/${encodeURIComponent(id)}/budget`, {
+    method: "PUT",
+    body: JSON.stringify({ tokenBudget }),
+    ...(signal === undefined ? {} : { signal }),
+  });
 }
 
 /** `POST /api/sessions/{id}/abort`: end the Session in the terminal `aborted` status. */

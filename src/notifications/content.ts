@@ -190,6 +190,12 @@ export interface NotificationSubject {
   result?: AcceptedResult | null;
   /** Why the Session failed or was blocked. */
   reason?: string | null;
+  /**
+   * A caller's own wording of a block (ticket 22), e.g. the tokens used and the
+   * budget they reached: the email's "Why it is blocked" section shows it
+   * instead of the bare pause reason.
+   */
+  detail?: string | null;
   /** The Session's usage totals, when there is one. */
   usage?: Session["usage"] | null;
   /** When the Session was launched (ISO). */
@@ -262,6 +268,8 @@ export function blockReasonText(reason: PauseReason | string | null | undefined)
       return "the Factory paused it because free disk space fell below the disk guard's threshold";
     case "token_budget":
       return "the Session reached its token budget";
+    case "review_limit":
+      return "its reviewer rejected the work as often as the Session's review-rejection limit allows";
     case "operator":
       return "the Operator paused it";
     default:
@@ -366,11 +374,14 @@ export function emailText(subject: NotificationSubject): string {
 
   if (subject.kind === "session_failed" || subject.kind === "session_blocked") {
     const reason = (subject.reason ?? "").trim();
-    if (reason !== "") {
+    const detail = subject.kind === "session_blocked" ? (subject.detail ?? "").trim() : "";
+    const shown = detail === "" ? reason : detail;
+    if (shown !== "") {
       lines.push(subject.kind === "session_failed" ? "Error" : "Why it is blocked");
       lines.push("-----");
-      lines.push(clipText(reason, MAX_RESULT_REPORT_LENGTH));
-      lines.push("");
+      lines.push(clipText(shown, MAX_RESULT_REPORT_LENGTH));
+      lines.push(detail === "" || reason === "" ? "" : `(${reason})`);
+      if (detail !== "" && reason !== "") lines.push("");
     }
   }
 
@@ -456,10 +467,26 @@ export function blockedItem(session: {
     kind: "session_blocked",
     sessionId: session.id,
     title: `${title} — blocked`,
-    text: `Blocked: ${blockReasonText(session.pauseReason)}. Resume the Session when you want it to carry on.`,
+    text: `Blocked: ${blockReasonText(session.pauseReason)}. ${blockedItemAdvice(session.pauseReason)}`,
     createdAt: session.updatedAt,
     dismissible: false,
   };
+}
+
+/**
+ * What the Operator can do about a blocked Session (ticket 22): a token-budget
+ * block clears when the budget is raised, a review-rejection block when the
+ * Session is resumed; anything else by resuming it.
+ */
+function blockedItemAdvice(reason: PauseReason | string | null | undefined): string {
+  switch (reason) {
+    case "token_budget":
+      return "Raise its token budget to let it carry on, or abort it.";
+    case "review_limit":
+      return "Resume it to let the work go on, or abort it.";
+    default:
+      return "Resume the Session when you want it to carry on.";
+  }
 }
 
 /** The inbox's item for an unread owner notice (the disk guard's, a crash's). */

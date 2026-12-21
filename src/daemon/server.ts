@@ -37,6 +37,7 @@ import {
   ProviderLimitsRequest,
   SessionControlRequest,
   SetProviderKeyRequest,
+  SetTokenBudgetRequest,
   SetSecretValueRequest,
   UpdateProviderRequest,
   ModelMetadataPatch,
@@ -836,6 +837,16 @@ async function handleApi(
       if (method !== "POST") return methodNotAllowed(res, req, pathname);
       const request = validateBody(FinalApprovalRequest, await readJsonBody(req));
       sendJson(res, 200, await factory.giveFinalApproval(sessionId, request.note));
+      return;
+    }
+
+    // /api/sessions/{id}/budget: the Session's token budget (ticket 22).
+    // Raising it above what the Session has used clears a `token_budget`
+    // block and lets the Session carry on; `null` removes the budget.
+    if (parts.length === 4 && parts[3] === "budget") {
+      if (method !== "PUT") return methodNotAllowed(res, req, pathname);
+      const request = validateBody(SetTokenBudgetRequest, await readJsonBody(req));
+      sendJson(res, 200, factory.setTokenBudget(sessionId, request.tokenBudget));
       return;
     }
 

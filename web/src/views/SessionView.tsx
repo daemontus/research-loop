@@ -3,13 +3,15 @@ import { useCallback, useEffect, useRef, useState, type JSX } from "react";
 import {
   fetchSession,
   fetchStorage,
+  setTokenBudget,
   type Session,
+  type SessionLimits,
   type SessionStorage,
   type StorageReport,
 } from "../api.ts";
-import { costLabel, requestsLabel, tokenBreakdown, tokensLabel } from "../cost.ts";
+import { costLabel, formatTokens, requestsLabel, tokenBreakdown, tokensLabel } from "../cost.ts";
 import { useEventView, type EventClient, type ResyncInfo } from "../events.ts";
-import { formatBytes, reviewSummary, skipsSessionPage, timeLabel } from "../format.ts";
+import { formatBytes, isTerminalStatus, reviewSummary, skipsSessionPage, timeLabel } from "../format.ts";
 import { PlanView } from "./PlanView.tsx";
 import { SessionControls } from "./SessionControls.tsx";
 import { SessionRetention } from "./SessionRetention.tsx";
@@ -45,9 +47,62 @@ interface Props {
  * Session record, so it moves live with the `session` events and needs no
  * other request.
  */
+/** The four tree limits in the order the Session page lists them (ticket 22). */
+const LIMIT_ROWS: ReadonlyArray<{ key: keyof SessionLimits; label: string }> = [
+  { key: "maxDepth", label: "Max Subagent depth" },
+  { key: "maxConcurrentActiveAgents", label: "Max concurrent active Agents" },
+  { key: "maxTotalSpawned", label: "Max Subagents spawned in total" },
+  { key: "maxReviewRejections", label: "Max review rejections per run" },
+];
+
+/** A limit as the page shows it: the number, or `unlimited`. */
+function limitLabel(value: number | null): string {
+  return value === null ? "unlimited" : formatTokens(value);
+}
+
+/** The `data-value` of a limit: the number, or `unlimited`. */
+function limitValue(value: number | null): string {
+  return value === null ? "unlimited" : String(value);
+}
+
+/**
+ * Why the Session is blocked, in the page's words (ticket 22). The notification
+ * that went out carries the exact numbers; the record itself holds the reason
+ * and the usage totals, so the page states those.
+ */
+function blockedNote(session: Session): string {
+  switch (session.pauseReason) {
+    case "token_budget":
+      return (
+        `Blocked: the Session reached its token budget — ${formatTokens(session.usage.tokens.total)} tokens used` +
+        `${session.tokenBudget === null ? "" : ` of ${formatTokens(session.tokenBudget)}`}. ` +
+        "Raise the budget below to let it carry on, or abort it."
+      );
+    case "review_limit":
+      return (
+        "Blocked: the reviewer rejected the work as often as this Session's maxReviewRejections limit allows, " +
+        "so the Factory paused it instead of looping again. Resume it to let the work go on, or abort it."
+      );
+    case "disk_guard":
+      return "Blocked: the disk guard paused it because free disk space fell below the threshold. Resume it once there is space again.";
+    default:
+      return "Blocked: the Factory paused this Session.";
+  }
+}
+
 export function SessionView({ token, sessionId, events, onOpenTranscript, onBack, onNotice }: Props): JSX.Element {
   const [session, setSession] = useState<Session | null>(null);
   const [error, setError] = useState<string | null>(null);
+  /** The token budget the Operator is typing to raise (ticket 22); empty means no budget at all. */
+  const [budgetDraft, setBudgetDraft] = useState("");
+  const [budgetBusy, setBudgetBusy] = useState(false);
+  /**
+   * How many `session` events this page has applied. A REST answer that was
+   * asked for before an event arrived is older than the event: applying it
+   * would put the page back a step (`setTokenBudget` and a resumed run's
+   * events race exactly so).
+   */
+  const sessionEvents = useRef(0);
   /** What this Session and each of its Layers uses on disk (ticket 14), from `GET /api/storage`. */
   const [storage, setStorage] = useState<SessionStorage | null>(null);
   const storageTimer = useRef<number | null>(null);
@@ -117,6 +172,7 @@ export function SessionView({ token, sessionId, events, onOpenTranscript, onBack
         return;
       }
       if (event.kind !== "session" || event.session.id !== sessionId) return;
+      sessionEvents.current += 1;
       setSession(event.session);
       setError(null);
       scheduleStorageRefresh();
@@ -179,6 +235,85 @@ export function SessionView({ token, sessionId, events, onOpenTranscript, onBack
                 {session.error}
               </p>
             ) : null}
+
+            <h3>Limits and budget</h3>
+            <section className="limits" data-testid="session-limits">
+              <ul className="limit-list">
+                {LIMIT_ROWS.map((row) => (
+                  <li key={row.key} data-testid="session-limit" data-limit={row.key} data-value={limitValue(session.limits[row.key])}>
+                    <span className="muted">{row.label}:</span>{" "}
+                    <span data-testid="session-limit-value">{limitLabel(session.limits[row.key])}</span>
+                  </li>
+                ))}
+              </ul>
+              <p>
+                <span className="muted">Token budget:</span>{" "}
+                <span
+                  data-testid="session-token-budget"
+                  data-budget={session.tokenBudget === null ? "" : String(session.tokenBudget)}
+                >
+                  {session.tokenBudget === null ? "none (unlimited)" : `${formatTokens(session.tokenBudget)} tokens`}
+                </span>{" "}
+                <span className="muted">·</span>{" "}
+                <span className="muted" data-testid="session-tokens-used">
+                  {formatTokens(session.usage.tokens.total)} tokens used so far
+                </span>
+              </p>
+              {session.paused && session.pauseReason !== null && session.pauseReason !== "operator" ? (
+                <p className="warning" role="note" data-testid="session-blocked-reason" data-reason={session.pauseReason}>
+                  {blockedNote(session)}
+                </p>
+              ) : null}
+              {!session.archived && !isTerminalStatus(session.status) ? (
+                <form
+                  className="raise-budget"
+                  onSubmit={(event) => {
+                    event.preventDefault();
+                    const trimmedBudget = budgetDraft.trim();
+                    let next: number | null = null;
+                    if (trimmedBudget !== "") {
+                      const parsed = Number(trimmedBudget);
+                      if (!Number.isInteger(parsed) || parsed < 1) {
+                        setError("The token budget must be a whole number of at least 1 token, or empty for none.");
+                        return;
+                      }
+                      next = parsed;
+                    }
+                    setBudgetBusy(true);
+                    const eventsBefore = sessionEvents.current;
+                    setTokenBudget(token, sessionId, next)
+                      .then((updated) => {
+                        // A `session` event that arrived while the request was
+                        // in flight is newer than this answer: the page keeps it.
+                        if (sessionEvents.current === eventsBefore) setSession(updated);
+                        setError(null);
+                        setBudgetDraft("");
+                      })
+                      .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)))
+                      .finally(() => setBudgetBusy(false));
+                  }}
+                >
+                  <label htmlFor="raise-budget-input">Raise the token budget</label>
+                  <input
+                    id="raise-budget-input"
+                    data-testid="raise-budget-input"
+                    name="tokenBudget"
+                    type="number"
+                    min={1}
+                    placeholder="empty = no budget"
+                    value={budgetDraft}
+                    onChange={(event) => setBudgetDraft(event.target.value)}
+                  />
+                  <button type="submit" data-testid="raise-budget" disabled={budgetBusy}>
+                    {budgetBusy ? "Saving…" : "Set budget"}
+                  </button>
+                  <p className="muted">
+                    Raising the budget above the tokens the Session has used clears a token-budget block and the
+                    Session carries on. Empty removes the budget altogether.
+                  </p>
+                </form>
+              ) : null}
+            </section>
 
             <h3>Usage and cost</h3>
             <section className="usage" data-testid="session-usage">

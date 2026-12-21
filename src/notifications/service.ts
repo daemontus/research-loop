@@ -97,6 +97,8 @@ export interface RaiseNotificationInput {
   status?: string;
   /** Why a Session failed or is blocked. */
   reason?: string | null;
+  /** The caller's own wording of a block, for the email's "Why it is blocked" section (ticket 22). */
+  detail?: string | null;
   /** The worker's accepted result, when the caller has it in hand. */
   result?: AcceptedResult | null;
   /** Look the accepted result up in the worker's transcript when `result` is not given. */
@@ -231,6 +233,7 @@ export class NotificationService {
       createdAt: row?.createdAt ?? null,
       result,
       reason: input.reason ?? null,
+      detail: input.detail ?? null,
       freeBytes: input.freeBytes ?? null,
       thresholdBytes: input.thresholdBytes ?? null,
     };

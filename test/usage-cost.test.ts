@@ -168,12 +168,13 @@ test("the store records usage, keeps the rates applied and rolls totals up per A
   // tombstones) and owner notices. Migration 13 is ticket 18's: the resolved
   // per-Slot bindings on a Session. Migration 14 is ticket 19's: the Plan.
   // Migration 15 is ticket 20's: the Tiers, the Subagents and their Agents.
-  // Migration 16 is ticket 21's: the Session's Workflow options.
+  // Migration 16 is ticket 21's: the Session's Workflow options. Migration 17 is
+  // ticket 22's: the tree limits and the token budget.
   assert.equal(
     SCHEMA_VERSION,
-    16,
+    17,
     "the usage records are migration 9; retention is 10, notices 11, notifications and recipients 12, " +
-      "bindings 13, the Plan 14, Tiers and Subagents 15, Workflow options 16",
+      "bindings 13, the Plan 14, Tiers and Subagents 15, Workflow options 16, limits and token budget 17",
   );
   assert.deepEqual(store.usageTotals(), emptyUsageTotals(), "no requests yet");
 

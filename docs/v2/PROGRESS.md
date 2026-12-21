@@ -34,7 +34,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
 - [x] 19: Planned one-shot  (`19-planned-one-shot.md`)
 - [x] 20: Multi-task, one Subagent at a time  (`20-multi-task-one-subagent-at-a-time.md`)
 - [x] 21: Parallel Subagents with fast-forward Integration  (`21-parallel-subagents-with-fast-forward-integration.md`)
-- [ ] 22: Tree limits and token budget  (`22-tree-limits-and-token-budget.md`)
+- [x] 22: Tree limits and token budget  (`22-tree-limits-and-token-budget.md`)
 - [ ] 23: Parallel tool calls  (`23-parallel-tool-calls.md`)
 - [ ] 24: Background Jobs  (`24-background-jobs.md`)
 - [ ] 25: `wait` and the event bus  (`25-wait-and-the-event-bus.md`)
@@ -3185,6 +3185,21 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     Environment images and cache directories (14), restricting network per
     Environment (Out of Scope).
 
+- **22 (read before 26–29, 32, 31, 33, R2 and anything that adds a Workflow with a review loop, spawns Subagents, or touches pauses, the inbox or the launch form; the API is `docs/v2/api.md` → "Tree limits and the token budget (ticket 22)", the author's guide `docs/v2/workflows.md` → "Tree limits and the token budget (ticket 22)"):**
+  - **Where the code is.** `src/sessions/limits.ts` (`defaultSessionLimits`, `resolveSessionLimits`, `resolveTokenBudget`, `normalizeSessionLimits`, `subagentLimitRefusal`, `childDepthOf`, `reviewRejectionLimitMessage`, the counting rules in the module comment), `src/schema.ts` (`SessionLimits`, `SessionLimitsRequest`, `SetTokenBudgetRequest`, `DEFAULT_SESSION_LIMITS`, the `MIN_*`/`MAX_*` bounds, `PauseReason` += `review_limit`, `BLOCKING_PAUSE_REASONS`, `Session.limits`, `Session.tokenBudget`, `LaunchSessionRequest.limits`/`.tokenBudget`), `src/daemon/store.ts` (migration **17**, `SCHEMA_VERSION` 17, `sessions.limits`, `sessions.token_budget`, `SessionRow.limits`/`.tokenBudget`, `NewSession.limits`/`.tokenBudget`, `setSessionTokenBudget`, `parseSessionLimits`), `src/sessions/manager.ts` (`Factory.launch` resolves the limits and the budget **before** `#resolveBindings`, `#limitsOf`, `#subagentLimitRefusal`, `#validateSubagentProposal(running, scope, params, context)` checks the limits once per call at `context.index === 0`, `#runSubagents`'s second-line check, `#blockForReviewLimit`, `Factory.setTokenBudget`, `#checkTokenBudget` called from `recordUsage`, `resume()` refusing a `token_budget` block, `RunScope.replayedHandoff`), `src/workflows/engine.ts` (`WorkflowEngineHost.subagentId`, `WorkflowEngineHost.reviewRejectionLimit`, the rejection counter in `runWorkflow`, `isReviewRejection`), `src/workflows/types.ts` (`WorkflowHost.limits`, `SubagentProposalContext`, `validateSubagentProposal(params, context?)`), `src/sessions/control-tools.ts` (`ControlToolSpec.reviewRejection`), `src/notifications/content.ts` (`blockReasonText` for `review_limit`, `blockedItemAdvice`, `NotificationSubject.detail`), `src/notifications/service.ts` (`RaiseNotificationInput.detail`), `src/daemon/server.ts` (`PUT /api/sessions/{id}/budget`), `web/src/api.ts` (`SessionLimits`, `SessionLimitsRequest`, `Session.limits`/`.tokenBudget`, `setTokenBudget`), `web/src/views/SessionsView.tsx` (the advanced options), `web/src/views/SessionView.tsx` (the Limits and budget section, the raise-budget form, `blockedNote`), `web/src/views/SessionControls.tsx`, `web/src/styles.css`.
+  - **The model.** `null` = unlimited, a positive whole number = a cap, omitted at launch = the daemon's default (`maxDepth` 6, `maxConcurrentActiveAgents` 16, `maxTotalSpawned` `null`, `maxReviewRejections` `null`). `Session.limits` is the effective set. An invalid value is `400 invalid_request` **before** anything exists (no Session row, no Sandbox directory, no consumed upload). The tree limits are fixed at launch; only `tokenBudget` can be changed (`PUT /api/sessions/{id}/budget`).
+  - **The counting rules** (all four are in `limits.ts`'s module comment and api.md, and the code reads them from there): depth 0 = the Session's own run, `Subagent.depth` = parent + 1; concurrent active Agents = Agents of the Session with status `working` or `queued` across the tree **minus the proposing run's own Agents** plus one per proposed Subagent; total spawned = `running.subagents.length` (every level) plus the proposal; review rejections = accepted `reviewRejection` control-tool calls of **one Workflow run**.
+  - **For a new Workflow that spawns Subagents:** call `host.validateSubagentProposal(child, { index, batchSize })` for each child of a batch, as the multi-task `validate` does. The limits are then a `Correction:` the orchestrator can act on and nothing is created. `#runSubagents` is the second line (`FactoryError(400, "limit_exceeded")`, which fails that Session) for a Workflow that spawns without validating — the tests pin it with a small custom Workflow.
+  - **For a new Workflow with a review loop:** mark the reviewer's rejecting tools `reviewRejection: true` in its `ControlToolSpec`s, and make its own per-loop round guard defer to the Session's limit: `if (host.limits.maxReviewRejections === null && …) throw …` (all three built-ins do). Then the engine's cap is the Operator's limit and there are never two limits fighting.
+  - **For 26–29 (compaction):** a compaction call's usage counts towards the Session's token budget automatically **if** it goes through `Factory.recordUsage` with a durable `requestKey` (as ticket 13's note says): `#checkTokenBudget` runs inside `recordUsage`, after the row is written, and only when the row is new. Nothing else to call. A compaction conversation opened through `AgentRuntime.open` needs its own `onMessage` → `recordUsage`; then the budget blocks a Session whose compaction pushed it over, exactly like an Agent's response.
+  - **For 32/33 (planner, running an epic):** a planner Workflow gets the limits for free at `propose_subagent` (nothing to add); if the planner's issues are not Subagents, `host.limits` is still readable. For an epic that runs one Subagent per issue, the defaults (depth 6, 16 concurrent, unlimited total) are the Operator's to tighten; `maxTotalSpawned` is the one to watch for a 50-issue epic.
+  - **For 30/31 (Projects, GitHub):** a Project's default limits and token budget should go into `Factory.launch` in front of `resolveSessionLimits` / `resolveTokenBudget` (the launch's own values win). The `pr_ready`/`@mention` paths that launch Sessions themselves must not bypass the launch's validation — `Factory.launch` is the one place that resolves them.
+  - **For 16 (CLI):** no flags exist for these yet (listed under "Deliberately not here yet" in api.md): `launch` could take `--max-depth`, `--max-active`, `--max-total`, `--max-review-rejections`, `--token-budget` (one `CliOption` each in `src/cli/spec.ts`, `null` spelled `unlimited`), and a `budget` command would be a `PUT /api/sessions/{id}/budget` call. `--json` already prints `limits` and `tokenBudget` on the Session. Codes to print: `invalid_request` (a bad value), `invalid_state` (a terminal Session, or a resume of a budget-blocked one), `limit_exceeded`.
+  - **For 11/R2 (Dashboard):** test ids are in api.md ("Schema, files and tests"). The launch form's advanced options are a collapsed `<details data-testid="launch-advanced">`; the existing launch fields and their test ids are unchanged, and the browser tests that fill only prompt/model still pass. `SessionView` has a new `sessionEvents` ref: a REST answer (`setTokenBudget`) is applied only if no `session` event arrived while it was in flight — without that, the PUT's body (an older snapshot) overwrote the newer event state and the page went back a step. That pattern is worth copying for any new "apply the response" control on a live page.
+  - **Gotchas:** (1) The budget check runs **inside** `recordUsage`, synchronously, so the block is in place before the transition that follows: a Session blocked at its last gain can still go on to `awaiting_final_approval` (and complete, clearing the pause) — the notification was raised at the crossing. (2) While a Session is `awaiting_final_approval` the derived inbox shows the **approval** item only (`inbox()` `continue`s), so an e2e that wants the `blocked:<id>` item must block the Session while it is in a working state (a reviewer's rejection or a second round is the easy way). (3) A faux turn with no scripted `usage` reports pi-ai's estimate for the whole prompt — thousands of tokens — which blows a small test budget; script `usage` on every turn of a budget test. (4) `Notification` (the API shape) has no `recipients` and no `dedupeKey`; assert on the mail file and on `id`/`message`. (5) The blocked email's "Why it is blocked" section shows `NotificationSubject.detail` then `(reason)` — for `token_budget` and `review_limit` the Factory passes the numbers there (`detail`), the disk guard still shows `disk_guard`. (6) Notifications list newest first. (7) A failed test that leaves a daemon running hangs the whole file: in an e2e whose `home` lives inside the test's temp dir, stop the daemon, remove the home (unmounting views) and remove the temp dir in **one** `t.after` hook, in that order — a separate hook for the temp dir hits the mounted Sandbox view and hangs the file. (8) `session.status` for a review-limit block is the state the rejection moved the run to (`worker_working`), not a new status. (9) `PauseReason` gained `review_limit`; the web type in `web/src/api.ts` mirrors it.
+  - **Tests added (27):** `test/tree-limits.test.ts` (23: the resolver and its refusals, the three boundary tables with their unlimited cases, the engine's rejection counter for a root run and for a Subagent's run, the Workflow guard deferring to the limit, the `reviewRejection` marks, a launch's validation with nothing created, `maxDepth` 1 vs unlimited through a real in-process Factory with a nested multi-task child, `maxTotalSpawned` 1 vs unlimited, `maxConcurrentActiveAgents` 1 vs unlimited, limits surviving a restart and still enforced, the budget block/notify/raise/finish, crossing a raised budget again, the omitted budget never blocking, the idempotence of two usage records, the budget pause across a restart, the review-rejection block and resume, a Subagent's run failing at the cap, the replay not re-blocking, the spawn-point check), `test/tree-limits-e2e.test.ts` (3, real daemon + rootless Podman: the launch's `400`s with no Session left, the full budget e2e — block, inbox item, email to the Session's recipients, no further request, crash + restart, `409` on resume, raise, complete — and crossing a raised budget again beside a Session with no budget), `test/dashboard-limits.test.ts` (1 Playwright: the advanced options, the Session page's limits, budget, tokens used, blocked reason, and the raise-budget control through to completion). Existing tests adapted, honestly and additively: `test/usage-cost.test.ts` `SCHEMA_VERSION` 16 → 17; `test/events-hub.test.ts` `sessionOf` += `limits`, `tokenBudget`; the fake hosts of `test/multi-task.test.ts`, `test/planned-one-shot.test.ts`, `test/workflow-engine.test.ts`, `test/parallel-subagents.test.ts` += `limits` (and their engine hosts += `subagentId`, `reviewRejectionLimit`). No assertion was weakened.
+  - **Timings:** 467 tests (440 existing + 27 new). Full `npm test` with `--test-concurrency=2` and `TMPDIR=/dev/shm/tmp`: **467/467 in 203.0 s** at load ~1.0–1.1 (the 21 commit's runs were 202.7 s and 202.4 s at load 1.4–3.3, so the 27 new tests add roughly nothing measurable: `tree-limits.test.ts` 5 s, `tree-limits-e2e.test.ts` 3 s, `dashboard-limits.test.ts` 1 s). `cd v1 && npm test` 229; glossary, `--noUnusedLocals` (both projects) and the export scan clean; `node scripts/v2/smoke-run.mjs` still passes.
+
 - **R1:** the Milestone 1 review. Decisions that change behaviour, and what is
   left for the human to judge:
   - **A fourth event view, `inbox` (new ADR-0006).** Ticket 15 broadcast
@@ -3379,6 +3394,200 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     deep-equal lists the second Workflow; `test/usage-cost.test.ts`'s schema
     version pin moved 13 → 14. No other existing assertion changed or was
     weakened.
+
+- **22:** Tree limits and the token budget. Choices the ticket left open, in
+  rough order of how much they would matter to change:
+  - **Unlimited is `null`, defaults come from the daemon, `0` is refused.**
+    v1 wrote `0` for unlimited (its `--max-subagent-rejections` and
+    `--max-plan-changes` defaults are `0`); here `null` is the unlimited marker
+    both at launch (`limits: { maxDepth: null }`) and on `Session.limits`, an
+    omitted field takes the default, and `0` is a `400 invalid_request` whose
+    message says so ("0 is not a limit — use null for unlimited"). Bounds:
+    `maxDepth` 1–32, `maxConcurrentActiveAgents` 1–1000, `maxTotalSpawned`
+    1–100 000, `maxReviewRejections` 1–1000; `tokenBudget` 1–10¹² tokens. All of
+    them are checked in `Factory.launch` **before** the bindings, the Sandbox
+    source, the Sandbox directory or the Session row exist, so a refused launch
+    leaves nothing behind (asserted in-process and over HTTP).
+  - **The counting rules** (stated identically in `src/sessions/limits.ts`,
+    api.md and workflows.md, and pinned by boundary tests):
+    **depth** — the Session's own Workflow run is 0, `Subagent.depth` is
+    parent + 1, a proposal from depth `d` names depth `d + 1` (so `maxDepth: 1`
+    allows a child and refuses a grandchild; a child Workflow's own orchestrator
+    continues the count). **Concurrent active Agents** — Agents of the Session
+    with status `working` or `queued` across the whole tree, **excluding the
+    proposing run's own Agents** (the orchestrator's turn ends with the control
+    tool call, so it does not work while its Subagents do; without that
+    exclusion a limit of 1 would forbid every proposal), **plus one per proposed
+    Subagent** (a child Workflow run has one Agent acting at a time). **Total
+    spawned** — every Subagent record the Session holds at every level
+    (`running.subagents.length`) plus the proposal. **Review rejections** — per
+    Workflow run, see below.
+  - **Where the limits are enforced: at the proposal, in
+    `validateSubagentProposal`.** The multi-task `validate` already looped over
+    a batch's children, so it now passes `{ index, batchSize }` and the Factory
+    checks the limits once per call, on the first child, with the whole batch
+    counted. A refusal is therefore a `Correction:` tool result the orchestrator
+    reads (naming the limit, the counts and what to do instead) and **nothing is
+    created**. **Batches are all or nothing** — one call that crosses a limit is
+    refused as a whole (a batch of 3 counts as 3), matching the rest of the
+    proposal checks; the alternative (run the allowed subset, report the
+    violators) would make the ids and the outcomes depend on which children
+    happened to fit, and would let an orchestrator hammer a limit.
+    **Second line:** `#runSubagents` refuses a Subagent that does not exist yet
+    when the limits do not allow it (`400 limit_exceeded`, which fails that
+    Session). That is for a Workflow that calls `host.runSubagent` without
+    validating; the built-ins always validate, and a Subagent record that
+    already exists (a replay) is resumed, never re-counted.
+  - **What v1 did, quoted, and what was ported.** v1's flag is
+    `--max-subagent-rejections N`, default `0` = unlimited
+    (`v1/orchestrator/run.mjs`: "rejected delegations per goal before the
+    session ends (main: goes to the human)"). Its engine (the `engine.mjs` of
+    v1's broker folder, `reject_subagent`):
+
+    ```js
+    s.rejections[goalId] = (s.rejections[goalId] || 0) + 1;
+    s.pending.delegation = null;
+    const capped = cfg.maxSubagentRejections > 0 && s.rejections[goalId] >= cfg.maxSubagentRejections;
+    if (!capped) { setState(s, "reject_subagent", "below rejection cap"); … return; }
+    const reason = `the delegation of ${goalId} was rejected ${s.rejections[goalId]} times (--max-subagent-rejections)`;
+    setState(s, "reject_subagent", "rejection cap reached");
+    if (s.kind === "main") {
+      s.humanRequest = { type: "abort", reason, report: "", notes: "" };
+      fx.push({ type: "awaiting_human", request: s.humanRequest });
+    } else {
+      endSession(s, { reason, report: "", notes: "", verdict: "" }, ts);
+    }
+    ```
+
+    and v1's `state-machine.mjs` routes `reject_subagent` at the
+    cap to `AWAITING_HUMAN` for `main` and to `ABORTED` for an `orchestrator`.
+    So: **the cap counts a rejection when the count reaches the limit** (with a
+    limit of 2, the second rejection caps), the run does not loop again, the
+    main session goes to the human and a Subagent's session ends with the reason.
+    Ported as `Session.limits.maxReviewRejections` with v1's default (**null =
+    unlimited**): the engine marks the reviewer's rejecting tools
+    (`ControlToolSpec.reviewRejection`: `request_result_changes`,
+    `request_plan_changes`, `request_task_changes`, `reject_amendment` — a
+    skill-install rejection is not one), counts the accepted calls per Workflow
+    run (v1 counted per goal, i.e. per delegation, which is a child run here),
+    and at the cap — when `rejections >= limit`, the same boundary as v1 — the
+    **Session's own run** is **blocked** for the Operator instead of looping
+    again: `pauseReason: "review_limit"` (a new blocking reason), the derived
+    needs-you inbox item `blocked:<sessionId>`, one `session_blocked`
+    notification naming the count, the tool and the limit, and the next phase
+    parks at the pause gate. The rejection that hit the cap still stands (the
+    worker has the reviewer's required changes); resuming the Session lets the
+    work go on, and the reviewer's next rejection blocks it again (the count is
+    not reset — as in v1, where the count only ever grew). A **Subagent's run**
+    fails at the cap: the run returns `failed` with `the reviewer called
+    <tool> N time(s), reaching this Session's maxReviewRejections limit of L:
+    the run stops asking the worker for changes`, the Subagent's record says
+    `failed` with that error, and its parent orchestrator reads it in the
+    outcome. v1 ended the child's session (`ABORTED`); a v2 Workflow cannot end
+    in `aborted` itself (ticket 20's note), so `failed` is the equivalent.
+    **Why blocking rather than failing the root run:** it is what v1 did (the
+    human decides), and it is what the glossary's "needs you" machinery is for;
+    failing would end a Session that the Operator might want to push through.
+    **A replay does not re-block:** the engine recounts a run's rejections from
+    the transcripts, and `RunScope.replayedHandoff` tells the Factory that the
+    handoff came from the transcript rather than from a model request, so a
+    Session the Operator resumed is not blocked again by a restart (tested).
+  - **The Workflows' own 25-round guards are reconciled, not left beside it.**
+    Each built-in Workflow's per-loop guard (`MAX_REVIEW_ROUNDS`,
+    `MAX_PLAN_ROUNDS`, `MAX_TASK_ROUNDS`, `MAX_ORCHESTRATOR_ROUNDS`, all 25)
+    now applies **only when the Session sets no `maxReviewRejections`**
+    (`host.limits.maxReviewRejections === null`). Without that, a Session
+    launched with `maxReviewRejections: 30` would still be failed at 25 by its
+    Workflow; with it there is exactly one cap: the Operator's when there is
+    one, the Workflow's per-loop sanity guard otherwise. Tested both ways (26
+    rejections complete under a limit of 30; 26 rejections still throw under no
+    limit).
+  - **Token budget: `Session.usage.tokens.total`, `>=`, checked inside
+    `Factory.recordUsage`.** The field is T13's `tokens.total`, which includes
+    input, output and both cache categories — the same number the usage page and
+    the Dashboard show, and the one an Operator can see; counting only input and
+    output would surprise them. The comparison is `used >= budget` ("has come to
+    its budget"), so a budget of exactly the tokens spent is exhausted. The check
+    lives in `recordUsage`, after the row is written and only when the row is
+    new: every Agent response goes through `#recordAssistantUsage` → `recordUsage`
+    today, and a later compaction or other auxiliary call that passes a durable
+    `requestKey` gets the check for free. A request is never cut mid-flight: its
+    usage is recorded when its message is finalized, and the block is applied
+    then (synchronously, before the transition that follows).
+  - **The block: pause with `token_budget`, gate closed, one notification to
+    the Session's recipients.** `setSessionPaused(id, true, "token_budget")`,
+    `gate.pause()`, and a `session_blocked` notification **without**
+    `ownerOnly` (so the Session's recipients get the mail, per T15's rule for a
+    Session-level block) whose message names the numbers ("it has used 1200
+    tokens, reaching its token budget of 1000") and whose email "Why it is
+    blocked" section shows them (a new optional `detail` on the notification
+    subject; the disk guard keeps showing its reason literal). The derived
+    inbox lists `blocked:<sessionId>` and says "Raise its token budget to let it
+    carry on, or abort it." (`blockedItemAdvice`, per reason).
+    **Idempotent:** the check returns early when the Session is already paused
+    on `token_budget`, and usage records are written one at a time, so two
+    Agents finishing together produce one pause and one notification — the
+    dedupe key carries the budget and the tokens used at the crossing
+    (`session_blocked:<id>:token_budget:<budget>:<used>`), so a *later*
+    crossing is a new notification (tested with two `recordUsage` calls in one
+    tick and with a raised budget crossed again).
+  - **Raising the budget clears the block and the Session carries on**
+    (`PUT /api/sessions/{id}/budget`). `200` with the Session; `400
+    invalid_request` for a bad value; `404`; `409 invalid_state` for a terminal
+    or archived Session. Allowed while running, paused and blocked. When a
+    `token_budget` block no longer holds (unlimited, or above the used total)
+    the pause and the gate are cleared and the run continues — the Operator does
+    not have to click Resume (the recommended "clears the blocking condition,
+    then the Operator resumes" would have left a paused-but-unblocked Session
+    whose gate is still shut, and `resume()` returns early when `paused` is
+    false, so it could never have reopened: the two-step flow does not work with
+    this pause model). Lowering the budget below what has been used, or setting
+    one that the usage has already reached, blocks the Session at once.
+    The reverse guard: **`resume()` refuses a `token_budget` block** (`409
+    invalid_state`, pointing at the budget endpoint) — resuming without raising
+    would make one more request past the budget; the block is cleared by the
+    budget, not by a resume. The Operator's own pause is untouched by any of
+    this.
+  - **A Session that completes with its budget spent still completes.** The
+    budget block is applied on the usage record; if the very next thing the
+    engine does is finish (an `awaiting_final_approval` or a completed
+    Session), the terminal status clears the pause and the Session is
+    `completed`, with the `session_blocked` notification of the crossing on
+    record. Note also that the derived inbox lists the **approval** item, not
+    the blocked item, while a Session is `awaiting_final_approval`. Both are
+    documented rather than special-cased; the e2e's block happens while the
+    Session is working.
+  - **Schema version 17** and the two new columns (`sessions.limits` JSON,
+    `sessions.token_budget` INTEGER). An older row's `limits` reads back as the
+    defaults, so a pre-ticket-22 Session is limited at 6/16/unlimited/unlimited
+    from the moment it is recovered. `test/usage-cost.test.ts`'s version pin
+    moved 16 → 17.
+  - **The launch form's advanced options** are a collapsed `<details>` at the
+    end of the form: four number fields (placeholders 6, 16, unlimited,
+    unlimited), an "unlimited" checkbox each (which disables its number field
+    and sends `null`), and the token budget (placeholder "no budget"). A number
+    that is not a positive whole number is refused in the page before anything
+    is sent. The existing launch fields and their test ids are unchanged.
+  - **A race fixed in the new Dashboard code:** the raise-budget control
+    applied the `PUT` response with `setSession`, and when the resumed run's
+    `session` events arrived before that response was handled, the older body
+    overwrote the newer state — the page sat at "reviewer reviewing" while the
+    Session was `awaiting_final_approval`. `SessionView` now counts the `session`
+    events it has applied and ignores a response that was asked for before an
+    event arrived. (`SessionControls`' pause/resume path returns the state it
+    just set and is not affected; worth copying the guard for any new "apply the
+    response" control on a live page.)
+  - **What changed in existing tests:** `test/events-hub.test.ts` `sessionOf`
+    gained `limits` and `tokenBudget`; the fake `WorkflowHost`s of
+    `test/multi-task.test.ts`, `test/planned-one-shot.test.ts`,
+    `test/workflow-engine.test.ts` and `test/parallel-subagents.test.ts` gained
+    `limits`, and their engine hosts `subagentId` and `reviewRejectionLimit`;
+    `test/usage-cost.test.ts`'s schema version pin moved 16 → 17. No existing
+    assertion changed or was weakened.
+  - **Not done here (listed under "Deliberately not here yet" in api.md):** CLI
+    flags for the limits and the budget; a Factory-wide token budget; the limits
+    in a Tombstone; the limits editable after launch.
+
 
 ### 02 acceptance demo
 

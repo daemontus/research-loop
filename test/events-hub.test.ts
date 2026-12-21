@@ -57,6 +57,14 @@ class FakeSink implements ConnectionSink {
   }
 }
 
+/** The tree limits a Session has when its launch named none (ticket 22). */
+const NO_LIMITS: Session["limits"] = {
+  maxDepth: 6,
+  maxConcurrentActiveAgents: 16,
+  maxTotalSpawned: null,
+  maxReviewRejections: null,
+};
+
 /** No usage: the events hub does not care about it, but a Session always carries it (ticket 13). */
 const NO_USAGE: Session["usage"] = {
   requests: 0,
@@ -96,6 +104,9 @@ function sessionOf(id: string, status = "worker_working"): Session {
     tiers: [],
     options: {},
     subagents: [],
+    // The tree limits and the token budget are ticket 22's fields.
+    limits: NO_LIMITS,
+    tokenBudget: null,
     error: null,
     usage: NO_USAGE,
     createdAt: "2026-01-01T00:00:00.000Z",

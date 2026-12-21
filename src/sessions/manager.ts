@@ -116,6 +116,7 @@ import {
   type SandboxSourceSpec,
   type ResolvedSlotBinding,
   type Session,
+  type SessionLimits,
   type SlotBinding,
   type SessionStatus,
   type Subagent,
@@ -150,6 +151,13 @@ import type { FactoryEventSink } from "../daemon/events.ts";
 import { makeGenericTools } from "../tools/generic.ts";
 import { bindControlTools, newControlState, type ControlState, type Handoff } from "./control-tools.ts";
 import { SessionGate } from "./gate.ts";
+import {
+  defaultSessionLimits,
+  resolveSessionLimits,
+  resolveTokenBudget,
+  reviewRejectionLimitMessage,
+  subagentLimitRefusal,
+} from "./limits.ts";
 import { humanMessageText, toHumanMessage } from "./human.ts";
 import { sessionTitleOf, type AcceptedResult } from "../notifications/content.ts";
 import { NotificationService, type RaiseNotificationInput } from "../notifications/service.ts";
@@ -262,6 +270,13 @@ interface RunScope {
   data: unknown;
   /** The run's prompt: the Session's prompt at the root, the brief of a Subagent. */
   prompt: string;
+  /**
+   * True when the handoff of this run's last phase came from the Agent's
+   * transcript rather than from a model request now (ticket 22): a recovery
+   * replay is not a new rejection, so the review-rejection limit does not
+   * block the Session again for it.
+   */
+  replayedHandoff: boolean;
 }
 
 /** A Session the daemon is running now. */
@@ -394,7 +409,7 @@ function newRunScope(
   data: unknown,
   prompt: string,
 ): RunScope {
-  return { id, workflow, slots, agents: new Map(), overlays: new Map(), data, prompt };
+  return { id, workflow, slots, agents: new Map(), overlays: new Map(), data, prompt, replayedHandoff: false };
 }
 
 /** The Agent id of a Slot of a run (ticket 20): `<subagentId>.<slot>` in a Subagent, the Slot id at the root. */
@@ -680,6 +695,8 @@ function toSession(
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
     bindings: row.bindings,
+    limits: { ...row.limits },
+    tokenBudget: row.tokenBudget,
     plan: row.plan,
     tiers: row.tiers,
     options: { ...row.options },
@@ -690,6 +707,15 @@ function toSession(
 
 function invalid(message: string): FactoryError {
   return new FactoryError(400, "invalid_request", message);
+}
+
+/** A Session's limits in one log line (ticket 22): `null` (unlimited) as `unlimited`. */
+function limitsSummary(limits: SessionLimits): string {
+  const show = (value: number | null): string => (value === null ? "unlimited" : String(value));
+  return (
+    `depth ${show(limits.maxDepth)}, concurrent active Agents ${show(limits.maxConcurrentActiveAgents)}, ` +
+    `total spawned ${show(limits.maxTotalSpawned)}, review rejections ${show(limits.maxReviewRejections)}`
+  );
 }
 
 /**
@@ -1304,8 +1330,99 @@ export class Factory {
     // Session so the Dashboard's cost updates live (ticket 11's session event).
     if (result.recorded && input.sessionId !== undefined && input.sessionId !== null) {
       this.#sessionChanged(input.sessionId);
+      // …and it may have exhausted the Session's token budget (ticket 22):
+      // this is the one hook every model request's usage goes through, an
+      // Agent's transcript entries and a later compaction's own calls alike.
+      this.#checkTokenBudget(input.sessionId);
     }
     return result;
+  }
+
+  // -- token budget (ticket 22) --------------------------------------------
+
+  /**
+   * Set (or clear) a Session's token budget. `null` removes the budget. The
+   * budget may be raised (or lowered) while the Session runs, while it is
+   * paused and while it is blocked; a terminal or archived Session keeps the
+   * budget it had (`409 invalid_state`).
+   *
+   * When a Session is blocked on its token budget and the new budget is
+   * unlimited or above what the Session has already used, the block **clears**
+   * and the Session carries on: the pause and its gate go, the needs-you
+   * inbox item clears and the Session makes its next model request. Raising
+   * the budget to a value the usage has already reached leaves it blocked (and
+   * blocks it at once if it was not); so does lowering the budget below what
+   * the Session has used.
+   */
+  setTokenBudget(sessionId: string, tokenBudget: number | null): Session {
+    const row = this.#requireSession(sessionId);
+    this.#requireNotArchived(row, "given a token budget");
+    if (isTerminalStatus(row.status)) {
+      throw conflict(
+        "invalid_state",
+        `the Session ${sessionId} is ${row.status}, so its token budget cannot be changed`,
+      );
+    }
+    const checked = resolveTokenBudget(tokenBudget);
+    if (!checked.ok) throw invalid(checked.reason);
+    const next = checked.tokenBudget;
+    this.#store.setSessionTokenBudget(sessionId, next);
+    this.#log(
+      `session ${sessionId}: token budget ${next === null ? "removed (no budget)" : `set to ${next} tokens`}`,
+    );
+    this.#checkTokenBudget(sessionId);
+    return this.getSession(sessionId);
+  }
+
+  /**
+   * The Session's token budget check, run after every new usage record and
+   * after a budget change: when the Session has a budget and its usage totals
+   * have come to it or past it (`>=`), a non-terminal Session is **blocked** —
+   * paused with the reason `token_budget`, its pause gate closed so no Agent of
+   * it starts another model request, and its recipients told once per
+   * crossing. When a raised budget no longer holds, the block clears.
+   *
+   * It is idempotent: the pause is set and the notification raised only when
+   * the Session is not already blocked on its budget, and the usage records
+   * are written one at a time, so two Agents finishing together produce one
+   * pause and one notification.
+   */
+  #checkTokenBudget(sessionId: string): void {
+    const row = this.#store.getSession(sessionId);
+    if (row === null || row.archived) return;
+    const used = this.#store.usageTotalsForSession(sessionId).tokens.total;
+    const budget = row.tokenBudget;
+    const exhausted = budget !== null && used >= budget;
+    if (isTerminalStatus(row.status)) return;
+    if (!exhausted) {
+      if (row.paused && row.pauseReason === "token_budget") {
+        // The budget was raised (or removed) above what the Session has used:
+        // the block is over and the Session carries on.
+        this.#store.setSessionPaused(sessionId, false);
+        const running = this.#running.get(sessionId);
+        running?.gate.resume();
+        running?.wake?.();
+        this.#log(`session ${sessionId}: the token budget is no longer exhausted (${used} of ${String(budget)} tokens); resuming`);
+      }
+      return;
+    }
+    if (row.paused && row.pauseReason === "token_budget") return;
+    this.#store.setSessionPaused(sessionId, true, "token_budget");
+    this.#running.get(sessionId)?.gate.pause();
+    this.#log(
+      `session ${sessionId}: the token budget is exhausted (${used} of ${budget} tokens); blocking the Session for the Operator`,
+    );
+    const detail = `the Session has used ${used} tokens, reaching its token budget of ${budget}`;
+    this.#notify({
+      kind: "session_blocked",
+      dedupeKey: `session_blocked:${sessionId}:token_budget:${budget}:${used}`,
+      sessionId,
+      reason: "token_budget",
+      detail,
+      message:
+        `The Session is blocked: ${detail}. The Factory paused it so it makes no further model requests. Raise ` +
+        "the budget (PUT /api/sessions/{id}/budget) to let it carry on, or abort it.",
+    });
   }
 
   /** The usage report `GET /api/usage` serves: totals overall and per day, Provider, Session and Agent. */
@@ -1901,6 +2018,16 @@ export class Factory {
     // cannot be used or an unknown/unbuilt Environment is a 400 here, leaving
     // no Session, no Sandbox, no consumed upload and no Container behind.
     const options = resolveWorkflowOptions(workflow, request.options);
+    // The tree limits and the token budget (ticket 22) are checked before
+    // anything exists: a value that is not a positive whole number (or null for
+    // unlimited) is a `400 invalid_request`, leaving no Session, no Sandbox and
+    // no consumed upload behind.
+    const limitsOutcome = resolveSessionLimits(request.limits);
+    if (!limitsOutcome.ok) throw invalid(limitsOutcome.reason);
+    const limits = limitsOutcome.limits;
+    const budgetOutcome = resolveTokenBudget(request.tokenBudget);
+    if (!budgetOutcome.ok) throw invalid(budgetOutcome.reason);
+    const tokenBudget = budgetOutcome.tokenBudget;
     const { bindings, slots } = await this.#resolveBindings(workflow, request, options);
     // The Tiers defined at launch (ticket 20): their names, binding keys and
     // what the bindings name are checked before anything is created too.
@@ -1954,6 +2081,8 @@ export class Factory {
         tiers,
         options,
         recipients,
+        limits,
+        tokenBudget,
       });
       for (const binding of bindings) {
         this.#store.createAgent({
@@ -1980,7 +2109,9 @@ export class Factory {
         `${verifiedSkills.length === 0 ? "" : `, skills: ${verifiedSkills.map((skill) => skill.name).join(", ")}`}` +
         `${autoApproveFinal ? ", final approval auto-approved" : ""}; slots ${bindingLog}` +
         `${tiers.length === 0 ? "" : `; Tiers: ${tiers.map((tier) => tier.name).join(", ")}`}` +
-        `${Object.keys(options).length === 0 ? "" : `; options ${JSON.stringify(options)}`})` +
+        `${Object.keys(options).length === 0 ? "" : `; options ${JSON.stringify(options)}`}` +
+        `; limits ${limitsSummary(limits)}` +
+        `${tokenBudget === null ? "" : `; token budget ${tokenBudget} tokens`})` +
         `${recipients.length === 0 ? "" : `; notifications go to ${recipients.join(", ")}`}`,
     );
     this.#startRun(sessionId, new SessionGate(false), slots, grants);
@@ -2402,6 +2533,19 @@ export class Factory {
       throw conflict("invalid_state", `the Session ${sessionId} is ${row.status}, so it cannot be resumed`);
     }
     if (!row.paused) return this.getSession(sessionId);
+    // A Session blocked on its token budget stays blocked until the budget is
+    // raised: resuming it would make one more model request past the budget
+    // (ticket 22).
+    if (row.pauseReason === "token_budget" && row.tokenBudget !== null) {
+      const used = this.#store.usageTotalsForSession(sessionId).tokens.total;
+      if (used >= row.tokenBudget) {
+        throw conflict(
+          "invalid_state",
+          `the Session ${sessionId} is blocked on its token budget (${used} of ${row.tokenBudget} tokens used): ` +
+            `raise the budget first with PUT /api/sessions/${sessionId}/budget`,
+        );
+      }
+    }
     this.#store.setSessionPaused(sessionId, false);
     const running = this.#running.get(sessionId);
     running?.gate.resume();
@@ -2895,6 +3039,7 @@ export class Factory {
     if (sandbox === null) throw new Error(`the Session ${sessionId} has no Sandbox store open`);
     return {
       options: running.options,
+      limits: this.#limitsOf(running),
       log: (line) => this.#log(`session ${sessionId}${scope.id === null ? "" : `: ${scope.id}`}: ${line}`),
       checkpoint: async (slotId, options) => {
         const agent = scope.agents.get(slotId);
@@ -2961,7 +3106,7 @@ export class Factory {
         };
       },
       validateSkillProposal: (params) => this.#validateSkillProposal(running, params),
-      validateSubagentProposal: (params) => this.#validateSubagentProposal(running, params),
+      validateSubagentProposal: (params, context) => this.#validateSubagentProposal(running, scope, params, context),
       runSubagent: async (request) => await this.#runSubagent(running, scope, request),
       runSubagents: async (requests) => await this.#runSubagents(running, scope, requests),
     };
@@ -3111,6 +3256,7 @@ export class Factory {
     return {
       prompt: scope.prompt,
       autoApproveFinal: row.autoApproveFinal,
+      subagentId: null,
       data: () => scope.data,
       runPhase: async (request: PhaseRequest) => {
         const agent = scope.agents.get(request.slot);
@@ -3131,6 +3277,7 @@ export class Factory {
         // The wait also ends when the Session is aborted or the Factory stops.
         this.#checkStopped(running);
       },
+      reviewRejectionLimit: (detail) => this.#blockForReviewLimit(running, scope, detail),
       effects,
       log: (line) => this.#log(`session ${sessionId}: ${line}`),
     };
@@ -3142,8 +3289,20 @@ export class Factory {
    * Session's launch configuration and the child's Slots can be bound (a
    * definition of the Slot's Role, a model, an Environment with an image and
    * skills). A refusal is a `Correction:` tool result and changes nothing.
+   *
+   * Ticket 22 adds the Session's tree limits: a proposal that would cross
+   * `maxDepth`, `maxConcurrentActiveAgents` or `maxTotalSpawned` is refused
+   * with the reason `subagentLimitRefusal` builds (which names the limit, the
+   * count now, the count the proposal would make and what to do instead). The
+   * limits count the whole call, so they are checked once, on its first child
+   * (`context.index === 0`) with `context.batchSize` Subagents proposed.
    */
-  #validateSubagentProposal(running: RunningSession, params: Record<string, unknown>): string | null {
+  #validateSubagentProposal(
+    running: RunningSession,
+    scope: RunScope,
+    params: Record<string, unknown>,
+    context: { index: number; batchSize: number } = { index: 0, batchSize: 1 },
+  ): string | null {
     const row = this.#store.getSession(running.id);
     if (row === null) return "the Session is gone.";
     const sentence = (text: string): string => (/[.!?]$/.test(text) ? text : `${text}.`);
@@ -3167,6 +3326,10 @@ export class Factory {
       }
       tierName = params.tier.trim();
     }
+    if (context.index === 0) {
+      const refusal = this.#subagentLimitRefusal(row, running, scope, Math.max(1, context.batchSize));
+      if (refusal !== null) return refusal;
+    }
     try {
       this.#childBindings(row, workflow, tierName);
     } catch (error) {
@@ -3174,6 +3337,95 @@ export class Factory {
       throw error;
     }
     return null;
+  }
+
+  /**
+   * The Session's effective tree limits (ticket 22), read from its row: the
+   * limits are fixed at launch, so this is the same on a recovery replay.
+   */
+  #limitsOf(running: RunningSession): SessionLimits {
+    return this.#store.getSession(running.id)?.limits ?? defaultSessionLimits();
+  }
+
+  /**
+   * What the Session counts for a Subagent proposal made by `scope`
+   * (ticket 22), and whether the proposal of `proposed` Subagents crosses one
+   * of the limits. The counts are read live:
+   *
+   * - the proposal's parent depth is `scope`'s own depth (0 for the Session's
+   *   own Workflow run, the Subagent's recorded depth for a child run);
+   * - **active Agents** are the Agents of the Session whose status is
+   *   `working` or `queued`, in every run **but the one proposing**: that
+   *   run's Agent is the one calling `propose_subagent`, whose turn ends with
+   *   the call, so it will not be working while its Subagents run;
+   * - **spawned** is every Subagent record the Session holds, at every level
+   *   (a recovered Session's records are on its row).
+   */
+  #subagentLimitRefusal(
+    row: SessionRow,
+    running: RunningSession,
+    scope: RunScope,
+    proposed: number,
+  ): string | null {
+    const limits = row.limits;
+    const unlimited =
+      limits.maxDepth === null && limits.maxConcurrentActiveAgents === null && limits.maxTotalSpawned === null;
+    if (unlimited) return null;
+    const parentDepth = scope.id === null ? 0 : (running.subagents.find((entry) => entry.id === scope.id)?.depth ?? 0);
+    const activeAgents = this.#store
+      .listAgents(running.id)
+      .filter(
+        (agent) =>
+          (agent.status === "working" || agent.status === "queued") && (agent.subagentId ?? null) !== scope.id,
+      ).length;
+    const spawned = Math.max(running.subagents.length, row.subagents.length);
+    return subagentLimitRefusal({ limits, parentDepth, activeAgents, spawned, proposed });
+  }
+
+  /**
+   * The Session's own Workflow run reached its review-rejection limit
+   * (ticket 22, v1's rejection cap for the main run: it went to the human
+   * instead of looping again). The Session is **blocked**: paused with the
+   * reason `review_limit` — so the derived needs-you inbox lists it — its
+   * pause gate closes and its recipients are told, once per crossing. The run
+   * parks at the gate before its next model request; resuming the Session lets
+   * the work go on, and the reviewer's next rejection blocks it again.
+   *
+   * A rejection the transcript already held before a restart is **not** a new
+   * crossing: the run that replayed it was already blocked (and resumed) for
+   * it, so nothing is paused again.
+   */
+  #blockForReviewLimit(
+    running: RunningSession,
+    scope: RunScope,
+    detail: { rejections: number; limit: number; tool: string },
+  ): void {
+    const sessionId = running.id;
+    const row = this.#store.getSession(sessionId);
+    if (row === null) return;
+    const phrase = reviewRejectionLimitMessage(detail.limit, detail.rejections, detail.tool);
+    if (scope.replayedHandoff) {
+      this.#log(`session ${sessionId}: ${phrase} (a rejection the transcript already held: no new block)`);
+      return;
+    }
+    if (isTerminalStatus(row.status)) return;
+    this.#log(`session ${sessionId}: ${phrase}; blocking the Session for the Operator`);
+    this.#store.setSessionPaused(sessionId, true, "review_limit");
+    running.gate.pause();
+    this.#notify({
+      kind: "session_blocked",
+      dedupeKey: `session_blocked:${sessionId}:review_limit:${detail.rejections}:${detail.limit}`,
+      sessionId,
+      reason: "review_limit",
+      detail:
+        `its reviewer rejected the work ${detail.rejections} time(s) with ${detail.tool}, reaching this Session's ` +
+        `maxReviewRejections limit of ${detail.limit}`,
+      message:
+        `The Session is blocked: its reviewer rejected the work ${detail.rejections} time(s) with ` +
+        `${detail.tool}, reaching this Session's maxReviewRejections limit of ${detail.limit}. The Factory ` +
+        "paused it instead of looping again. Resume it to let the work go on (a further rejection blocks it " +
+        "again), or abort it.",
+    });
   }
 
   /**
@@ -3369,6 +3621,20 @@ export class Factory {
   ): Promise<SubagentOutcome[]> {
     this.#checkStopped(running);
     const ids = requests.map((request) => this.#subagentIdOf(parentScope, request));
+    // The Session's tree limits (ticket 22) at the spawn point. The
+    // `propose_subagent` validation already refused anything over them, with a
+    // Correction the orchestrator reads; this is the second line, for a
+    // Workflow that spawns without validating. Only the Subagents that do not
+    // exist yet count, so a recovery replay of the same proposal is never
+    // refused (and a Subagent already recorded is resumed, not spawned).
+    const fresh = ids.filter((id) => !running.subagents.some((entry) => entry.id === id)).length;
+    if (fresh > 0) {
+      const row = this.#store.getSession(running.id);
+      if (row !== null) {
+        const refusal = this.#subagentLimitRefusal(row, running, parentScope, fresh);
+        if (refusal !== null) throw new FactoryError(400, "limit_exceeded", refusal);
+      }
+    }
     const settled = await Promise.allSettled(
       requests.map((request) => this.#runOneSubagent(running, parentScope, request)),
     );
@@ -3508,6 +3774,9 @@ export class Factory {
       // A Subagent's own reviewer acceptance completes it: the Final approval
       // gate belongs to the Session's own Workflow.
       autoApproveFinal: true,
+      // A child run (ticket 22): at the review-rejection limit its run fails
+      // with the reason instead of blocking the Session (v1 ended the child).
+      subagentId: id,
       data: () => scope.data,
       runPhase: async (req: PhaseRequest) => {
         const agent = scope.agents.get(req.slot);
@@ -3525,6 +3794,11 @@ export class Factory {
       },
       awaitFinalApproval: async () => {
         // Nothing to wait for: an approved child completes (see above).
+      },
+      // The engine ends a child's run at the cap (see `subagentId` above), so
+      // this is never called for a Subagent.
+      reviewRejectionLimit: () => {
+        this.#log(`session ${sessionId}: ${id}: the engine asked to block the Session for a review rejection`);
       },
       effects,
       log: (line) => this.#log(`session ${sessionId}: ${id}: ${line}`),
@@ -3610,7 +3884,9 @@ export class Factory {
       round: request.round,
     });
     // A phase the transcript already holds is answered from there: no view is
-    // opened and no model is asked.
+    // opened and no model is asked. (The review-rejection limit reads this:
+    // a handoff the transcript already held is not a new rejection.)
+    scope.replayedHandoff = inspection.handoff !== null;
     if (inspection.handoff !== null) return await this.#phase(running, spec);
     const view = await this.#openPhaseView(running, scope, agent, request.view);
     try {

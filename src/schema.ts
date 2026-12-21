@@ -249,6 +249,33 @@ export type SessionStatus = Static<typeof SessionStatus>;
 /** The statuses a Session never leaves: it is over. */
 export const TERMINAL_SESSION_STATUSES: readonly SessionStatus[] = ["completed", "failed", "aborted"];
 
+/** The bounds of each Session tree limit (ticket 22): a positive integer, or `null` for unlimited. */
+export const MIN_MAX_DEPTH = 1;
+export const MAX_MAX_DEPTH = 32;
+export const MIN_MAX_CONCURRENT_AGENTS = 1;
+export const MAX_MAX_CONCURRENT_AGENTS = 1000;
+export const MIN_MAX_TOTAL_SPAWNED = 1;
+export const MAX_MAX_TOTAL_SPAWNED = 100_000;
+export const MIN_MAX_REVIEW_REJECTIONS = 1;
+export const MAX_MAX_REVIEW_REJECTIONS = 1000;
+
+/** The bounds of a Session's token budget (ticket 22). */
+export const MIN_TOKEN_BUDGET = 1;
+export const MAX_TOKEN_BUDGET = 1_000_000_000_000;
+
+/**
+ * The tree limits a Session is launched with when its launch names none
+ * (ticket 22): depth 6, 16 concurrent active Agents, no cap on the total
+ * spawned, and no cap on review rejections (v1's `--max-subagent-rejections`
+ * default was unlimited too).
+ */
+export const DEFAULT_SESSION_LIMITS: Readonly<SessionLimits> = {
+  maxDepth: 6,
+  maxConcurrentActiveAgents: 16,
+  maxTotalSpawned: null,
+  maxReviewRejections: null,
+};
+
 /**
  * Why a Session is paused (ticket 15). Pausing is not a status, so the reason
  * is what tells an Operator's own pause apart from a pause the Factory
@@ -258,19 +285,127 @@ export const TERMINAL_SESSION_STATUSES: readonly SessionStatus[] = ["completed",
  * - `operator`: the Operator paused it (`POST /api/sessions/{id}/pause`);
  * - `disk_guard`: the disk guard paused it when free space crossed the
  *   threshold (ticket 14);
- * - `token_budget`: the Session's token budget ran out (ticket 22, not built
- *   yet).
+ * - `token_budget`: the Session's token budget ran out (ticket 22);
+ * - `review_limit`: one of the Session's reviewers asked for changes as often
+ *   as the Session's `maxReviewRejections` limit allows (ticket 22) — v1's
+ *   rejection cap, where a main run asks the Operator instead of looping on.
  *
  * Resuming a Session, or its reaching a terminal status, clears the reason.
  */
 export const PauseReason = Type.Union(
-  [Type.Literal("operator"), Type.Literal("disk_guard"), Type.Literal("token_budget")],
+  [
+    Type.Literal("operator"),
+    Type.Literal("disk_guard"),
+    Type.Literal("token_budget"),
+    Type.Literal("review_limit"),
+  ],
   { $id: "PauseReason" },
 );
 export type PauseReason = Static<typeof PauseReason>;
 
 /** The reasons that make a paused Session **blocked**: everything but the Operator's own pause. */
-export const BLOCKING_PAUSE_REASONS: readonly PauseReason[] = ["disk_guard", "token_budget"];
+export const BLOCKING_PAUSE_REASONS: readonly PauseReason[] = ["disk_guard", "token_budget", "review_limit"];
+
+/**
+ * A Session's tree limits (ticket 22): how deep Subagents may nest, how many
+ * Agents may be active at once, how many Subagents the Session may spawn in
+ * total and how often its reviewers may reject the work. Every limit is
+ * optional and each one can be **unlimited**: `null` means unlimited, and a
+ * positive integer is a cap. Omitting a field at launch means the default.
+ *
+ * What each limit counts (the same rules the Factory enforces, see
+ * `docs/v2/api.md` and `docs/v2/workflows.md`):
+ *
+ * - `maxDepth` — the depth of a **Subagent**: the Session's own Workflow run
+ *   is depth 0, a Subagent its orchestrator proposes is depth 1, a Subagent's
+ *   own Subagent is depth 2, and so on. A proposal from a run at depth `d`
+ *   proposes children at depth `d + 1`, so `maxDepth: 1` allows one level of
+ *   Subagents and refuses a Subagent of a Subagent. Default 6.
+ * - `maxConcurrentActiveAgents` — Agents of the Session that are `working` or
+ *   `queued` across the whole tree (root run and every Subagent), not counting
+ *   the Agent making the proposal (its turn ends with the call), plus one per
+ *   proposed Subagent (a child Workflow runs one Agent phase at a time).
+ *   Default 16.
+ * - `maxTotalSpawned` — Subagent records the Session has created at every
+ *   level, plus the Subagents of the proposal. Default unlimited.
+ * - `maxReviewRejections` — review rejections of one Workflow run (the
+ *   Session's own run, or one Subagent's): the accepted calls of a reviewer's
+ *   rejection control tools (`request_result_changes`, `request_plan_changes`,
+ *   `request_task_changes`, `reject_amendment`). The run that reaches the
+ *   limit stops asking the worker: the Session is **blocked** for its own run
+ *   (v1: "main goes to the human") and the Subagent fails with the reason for
+ *   a child run (v1: "a child orchestrator's session ends"). Default unlimited
+ *   (v1's `--max-subagent-rejections` default was 0, unlimited).
+ */
+export const SessionLimits = Type.Object(
+  {
+    maxDepth: Type.Union([Type.Integer({ minimum: MIN_MAX_DEPTH, maximum: MAX_MAX_DEPTH }), Type.Null()], {
+      description: "how deep Subagents may nest: the Session's own run is depth 0; null = unlimited (default 6)",
+    }),
+    maxConcurrentActiveAgents: Type.Union(
+      [Type.Integer({ minimum: MIN_MAX_CONCURRENT_AGENTS, maximum: MAX_MAX_CONCURRENT_AGENTS }), Type.Null()],
+      {
+        description:
+          "how many Agents of the Session may be working or queued at once across the tree, one per proposed " +
+          "Subagent; null = unlimited (default 16)",
+      },
+    ),
+    maxTotalSpawned: Type.Union([Type.Integer({ minimum: MIN_MAX_TOTAL_SPAWNED, maximum: MAX_MAX_TOTAL_SPAWNED }), Type.Null()], {
+      description: "how many Subagent records the Session may create at every level; null = unlimited (the default)",
+    }),
+    maxReviewRejections: Type.Union(
+      [Type.Integer({ minimum: MIN_MAX_REVIEW_REJECTIONS, maximum: MAX_MAX_REVIEW_REJECTIONS }), Type.Null()],
+      {
+        description:
+          "how often the reviewers of one Workflow run may reject the work (request changes) before the run " +
+          "stops asking the worker; null = unlimited (the default)",
+      },
+    ),
+  },
+  { $id: "SessionLimits", additionalProperties: false },
+);
+export type SessionLimits = Static<typeof SessionLimits>;
+
+/** `POST /api/sessions`'s `limits`: every field optional (absent = the default), `null` = unlimited. */
+export const SessionLimitsRequest = Type.Object(
+  {
+    maxDepth: Type.Optional(
+      Type.Union([Type.Integer({ minimum: MIN_MAX_DEPTH, maximum: MAX_MAX_DEPTH }), Type.Null()], {
+        description: "how deep Subagents may nest (default 6; `null` = unlimited)",
+      }),
+    ),
+    maxConcurrentActiveAgents: Type.Optional(
+      Type.Union([Type.Integer({ minimum: MIN_MAX_CONCURRENT_AGENTS, maximum: MAX_MAX_CONCURRENT_AGENTS }), Type.Null()], {
+        description: "how many Agents of the Session may be active at once (default 16; `null` = unlimited)",
+      }),
+    ),
+    maxTotalSpawned: Type.Optional(
+      Type.Union([Type.Integer({ minimum: MIN_MAX_TOTAL_SPAWNED, maximum: MAX_MAX_TOTAL_SPAWNED }), Type.Null()], {
+        description: "how many Subagents the Session may spawn in total (default unlimited; `null` = unlimited)",
+      }),
+    ),
+    maxReviewRejections: Type.Optional(
+      Type.Union([Type.Integer({ minimum: MIN_MAX_REVIEW_REJECTIONS, maximum: MAX_MAX_REVIEW_REJECTIONS }), Type.Null()], {
+        description: "how often the reviewers of one run may reject the work (default unlimited; `null` = unlimited)",
+      }),
+    ),
+  },
+  { $id: "SessionLimitsRequest", additionalProperties: false },
+);
+export type SessionLimitsRequest = Static<typeof SessionLimitsRequest>;
+
+/** `PUT /api/sessions/{id}/budget`: the Session's token budget (`null` = no budget at all). */
+export const SetTokenBudgetRequest = Type.Object(
+  {
+    tokenBudget: Type.Union([Type.Integer({ minimum: MIN_TOKEN_BUDGET, maximum: MAX_TOKEN_BUDGET }), Type.Null()], {
+      description:
+        "the Session's token budget: the total tokens (input, output and the cache categories) its usage records " +
+        "may come to before the Session is paused and the Operator asked; `null` removes the budget",
+    }),
+  },
+  { $id: "SetTokenBudgetRequest", additionalProperties: false },
+);
+export type SetTokenBudgetRequest = Static<typeof SetTokenBudgetRequest>;
 
 /**
  * A Slot's Role: the kind of part an Agent plays (ticket 18). A Slot of a
@@ -711,6 +846,13 @@ export const Session = Type.Object(
         "the effective options of this Session's Workflow (ticket 21), by name: the Workflow's declared defaults " +
         "with the launch's `options` applied. `orchestratorWrites` is the multi-task Workflow's option; a " +
         "Workflow that declares none has an empty object",
+    }),
+    limits: SessionLimits,
+    tokenBudget: Type.Union([Type.Integer({ minimum: MIN_TOKEN_BUDGET, maximum: MAX_TOKEN_BUDGET }), Type.Null()], {
+      description:
+        "the Session's token budget (ticket 22): the total tokens its usage records may come to before the Factory " +
+        "pauses it (`pauseReason` `token_budget`) and the Operator is asked; null = no budget. Raise it with " +
+        "`PUT /api/sessions/{id}/budget`",
     }),
     plan: Type.Union([Plan, Type.Null()], {
       description:
@@ -1217,6 +1359,14 @@ export const LaunchSessionRequest = Type.Object(
           "the email addresses this Session's notifications go to (ticket 15). Each must be a plain email " +
           "address (`400 invalid_recipient` otherwise); an empty or absent list means the Operator's address " +
           "from the notification settings",
+      }),
+    ),
+    limits: Type.Optional(SessionLimitsRequest),
+    tokenBudget: Type.Optional(
+      Type.Union([Type.Integer({ minimum: MIN_TOKEN_BUDGET, maximum: MAX_TOKEN_BUDGET }), Type.Null()], {
+        description:
+          "an optional token budget (ticket 22): when the Session's usage totals come to this many tokens it is " +
+          "paused (`pauseReason` `token_budget`) and the Operator is asked; absent or `null` means no budget",
       }),
     ),
   },

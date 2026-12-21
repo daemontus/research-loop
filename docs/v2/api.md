@@ -3385,12 +3385,252 @@ what the combined result is.
   `data-status`, `data-tier`, `data-integration` and conflict paths, live over
   the page's `session` events.
 
+## Tree limits and the token budget (ticket 22)
+
+Every Session carries four optional **tree limits** and an optional **token
+budget**. A limit is a positive whole number or `null`, which means
+**unlimited**; a launch that omits a limit takes the daemon's default. `0` is
+not a limit value (v1 wrote `0` for unlimited; here the unlimited marker is
+`null`).
+
+| limit | counts | default | bounds |
+|---|---|---|---|
+| `maxDepth` | how deep Subagents may nest | 6 | 1–32, or `null` |
+| `maxConcurrentActiveAgents` | Agents of the Session working or queued at once | 16 | 1–1000, or `null` |
+| `maxTotalSpawned` | Subagent records the Session creates, at every level | `null` (unlimited) | 1–100000, or `null` |
+| `maxReviewRejections` | review rejections of one Workflow run | `null` (unlimited) | 1–1000, or `null` |
+
+`Session.limits` is the **effective** set (the defaults with the launch's
+values applied); `Session.tokenBudget` is the budget in tokens or `null`.
+`LaunchSessionRequest.limits` and `.tokenBudget` are the request side, and the
+Dashboard launch form's **advanced options** set them.
+
+### What each limit counts
+
+The counting rules are the same in `src/sessions/limits.ts`, the refusal texts
+and the tests:
+
+- **Depth.** The Session's own Workflow run is **depth 0**; a Subagent its
+  orchestrator proposes is depth 1 (`Subagent.depth`), a Subagent of that
+  Subagent is depth 2, and so on. A proposal made by a run at depth `d` names
+  children at depth `d + 1`, so `maxDepth: 1` allows one level of Subagents and
+  refuses a Subagent of a Subagent (its own Workflow's orchestrator). A child
+  Workflow's own orchestrator continues the count.
+- **Concurrent active Agents.** The Agents of the Session whose status is
+  `working` or `queued`, across the whole tree (the Session's own Slots and
+  every Subagent's), **not counting the Agent that is proposing** — its turn
+  ends with the control tool call, so it does not work while its Subagents do —
+  **plus one per proposed Subagent** (a child Workflow run has one Agent acting
+  at a time). A proposal of `k` Subagents is refused when
+  `active + k > maxConcurrentActiveAgents`.
+- **Total spawned.** Every Subagent record the Session holds
+  (`Session.subagents`, nested ones included) plus the Subagents of the
+  proposal; refused when `spawned + k > maxTotalSpawned`.
+- **Review rejections.** The accepted calls of a run's reviewer's
+  **review-rejection** control tools — `request_result_changes` (one-shot and
+  multi-task), `request_plan_changes`, `request_task_changes` and
+  `reject_amendment` (planned one-shot). The count is **per Workflow run**: the
+  Session's own run, and each Subagent's run separately (which is how v1 counted
+  per goal). `reject_skill_install` is not one of them: it rejects a resource
+  request, not the work under review.
+
+An **unlimited** limit (`null`) disables its check entirely — the code path is
+skipped, not given a large number (tested for each limit).
+
+### A proposal over a limit is refused, with a reason to act on
+
+The check is at the proposal: `propose_subagent`'s validation
+(`WorkflowHost.validateSubagentProposal`) is where the limits are read, so an
+over-limit proposal is a `Correction:` tool result and **nothing is created** —
+no Subagent record, no Agent, no Overlay. The reason names the limit, what the
+Session has now, what the proposal would make it, and what the orchestrator can
+do instead:
+
+```
+Correction: this Subagent would be at depth 7, over this Session's maxDepth limit of
+6 (the Session's own run is depth 0; this run is at depth 6). Do the work in this run
+instead of delegating it further, or finish with what you have. Nothing changed, and
+the Session has not moved on. Legal control tools for you now: propose_subagent,
+submit_result. Call one of them as the only tool call in its turn.
+```
+
+The three texts, with a batch (`this proposal of 2 Subagents would …`):
+
+- depth: `… would be at depth 2, over this Session's maxDepth limit of 1 (the Session's own run is depth 0; this run is at depth 1). Do the work in this run instead of delegating it further, or finish with what you have.`
+- concurrent: `… would make 2 concurrent active Agents (no other Agent is working, plus 2 proposed), over this Session's maxConcurrentActiveAgents limit of 1. Propose at most 1 Subagent(s) at a time, wait for one to finish, or do the work yourself.` — with another Agent already working: `(1 other Agent(s) are working, plus 1 proposed)` and `Wait for another Subagent to finish, or do the work yourself.`
+- total: `… would bring this Session to 2 Subagents spawned, over its maxTotalSpawned limit of 1 (1 already spawned). Do the rest of the work in this run, or finish with what the Subagents produced.`
+
+**Batches are all or nothing.** The limits count the whole proposal (a batch of
+3 counts as 3 towards the concurrent and the total limits, even though its
+children run in parallel), and a batch that crosses one is refused as a whole —
+the same rule the other proposal checks follow. The limits are checked once per
+call, on its first child.
+
+There is a second line at the spawn point: `#runSubagents` refuses a Subagent
+that does not exist yet when the limits do not allow it (`400 limit_exceeded`),
+so a Workflow that called `host.runSubagent`/`runSubagents` without validating
+is held too — the throw fails that Session with the same reason. A Subagent
+record that already exists (a recovery replay) is resumed, never re-counted.
+
+### `maxReviewRejections`: v1's rejection cap, ported
+
+v1's flag was `--max-subagent-rejections N` (default `0` = unlimited; the
+option is parsed in `v1/orchestrator/run.mjs` and enforced in v1's engine
+module `engine.mjs`, whose `reject_subagent` handler carries the cap — file and
+behaviour quoted from `v1/`): it counted a goal's
+**rejected delegations** — the advisor's `reject_subagent` — and at the cap
+(`rejections[goalId] >= maxSubagentRejections`) the delegation was not retried:
+the **main** session went to `AWAITING_HUMAN` with an abort request, and a child
+**orchestrator** session ended (`ABORTED`) with the reason. Below the cap the
+researcher simply tried again.
+
+Ticket 22 ports that:
+
+- The limit is `Session.limits.maxReviewRejections`, default **unlimited** (v1's
+  default was unlimited too). The engine counts a run's accepted review
+  rejections (`ControlToolSpec.reviewRejection` marks the tools).
+- **The Session's own run** — at the cap the run does **not** loop silently: the
+  rejection still stands (the worker has the reviewer's required changes) and
+  the Session is **blocked** for the Operator: paused with
+  `pauseReason: "review_limit"`, a needs-you inbox item (`blocked:<sessionId>`)
+  and one `session_blocked` notification to the Session's recipients (naming
+  the count, the tool and the limit). The run's next phase parks at the pause
+  gate, so no further model request is made. Resuming the Session
+  (`POST /api/sessions/{id}/resume`) lets the work go on; the reviewer's next
+  rejection blocks it again (the count is not reset), and each crossing is its
+  own notification (`session_blocked:<id>:review_limit:<rejections>:<limit>`).
+- **A Subagent's run** — the run **fails** with the reason, the Subagent's record
+  says `failed` with that error, and its parent orchestrator is told in the
+  Subagent's outcome (`Why it did not complete: the reviewer called
+  request_result_changes 1 time(s), reaching this Session's maxReviewRejections
+  limit of 1: the run stops asking the worker for changes`). The Session itself
+  is not blocked. (v1 ended the child's session; a v2 Workflow cannot end in
+  `aborted` by itself, so `failed` is the v2 equivalent.)
+- **The Workflows' own per-loop guards defer to it.** Each built-in Workflow has
+  a `MAX_*_ROUNDS` guard of 25 per review loop (one-shot's review loop, the
+  planned one-shot's plan loop and per-task loop, multi-task's overall loop).
+  Those guards now apply **only when the Session sets no
+  `maxReviewRejections`**: a Session that sets a limit is capped by the engine
+  instead, so `maxReviewRejections: 30` is not cut short at 25. Reconciled, not
+  left as two limits (see `docs/v2/workflows.md` → "Tree limits").
+- A replayed rejection is not a new one: after a crash the engine counts the
+  same rejections from the transcripts, and the Factory does not block a Session
+  again for a rejection the transcript already held (so a Session the Operator
+  resumed is not re-blocked by a restart).
+
+### The token budget
+
+`tokenBudget` is an optional cap in **tokens** (1 to 1 000 000 000 000, or
+`null` for no budget), set at launch and stored on the Session.
+
+- **What counts** is the Session's usage total: `Session.usage.tokens.total` —
+  every recorded request's input and output tokens **and the cache categories**
+  (cache read and cache write), the same `tokens.total` that `GET /api/usage`
+  and the Dashboard show. The total comes from the `usage_records` table
+  (`usageTotalsForSession`), so it survives a restart and is never recomputed
+  from a transcript.
+- **When it is checked:** after every new usage record, inside
+  `Factory.recordUsage` — the one hook all usage goes through, so an Agent's
+  transcript entries and any auxiliary model call a later ticket adds (compaction,
+  tickets 26–29) count the same way. A request whose usage record was already
+  recorded (a replayed transcript) is not checked again.
+- **What happens at the cap:** when the Session has a budget and its usage total
+  is **`>=` the budget** — the comparison is "has come to it", not "has passed
+  it" — and the Session is not finished, it is **blocked**: paused with
+  `pauseReason: "token_budget"` (`BLOCKING_PAUSE_REASONS`), its pause gate
+  closed so no Agent of it starts another model request (a request already in
+  flight is allowed to finish and its tools settle; Containers idle-stop
+  normally), the derived needs-you inbox lists `blocked:<sessionId>`, and one
+  `session_blocked` notification goes to the **Session's recipients** (not the
+  Owner only) with the numbers: *the Session has used 1200 tokens, reaching its
+  token budget of 1000*. A request is never cut mid-flight: the check runs after
+  its usage is recorded.
+- **One pause, one notification.** The check is idempotent: usage records are
+  written one at a time, and a Session already blocked on its budget is left
+  alone, so two Agents finishing together produce one pause and one
+  notification (tested). The dedupe key is
+  `session_blocked:<sessionId>:token_budget:<budget>:<tokens used>` — a new
+  crossing (after a raise) has a new key and is notified again.
+- **It is durable and survives a restart.** The pause is a column on the Session
+  row and the budget a column beside it; a recovered Session starts with its
+  gate closed and makes no model request until its budget is raised.
+- **A blocked Session cannot be resumed** while the budget is exhausted:
+  `POST /api/sessions/{id}/resume` is `409 invalid_state` naming the budget and
+  pointing at `PUT /api/sessions/{id}/budget`. (The Operator's own pause is
+  unaffected: an Operator pause is not a block.)
+- **Crossing a raised budget blocks again.** Raising the budget above what the
+  Session has used clears the block; spending past the new budget blocks it
+  again with a second notification.
+- **A Session with no budget never blocks**, however many tokens it spends.
+
+### `PUT /api/sessions/{id}/budget` — set or clear the token budget
+
+```
+PUT /api/sessions/{id}/budget
+{ "tokenBudget": 250000 }      // a whole number of tokens
+{ "tokenBudget": null }        // no budget at all
+```
+
+- `200` with the updated `Session`. `400 invalid_request` for a value that is
+  not a positive whole number in bounds (`0`, a negative, a fraction, a string,
+  a missing field). `404 not_found` for an unknown Session, `409 invalid_state`
+  for a terminal or archived one.
+- Allowed while the Session runs, while it is paused and while it is blocked.
+- **Raising the budget above the used total clears a `token_budget` block** and
+  the Session **carries on**: the pause and its gate go, the derived inbox item
+  clears, and the Session makes its next model request — the Operator does not
+  need a separate `resume` (which would be a no-op). Raising it to a value the
+  usage has already reached, or lowering it below what has been used, blocks the
+  Session at once (if it was not blocked already).
+- It is the only one of a launch's limits that can be changed later: the tree
+  limits are fixed at launch.
+
+### Schema, files and tests
+
+- Store schema version **17**: `sessions.limits` (JSON, `{}` on an older row,
+  read back field by field as the defaults) and `sessions.token_budget`
+  (INTEGER, `NULL` for none).
+- New `Session` fields: `limits` (`SessionLimits`) and `tokenBudget`.
+- New request shapes: `LaunchSessionRequest.limits` (`SessionLimitsRequest`,
+  every field optional, `null` = unlimited), `LaunchSessionRequest.tokenBudget`,
+  `SetTokenBudgetRequest` (`{tokenBudget}`).
+- New `PauseReason` literal: `review_limit` (a blocking reason).
+- New error code: `limit_exceeded` (`400`, the spawn-point check), beside the
+  existing `invalid_request` for a bad launch value.
+- New on disk: nothing. The limits and the budget are columns on the Session.
+- The Dashboard: the launch form's **advanced options** (`<details>`):
+  `launch-advanced` (the panel), `launch-max-depth`, `launch-max-active`,
+  `launch-max-total`, `launch-max-review`, `launch-token-budget` (number
+  fields; the placeholders are the daemon's defaults, empty sends nothing) and
+  `launch-max-depth-unlimited`, `launch-max-active-unlimited`,
+  `launch-max-total-unlimited`, `launch-max-review-unlimited` (checkboxes that
+  send `null` for that limit). On the Session page: the **Limits and budget**
+  section — `session-limits`, `session-limit` (`data-limit`, `data-value`),
+  `session-limit-value`, `session-token-budget` (`data-budget`),
+  `session-tokens-used`, and `session-blocked-reason` (`data-reason`) when the
+  Session is blocked — with the **raise-budget** form (`raise-budget-input`,
+  `raise-budget`). The pause badge (`session-paused`) reads *paused by the
+  token budget* / *paused by the review-rejection limit*.
+- Tests: `test/tree-limits.test.ts` (23, unit and an in-process Factory),
+  `test/tree-limits-e2e.test.ts` (3, a real daemon and rootless Podman),
+  `test/dashboard-limits.test.ts` (1 Playwright: the advanced options and the
+  raise-budget control).
+
 ## Deliberately not here yet
 
-- **Tree limits** (ticket 22): a Session has no cap on how many Subagents run at
-  once, how deep they nest or how many it spawns in all — the orchestrator's
-  `propose_subagent` batch limit of 8 is the only bound, and the Session's
-  token budget is not enforced yet.
+- **CLI flags for the limits and the budget**: `pat-a-mat launch` has no
+  `--max-depth`, `--max-active`, `--max-total`, `--max-review-rejections` or
+  `--token-budget` flag and no command to raise a budget; `POST /api/sessions`
+  and `PUT /api/sessions/{id}/budget` accept them today (ticket 16's table is
+  the place: one `CliOption` each).
+- **Changing a Session's tree limits after launch**: only the token budget can
+  be changed; a Session runs with the limits it was launched with, on every
+  resume.
+- **A token budget for the Factory as a whole** (a daily or monthly cap): the
+  budget is per Session, and `GET /api/usage` is the only place totals are
+  rolled up.
+- **A Session's own `tokenBudget` in a Tombstone**: a Tombstone keeps the usage
+  totals and the outcome; the limits and the budget are not part of it.
 - **CLI and Dashboard controls for Tiers and Workflow options**: `pat-a-mat
   launch` has no `--tier`, `--options` or `--orchestrator-writes` flag yet, and
   the Dashboard's launch form has no control for either; the API accepts both

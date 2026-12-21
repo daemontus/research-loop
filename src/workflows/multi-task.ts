@@ -504,11 +504,17 @@ export const MULTI_TASK_DEFINITION: WorkflowDefinition<MultiTaskData> = {
         if (tool === PROPOSE_SUBAGENT) {
           // One call may name one Subagent or a batch: read the arguments
           // first, then let the Factory check each child (its Workflow, its
-          // Tier, its bindings). A refusal changes nothing.
+          // Tier, its bindings) and the call against the Session's tree limits
+          // (ticket 22). A refusal changes nothing. The call's size goes along
+          // because the limits count the whole proposal.
           const parsed = parseSubagentProposals(params);
           if (!parsed.ok) return parsed.reason;
-          for (const child of parsed.children) {
-            const reason = context.host.validateSubagentProposal({ ...child });
+          for (let index = 0; index < parsed.children.length; index += 1) {
+            const child = parsed.children[index] as SubagentProposal;
+            const reason = context.host.validateSubagentProposal(
+              { ...child },
+              { index, batchSize: parsed.children.length },
+            );
             if (reason !== null) return reason;
           }
           return null;
@@ -594,7 +600,10 @@ export const MULTI_TASK_DEFINITION: WorkflowDefinition<MultiTaskData> = {
           return autoApproveFinal ? "completed" : "awaiting_final_approval";
         }
         data.rounds += 1;
-        if (data.rounds > MAX_ORCHESTRATOR_ROUNDS) {
+        // The Workflow's own guard on one review loop, for a Session with no
+        // review-rejection limit of its own (ticket 22): a Session that set
+        // `maxReviewRejections` is capped by the engine instead.
+        if (host.limits.maxReviewRejections === null && data.rounds > MAX_ORCHESTRATOR_ROUNDS) {
           throw new Error(
             `the reviewer asked for changes ${MAX_ORCHESTRATOR_ROUNDS} times; the Session is giving up`,
           );

@@ -29,6 +29,7 @@
  * built, not in the middle of a Session) and the `runWorkflow` loop itself.
  */
 import type { Handoff } from "../sessions/control-tools.ts";
+import { reviewRejectionLimitMessage } from "../sessions/limits.ts";
 import type { TranscriptPurpose } from "../schema.ts";
 import type { AcceptedResult } from "../notifications/content.ts";
 import type {
@@ -102,6 +103,13 @@ export interface WorkflowEngineHost<D> {
   /** The Session's prompt. */
   prompt: string;
   autoApproveFinal: boolean;
+  /**
+   * The Subagent this run is, or null for the Session's own Workflow run
+   * (ticket 22). It decides what the tree limits do at their cap: the
+   * Session's own run is **blocked** for the Operator, a Subagent's run ends
+   * with the reason and its parent orchestrator is told.
+   */
+  subagentId: string | null;
   /** The engine's current `data` (for argument validation inside control tools). */
   data: () => D;
   /** Run one Agent phase: returns the accepted handoff (from the transcript when a restart replays it). */
@@ -110,6 +118,17 @@ export interface WorkflowEngineHost<D> {
   setStatus: (state: string) => void;
   /** Raise the Final-approval notification and wait for the Operator's Final approval. */
   awaitFinalApproval: (state: string, result: AcceptedResult | null) => Promise<void>;
+  /**
+   * The run reached the Session's review-rejection limit (ticket 22): its
+   * reviewer rejected the work as often as `maxReviewRejections` allows, and
+   * this is the Session's own run. The Factory **blocks** the Session for the
+   * Operator (pause reason `review_limit`, a needs-you item and a notice) and
+   * the run's next phase parks at the pause gate, so no further model request
+   * is made until the Operator resumes it. A replayed rejection is not a new
+   * one: the Factory does not block again for a rejection it had already
+   * counted before a restart.
+   */
+  reviewRejectionLimit: (detail: { rejections: number; limit: number; tool: string }) => void;
   /** The Factory's effects. */
   effects: WorkflowHost;
   /** A log line for the daemon log, without the Session prefix. */
@@ -138,6 +157,11 @@ export async function runWorkflow<D>(
 ): Promise<WorkflowRunResult<D>> {
   const visits = new Map<string, number>();
   let stateId = workflow.initialState;
+  // How many times this run's reviewers have rejected the work (ticket 22):
+  // the accepted calls of the Workflow's review-rejection control tools. A
+  // recovery replays the same handoffs from the transcripts, so the count
+  // rebuilds itself exactly.
+  let rejections = 0;
   for (;;) {
     const state = workflow.states[stateId];
     if (state === undefined) {
@@ -172,6 +196,19 @@ export async function runWorkflow<D>(
       round: visit,
       view: state.view === undefined ? null : state.view(data),
     });
+    const rejection = isReviewRejection(workflow, handoff.tool);
+    if (rejection) rejections += 1;
+    const limit = host.effects.limits.maxReviewRejections;
+    if (rejection && limit !== null && rejections >= limit && host.subagentId !== null) {
+      // v1's rejection cap, for a child run: a child orchestrator's session
+      // ended when the cap was reached. Here the Subagent's run fails with the
+      // reason (the engine stops asking the worker), and its parent
+      // orchestrator is told in the Subagent's outcome. The transition does
+      // not run: nothing of this rejection is carried on.
+      const message = reviewRejectionLimitMessage(limit, rejections, handoff.tool);
+      host.log(message);
+      return { state: "failed", data, outcome: "failed", message, log: message };
+    }
     const next = await state.transition({
       data,
       handoff,
@@ -185,7 +222,20 @@ export async function runWorkflow<D>(
       );
     }
     stateId = next;
+    if (rejection && limit !== null && rejections >= limit) {
+      // v1's rejection cap, for the Session's own run: the main run went to
+      // the human instead of looping again. The rejection stands (the worker
+      // has the reviewer's required changes) and the Factory blocks the
+      // Session: the next phase parks at the pause gate until the Operator
+      // resumes it, and a further rejection blocks it again.
+      host.reviewRejectionLimit({ rejections, limit, tool: handoff.tool });
+    }
   }
+}
+
+/** True when the handoff is one of the Workflow's review-rejection control tools (ticket 22). */
+function isReviewRejection<D>(workflow: WorkflowDefinition<D>, tool: string): boolean {
+  return workflow.controlTools.some((spec) => spec.name === tool && spec.reviewRejection === true);
 }
 
 function terminalLog<D>(state: TerminalState<D>, data: D, autoApproveFinal: boolean): string {

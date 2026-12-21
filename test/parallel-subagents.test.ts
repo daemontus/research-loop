@@ -23,7 +23,7 @@ import { FAUX_TRACE_ENV as TRACE_ENV } from "../src/models/faux.ts";
 import { describeConflictSide, renderConflictReport } from "../src/sandbox/conflicts.ts";
 import { bindControlTools, newControlState, type Handoff } from "../src/sessions/control-tools.ts";
 import { Factory } from "../src/sessions/manager.ts";
-import type { TranscriptEntry } from "../src/schema.ts";
+import { DEFAULT_SESSION_LIMITS, type TranscriptEntry } from "../src/schema.ts";
 import { effectiveSlot, slotOverlayFor, validateWorkflowDefinition } from "../src/workflows/engine.ts";
 import {
   INTEGRATION_TIER,
@@ -1174,6 +1174,7 @@ function fakeEffects(options: {
   };
   return {
     options: options.workflowOptions ?? {},
+    limits: DEFAULT_SESSION_LIMITS,
     log: () => {},
     checkpoint: async (slot, checkpointOptions) => {
       effects.push({ effect: "checkpoint", args: [slot, checkpointOptions] });
@@ -1223,6 +1224,8 @@ function fakeMultiTaskHost(options: {
   const host: WorkflowEngineHost<MultiTaskData> = {
     prompt: "the Session prompt",
     autoApproveFinal: true,
+    subagentId: null,
+    reviewRejectionLimit: () => {},
     data: () => data,
     runPhase: async (request) => {
       phases.push(request);

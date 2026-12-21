@@ -13,6 +13,6 @@
 - All of these are set in the launch form's advanced options.
 
 **Acceptance criteria**
-- [ ] Tests for each limit, including unlimited.
-- [ ] End-to-end test: an exhausted budget pauses the Session and raises a "needs you" item, and raising the budget allows the Session to resume.
+- [x] Tests for each limit, including unlimited.
+- [x] End-to-end test: an exhausted budget pauses the Session and raises a "needs you" item, and raising the budget allows the Session to resume.
 

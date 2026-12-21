@@ -23,7 +23,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { Type } from "typebox";
 
-import { WORKFLOW_NAMES } from "../src/schema.ts";
+import { DEFAULT_SESSION_LIMITS, WORKFLOW_NAMES } from "../src/schema.ts";
 import { bindControlTools, newControlState, type ControlToolSpec, type Handoff } from "../src/sessions/control-tools.ts";
 import {
   nudgeMessage,
@@ -146,6 +146,8 @@ function fakeHost(options: {
   const host: WorkflowEngineHost<unknown> = {
     prompt: options.prompt ?? "the prompt",
     autoApproveFinal: options.autoApproveFinal === true,
+    subagentId: null,
+    reviewRejectionLimit: () => {},
     data: () => null,
     runPhase: async (request) => {
       phases.push(request);
@@ -165,6 +167,7 @@ function fakeHost(options: {
     },
     effects: {
       options: {},
+      limits: DEFAULT_SESSION_LIMITS,
       log: (line) => {
         logs.push(line);
       },

@@ -26,7 +26,7 @@ import type {
   SubagentRequest,
   WorkflowHost,
 } from "../src/workflows/types.ts";
-import { WORKFLOW_NAMES } from "../src/schema.ts";
+import { DEFAULT_SESSION_LIMITS, WORKFLOW_NAMES, type SessionLimits } from "../src/schema.ts";
 
 function handoff(tool: string, params: Record<string, unknown>): Handoff {
   return { tool, params, at: "2026-01-01T00:00:00.000Z" };
@@ -68,6 +68,8 @@ function fakeHost(options: {
   validateSubagentProposal?: (params: Record<string, unknown>) => string | null;
   prompt?: string;
   workflowOptions?: Readonly<Record<string, boolean>>;
+  /** The Session's tree limits (ticket 22); the daemon's defaults when absent. */
+  limits?: Readonly<SessionLimits>;
 }): Recorded {
   const phases: PhaseRequest[] = [];
   const statuses: string[] = [];
@@ -79,6 +81,7 @@ function fakeHost(options: {
   const outcomes = [...(options.outcomes ?? [])];
   const effectsHost: WorkflowHost = {
     options: options.workflowOptions ?? {},
+    limits: options.limits ?? DEFAULT_SESSION_LIMITS,
     log: (line) => logs.push(line),
     checkpoint: async (slot, checkpointOptions) => {
       effects.push({ effect: "checkpoint", args: [slot, checkpointOptions] });
@@ -129,6 +132,8 @@ function fakeHost(options: {
   const host: WorkflowEngineHost<MultiTaskData> = {
     prompt: options.prompt ?? "the Session prompt",
     autoApproveFinal: options.autoApproveFinal === true,
+    subagentId: null,
+    reviewRejectionLimit: () => {},
     data: () => data,
     runPhase: async (request) => {
       phases.push(request);
@@ -277,6 +282,7 @@ test("an orchestrator's illegal and refused control tool calls change nothing an
         prompt: "p",
         host: {
           options: {},
+          limits: DEFAULT_SESSION_LIMITS,
           log: () => {},
           checkpoint: async () => ({ id: "L1" }),
           integrate: async () => {},

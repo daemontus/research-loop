@@ -1006,3 +1006,77 @@ button.toggle.on {
 .badge.tier-badge {
   background: rgba(77, 141, 255, 0.15);
 }
+
+/* Tree limits and the token budget (ticket 22): the launch form's advanced
+   options, the Session page's limits list and its raise-budget form. */
+details.advanced-options {
+  margin: 0.6rem 0 0;
+  padding: 0.4rem 0.6rem;
+  border: 1px solid color-mix(in srgb, var(--fg) 12%, transparent);
+  border-radius: 0.5rem;
+}
+
+details.advanced-options > summary {
+  cursor: pointer;
+  font-size: 0.9rem;
+  color: var(--muted);
+}
+
+.limit-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 8rem auto;
+  gap: 0.5rem;
+  align-items: center;
+  margin-top: 0.4rem;
+}
+
+.limit-row input[type="number"] {
+  padding: 0.35rem 0.5rem;
+  border-radius: 0.4rem;
+  border: 1px solid color-mix(in srgb, var(--fg) 25%, transparent);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  width: 100%;
+}
+
+label.limit-unlimited {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3rem;
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.limit-row input[type="checkbox"] {
+  width: auto;
+}
+
+.limit-list {
+  list-style: none;
+  padding: 0;
+  margin: 0.3rem 0;
+  display: grid;
+  gap: 0.15rem;
+  font-size: 0.9rem;
+}
+
+form.raise-budget {
+  display: grid;
+  gap: 0.35rem;
+  margin-top: 0.5rem;
+  max-width: 24rem;
+}
+
+form.raise-budget input[type="number"] {
+  padding: 0.35rem 0.5rem;
+  border-radius: 0.4rem;
+  border: 1px solid color-mix(in srgb, var(--fg) 25%, transparent);
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+
+form.raise-budget button {
+  justify-self: start;
+}

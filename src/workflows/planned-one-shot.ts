@@ -170,6 +170,9 @@ export const PLANNED_ONE_SHOT_CONTROL_TOOLS: readonly ControlToolSpec[] = [
       required: Type.Array(Type.String(), { description: "the concrete changes the worker must make" }),
     }),
     accepted: "Plan changes requested. The worker revises the Plan and submits it again.",
+    // A review rejection (ticket 22): the engine counts these for the Session's
+    // `maxReviewRejections` limit.
+    reviewRejection: true,
   },
   {
     name: COMPLETE_TASK,
@@ -222,6 +225,7 @@ export const PLANNED_ONE_SHOT_CONTROL_TOOLS: readonly ControlToolSpec[] = [
       required: Type.Array(Type.String(), { description: "the concrete changes the worker must make" }),
     }),
     accepted: "Changes requested. The worker gets your required changes and another round on this task.",
+    reviewRejection: true,
   },
   {
     name: PROPOSE_PLAN_AMENDMENT,
@@ -260,6 +264,7 @@ export const PLANNED_ONE_SHOT_CONTROL_TOOLS: readonly ControlToolSpec[] = [
       reason: Type.String({ description: "why the amendment is rejected" }),
     }),
     accepted: "Amendment rejected. The Plan is unchanged; the worker carries on with it.",
+    reviewRejection: true,
   },
 ];
 
@@ -823,7 +828,10 @@ export const PLANNED_ONE_SHOT_DEFINITION: WorkflowDefinition<PlannedOneShotData>
           return "worker_task";
         }
         data.planRounds += 1;
-        if (data.planRounds > MAX_PLAN_ROUNDS) {
+        // The Workflow's own guard on one review loop, for a Session with no
+        // review-rejection limit of its own (ticket 22): a Session that set
+        // `maxReviewRejections` is capped by the engine instead.
+        if (host.limits.maxReviewRejections === null && data.planRounds > MAX_PLAN_ROUNDS) {
           throw new Error(`the reviewer asked for Plan changes ${MAX_PLAN_ROUNDS} times; the Session is giving up`);
         }
         plan.status = "changes_requested";
@@ -908,7 +916,7 @@ export const PLANNED_ONE_SHOT_DEFINITION: WorkflowDefinition<PlannedOneShotData>
           return "worker_task";
         }
         data.taskRounds += 1;
-        if (data.taskRounds > MAX_TASK_ROUNDS) {
+        if (host.limits.maxReviewRejections === null && data.taskRounds > MAX_TASK_ROUNDS) {
           throw new Error(
             `the reviewer asked for changes to task ${task.id} ${MAX_TASK_ROUNDS} times; the Session is giving up`,
           );

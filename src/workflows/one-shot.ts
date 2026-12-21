@@ -66,6 +66,9 @@ export const ONE_SHOT_CONTROL_TOOLS: readonly ControlToolSpec[] = [
       "Send the result back to the worker with the changes it must make. Use it when the result " +
       "does not yet do what the task asked. The worker gets another round.",
     roles: ["reviewer"],
+    // A review rejection (ticket 22): the engine counts these for the Session's
+    // `maxReviewRejections` limit. The multi-task Workflow shares this tool.
+    reviewRejection: true,
     parameters: Type.Object({
       feedback: Type.String({ description: "What is wrong, and why." }),
       required: Type.Array(Type.String(), { description: "The concrete changes the worker must make." }),
@@ -418,7 +421,10 @@ export const ONE_SHOT_DEFINITION: WorkflowDefinition<OneShotData> = {
           await host.integrate("worker");
           return autoApproveFinal ? "completed" : "awaiting_final_approval";
         }
-        if (data.submits >= MAX_REVIEW_ROUNDS) {
+        // The Workflow's own guard on one review loop, for a Session with no
+        // review-rejection limit of its own (ticket 22): a Session that set
+        // `maxReviewRejections` is capped by the engine instead.
+        if (host.limits.maxReviewRejections === null && data.submits >= MAX_REVIEW_ROUNDS) {
           throw new Error(`the reviewer asked for changes ${MAX_REVIEW_ROUNDS} times; the Session is giving up`);
         }
         data.changes = handoff;

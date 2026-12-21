@@ -33,13 +33,15 @@ import {
   Tier as TierSchema,
   type Plan,
   type ResolvedSlotBinding,
+  type SessionLimits,
   type Subagent,
   type Tier,
 } from "../schema.ts";
+import { normalizeSessionLimits } from "../sessions/limits.ts";
 import { utcDayOf } from "../usage/cost.ts";
 
 /** Schema version written by this build. */
-export const SCHEMA_VERSION = 16;
+export const SCHEMA_VERSION = 17;
 
 const MIGRATIONS: string[] = [
   // 1: the configuration records and the Factory's own metadata.
@@ -312,6 +314,15 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE sessions ADD COLUMN options TEXT NOT NULL DEFAULT '{}';
   `,
+  // 17: tree limits and the token budget (ticket 22). `limits` is the
+  // effective SessionLimits as JSON (`{}` on a Session recorded before this
+  // migration, which reads back as the defaults); `token_budget` is the
+  // token budget in tokens, NULL for none. Both are read on every resume, so
+  // a recovered Session enforces exactly the limits it was launched with.
+  `
+  ALTER TABLE sessions ADD COLUMN limits TEXT NOT NULL DEFAULT '{}';
+  ALTER TABLE sessions ADD COLUMN token_budget INTEGER;
+  `,
 ];
 
 /** One Slot's resolved binding as stored on a Session (ticket 18). */
@@ -348,6 +359,10 @@ export interface SessionRow {
   subagents: Subagent[];
   /** The effective Workflow options of the Session (ticket 21), by name; `{}` when its Workflow declares none. */
   options: Record<string, boolean>;
+  /** The Session's effective tree limits (ticket 22): `null` is unlimited. */
+  limits: SessionLimits;
+  /** The Session's token budget in tokens (ticket 22); null when it has none. */
+  tokenBudget: number | null;
   error: string | null;
   /** True once the Session was archived (ticket 14): its Layers, caches and scratch are gone. */
   archived: boolean;
@@ -630,6 +645,10 @@ export interface NewSession {
   options?: Readonly<Record<string, boolean>>;
   /** The email addresses the Session's notifications go to (ticket 15). */
   recipients?: readonly string[];
+  /** The Session's tree limits (ticket 22); the daemon's defaults when absent. */
+  limits?: SessionLimits;
+  /** The Session's token budget in tokens (ticket 22); none when absent. */
+  tokenBudget?: number | null;
 }
 
 /** What is needed to record a new Agent. */
@@ -670,6 +689,8 @@ interface RawSession {
   tiers: string;
   subagents: string;
   options: string;
+  limits: string;
+  token_budget: number | null;
   error: string | null;
   archived: number;
   archived_at: string | null;
@@ -965,7 +986,7 @@ function toProviderModelRow(row: RawProviderModel): ProviderModelRow {
 }
 
 const SESSION_COLUMNS =
-  "SELECT id, workflow, prompt, model, auto_approve_final, status, paused, pause_reason, recipients, environment, image, secrets, skills, bindings, plan, tiers, subagents, options, error, archived, archived_at, finished_at, created_at, updated_at";
+  "SELECT id, workflow, prompt, model, auto_approve_final, status, paused, pause_reason, recipients, environment, image, secrets, skills, bindings, plan, tiers, subagents, options, limits, token_budget, error, archived, archived_at, finished_at, created_at, updated_at";
 const TOMBSTONE_COLUMNS =
   "SELECT session_id, workflow, model, title, project, created_at, finished_at, archived_at, deleted_at, outcome_status, outcome_error, usage, pr_links";
 const NOTIFICATION_COLUMNS =
@@ -1100,6 +1121,16 @@ function parseOptions(raw: string | null | undefined): Record<string, boolean> {
   }
 }
 
+/** Stored tree limits (ticket 22): a missing or unusable field reads back as the daemon's default. */
+function parseSessionLimits(raw: string | null | undefined): SessionLimits {
+  if (raw === null || raw === undefined || raw.trim() === "") return normalizeSessionLimits({});
+  try {
+    return normalizeSessionLimits(JSON.parse(raw));
+  } catch {
+    return normalizeSessionLimits({});
+  }
+}
+
 function toSkillRow(row: RawSkill): SkillRow {
   return {
     name: row.name,
@@ -1135,6 +1166,8 @@ function toSessionRow(row: RawSession): SessionRow {
     tiers: parseTiers(row.tiers),
     subagents: parseSubagents(row.subagents),
     options: parseOptions(row.options),
+    limits: parseSessionLimits(row.limits),
+    tokenBudget: row.token_budget === null || row.token_budget === undefined ? null : row.token_budget,
     error: row.error,
     archived: row.archived === 1,
     archivedAt: row.archived_at ?? null,
@@ -1398,9 +1431,9 @@ export class FactoryStore {
       .prepare(
         `INSERT INTO sessions
            (id, workflow, prompt, model, auto_approve_final, status, paused, pause_reason, recipients, environment,
-            image, secrets, skills, bindings, tiers, subagents, options, error, archived, archived_at, finished_at,
-            created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, '[]', ?, NULL, 0, NULL, ?, ?, ?)`,
+            image, secrets, skills, bindings, tiers, subagents, options, limits, token_budget, error, archived,
+            archived_at, finished_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, NULL, 0, NULL, ?, ?, ?)`,
       )
       .run(
         session.id,
@@ -1418,6 +1451,8 @@ export class FactoryStore {
         JSON.stringify([...(session.bindings ?? [])]),
         JSON.stringify([...(session.tiers ?? [])]),
         JSON.stringify({ ...(session.options ?? {}) }),
+        JSON.stringify(normalizeSessionLimits(session.limits)),
+        session.tokenBudget ?? null,
         finished,
         now,
         now,
@@ -1656,6 +1691,17 @@ export class FactoryStore {
     this.#db
       .prepare("UPDATE sessions SET paused = ?, pause_reason = ?, updated_at = ? WHERE id = ?")
       .run(paused ? 1 : 0, paused ? reason : null, new Date().toISOString(), id);
+    this.#changed(id);
+  }
+
+  /**
+   * Set (or clear) a Session's token budget (ticket 22). `null` removes the
+   * budget; the value is durable, so a resumed Session keeps it.
+   */
+  setSessionTokenBudget(id: string, tokenBudget: number | null): void {
+    this.#db
+      .prepare("UPDATE sessions SET token_budget = ?, updated_at = ? WHERE id = ?")
+      .run(tokenBudget, new Date().toISOString(), id);
     this.#changed(id);
   }
 

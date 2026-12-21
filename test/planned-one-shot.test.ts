@@ -60,7 +60,7 @@ import {
   type PlanOperation,
 } from "../src/workflows/plan.ts";
 import { BUILTIN_WORKFLOWS, WorkflowRegistry } from "../src/workflows/registry.ts";
-import { WORKFLOW_NAMES } from "../src/schema.ts";
+import { DEFAULT_SESSION_LIMITS, WORKFLOW_NAMES } from "../src/schema.ts";
 import type { AgentState, SkillProposal, WorkflowDefinition, WorkflowHost } from "../src/workflows/types.ts";
 
 const T1 = {
@@ -102,6 +102,8 @@ function fakeHost(options: {
   const host: WorkflowEngineHost<unknown> = {
     prompt: options.prompt ?? "the prompt",
     autoApproveFinal: options.autoApproveFinal === true,
+    subagentId: null,
+    reviewRejectionLimit: () => {},
     data: () => null,
     runPhase: async (request) => {
       phases.push(request);
@@ -121,6 +123,7 @@ function fakeHost(options: {
     },
     effects: {
       options: {},
+      limits: DEFAULT_SESSION_LIMITS,
       log: (line) => {
         logs.push(line);
       },

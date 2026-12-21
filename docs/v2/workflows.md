@@ -127,6 +127,13 @@ const tools: readonly ControlToolSpec[] = [
   correction rather than a missing tool.
 - **`accepted`** is the tool result the Agent sees when the call is legal. A
   legal call **ends the Agent's turn** (`terminate: true`).
+- **`reviewRejection: true`** marks a reviewer's tool that **declines or sends
+  back the work under review** (ticket 22) — `request_result_changes`,
+  `request_plan_changes`, `request_task_changes`, `reject_amendment` in the
+  built-ins. The engine counts the accepted calls of these tools per Workflow
+  run, which is what a Session's `maxReviewRejections` limit caps (see "Tree
+  limits and the token budget" below). A tool that rejects something else — a
+  skill install, say — is not marked.
 - The binder (`bindControlTools` in `src/sessions/control-tools.ts`) refuses an
   illegal call and changes nothing:
 
@@ -259,10 +266,11 @@ Everything that touches the Sandbox store or the Skill library goes through
 | `host.skillLookup(name)` | What the Factory knows about a skill for this Session (library record, already installed) — for a decision message. |
 | `host.validateSkillProposal(params)` | The Factory's check of a `propose_skill_install` call. |
 | `host.savePlan(plan)` | Saves the Session's Plan (ticket 19), so `Session.plan`, the API and the Dashboard show it. Writing the same Plan twice changes nothing; `null` clears it. |
-| `host.validateSubagentProposal(params)` | The Factory's check of a `propose_subagent` call (ticket 20): the Workflow exists, the brief is not blank, a named Tier exists, and the child's Slots can be bound. Return a reason to refuse, or null. |
+| `host.validateSubagentProposal(params, context?)` | The Factory's check of a `propose_subagent` call (ticket 20): the Workflow exists, the brief is not blank, a named Tier exists, the Session's tree limits allow the proposal (ticket 22), and the child's Slots can be bound. Return a reason to refuse, or null. `context` is `{ index, batchSize }`: the limits count the whole proposal, so they are checked once, on the child at `index: 0`, with `batchSize` Subagents proposed. |
 | `host.runSubagent(request)` | Run one **Subagent** (ticket 20): `{ key, workflow, brief, tier? }` — a child Workflow run in the same Session, to a terminal state, returning a `SubagentOutcome` (id, status, result, verdict, integration, conflict paths, the Conflict report, error). `key` is the Workflow's own deterministic key (the multi-task Workflow passes the ordinal of its `propose_subagent` handoff); the Factory builds the Subagent id from it. Idempotent by that id: a replay returns the recorded outcome without running a finished Subagent and resumes an interrupted one. An Integration Conflict inside a child does not throw — it comes back in the outcome. |
 | `host.runSubagents(requests)` | Run several **Subagents** of one proposal **in parallel** (ticket 21), returning their outcomes **in proposal order**. Each request needs its own `key`. Their Integrations are applied when the whole batch is over, in proposal order (see "Parallel Subagents" below). |
 | `host.options` | The Session's effective Workflow options (ticket 21), by name. |
+| `host.limits` | The Session's effective **tree limits** (ticket 22): `{ maxDepth, maxConcurrentActiveAgents, maxTotalSpawned, maxReviewRejections }`, each a number or `null` for unlimited. Read them to see what the Operator allows. |
 | `host.log(line)` | A daemon log line (the Factory prefixes the Session id). |
 
 **Replay rule:** a transition may run again after a restart, so every effect
@@ -720,6 +728,114 @@ the orchestrator's Overlay is applied (its Checkpoint stays a Layer outside the
 stack, and a failed Session does not flatten the Sandbox), and the failed
 Session's cleanup discards the Overlay itself. Off (the default), the
 orchestrator is exactly the read-only one of ticket 20.
+
+## Tree limits and the token budget (ticket 22)
+
+What the Operator allowed reaches a Workflow in two places: `host.limits` (to
+read) and the engine (to enforce). See `docs/v2/api.md` → "Tree limits and the
+token budget" for the counting rules and the refusal texts.
+
+### The limits at the spawn point
+
+`propose_subagent` validates through `host.validateSubagentProposal`, and the
+Factory refuses a proposal that would cross `maxDepth`,
+`maxConcurrentActiveAgents` or `maxTotalSpawned` there, with the reason naming
+the limit, the count now, the count the proposal would make and what to do
+instead. Nothing is created for a refused call. A Workflow whose
+`propose_subagent` validate loops over the children of a batch should pass
+`{ index, batchSize }` along, as the multi-task Workflow does — the limits
+count the batch as the batch it is:
+
+```ts
+for (let index = 0; index < parsed.children.length; index += 1) {
+  const reason = context.host.validateSubagentProposal({ ...parsed.children[index] }, {
+    index,
+    batchSize: parsed.children.length,
+  });
+  if (reason !== null) return reason;
+}
+```
+
+A new Workflow that spawns Subagents should follow that shape, so an Operator's
+limit is a `Correction:` the orchestrator can act on rather than a failed
+Session. There is a second line: the Factory's own check in `#runSubagents`
+refuses a Subagent that does not exist yet when the limits do not allow it
+(`400 limit_exceeded`, which fails that Session) — that catches a Workflow
+calling `host.runSubagent`/`runSubagents` without validating first. The built-in
+Workflows always validate.
+
+The limits are read from the Session's row on every check (they are fixed at
+launch and stored on the Session), so a recovered run enforces exactly the
+limits it was launched with.
+
+### The review-rejection cap lives in the engine
+
+A Workflow does not implement `maxReviewRejections`. The engine counts the
+accepted handoffs of the Workflow's `reviewRejection` control tools for the run
+it is driving, and at the cap:
+
+- **the Session's own run** gets `host.reviewRejectionLimit({ rejections, limit,
+  tool })`: the Factory blocks the Session (`pauseReason: "review_limit"`, a
+  needs-you inbox item, a `session_blocked` notification) and the run's next
+  phase parks at the pause gate. The transition that took the rejection has
+  already run, so the worker has the reviewer's required changes when the
+  Operator resumes the Session. A further rejection blocks again.
+- **a Subagent's run** ends there: the engine returns a failed run with the
+  message `the reviewer called <tool> N time(s), reaching this Session's
+  maxReviewRejections limit of L: the run stops asking the worker for changes`.
+  The rejection's transition does not run; the Subagent's record says `failed`
+  with that message and its parent orchestrator reads it in the outcome.
+
+That is v1's `--max-subagent-rejections` behaviour (see api.md for the quote):
+the main run went to the human, a child orchestrator's session ended.
+
+**What a Workflow's own round guard should do now.** Each built-in Workflow has
+its own guard on one review loop — `MAX_REVIEW_ROUNDS` in the one-shot,
+`MAX_PLAN_ROUNDS` and `MAX_TASK_ROUNDS` in the planned one-shot,
+`MAX_ORCHESTRATOR_ROUNDS` in the multi-task — and each throws when the loop has
+gone on too long. Those guards now apply **only when the Session has no
+`maxReviewRejections`**:
+
+```ts
+if (host.limits.maxReviewRejections === null && data.rounds > MAX_ORCHESTRATOR_ROUNDS) {
+  throw new Error(`the reviewer asked for changes ${MAX_ORCHESTRATOR_ROUNDS} times; the Session is giving up`);
+}
+```
+
+so that a Session that sets a limit (say 30) is capped by the engine, at 30,
+and never cut short at 25 by its Workflow. A new Workflow with a review loop
+should do the same: one guard per loop, deferred to the Session's limit when
+one is set.
+
+### What the token budget means for the engine
+
+Nothing in a Workflow changes: the budget is checked in `Factory.recordUsage`
+after every new usage record (an Agent's response, or an auxiliary model call —
+compaction in tickets 26–29 counts through the same hook, with a durable
+`requestKey` of its own). At the cap the Session is paused with
+`pauseReason: "token_budget"` and its gate closes, so the engine's phases need
+no special case:
+
+- a phase waiting for its next model request parks at the pause gate — no view
+  is opened and no request is made;
+- the request already in flight finishes, its tools settle, and its Container
+  idle-stops as usual (ticket 12);
+- a request that was refused at the gate records no transcript entry, so the
+  faux consumption and `inspectPhase` stay right (the same rule as an Operator's
+  pause);
+- a fresh transition may already have moved the state before the gate holds the
+  next phase, so a blocked Session can show the state the rejection moved it to
+  (`worker_working`, `reviewer_reviewing`, …) and `paused: true`;
+- resuming is the Operator's: raising the budget above the used total clears
+  the block and the gate opens; nothing resumes on its own;
+- a recovery keeps the pause (the gate is created from the Session's `paused`
+  column), and a replayed phase whose handoff is already in the transcript asks
+  no model at all, so a blocked Session that restarts makes no request.
+
+The engine's only other touch is the replayed-rejection rule: a rejection the
+transcript already held before a restart is not a new crossing, so the
+review-rejection block is not re-applied on a replay
+(`RunScope.replayedHandoff`).
 
 ## A compact custom Workflow
 

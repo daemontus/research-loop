@@ -19,6 +19,7 @@ import {
   type SandboxSourceSpec,
   type Secret,
   type Session,
+  type SessionLimitsRequest,
   type SessionStorage,
   type Skill,
   type SlotBindingRequest,
@@ -77,6 +78,14 @@ function upsertSession(current: Session[] | null, next: Session): Session[] {
  * (coalesced, at most every 200 ms) when a Session event arrives, when a
  * Session is removed (a delete or a purge) and after a resync.
  */
+/** What each of the advanced options' limits is called, for a launch error (ticket 22). */
+const LIMIT_LABELS: Record<keyof SessionLimitsRequest, string> = {
+  maxDepth: "The max Subagent depth",
+  maxConcurrentActiveAgents: "The max concurrent active Agents",
+  maxTotalSpawned: "The max Subagents spawned in total",
+  maxReviewRejections: "The max review rejections per run",
+};
+
 export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
   const [sessions, setSessions] = useState<Session[] | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -104,6 +113,18 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
   const [workflows, setWorkflows] = useState<WorkflowInfo[]>([]);
   const [definitions, setDefinitions] = useState<AgentDefinition[]>([]);
   const [workflowName, setWorkflowName] = useState("");
+  // The advanced options (ticket 22): the Session's tree limits and its token
+  // budget. An empty field sends nothing, so the daemon applies its own
+  // default; "unlimited" sends `null` for that limit.
+  const [maxDepth, setMaxDepth] = useState("");
+  const [maxDepthUnlimited, setMaxDepthUnlimited] = useState(false);
+  const [maxActive, setMaxActive] = useState("");
+  const [maxActiveUnlimited, setMaxActiveUnlimited] = useState(false);
+  const [maxTotal, setMaxTotal] = useState("");
+  const [maxTotalUnlimited, setMaxTotalUnlimited] = useState(false);
+  const [maxReview, setMaxReview] = useState("");
+  const [maxReviewUnlimited, setMaxReviewUnlimited] = useState(false);
+  const [tokenBudget, setTokenBudget] = useState("");
   /** Per-Slot binding drafts, keyed by Slot id: definition, model, Environment and skills overrides. */
   const [slotBindings, setSlotBindings] = useState<
     Record<string, { definition: string; model: string; environment: string; skills: string[] }>
@@ -442,6 +463,38 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
         // with optional per-Slot model, Environment and skills overrides
         // (ticket 18). An empty override is left out so the definition and the
         // Session-level fields apply.
+        // The advanced options (ticket 22): the tree limits the Operator set
+        // (a field left empty is the daemon's default, "unlimited" is `null`)
+        // and the token budget. A number that is not a positive whole number
+        // is refused here, before anything is sent.
+        const limits: SessionLimitsRequest = {};
+        const setLimit = (key: keyof SessionLimitsRequest, text: string, unlimited: boolean): string | null => {
+          if (unlimited) {
+            limits[key] = null;
+            return null;
+          }
+          if (text.trim() === "") return null;
+          const value = Number(text);
+          if (!Number.isInteger(value) || value < 1) {
+            return `${LIMIT_LABELS[key]} must be a whole number of at least 1, or unlimited.`;
+          }
+          limits[key] = value;
+          return null;
+        };
+        const limitProblem =
+          setLimit("maxDepth", maxDepth, maxDepthUnlimited) ??
+          setLimit("maxConcurrentActiveAgents", maxActive, maxActiveUnlimited) ??
+          setLimit("maxTotalSpawned", maxTotal, maxTotalUnlimited) ??
+          setLimit("maxReviewRejections", maxReview, maxReviewUnlimited);
+        if (limitProblem !== null) throw new Error(limitProblem);
+        let budget: number | null | undefined;
+        if (tokenBudget.trim() !== "") {
+          const value = Number(tokenBudget);
+          if (!Number.isInteger(value) || value < 1) {
+            throw new Error("The token budget must be a whole number of at least 1 token, or empty for none.");
+          }
+          budget = value;
+        }
         const bindings: Record<string, SlotBindingRequest> = {};
         for (const slot of selectedWorkflow?.slots ?? []) {
           const draft = slotBindings[slot.id];
@@ -463,6 +516,8 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
           ...(granted.length === 0 ? {} : { secrets: granted }),
           ...(chosenSkills.length === 0 ? {} : { skills: chosenSkills }),
           ...(recipientList.length === 0 ? {} : { recipients: recipientList }),
+          ...(Object.keys(limits).length === 0 ? {} : { limits }),
+          ...(budget === undefined ? {} : { tokenBudget: budget }),
         });
       })()
         .then((session) => {
@@ -471,6 +526,15 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
           setGranted([]);
           setChosenSkills([]);
           setRecipients("");
+          setMaxDepth("");
+          setMaxDepthUnlimited(false);
+          setMaxActive("");
+          setMaxActiveUnlimited(false);
+          setMaxTotal("");
+          setMaxTotalUnlimited(false);
+          setMaxReview("");
+          setMaxReviewUnlimited(false);
+          setTokenBudget("");
           setSessions((current) => [session, ...(current ?? []).filter((item) => item.id !== session.id)]);
           onOpen(session);
         })
@@ -487,6 +551,14 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
       environmentId,
       granted,
       hostPath,
+      maxActive,
+      maxActiveUnlimited,
+      maxDepth,
+      maxDepthUnlimited,
+      maxReview,
+      maxReviewUnlimited,
+      maxTotal,
+      maxTotalUnlimited,
       model,
       onOpen,
       prompt,
@@ -496,6 +568,7 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
       sourceKind,
       sourceReady,
       token,
+      tokenBudget,
     ],
   );
 
@@ -838,6 +911,123 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
             value={recipients}
             onChange={(event) => setRecipients(event.target.value)}
           />
+          <details className="advanced-options" data-testid="launch-advanced">
+            <summary>Advanced options</summary>
+            <p className="muted" data-testid="launch-advanced-hint">
+              Tree limits and the token budget (ticket 22). Leave a field empty for the daemon&apos;s default, or tick
+              unlimited to remove that limit entirely.
+            </p>
+            <div className="limit-row">
+              <label htmlFor="launch-max-depth">Max Subagent depth</label>
+              <input
+                id="launch-max-depth"
+                data-testid="launch-max-depth"
+                name="maxDepth"
+                type="number"
+                min={1}
+                max={32}
+                placeholder="6"
+                value={maxDepth}
+                disabled={maxDepthUnlimited}
+                onChange={(event) => setMaxDepth(event.target.value)}
+              />
+              <label className="limit-unlimited">
+                <input
+                  type="checkbox"
+                  data-testid="launch-max-depth-unlimited"
+                  checked={maxDepthUnlimited}
+                  onChange={(event) => setMaxDepthUnlimited(event.target.checked)}
+                />
+                unlimited
+              </label>
+            </div>
+            <div className="limit-row">
+              <label htmlFor="launch-max-active">Max concurrent active Agents</label>
+              <input
+                id="launch-max-active"
+                data-testid="launch-max-active"
+                name="maxConcurrentActiveAgents"
+                type="number"
+                min={1}
+                max={1000}
+                placeholder="16"
+                value={maxActive}
+                disabled={maxActiveUnlimited}
+                onChange={(event) => setMaxActive(event.target.value)}
+              />
+              <label className="limit-unlimited">
+                <input
+                  type="checkbox"
+                  data-testid="launch-max-active-unlimited"
+                  checked={maxActiveUnlimited}
+                  onChange={(event) => setMaxActiveUnlimited(event.target.checked)}
+                />
+                unlimited
+              </label>
+            </div>
+            <div className="limit-row">
+              <label htmlFor="launch-max-total">Max Subagents spawned in total</label>
+              <input
+                id="launch-max-total"
+                data-testid="launch-max-total"
+                name="maxTotalSpawned"
+                type="number"
+                min={1}
+                max={100000}
+                placeholder="unlimited"
+                value={maxTotal}
+                disabled={maxTotalUnlimited}
+                onChange={(event) => setMaxTotal(event.target.value)}
+              />
+              <label className="limit-unlimited">
+                <input
+                  type="checkbox"
+                  data-testid="launch-max-total-unlimited"
+                  checked={maxTotalUnlimited}
+                  onChange={(event) => setMaxTotalUnlimited(event.target.checked)}
+                />
+                unlimited
+              </label>
+            </div>
+            <div className="limit-row">
+              <label htmlFor="launch-max-review">Max review rejections per run</label>
+              <input
+                id="launch-max-review"
+                data-testid="launch-max-review"
+                name="maxReviewRejections"
+                type="number"
+                min={1}
+                max={1000}
+                placeholder="unlimited"
+                value={maxReview}
+                disabled={maxReviewUnlimited}
+                onChange={(event) => setMaxReview(event.target.value)}
+              />
+              <label className="limit-unlimited">
+                <input
+                  type="checkbox"
+                  data-testid="launch-max-review-unlimited"
+                  checked={maxReviewUnlimited}
+                  onChange={(event) => setMaxReviewUnlimited(event.target.checked)}
+                />
+                unlimited
+              </label>
+            </div>
+            <div className="limit-row">
+              <label htmlFor="launch-token-budget">Token budget</label>
+              <input
+                id="launch-token-budget"
+                data-testid="launch-token-budget"
+                name="tokenBudget"
+                type="number"
+                min={1}
+                placeholder="no budget"
+                value={tokenBudget}
+                onChange={(event) => setTokenBudget(event.target.value)}
+              />
+              <span className="muted">tokens: the Session is paused and you are asked when it reaches this total</span>
+            </div>
+          </details>
           <button
             type="submit"
             disabled={busy || prompt.trim() === "" || model.trim() === "" || !sourceReady || !slotsReady}
