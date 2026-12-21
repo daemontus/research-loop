@@ -11,7 +11,6 @@
  * fills it in.
  */
 import { FactoryError } from "../errors.ts";
-import type { ModelMetadata } from "../schema.ts";
 
 /** One model an endpoint listed. */
 export interface DiscoveredModel {
@@ -89,19 +88,6 @@ export function parseModelListing(raw: unknown): DiscoveredModel[] {
     });
   }
   return out;
-}
-
-/** The metadata a discovered model implies: only the model id is certain. */
-export function metadataOfDiscovered(model: DiscoveredModel): ModelMetadata {
-  return {
-    id: model.id,
-    name: model.name,
-    contextWindow: model.contextWindow,
-    maxTokens: model.maxTokens,
-    reasoningLevels: [],
-    cost: null,
-    overrides: [],
-  };
 }
 
 /** The URL a custom endpoint's model list lives at. */

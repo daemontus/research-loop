@@ -486,13 +486,3 @@ export function noticeItemIdOf(itemId: string): string | null {
   return id === "" ? null : id;
 }
 
-/** True when an inbox item id names a Session's Final approval item. */
-export function isApprovalItemId(itemId: string): boolean {
-  return itemId.startsWith("approval:");
-}
-
-/** True when an inbox item id names a blocked Session item. */
-export function isBlockedItemId(itemId: string): boolean {
-  return itemId.startsWith("blocked:");
-}
-

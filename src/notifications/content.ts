@@ -21,7 +21,6 @@
  */
 import type {
   InboxItem,
-  Notification,
   NotificationKind,
   PauseReason,
   Session,

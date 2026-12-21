@@ -1154,16 +1154,6 @@ export async function dismissInboxItem(
   );
 }
 
-/** `GET /api/notifications`: the notifications raised, newest first. */
-export async function fetchNotifications(token: string, signal?: AbortSignal): Promise<Notification[]> {
-  const body = await request<{ notifications: Notification[] }>(
-    token,
-    "/api/notifications",
-    signal === undefined ? {} : { signal },
-  );
-  return body.notifications;
-}
-
 /** `GET /api/sessions/{id}/hazards`: the git hazard scan of a Session's Sandbox (a warning, not a block). */
 export async function fetchSessionHazards(token: string, id: string, signal?: AbortSignal): Promise<GitHazardReport> {
   return await request<GitHazardReport>(
