@@ -6136,9 +6136,10 @@ $ TMPDIR=/dev/shm/tmp node --test --test-global-setup=test/global-setup.ts test/
   # 2 pass, 0 fail, ~16 s (Chromium: the Jobs panel live over the WebSocket, then after a reload)
 
 $ TMPDIR=/dev/shm/tmp npm test
-  run 1: 499 pass, 0 fail — 235.2 s at load 1.7–1.9
-  run 2: 499 pass, 0 fail — 231.2 s at load 1.3–1.7   (the submitted tree)
-  run 3: 499 pass, 0 fail — 234.6 s at load 2.2–2.6   (the submitted tree, final commit)
+  run 1: 499 pass, 0 fail — 235.2 s at load 1.7–1.9   (commit 44edfec's tree)
+  run 2: 499 pass, 0 fail — 231.2 s at load 1.3–1.7   (commit 6154e59's tree)
+  run 3: 499 pass, 0 fail — 234.6 s at load 2.2–2.6   (commit d1d6901's tree: the final code,
+                                                       identical in src/, test/ and web/ to HEAD)
   (ticket 23's 482 tests took 208.7 s at load 1.3–1.7, so ~26 s added at concurrency 2.
    One earlier run of the same tree had one failure, in this ticket's own new e2e test: a
    "no Container anywhere" assertion that other files' parallel tests broke; it was
@@ -6159,7 +6160,7 @@ After every run: `podman ps -a` and `podman images` empty, no `pat-a-mat-*` dire
 | `job_output` shows a tail of the output | same test: `job_output {job_id, tail: 1}` → `--- job-1 (failed (exit code 7)) last 1 line of /scratch/jobs/job-1.log (8 bytes) ---\ntwo`; the default tail shows both lines; `{from: 1, to: 1}` → `1\tone` (numbered). `test/jobs-unit.test.ts` adds the caps: 400 000-line log, tail reads the end (≤ 500 lines), a range is served from the first 1 MiB, a partial first line is dropped, CRLF, empty log, missing file. |
 | `job_kill` works | `test/jobs-e2e.test.ts` test 2: a `sleep 120` Job is killed; the result is `killed job-1 (exit code 143)`, the Job's status is `killed` with exit code 143 or 137, the Job ran < 30 s (no 2-minute wait), a `/proc` scan inside the Container right after finds no `sleep 120`, the exit file holds 143/137, no completion message is sent, and the Session still completes. |
 | Test: the idle grace period does not stop a Container with a live Job | `test/jobs-e2e.test.ts` tests 3 and 4 (grace 0.5 s, asserted past it): (3) a Job started in a human turn at `awaiting_final_approval` — 1.5 s past the grace the Container is still `running` and the daemon logged no stop; once the Job ends the grace runs out and the Container is stopped; a second human message then delivers the pending completion message before the Operator's message, once. (4) a **paused** Session — its parked Agent's Container survives 3 s past the grace with its Job running, and stops once the Job ends. Test 6 adds the recovery case: the restarted daemon does not stop a kept Container with a live Job. |
-| `npm test` (v2) and the v1 suite pass; at least one commit starting `T24: ` on branch `v2`; working tree clean | Three green full runs above (499/499 each); v1 229/229; commits `20fe23d`, `44edfec`, `6154e59`, `d1d6901` all start `T24: ` on `v2`; tree clean, no Container, image, FUSE mount, temp directory or daemon left behind. |
+| `npm test` (v2) and the v1 suite pass; at least one commit starting `T24: ` on branch `v2`; working tree clean | Three green full runs above (499/499 each); v1 229/229; commits `20fe23d`, `44edfec`, `6154e59`, `d1d6901` (code) and the docs commits after them all start `T24: ` on `v2`; tree clean, no Container, image, FUSE mount, temp directory or daemon left behind. |
 
 
 ## Milestone summaries
