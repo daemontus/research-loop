@@ -35,7 +35,10 @@ const slots: readonly SlotSpec[] = [
 - **`overlay: "persistent"`** gives the Slot one Overlay of its own for the
   whole Session: its work accumulates there and Checkpoints are frozen from it.
   **`"scratch"`** gives it a throw-away view whenever it acts (its writes
-  vanish).
+  vanish). **`"read-only"`** (ticket 20) mounts a fresh throw-away view of the
+  current Sandbox stack **read-only** on every phase: the Agent reads the
+  Sandbox and cannot change it, whatever its Agent definition's `allowedTools`
+  allow (the multi-task orchestrator).
 - **`notes`** is the name of the Notes directory the Slot's Agent gets at
   `/notes` (reviewers keep their Notes across rounds; the Workflow decides when
   to delete them).
@@ -213,11 +216,19 @@ Everything that touches the Sandbox store or the Skill library goes through
 | `host.skillLookup(name)` | What the Factory knows about a skill for this Session (library record, already installed) — for a decision message. |
 | `host.validateSkillProposal(params)` | The Factory's check of a `propose_skill_install` call. |
 | `host.savePlan(plan)` | Saves the Session's Plan (ticket 19), so `Session.plan`, the API and the Dashboard show it. Writing the same Plan twice changes nothing; `null` clears it. |
+| `host.validateSubagentProposal(params)` | The Factory's check of a `propose_subagent` call (ticket 20): the Workflow exists, the brief is not blank, a named Tier exists, and the child's Slots can be bound. Return a reason to refuse, or null. |
+| `host.runSubagent(request)` | Run one **Subagent** (ticket 20): `{ key, workflow, brief, tier? }` — a child Workflow run in the same Session, to a terminal state, returning a `SubagentOutcome` (id, status, result, verdict, integration, conflict paths, error). `key` is the Workflow's own deterministic key (the multi-task Workflow passes the ordinal of its `propose_subagent` handoff); the Factory builds the Subagent id from it. Idempotent by that id: a replay returns the recorded outcome without running a finished Subagent and resumes an interrupted one. An Integration Conflict inside a child does not throw — it comes back in the outcome. |
 | `host.log(line)` | A daemon log line (the Factory prefixes the Session id). |
 
 **Replay rule:** a transition may run again after a restart, so every effect
 must be idempotent (the built-ins are) and `data` must be rebuildable by the
 transitions from `initialData()`. Never keep run state anywhere but `data`.
+
+**A Workflow's result and verdict.** `result(data)` is the accepted result a
+notification carries inline; `verdict(data)` (ticket 20) is what a Subagent's
+parent orchestrator is told beside the child's report — the built-ins return
+their own reviewer's accepting feedback, and a Workflow without `verdict`
+gives a Subagent a null verdict.
 
 ## Recovery: how a restart lands in the same state
 
@@ -434,6 +445,101 @@ no reviewer round.
 `renderPlan(plan)` in `src/workflows/plan.ts` is the one function that renders a
 Plan as Markdown for a prompt; its output is pinned in
 `test/planned-one-shot.test.ts`.
+
+## The multi-task flow, annotated
+
+`MULTI_TASK_DEFINITION` in `src/workflows/multi-task.ts`. Its Slots:
+
+| Slot | Role | Overlay | Notes |
+| --- | --- | --- | --- |
+| `orchestrator` | `orchestrator` | **`read-only`** | — |
+| `reviewer` | `reviewer` | `scratch` | `reviewer` |
+
+**The state machine** (both states exist already in `SessionStatus`;
+`orchestrator_working` is ticket 20's):
+
+| State | Slot | Legal tools | Opening (`purpose`) | Transition |
+| --- | --- | --- | --- | --- |
+| `orchestrator_working` | `orchestrator` | `propose_subagent`, `submit_result` | `task` (the prompt and how to delegate), `subagent-result` (the child's outcome), `changes-requested` (the reviewer's required changes) | `propose_subagent`: `host.runSubagent({ key: "<n>", ... })` with `n = data.proposed + 1`, remember the outcome, → `orchestrator_working`. `submit_result`: remember the submission, → `reviewer_reviewing`. |
+| `reviewer_reviewing` | `reviewer` | `accept_result`, `request_result_changes` | `review` (the prompt, the submission, the Subagents' reports and verdicts), in a fresh **read-only** view | accept: remember the accepted submission and the verdict, `host.deleteNotes("reviewer")`, → `completed` (auto-approve) or `awaiting_final_approval`. request changes: → `orchestrator_working` (fails after `MAX_ORCHESTRATOR_ROUNDS`). |
+| `awaiting_final_approval` | — | — | — | on approval → `completed`. |
+| `completed` / `failed` / `aborted` | — | — | — | terminal. |
+
+**`propose_subagent { workflow, brief, tier? }`** runs a child Workflow of
+the same Session: a Subagent (below). The state's `validate` asks
+`host.validateSubagentProposal(params)` — and checks that `summary` and
+`report` of `submit_result` are not blank — so a refusal is a `Correction:`
+and changes nothing at all (no Subagent, no Checkpoint, no turn).
+
+**The orchestrator is read-only by construction.** Its Slot's overlay is
+`read-only`: every phase mounts a fresh throw-away view of the current
+Sandbox stack read-only, so it can `read_file` / `list_dir` / `grep` the
+Subagents' integrated results and neither `write_file`, `edit_file` nor
+`bash` can change anything — whatever its Agent definition's `allowedTools`
+say. (The bundled `orchestrator` definition also allows only the read tools.)
+
+**The reviewer sees only the children's reports and verdicts.** Its opening
+message is built from the Subagent outcomes (id, Workflow, depth, Tier, Tier's
+status, summary, report, artifacts, verdict, integration, conflict paths,
+error) — nothing of a child's transcript, Notes, Overlay or view. The
+submitted result comes from `submit_result`; `result(data)` is that
+submission, `verdict(data)` the reviewer's `accept_result` feedback.
+
+**Subagents are Workflows themselves** (`docs/adr/0008-...`): `host.runSubagent`
+is a Factory effect. The Factory:
+
+- builds the Subagent id deterministically — the parent's id (or `sa`) plus
+  the `key` the Workflow passed: `sa-1`, then `sa-1-1` for the first child of
+  `sa-1`. A replay derives the same id, so it finds the recorded Subagent,
+  runs nothing of a finished one and resumes an interrupted one;
+- resolves the child Workflow's Slot bindings (the precedence below), opens
+  its Agents (their ids are `<subagentId>.<slot>`), its persistent Overlays
+  (`overlays/<subagentId>.<slot>`), its scratch views and its Notes
+  (`<subagentId>.<notes>`, so each Subagent's reviewer has its own), with the
+  child Workflow's **brief as its prompt** and `autoApproveFinal` true (its
+  own reviewer's acceptance completes it; the Final-approval gate belongs to
+  the Session's own Workflow), and drives the child's state machine with
+  `runWorkflow` inside the parent's transition;
+- records the child's outcome on the Session (`Session.subagents`) and returns
+  a `SubagentOutcome` to the parent's transition, which puts it in its data
+  (so a replay rebuilds it) and in the next opening message;
+- **one Subagent at a time**: the child runs to a terminal state before the
+  orchestrator acts again (ticket 21 adds parallel Subagents, tree limits and
+  the integration worker).
+
+**Integration.** A child's own transitions call `host.integrate` on its own
+Slots (one-shot: the reviewer's acceptance; planned one-shot: the last
+approved task); the Factory resolves the Slot against the child's Overlays and
+integrates fast-forward. Inside a child a **Conflict** does not throw: the
+conflicting Checkpoint (and any after it) is not applied, the Subagent's record
+says `integration: "conflict"` with the paths, and the orchestrator gets them
+in its `subagent-result` opening. At the root a Conflict still fails the
+Session. **A child that fails does not fail the Session**: its record says
+`failed` with the reason (`error`), its Agents' status is `failed`, the
+orchestrator is told, and the Session carries on. Aborting or closing the
+Factory stops the whole Session; the child resumes on the next start.
+
+**Tiers and binding inheritance.** A launch may define `tiers` (named,
+partial binding sets; `Session.tiers`). The selected Tier's binding for the
+child Slot's id is the first step of the precedence, field by field:
+
+1. the Tier's binding for the child Slot's id;
+2. the Session's resolved binding for the same Slot id;
+3. the Session's binding with the same Role;
+4. the child Workflow's `defaultBindings`, else the bundled definition named
+   after the Slot's Role;
+5. the definition's own `model`, `environment`, `skills`;
+6. the Session's launch `model` and `environment`.
+
+A Tier is validated at launch (name, keys, definition, model, Environment,
+skills); a Role mismatch against a child Slot is a `Correction:` on
+`propose_subagent`.
+
+**Testing a Workflow with Subagents.** The faux script is keyed per Agent
+instance: `agents["sa-1.worker"]` wins over `agents["worker"]` (which still
+serves every Agent of that Slot from its own first turn). Each Agent's
+`consumed` offset is its own transcript's assistant count, so a resumed child
+continues its script, not its parent's.
 
 ## A compact custom Workflow
 

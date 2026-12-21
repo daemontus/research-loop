@@ -12,7 +12,7 @@
 - The session page shows the Subagent tree.
 
 **Acceptance criteria**
-- [ ] End-to-end test: an orchestrator delegates to a one-shot child and a nested multi-task child. Each has its own reviewer. Results are integrated, and the tree renders.
-- [ ] Test: a Tier selection uses that Tier's bindings.
-- [ ] Test: the orchestrator cannot write to the Sandbox.
+- [x] End-to-end test: an orchestrator delegates to a one-shot child and a nested multi-task child. Each has its own reviewer. Results are integrated, and the tree renders.
+- [x] Test: a Tier selection uses that Tier's bindings.
+- [x] Test: the orchestrator cannot write to the Sandbox.
 

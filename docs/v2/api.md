@@ -109,8 +109,9 @@ Body `LaunchSessionRequest`:
 | --- | --- | --- |
 | `prompt` | string, min length 1 | the task to carry out (a prompt file is just text: the launch form reads it into this field) |
 | `model` | string, min length 1 | `<provider>/<model>`, e.g. `faux/m1` |
-| `workflow` | `"one-shot"` (optional) | the Workflow to run; `GET /api/workflows` lists the built-ins (ticket 18: the one-shot) |
+| `workflow` | `"one-shot"` (optional) | the Workflow to run (`one-shot`, `planned-one-shot`, `multi-task`); `GET /api/workflows` lists the built-ins |
 | `bindings` | object, one `SlotBinding` per Slot (optional) | which Agent definition fills each Slot, with optional per-Slot `model`, `environment` and `skills` (ticket 18, below). A Slot without a binding falls back to the Workflow's `defaultBindings`; a Slot with neither is `400 missing_slot_binding` |
+| `tiers` | array of `Tier` (optional, max 20) | named alternative Slot binding sets (ticket 20, below): `{ name, bindings: { <slotId>: { definition?, model?, environment?, skills? } } }` an orchestrator picks by name for a Subagent |
 | `autoApproveFinal` | boolean (optional, default `false`) | `true` skips waiting for Final approval |
 | `source` | `SandboxSourceSpec` (optional, default `{ "kind": "empty" }`) | where the new Sandbox's bottom Layer comes from (below) |
 | `environment` | string (optional, default `"default"`) | the id of the **Environment** the Session runs in when a Slot binding and its definition name none (ticket 08; per-Slot since ticket 18, below) |
@@ -774,6 +775,9 @@ delivered alike (`deliveredAt` says which). `404 not_found` for an unknown
 Session or Slot.
 
 ### `GET /api/sessions/{id}/agents/{slot}/transcript` — one page of a transcript
+
+The `{slot}` segment is an **Agent id**: a top-level Slot id (`worker`,
+`reviewer`, …) or a Subagent's Agent id (`sa-1.worker`, ticket 20, below).
 
 Query parameters (ticket 11):
 
@@ -3005,6 +3009,206 @@ the transcripts and saved again with the same values, so a restart in the
 middle of the Plan phase, of the Plan review, of a task or of an amendment
 resumes in the same state with the same Plan, no repeated turn, no second
 Checkpoint and no second amendment.
+
+## Multi-task, Subagents and Tiers (ticket 20)
+
+The third built-in Workflow: `"workflow": "multi-task"` on
+`POST /api/sessions`. Its Slots are `orchestrator` (Role `orchestrator`, a
+**read-only** Slot) and `reviewer` (Role `reviewer`, Notes `reviewer`), both
+with default bindings (`orchestrator`, `reviewer`), so a launch needs no
+`bindings`. `docs/v2/workflows.md` has the author's view of the flow and
+`docs/adr/0008-nested-workflow-runs-subagents-and-tiers.md` the decision.
+
+### States, control tools and arguments
+
+| Status | Who acts | Legal control tools |
+| --- | --- | --- |
+| `orchestrator_working` | orchestrator (read-only) | `propose_subagent`, `submit_result` |
+| `reviewer_reviewing` | reviewer (read-only view + Notes) | `accept_result`, `request_result_changes` |
+
+It shares `awaiting_final_approval`, `completed`, `failed` and `aborted` with
+the one-shot; a launch starts in `orchestrator_working`. `Session.plan` is
+`null` for a multi-task Session (a planned **Subagent** keeps its Plan on its
+own record: `Subagent.plan`).
+
+| Tool | Role | Arguments |
+| --- | --- | --- |
+| `propose_subagent` | orchestrator | `{ workflow, brief, tier? }` — a child Workflow (`one-shot`, `planned-one-shot`, `multi-task`, recursively), what it must do, and optionally a Tier's name. Runs the Subagent to a terminal state (one at a time in this ticket) |
+| `submit_result` | orchestrator | `{ summary, report, artifacts?: [string] }` — hands the Session's overall result to the reviewer. `summary` and `report` must not be blank |
+| `accept_result` | reviewer | `{ feedback, verification?: [string] }` — accepts; the verdict is `feedback` |
+| `request_result_changes` | reviewer | `{ feedback, required: [string] }` — sends the orchestrator back (at most 25 rounds) |
+
+A legal call ends the Agent's turn. `propose_subagent`'s outcome comes back to
+the orchestrator in the opening message of its next turn (transcript purpose
+**`subagent-result`**): the child's id, Workflow, depth, Tier, status, its
+summary, report and artifacts, its own reviewer's verdict, its integration
+outcome and any Conflict paths or failure reason. The orchestrator's read-only
+Slot mounts a fresh throw-away view of the current Sandbox stack **read-only**
+on every phase (`/sandbox` bound `ro`), whatever its Agent definition allows:
+`write_file`, `edit_file` and `bash` writes fail (`Read-only file system`) and
+nothing enters the Sandbox. The reviewer gets a fresh read-only view of the
+current stack beside its Notes.
+
+**Refusals** are `Correction:` tool results and change nothing: an unknown
+child Workflow, a blank `brief`, a Tier this Session does not define, a child
+Slot whose definition cannot be resolved or has the wrong Role, an Environment
+without an image, an unknown skill, a malformed model, a blank `summary` or
+`report`, the wrong Role, a tool not legal in the state, or a control tool
+called beside another tool.
+
+### `Session.tiers` and the launch's `tiers`
+
+`LaunchSessionRequest` grows an optional `tiers`:
+
+```json
+{
+  "prompt": "…",
+  "model": "faux/m1",
+  "workflow": "multi-task",
+  "tiers": [
+    {
+      "name": "cheap",
+      "bindings": {
+        "worker":   { "definition": "cheap-worker" },
+        "reviewer": { "definition": "loose-reviewer", "model": "faux/m2" }
+      }
+    }
+  ]
+}
+```
+
+A **Tier** is `{ name, bindings }`: `name` matches
+`^(?!.*\.\.)[a-z0-9][a-z0-9_-]{0,31}$` and is unique in the launch;
+`bindings` maps a Slot id (a child Workflow's Slot too: `worker`, `reviewer`,
+`orchestrator`, …) to a **partial** binding — any of `definition`, `model`,
+`environment`, `skills` (a field a Tier names replaces what the Session's
+binding gave). Up to 20 Tiers. The launch validates, before anything is
+created: the Tier's name and binding keys, every `definition`
+(`400 unknown_agent_definition` / `invalid_agent_definition`), every `model`
+string (`400 invalid_request`; a non-faux Provider and model must exist and
+have a key), every `environment` (`400 unknown_environment`,
+`400 environment_not_built`) and every skill (`400 unknown_skill`). A Tier
+binding's Role can only be checked against the child Slot whose Workflow the
+orchestrator proposes later: that is a `Correction:` on `propose_subagent`.
+
+`Session.tiers` returns the Tiers as defined at launch (empty when the launch
+defined none).
+
+### A child Slot's bindings: the precedence
+
+For each Slot of the child Workflow, field by field (definition first, then
+model, environment, skills):
+
+1. the selected Tier's binding for the child Slot's id;
+2. the Session's own resolved binding for the same Slot id (`Session.bindings`);
+3. the Session's binding with the same Role (the first in Slot order);
+4. the child Workflow's `defaultBindings` for the Slot — else the bundled
+   Agent definition named after the Slot's Role (`worker`, `reviewer`,
+   `orchestrator`, `planner`);
+5. the definition's own defaults (`model`, `environment`, `skills`);
+6. the Session's launch `model` and `environment` (the definition's `skills`
+   are the last skills step; the Session's launch skills are inherited only
+   through steps 2–3, which hold them in the Session's resolved bindings).
+
+A field a Tier names wins over the same field from a Session binding; a Tier
+that names a definition still inherits the remaining fields from the chain
+below it. The result is in `Session.subagents[].bindings`.
+
+### `Session.subagents` — the Subagent record and the tree
+
+`Session` grows `subagents: Subagent[]` in proposal order; `parent` links a
+nested one to its parent, so the list is the tree. Each `Subagent`:
+
+| Field | Meaning |
+| --- | --- |
+| `id` | deterministic: `sa-<n>` for a child of the Session's own orchestrator, `<parentId>-<n>` for a nested one, where `n` is the ordinal of the `propose_subagent` handoff in the parent orchestrator's transcript (`sa-1`, `sa-1-1`, …) |
+| `parent` | the parent Subagent's id, or `null` for a child of the Session's own orchestrator |
+| `depth` | 1 for the root's children, +1 per nesting level |
+| `workflow`, `brief`, `tier` | what the orchestrator proposed (`tier` is `null` when it named none) |
+| `status` | the child Workflow's current state id while it runs (`worker_working`, `reviewer_reviewing`, …); `completed`, `failed` or `aborted` once it is over |
+| `result` | the child Workflow's accepted result (`{ summary, report, artifacts }`) or `null` |
+| `verdict` | the child's **own** reviewer's verdict (`accept_result`'s `feedback`, or the planned one-shot's last `approve_task` feedback), or `null` |
+| `integration` | `none` (no Checkpoint integrated), `applied` (all it integrated were applied fast-forward) or `conflict` |
+| `conflictPaths` | the paths of the Integration Conflict when `integration` is `conflict`; empty otherwise |
+| `error` | why the child failed, or `null` |
+| `checkpoints` | the Checkpoint ids the child's own Slots froze |
+| `plan` | a planned Subagent's Plan, or `null` |
+| `bindings` | the child Workflow's resolved per-Slot bindings |
+| `agents` | the child's own Agents (`AgentSummary[]`); each Agent's `slot` is its Agent id `<subagentId>.<slot>` |
+
+`Session.agents` keeps its meaning: the Agents of the Session's **own** Slots,
+in Slot order. A Subagent's Agents are listed under its record.
+
+**A failing Subagent does not fail the Session.** If a child ends `failed`
+(a terminal failed state, an Agent that never hands over, a model request that
+errors, no scripted turn left) or `aborted`, its record says `failed` with the
+redacted `error`, its Agents' `status` is `failed`, and the orchestrator is
+told in its next opening; the Session carries on and the orchestrator decides
+what to do (propose another Subagent, or submit and report). Aborting or
+closing the Factory is different: it stops the whole Session, and the child
+resumes on the next start.
+
+### Nested Agents: ids, transcripts, messages and usage
+
+- A nested Agent's **Agent id** is `<subagentId>.<slot>` (e.g. `sa-1.worker`),
+  restricted to `[A-Za-z0-9][A-Za-z0-9_-]{0,63}` per part separated by one
+  dot. It is its transcript directory (`sessions/<id>/agents/<agentId>/`), its
+  Agent row's `slot`, the `slot` of its transcript entries, its Container
+  name's suffix and the `{slot}` segment of the routes below. Any other id —
+  a path separator, `..`, a space — is `400 invalid_request`; a well-formed id
+  that does not exist is `404 not_found`.
+- `GET /api/sessions/{id}/agents/{slot}/transcript` and
+  `POST/GET /api/sessions/{id}/agents/{slot}/messages` accept an Agent id:
+  a top-level Slot id works as before, and a nested Agent is addressed by its
+  Agent id (URL-encoded if needed; the dot needs no encoding).
+- The WebSocket `transcript` view `{ kind: "transcript", sessionId, slot }`
+  accepts a nested Agent id too; its entries and deltas carry `slot` = the
+  Agent id.
+- Transcript entries, usage rows (`usage_records.agent_id` / `slot`) and the
+  per-Agent rollups (`GET /api/usage` `byAgent`) carry the nested Agent's own
+  identity. A nested Agent's row id is deterministic from the Session id and
+  the Agent id, so a replay never splits its usage into two Agent ids.
+- A human message may be addressed to a nested Agent by its Agent id.
+
+### Integration and Conflict
+
+A Subagent works in its own Overlays over the current Sandbox stack
+(`overlays/<subagentId>.<slot>`); its Checkpoints are frozen from them with
+its Workflow's own keys and, on acceptance, integrated fast-forward by the
+child's own transitions (the one-shot's reviewer accept, the planned
+one-shot's last task approval). Integration is per Checkpoint in order: a
+**Conflict** leaves the conflicting Checkpoint (and any Checkpoint after it)
+unapplied, records `integration: "conflict"` and the `conflictPaths` on the
+Subagent, and is reported to the orchestrator; Checkpoints before it that
+were applied stay applied. Nothing is ever merged automatically. At the root
+(a one-shot or multi-task Session's own reviewer accepting) a Conflict still
+fails the Session, as in ticket 18. The Notes of a Subagent's reviewers are
+named `<subagentId>.<notes>` so each Subagent's reviewer has its own, deleted
+when that Subagent is accepted.
+
+### Who sees what of a Subagent
+
+The parent's **reviewer** sees, of every Subagent of the Session, only the
+recorded report, summary, artifacts, verdict, status, integration outcome,
+Conflict paths and error — in its opening message (purpose `review`). It never
+sees a child's transcript, Notes, Overlay or the child's view of the Sandbox.
+The orchestrator receives the same outcome fields in its `subagent-result`
+opening. The orchestrator's and the reviewer's own reads of `/sandbox` see the
+integrated results (both read-only).
+
+### Recovery, and the faux script's instance keys
+
+A restart replays a Session's Workflow and each interrupted Subagent's
+Workflow from the transcripts: the deterministic Subagent id finds the
+recorded Subagent, its Agents are reopened by Agent id, its Overlays by
+`<subagentId>.<slot>` name and its Checkpoints by their keys, so no turn is
+repeated and no Checkpoint is frozen twice. Store schema version **15** adds
+`sessions.tiers`, `sessions.subagents` and `agents.subagent_id`.
+
+Tests script a nested Agent's turns by its Agent id; `PAT_A_MAT_FAUX_SCRIPT`
+looks up `agents["<agentId>"]` first and falls back to `agents["<slot>"]`
+(backwards compatible: a script keyed by Slot id serves every Agent of that
+Slot, each from its own first turn). The faux trace's `slot` is the Agent id.
 
 ## Deliberately not here yet
 
