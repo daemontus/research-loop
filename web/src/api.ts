@@ -39,6 +39,26 @@ export interface SessionSkill {
   contentHash: string;
 }
 
+/** One Slot binding as resolved at launch (ticket 18): what the Slot's Agent runs with. */
+export interface ResolvedSlotBinding {
+  slot: string;
+  role: AgentRole;
+  definition: string;
+  model: string;
+  environment: string;
+  image: string | null;
+  skills: string[];
+  allowedTools: string[];
+}
+
+/** One Slot's binding in a launch request (ticket 18). Omitted fields fall back to the definition and the launch. */
+export interface SlotBindingRequest {
+  definition: string;
+  model?: string;
+  environment?: string;
+  skills?: string[];
+}
+
 /** Whether an Agent's Container is up right now (ticket 12). */
 export type ContainerState = "running" | "stopped";
 
@@ -95,11 +115,14 @@ export interface UsageReport {
   byAgent: UsageAgentTotal[];
 }
 
+/** A Slot's Role (ticket 18): the kind of part an Agent plays. */
+export type AgentRole = "worker" | "reviewer" | "orchestrator" | "planner";
+
 export interface AgentSummary {
   id: string;
   sessionId: string;
   slot: string;
-  role: "worker" | "reviewer";
+  role: AgentRole;
   model: string;
   /** `queued`: the Agent wants to make a model request and a Provider limit holds it back. */
   status: "idle" | "queued" | "working" | "done" | "failed";
@@ -158,7 +181,69 @@ export interface Session {
   usage: UsageTotals;
   createdAt: string;
   updatedAt: string;
+  /** The per-Slot bindings the Session was launched with (ticket 18), in Slot order. */
+  bindings: ResolvedSlotBinding[];
   agents: AgentSummary[];
+}
+
+// ---------------------------------------------------------------------------
+// Agent definitions and Workflows (ticket 18)
+// ---------------------------------------------------------------------------
+
+/** One Agent definition: a Markdown file with frontmatter, editable in the Dashboard. */
+export interface AgentDefinition {
+  id: string;
+  name: string;
+  role: AgentRole;
+  skills: string[];
+  /** The generic tools the Agent gets; the Workflow's control tools are added by the engine. */
+  allowedTools: string[];
+  model: string | null;
+  environment: string | null;
+  /** The Agent's system prompt (the Markdown body). */
+  body: string;
+  bundled: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** A definition file that cannot be read or parsed: the file (relative to the data directory) and why. */
+export interface AgentDefinitionProblem {
+  file: string;
+  message: string;
+}
+
+/** `GET /api/agent-definitions`: every readable definition, and every unreadable file. */
+export interface AgentDefinitionList {
+  definitions: AgentDefinition[];
+  problems: AgentDefinitionProblem[];
+}
+
+/** `POST /api/agent-definitions` / `PUT /api/agent-definitions/{id}` body. */
+export interface AgentDefinitionInput {
+  id?: string;
+  name: string;
+  role: AgentRole;
+  skills?: string[];
+  allowedTools?: string[];
+  model?: string | null;
+  environment?: string | null;
+  body: string;
+}
+
+/** One Slot of a Workflow, as `GET /api/workflows` reports it. */
+export interface WorkflowSlotInfo {
+  id: string;
+  role: AgentRole;
+  name: string;
+}
+
+/** One Workflow this build runs, with the Slots a launch must bind. */
+export interface WorkflowInfo {
+  name: string;
+  title: string;
+  slots: WorkflowSlotInfo[];
+  defaultBindings: Record<string, string>;
 }
 
 export interface TranscriptEntry {
@@ -932,11 +1017,15 @@ export async function launchSession(
   request_: {
     prompt: string;
     model: string;
+    workflow?: string;
+    /** One binding per Slot of the Workflow, keyed by Slot id (ticket 18). */
+    bindings?: Record<string, SlotBindingRequest>;
     autoApproveFinal?: boolean;
     source?: SandboxSourceSpec;
     environment?: string;
     /** The Secrets granted to the Session, by name. */
     secrets?: string[];
+    skills?: string[];
     /** The email addresses this Session's notifications go to (default: the Operator's address). */
     recipients?: string[];
   },
@@ -947,6 +1036,50 @@ export async function launchSession(
     body: JSON.stringify(request_),
     ...(signal === undefined ? {} : { signal }),
   });
+}
+
+/** `GET /api/agent-definitions`: every Agent definition, bundled ones first, and any unreadable file (ticket 18). */
+export async function fetchAgentDefinitions(token: string, signal?: AbortSignal): Promise<AgentDefinitionList> {
+  return await request<AgentDefinitionList>(token, "/api/agent-definitions", signal === undefined ? {} : { signal });
+}
+
+/** `POST /api/agent-definitions`: create a custom Agent definition. */
+export async function createAgentDefinition(token: string, input: AgentDefinitionInput): Promise<AgentDefinition> {
+  return await request<AgentDefinition>(token, "/api/agent-definitions", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+/** `PUT /api/agent-definitions/{id}`: replace an Agent definition's fields (a bundled one included). */
+export async function updateAgentDefinition(
+  token: string,
+  id: string,
+  input: AgentDefinitionInput,
+): Promise<AgentDefinition> {
+  return await request<AgentDefinition>(token, `/api/agent-definitions/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    body: JSON.stringify(input),
+  });
+}
+
+/** `DELETE /api/agent-definitions/{id}`: delete a custom definition (a bundled one cannot be deleted). */
+export async function deleteAgentDefinition(token: string, id: string): Promise<void> {
+  await request<null>(token, `/api/agent-definitions/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+/** `POST /api/agent-definitions/{id}/reset`: restore a bundled definition to the shipped text. */
+export async function resetAgentDefinition(token: string, id: string): Promise<AgentDefinition> {
+  return await request<AgentDefinition>(token, `/api/agent-definitions/${encodeURIComponent(id)}/reset`, {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+}
+
+/** `GET /api/workflows`: the Workflows this build runs and the Slots a launch must bind (ticket 18). */
+export async function fetchWorkflows(token: string, signal?: AbortSignal): Promise<WorkflowInfo[]> {
+  const body = await request<{ workflows: WorkflowInfo[] }>(token, "/api/workflows", signal === undefined ? {} : { signal });
+  return body.workflows;
 }
 
 /** `GET /api/secrets`: every stored Secret's metadata. The API never returns a value. */

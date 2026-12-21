@@ -1,29 +1,34 @@
 /**
- * The one-shot Workflow: one worker Agent and one reviewer Agent.
+ * The one-shot Workflow (ticket 18): one worker Agent and one reviewer Agent,
+ * expressed on the generic Workflow engine.
  *
- * The worker works in the Sandbox and calls `submit_result`. The reviewer
- * checks it and calls `accept_result` or `request_result_changes`. On a
- * rejection the worker gets the required changes and another round. When the
- * reviewer accepts, the Session waits for the Operator's Final approval and
- * completes.
+ * The worker works in its persistent Overlay and calls `submit_result`; the
+ * reviewer checks a fresh Review view of the Checkpoint and calls
+ * `accept_result` or `request_result_changes`. On a rejection the worker gets
+ * the required changes and another round. A skill proposal
+ * (`propose_skill_install`) sends the reviewer to a `reviewer_skill_review`
+ * decision before the worker carries on. When the reviewer accepts, the
+ * worker's Checkpoints are integrated fast-forward, the Notes are deleted and
+ * the Session waits for the Operator's Final approval (unless the launch
+ * auto-approved it) and completes.
  *
- * This is the thinnest possible Workflow: the states, the control tools and
- * the prompts a one-shot Session uses. Ticket 18 re-expresses it on the
- * generic Workflow engine, with Agent definitions supplying the prompts.
+ * This is the worked example of `docs/v2/workflows.md`: the Slots, the
+ * control tools, the states and their transitions, the effects (`checkpoint`,
+ * `deleteNotes`, `integrate`, `installSkill`) and the message that opens each
+ * visit. The Agents' system prompts are not here: they are Agent definitions
+ * (`src/agents/bundled.ts`), bound to the `worker` and `reviewer` Slots at
+ * launch.
  */
+import type { ControlToolSpec, Handoff } from "../sessions/control-tools.ts";
+import { SkillName } from "../schema.ts";
 import { Type } from "typebox";
-
-import { SkillName, type AgentRole, type SessionStatus, type Skill } from "../schema.ts";
-import type { ControlToolSpec, Handoff } from "./control-tools.ts";
+import { resultFromHandoff } from "../notifications/content.ts";
+import type { OpeningMessage, SkillProposal, SkillProposalContext, WorkflowDefinition } from "./types.ts";
 
 /** The one-shot Workflow's name. */
 export const ONE_SHOT_WORKFLOW = "one-shot";
-
-/** The Slots of a one-shot Session, in order. Each requires a Role. */
-export const ONE_SHOT_SLOTS: readonly { slot: string; role: AgentRole }[] = [
-  { slot: "worker", role: "worker" },
-  { slot: "reviewer", role: "reviewer" },
-];
+/** How many times the reviewer may send the result back before the Session fails. */
+export const MAX_REVIEW_ROUNDS = 25;
 
 /** Control tool names of the one-shot Workflow. */
 export const SUBMIT_RESULT = "submit_result";
@@ -130,76 +135,6 @@ export const ONE_SHOT_CONTROL_TOOLS: readonly ControlToolSpec[] = [
   },
 ];
 
-/** The worker's system prompt (ticket 18 replaces it with an Agent definition). */
-export const WORKER_SYSTEM_PROMPT = `You are the worker Agent of a one-shot Session in pat-a-mat.
-
-## Your job
-Do the task in the Session's prompt, in your Container, then hand the result to the reviewer.
-
-## Workspace
-- /sandbox is the Sandbox: the files your work lives in. Relative paths in your tools are relative to it.
-- /scratch is your own scratch space; the reviewer cannot see it and it is not part of your result.
-- /skills is a read-only view of the skills installed for this Session: read a skill's /skills/<name>/SKILL.md
-  before doing work it covers. It cannot be written to.
-- /notes is the reviewer's persistent Notes; it is not mounted in your Container and you cannot reach it.
-- bash is a fresh login shell each time, in the working directory you last set with \`cwd\`.
-- For files prefer the dedicated tools: grep to find code or text, read_file with offset/limit to
-  read just the lines you need, edit_file for targeted changes and write_file for new files. Keep
-  bash for running programs, builds, tests and git.
-
-## Control tools
-A turn ends with exactly one control tool call; the Session only moves on when you call one.
-- submit_result: hand your result to the reviewer once the work is done and verified, with a
-  summary, a report (what you did, where the artifacts are, how you verified it, any deviation) and
-  the artifacts you produced. Submitting freezes your work into a Checkpoint for the reviewer; if
-  it asks for changes you carry on from that Checkpoint.
-- The reviewer either accepts your result or sends it back with request_result_changes. Fix what
-  it requires and call submit_result again.
-- propose_skill_install: when you need a skill this Session does not have, ask the reviewer to install one.
-  Name the skill and say why; if it is not in the Skill library, give its skills.sh source in \`from\`. The
-  reviewer approves or rejects it, and the Factory tells you the outcome on your next turn — on approval
-  the skill is readable at /skills/<name>/SKILL.md before you carry on.
-- accept_result, request_result_changes, approve_skill_install and reject_skill_install belong to the
-  reviewer: calling them returns a correction and changes nothing.
-- A control tool must be the only tool call in its turn.`;
-
-/** The reviewer's system prompt (ticket 18 replaces it with an Agent definition). */
-export const REVIEWER_SYSTEM_PROMPT = `You are the reviewer Agent of a one-shot Session in pat-a-mat.
-
-## Your job
-Verify the worker's result and decide. You are the only check on it: accept it only when the
-result really does what the task asked.
-
-## Workspace
-- /sandbox is a fresh view of the Checkpoint the worker submitted for this round. It is yours only
-  for this round: whatever you write or delete there is discarded when the round ends and never
-  changes the Checkpoint, the worker's work or what is integrated. Verify with the file tools and
-  run checks freely, knowing any changes you make there will vanish.
-- /notes is your Notes: a small persistent scratch area. It survives review rounds and is deleted
-  when the result is accepted. Keep what you verified and why there.
-- /scratch is your own scratch space, writable, for running independent checks.
-- /skills is a read-only view of the skills installed for this Session.
-- Inspect with the file tools: list_dir, read_file (with offset/limit), grep, read_image. bash is a
-  fresh login shell each time, in the working directory you last set with \`cwd\`.
-
-## Reviewing
-- Check the result against the task, not against the worker's description of it: read the files.
-- Be concrete and adversarial where it matters. Acceptance criteria are the floor, not the
-  definition of done: reject work that satisfies them in letter but not in spirit.
-- Required changes block acceptance; say exactly what must change.
-
-## Control tools
-A turn ends with exactly one control tool call.
-- accept_result: the result is good. The Session then waits for the Operator's Final approval.
-- request_result_changes: the result needs more work. Say what must change; the worker gets
-  another round.
-- approve_skill_install / reject_skill_install: decide the worker's pending skill proposal. Approving
-  installs the skill into this Session's /skills view before the worker's next turn; rejecting needs a
-  reason, and nothing is installed.
-- submit_result and propose_skill_install belong to the worker: calling them returns a correction and
-  changes nothing.
-- A control tool must be the only tool call in its turn.`;
-
 /** The message that starts the worker's first phase. */
 export function workerTaskMessage(prompt: string): string {
   return `## Task\n${prompt}\n\nCarry out the task in /sandbox, then call ${SUBMIT_RESULT} with your summary, report and artifacts.`;
@@ -243,22 +178,6 @@ export function reviewerTaskMessage(prompt: string, handoff: Handoff, round: num
   ].join("\n");
 }
 
-/** The message injected when a turn ends without a control tool. */
-export function nudgeMessage(status: SessionStatus, legal: readonly string[]): string {
-  return (
-    "You ended your turn without calling a control tool, so nothing was handed over and the Session " +
-    `has not moved on (state: ${status}). Call exactly one control tool now: ${legal.join(" or ")}. ` +
-    "It must be the only tool call in its turn."
-  );
-}
-
-/** What a worker proposes to install: a skill's name, why, and an optional skills.sh source. */
-export interface SkillProposal {
-  name: string;
-  reason: string;
-  from?: string;
-}
-
 /** Read a `propose_skill_install` handoff's parameters defensively. */
 export function skillProposalOf(params: Record<string, unknown>): SkillProposal {
   const name = typeof params.name === "string" ? params.name.trim() : "";
@@ -270,14 +189,6 @@ export function skillProposalOf(params: Record<string, unknown>): SkillProposal 
 /** A string parameter, or a fallback when it is missing or blank. */
 export function stringParam(value: unknown, fallback: string): string {
   return typeof value === "string" && value.trim() !== "" ? value.trim() : fallback;
-}
-
-/** What the Factory knows about a proposed skill when the reviewer decides it. */
-export interface SkillProposalContext {
-  /** The library record, when the library holds the skill. */
-  library: Skill | null;
-  /** True when the Session's `/skills` view already holds the skill. */
-  inSession: boolean;
 }
 
 /**
@@ -344,3 +255,184 @@ export function skillRejectedMessage(name: string, reason: string): string {
     "is not available in this Session, so carry on without it."
   );
 }
+
+/** How the worker's next visit to `worker_working` opens (chosen by the transition that led there). */
+type WorkerOpening = "task" | "changes-requested" | "skill-approved" | "skill-rejected";
+
+/** What the Factory made of an approved (or rejected) skill proposal. */
+type SkillOutcome =
+  | { ok: true; name: string; description: string }
+  | { ok: false; name: string; error: string; reason?: string };
+
+/** What a transition carries from one state to the next: rebuilt by replaying the transitions. */
+interface OneShotData {
+  workerOpening: WorkerOpening;
+  /** The latest submission's Checkpoint round (how many `submit_result` calls were accepted). */
+  submits: number;
+  changes: Handoff | null;
+  submission: Handoff | null;
+  checkpointId: string | null;
+  proposal: SkillProposal | null;
+  skillOutcome: SkillOutcome | null;
+}
+
+function workerOpeningMessage(data: OneShotData, prompt: string): OpeningMessage {
+  switch (data.workerOpening) {
+    case "task":
+      return { purpose: "task", text: workerTaskMessage(prompt) };
+    case "changes-requested":
+      return { purpose: "changes-requested", text: changesRequestedMessage(data.changes as Handoff) };
+    case "skill-approved": {
+      const outcome = data.skillOutcome;
+      if (outcome !== null && outcome.ok) {
+        return {
+          purpose: "skill-approved",
+          text: skillApprovedMessage({ name: outcome.name, description: outcome.description }),
+        };
+      }
+      return {
+        purpose: "skill-approved",
+        text: skillInstallFailedMessage(
+          outcome?.name ?? "",
+          outcome !== null && !outcome.ok ? outcome.error : "unknown error",
+        ),
+      };
+    }
+    default: {
+      const outcome = data.skillOutcome;
+      return {
+        purpose: "skill-rejected",
+        text: skillRejectedMessage(
+          outcome?.name ?? "",
+          outcome !== null && !outcome.ok && typeof outcome.reason === "string" ? outcome.reason : "(no reason given)",
+        ),
+      };
+    }
+  }
+}
+
+/** The one-shot Workflow: its Slots, control tools, states and transitions. */
+export const ONE_SHOT_DEFINITION: WorkflowDefinition<OneShotData> = {
+  name: ONE_SHOT_WORKFLOW,
+  title: "One-shot: a worker carries out the task, and a reviewer accepts it or asks for changes.",
+  slots: [
+    { id: "worker", role: "worker", name: "Worker", overlay: "persistent" },
+    { id: "reviewer", role: "reviewer", name: "Reviewer", overlay: "scratch", notes: "reviewer" },
+  ],
+  controlTools: ONE_SHOT_CONTROL_TOOLS,
+  defaultBindings: { worker: { definition: "worker" }, reviewer: { definition: "reviewer" } },
+  initialState: "worker_working",
+  initialData: (): OneShotData => ({
+    workerOpening: "task",
+    submits: 0,
+    changes: null,
+    submission: null,
+    checkpointId: null,
+    proposal: null,
+    skillOutcome: null,
+  }),
+  result: (data) => (data.submission === null ? null : resultFromHandoff(data.submission.params)),
+  states: {
+    worker_working: {
+      kind: "agent",
+      slot: "worker",
+      legal: [SUBMIT_RESULT, PROPOSE_SKILL_INSTALL],
+      opening: ({ data, prompt }) => workerOpeningMessage(data, prompt),
+      validate: (tool, params, context) =>
+        tool === PROPOSE_SKILL_INSTALL ? context.host.validateSkillProposal(params) : null,
+      transition: async ({ data, handoff, host }) => {
+        if (handoff.tool === SUBMIT_RESULT) {
+          data.submits += 1;
+          // Freeze the worker's Overlay into a Checkpoint: the store removes
+          // nothing; the Factory removes the worker's Container first so no
+          // running mount is pulled out from under it.
+          const checkpoint = await host.checkpoint("worker", {
+            key: `submit:${data.submits}`,
+            label: `worker round ${data.submits}`,
+          });
+          data.submission = handoff;
+          data.checkpointId = checkpoint.id;
+          data.changes = null;
+          return "reviewer_reviewing";
+        }
+        data.proposal = skillProposalOf(handoff.params);
+        return "reviewer_skill_review";
+      },
+    },
+    reviewer_skill_review: {
+      kind: "agent",
+      slot: "reviewer",
+      legal: [APPROVE_SKILL_INSTALL, REJECT_SKILL_INSTALL],
+      // A skill review reads the proposal, not the Sandbox: a throw-away view
+      // over the current stack, discarded with the turn.
+      view: () => ({ kind: "scratch", id: "skillreview", label: "skill review" }),
+      opening: ({ data, visit, host }) => {
+        const proposal = data.proposal as SkillProposal;
+        return {
+          purpose: "skill-review",
+          text: reviewerSkillProposalMessage(proposal, visit, host.skillLookup(proposal.name)),
+        };
+      },
+      transition: async ({ data, handoff, host }) => {
+        const proposal = data.proposal as SkillProposal;
+        if (handoff.tool === APPROVE_SKILL_INSTALL) {
+          const outcome = await host.installSkill(proposal);
+          data.skillOutcome = outcome.ok
+            ? { ok: true, name: outcome.name, description: outcome.description }
+            : { ok: false, name: proposal.name, error: outcome.error };
+          data.workerOpening = "skill-approved";
+          host.log(
+            `the reviewer approved installing the skill ${proposal.name}` +
+              (outcome.ok ? "; it is in the Session's /skills view" : `; the install failed: ${outcome.error}`),
+          );
+        } else {
+          const reason = stringParam(handoff.params.reason, "(no reason given)");
+          data.skillOutcome = { ok: false, name: proposal.name, error: "", reason };
+          data.workerOpening = "skill-rejected";
+          host.log(`the reviewer rejected installing the skill ${proposal.name}: ${reason}`);
+        }
+        return "worker_working";
+      },
+    },
+    reviewer_reviewing: {
+      kind: "agent",
+      slot: "reviewer",
+      legal: [ACCEPT_RESULT, REQUEST_RESULT_CHANGES],
+      // Every review round is a fresh Review view on the Checkpoint the
+      // worker just submitted, beside the reviewer's persistent Notes.
+      view: (data) => ({ kind: "review", checkpoint: data.checkpointId as string, notes: "reviewer" }),
+      opening: ({ data, prompt, visit }) => ({
+        purpose: "review",
+        text: reviewerTaskMessage(prompt, data.submission as Handoff, visit),
+      }),
+      transition: async ({ data, handoff, host, autoApproveFinal }) => {
+        if (handoff.tool === ACCEPT_RESULT) {
+          // The reviewer accepted: the Notes go, and every Checkpoint the
+          // worker's Overlay froze is integrated fast-forward, in order.
+          await host.deleteNotes("reviewer");
+          await host.integrate("worker");
+          return autoApproveFinal ? "completed" : "awaiting_final_approval";
+        }
+        if (data.submits >= MAX_REVIEW_ROUNDS) {
+          throw new Error(`the reviewer asked for changes ${MAX_REVIEW_ROUNDS} times; the Session is giving up`);
+        }
+        data.changes = handoff;
+        data.workerOpening = "changes-requested";
+        return "worker_working";
+      },
+    },
+    awaiting_final_approval: {
+      kind: "final-approval",
+      log: "awaiting Final approval",
+      onApproved: () => "completed",
+    },
+    completed: {
+      kind: "terminal",
+      outcome: "completed",
+      log: ({ autoApproveFinal }) =>
+        `completed${autoApproveFinal ? " (Final approval auto-approved by the launch flag)" : ""}`,
+    },
+    failed: { kind: "terminal", outcome: "failed" },
+    aborted: { kind: "terminal", outcome: "aborted" },
+  },
+};

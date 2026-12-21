@@ -16,6 +16,7 @@ import {
 import { EventClient, type ConnectionStatus } from "./events.ts";
 import { primaryAgentSlot, skipsSessionPage } from "./format.ts";
 import { showBrowserNotification } from "./browser-notifications.ts";
+import { AgentsView } from "./views/AgentsView.tsx";
 import { InboxView } from "./views/InboxView.tsx";
 import { EnvironmentsView } from "./views/EnvironmentsView.tsx";
 import { ProvidersView } from "./views/ProvidersView.tsx";
@@ -40,7 +41,7 @@ import { UsageView } from "./views/UsageView.tsx";
  * The other pages stay reachable from the footer:
  *   #/inbox (ticket 15: the needs-you inbox — Final approvals and blocked Sessions),
  *   #/usage (ticket 13: what the model requests used and cost),
- *   #/providers, #/secrets, #/environments, #/skills, #/settings
+ *   #/agents (ticket 18: the Agent definitions), #/providers, #/secrets, #/environments, #/skills, #/settings
  *
  * And #/setup is the first-run setup flow (ticket 17): a fresh data directory
  * has nothing configured, so the page goes there instead of the overview until
@@ -54,6 +55,7 @@ type Route =
   | { view: "sessions" }
   | { view: "setup" }
   | { view: "inbox" }
+  | { view: "agents" }
   | { view: "usage" }
   | { view: "providers" }
   | { view: "secrets" }
@@ -66,6 +68,7 @@ type Route =
 function parseHash(hash: string): Route {
   const parts = hash.replace(/^#\/?/, "").split("/").filter((part) => part !== "");
   if (parts[0] === "inbox") return { view: "inbox" };
+  if (parts[0] === "agents") return { view: "agents" };
   if (parts[0] === "usage") return { view: "usage" };
   if (parts[0] === "providers") return { view: "providers" };
   if (parts[0] === "secrets") return { view: "secrets" };
@@ -85,6 +88,7 @@ function parseHash(hash: string): Route {
 
 function routeHash(route: Route): string {
   if (route.view === "inbox") return "#/inbox";
+  if (route.view === "agents") return "#/agents";
   if (route.view === "usage") return "#/usage";
   if (route.view === "providers") return "#/providers";
   if (route.view === "secrets") return "#/secrets";
@@ -459,6 +463,8 @@ export function App(): JSX.Element {
           <SetupView token={token} onDone={() => navigate({ view: "sessions" })} />
         ) : route.view === "sessions" ? (
           <SessionsView token={token} events={events} onOpen={openSession} />
+        ) : route.view === "agents" ? (
+          <AgentsView token={token} />
         ) : route.view === "usage" ? (
           <UsageView token={token} events={events} />
         ) : route.view === "providers" ? (
@@ -513,6 +519,14 @@ export function App(): JSX.Element {
               onClick={() => navigate({ view: "inbox" })}
             >
               Needs you{inboxCount === 0 ? "" : ` (${inboxCount})`}
+            </button>
+            <button
+              type="button"
+              className="link"
+              data-testid="nav-agents"
+              onClick={() => navigate({ view: "agents" })}
+            >
+              Agents
             </button>
             <button
               type="button"

@@ -76,6 +76,7 @@ SCAN_PATHS=(
   "AGENTS.md"
   "docs/v2/PROGRESS.md"
   "docs/v2/api.md"
+  "docs/v2/workflows.md"
   "docs/v2/smoke-test.md"
   "docs/v2/sandbox-store.md"
   "docs/v2/prototypes/01-overlay.md"

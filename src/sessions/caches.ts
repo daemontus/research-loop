@@ -108,11 +108,14 @@ export class SessionCaches {
    * Agent's own upper starts empty every time it is opened here: an Agent's
    * cache never survives the Agent that wrote it.
    */
-  openAgent(slot: string): AgentCaches {
+  openAgent(slot: string, only: readonly string[] = this.cachePaths): AgentCaches {
     const mounts: CacheMount[] = [];
     const views: string[] = [];
     for (let index = 0; index < this.cachePaths.length; index += 1) {
       const cachePath = this.cachePaths[index] as string;
+      // A Slot's Agent only mounts the Cache paths of its own Environment: the
+      // Session's caches are the union of its Slots' Environments (ticket 18).
+      if (!only.includes(cachePath)) continue;
       const shared = this.sharedDir(index);
       fs.mkdirSync(shared, { recursive: true, mode: 0o700 });
       const dir = this.agentDir(slot, index);

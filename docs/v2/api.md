@@ -69,14 +69,20 @@ Responses also carry `Cache-Control: no-store`.
 | 400 | `environment_not_built` | a launch named an Environment whose image does not match its Dockerfile yet, or whose image is no longer in Podman's store |
 | 400 | `unknown_secret` | a launch named a Secret that is not stored |
 | 400 | `invalid_secret` | a Secret name is reserved, or a value is shorter than 8 characters, longer than 8192, or holds control characters |
-| 400 | `unknown_skill` | a launch named a skill that is not in the Skill library (ticket 10) |
+| 400 | `unknown_skill` | a launch named a skill that is not in the Skill library (ticket 10), in `skills` or in a Slot binding's or definition's skills |
+| 400 | `invalid_agent_definition` | an Agent definition file cannot be parsed: the message names the file and the line (ticket 18) |
+| 400 | `unknown_agent_definition` | a Slot binding named an Agent definition that does not exist (ticket 18) |
+| 400 | `role_mismatch` | a Slot binding named an Agent definition whose Role is not the Role the Slot requires (ticket 18) |
+| 400 | `missing_slot_binding` | a Slot has neither a binding at launch nor a default binding in its Workflow (ticket 18) |
+| 400 | `not_bundled` | resetting an Agent definition that is not a bundled one (ticket 18) |
 | 400 | `invalid_skill` | a local skill folder, or what the `skills` CLI installed, is not a usable skill: no `SKILL.md`, a missing or invalid name or description, a symbolic link or special file, or over the caps (ticket 10) |
 | 401 | `unauthorized` | no valid bearer token |
 | 404 | `not_found` | no such Session, Agent Slot, Secret, Skill or API route |
 | 426 | `upgrade_required` | a plain HTTP request to `/api/events`: the live stream is a WebSocket (ticket 11) |
 | 405 | `method_not_allowed` | the path exists but not for that method |
 | 409 | `invalid_state` | the request is fine but not allowed in the current state (Final approval of a Session that is not waiting for it; pausing, resuming or aborting a Session that is over; a human message to a Session that is over; deleting the built-in faux Provider; deleting the built-in default Environment or one a running Session uses; exporting a Sandbox that was archived) |
-| 409 | `already_exists` | a Provider or an Environment with that id is already configured, or a Secret with that name is already stored |
+| 409 | `already_exists` | a Provider, an Environment or an Agent definition with that id already exists, or a Secret with that name is already stored |
+| 409 | `bundled_definition` | deleting a bundled Agent definition: edit it or reset it to the bundled text (ticket 18) |
 | 409 | `skill_pinned` | installing a skill whose name is pinned, without `repin: true` (ticket 10) |
 | 409 | `shutting_down` | the Factory is stopping and cannot launch a Session |
 | 413 | `payload_too_large` | the body is over 1 MiB (or over 32 MiB on `POST /api/uploads`) |
@@ -103,33 +109,71 @@ Body `LaunchSessionRequest`:
 | --- | --- | --- |
 | `prompt` | string, min length 1 | the task to carry out (a prompt file is just text: the launch form reads it into this field) |
 | `model` | string, min length 1 | `<provider>/<model>`, e.g. `faux/m1` |
-| `workflow` | `"one-shot"` (optional) | the only Workflow this build runs |
+| `workflow` | `"one-shot"` (optional) | the Workflow to run; `GET /api/workflows` lists the built-ins (ticket 18: the one-shot) |
+| `bindings` | object, one `SlotBinding` per Slot (optional) | which Agent definition fills each Slot, with optional per-Slot `model`, `environment` and `skills` (ticket 18, below). A Slot without a binding falls back to the Workflow's `defaultBindings`; a Slot with neither is `400 missing_slot_binding` |
 | `autoApproveFinal` | boolean (optional, default `false`) | `true` skips waiting for Final approval |
 | `source` | `SandboxSourceSpec` (optional, default `{ "kind": "empty" }`) | where the new Sandbox's bottom Layer comes from (below) |
-| `environment` | string (optional, default `"default"`) | the id of the **Environment** the Session runs in (ticket 08, below) |
+| `environment` | string (optional, default `"default"`) | the id of the **Environment** the Session runs in when a Slot binding and its definition name none (ticket 08; per-Slot since ticket 18, below) |
 | `secrets` | string[] (optional, default `[]`) | the **names** of the **Secrets** granted to the Session (ticket 09, below) |
-| `skills` | string[] (optional, default `[]`) | the **names** of the **Skills** installed into the Session's `/skills` view before its Agents start (ticket 10, below) |
+| `skills` | string[] (optional, default `[]`) | the **names** of the **Skills** installed into the Session's `/skills` view before its Agents start (ticket 10); they apply to every Slot (ticket 18) |
 
 Unknown fields are rejected (`invalid_request`).
 
 `201` `Session`, with `Location: /api/sessions/{id}`. The Session is stored and
 returned at once; its Workflow then runs in the daemon and the `status` moves
 as it goes. Launch fails the request — rather than leaving a broken Session
-behind — when the model string cannot be resolved for every Slot, when the
-**Environment** cannot be used (`400 unknown_environment`,
-`400 environment_not_built`), when the default Environment image cannot be
-built (`500 container_runtime_unavailable`), or when the **source** cannot be
-used: the Sandbox's bottom Layer is filled *before* the Session is recorded, so
-a refusal creates no Session and no Sandbox.
+behind — when a Slot binding cannot be used (`400 missing_slot_binding`,
+`400 unknown_agent_definition`, `400 invalid_agent_definition`,
+`400 role_mismatch`, an unknown Slot in `bindings` as `400 invalid_request`),
+when the model string cannot be resolved for every Slot, when a **Skill**
+cannot be used (`400 unknown_skill`), when the **Environment** cannot be used
+(`400 unknown_environment`, `400 environment_not_built`), when the default
+Environment image cannot be built (`500 container_runtime_unavailable`), or
+when the **source** cannot be used: every one of those checks runs before
+anything is created, and the Sandbox's bottom Layer is filled *before* the
+Session is recorded, so a refusal creates no Session, no Sandbox, no consumed
+upload and no Container.
+
+The `Session` records the **resolved bindings** in Slot order
+(`Session.bindings`: `slot`, `role`, `definition`, `model`, `environment`,
+`image`, `skills`, `allowedTools`). `Session.environment` and `Session.image`
+are the first Slot's (the `environment` and `image` the Session always
+reported); each Agent's own `model` is its Slot's effective model.
+
+#### Per-Slot bindings (ticket 18)
+
+A Slot binding is `{ definition, model?, environment?, skills? }`:
+
+- **`definition`** is the id of an Agent definition (`GET /api/agent-definitions`)
+  whose Role must be the Slot's Role (`400 role_mismatch` otherwise; the
+  message names both Roles).
+- **`model`** overrides the definition's default `model` and the launch's
+  `model`.
+- **`environment`** overrides the definition's default `environment` and the
+  launch's `environment`. Each Slot's Agent runs in its own Environment's
+  image and gets that Environment's Cache paths.
+- **`skills`** replaces the definition's default `skills` for that Slot. The
+  launch's own `skills` always apply, to every Slot. The Session's `/skills`
+  view holds the union of every Slot's skills; each Agent's system prompt
+  lists its own Slot's skills.
+- The definition's **`allowedTools`** filters the generic tools the Slot's
+  Agent is offered; the Workflow's control tools are always added by the
+  engine.
+
+The Agent's system prompt is `definition.body` + the `## Environment` section
+of the Slot's Environment + the `## Skills` section of the Slot's skills, and
+it is recorded as the first transcript entry when the Session starts. Editing
+a definition afterwards affects later Sessions only: a running or recovered
+Session keeps the prompt it launched with.
 
 #### The Environment a launch runs in (ticket 08)
 
 `environment` is the **id** of an **Environment** from `GET /api/environments`;
 the built-in `default` Environment when the field is absent. The Environment is
 chosen at launch and recorded on the Session (`environment`, and the image
-reference in `image`), so a Session always says which image it ran in. Per-Slot
-Environments (ticket 18) will default from the Agent definition; until then the
-launch choice wins for every Slot of the Session.
+reference in `image`), so a Session always says which image it ran in. Since
+ticket 18 the Environment is chosen per Slot: a Slot binding's `environment`
+wins over the definition's default, which wins over the launch's.
 
 - An Environment that is not there is `400 unknown_environment`.
 - An Environment whose image does not match its Dockerfile (it was edited, or
@@ -2691,6 +2735,130 @@ The **service install** (`pat-a-mat install-service`, the systemd user unit on
 Linux or the launchd agent on macOS) is a CLI command, not an API route: see
 `README.md` → "Install the service".
 
+## Workflows and Agent definitions (ticket 18)
+
+### What a Workflow is
+
+A **Workflow** is TypeScript code in the bundle (`src/workflows/`), not data
+and not editable in the Dashboard. Its module declares **Slots** (each
+requiring one of the four Roles), its **Control tools**, and a **state
+machine** whose state ids are the Session statuses. `docs/v2/workflows.md` is
+the author's guide; `src/workflows/one-shot.ts` is the built-in Workflow.
+
+- **Control tools** are checked on every call. A legal call (the right Role,
+  the Slot's turn, a tool legal in the current state, alone in its turn, the
+  state's own validation passed) ends the Agent's turn and hands over. An
+  illegal one changes nothing and returns an error tool result starting
+  `Correction:` that names the legal control tools for that Agent now; a turn
+  that ends without a control tool is nudged (at most three times per phase).
+- **States.** An `agent` state names its Slot, its legal control tools, the
+  opening message (with a transcript purpose), the view it acts in and its
+  transition; a `final-approval` state waits for the Operator's Final approval;
+  a `terminal` state ends the Session (`completed`, `failed`, `aborted`).
+  Transitions run the Factory's effects (`checkpoint`, `integrate`,
+  `deleteNotes`, `installSkill`), all idempotent.
+- **Recovery.** The Session row persists the Workflow name, the status (the
+  state id) and `bindings` (`sessions.bindings`, store schema version **13**).
+  On a restart the engine replays from the initial state: a phase whose handoff
+  is already in the Agent's transcript is answered from there (no view opened,
+  no model request), the transitions rebuild the Workflow's data, and the
+  effects repeat safely. A failed or aborted turn recorded at the end of a
+  transcript stays in the transcript for the record but is left out of the
+  replayed model context.
+- **One-shot** is the built-in Workflow: Slots `worker` (Role `worker`) and
+  `reviewer` (Role `reviewer`); states `worker_working`, `reviewer_reviewing`,
+  `reviewer_skill_review`, `awaiting_final_approval`, `completed`, `failed`,
+  `aborted`; the six control tools are unchanged from tickets 03 and 10.
+
+### `GET /api/workflows`
+
+`200 { workflows: [WorkflowInfo] }` — the built-in Workflows, with their slots
+and default bindings:
+
+```json
+{
+  "workflows": [
+    {
+      "name": "one-shot",
+      "title": "One-shot: a worker carries out the task, and a reviewer accepts it or asks for changes.",
+      "slots": [
+        { "id": "worker", "role": "worker", "name": "Worker" },
+        { "id": "reviewer", "role": "reviewer", "name": "Reviewer" }
+      ],
+      "defaultBindings": { "worker": "worker", "reviewer": "reviewer" }
+    }
+  ]
+}
+```
+
+There is no route to create or edit a Workflow: workflows are code.
+
+### Agent definitions
+
+An **Agent definition** is a Markdown file at
+`<data dir>/agent-definitions/<id>.md`, editable in the Dashboard (`#/agents`)
+and over the API. Frontmatter (a strict subset of YAML: scalars, flow lists
+`[a, b]` and block lists `- item`):
+
+```markdown
+---
+name: Rust Reviewer
+role: reviewer
+skills:
+  - rust-guidelines
+allowedTools:
+  - bash
+  - read_file
+model: faux/m1
+environment: rust
+---
+
+You are the reviewer Agent ...
+```
+
+- `name` (1..120 characters) and `role` (`worker`, `reviewer`, `orchestrator`,
+  `planner`) are required; the body is the system prompt (required).
+- `skills` are default skills for Slots bound to it (safe skill names).
+- `allowedTools` lists the **generic** tools the Agent is offered (`bash`,
+  `read_file`, `write_file`, `edit_file`, `list_dir`, `grep`, `read_image`).
+  Omitted means all of them; an explicit empty list means none. The Workflow's
+  control tools are always added by the engine.
+- `model` and `environment` are optional defaults for a Slot binding that names
+  neither its own nor the launch's. They are checked when they are used: a
+  launch with a model that cannot be resolved, a Skill not in the library or an
+  Environment that is not there is the same `400` it would be from the launch
+  itself (`provider_not_configured`, `unsupported_model`, `unknown_skill`,
+  `unknown_environment`, `environment_not_built`).
+
+**Bundled definitions.** Five ship with pat-a-mat: `worker` (General Worker),
+`reviewer` (General Reviewer, carrying v1's advisor doctrine ported to Notes
+and review views), `orchestrator`, `planner` and `integration-worker`. They are
+written when their file is missing, on every start — an existing file (edited
+by the Operator, or a hand-made one) is never overwritten. A bundled definition
+can be edited and reset to the bundled text, and cannot be deleted
+(`409 bundled_definition`). A custom definition can be created, updated and
+deleted. Editing a definition file by hand is visible to the API at once.
+
+**Malformed files.** A file that cannot be parsed is not fatal: the listing
+returns it in `problems` with the file and line (`agent-definitions/bad.md:
+line 4: unknown key "colour"`), every other definition works, and reading or
+binding it is `400 invalid_agent_definition` with the same message. Updating
+or resetting a malformed file repairs it. A file whose name is not a valid id
+is reported as a problem too.
+
+| Route | Answer |
+| --- | --- |
+| `GET /api/agent-definitions` | `200 { definitions: [AgentDefinition], problems: [AgentDefinitionProblem] }` — bundled ones first in bundled order, then custom by id |
+| `POST /api/agent-definitions` | body `{ id?, name, role, skills?, allowedTools?, model?, environment?, body }` → `201 AgentDefinition`; `id` is derived from `name` when absent; a taken id is `409 already_exists` |
+| `GET /api/agent-definitions/{id}` | `200 AgentDefinition`; `404 not_found`; `400 invalid_agent_definition` for a malformed file |
+| `PUT /api/agent-definitions/{id}` | full replacement of the editable fields (a bundled one included) → `200 AgentDefinition` |
+| `DELETE /api/agent-definitions/{id}` | `204`; a bundled one is `409 bundled_definition` |
+| `POST /api/agent-definitions/{id}/reset` | restores a bundled definition to the shipped text → `200 AgentDefinition`; a custom one is `400 not_bundled` |
+
+`AgentDefinition` is `{ id, name, role, skills, allowedTools, model,
+environment, body, bundled, createdAt, updatedAt }` (`model` and `environment`
+are `null` when the file sets none).
+
 ## Deliberately not here yet
 
 - **Clone credentials** (ticket 30): a `clone` source names a URL and a branch;
@@ -2721,10 +2889,10 @@ Linux or the launchd agent on macOS) is a CLI command, not an API route: see
   priced that way, which is how the demos and tests give it a price.)
 - **A per-request usage history endpoint**: `GET /api/usage` serves rollups;
   the rows themselves are in the store's `usage_records` table.
-- **Bundled skills** (`source.kind: "bundled"`, ticket 30's `github` skill)
-  and **per-Slot / per-agent-definition skills** (tickets 18 and 30): the
-  library holds a `bundled` source kind already, but nothing installs or
-  attaches one yet; a launch's `skills` apply to the whole Session.
+- **Bundled skills** (`source.kind: "bundled"`, ticket 30's `github` skill):
+  the library holds a `bundled` source kind already, but nothing installs or
+  attaches one yet. (Agent definitions' default skills arrive with ticket 18;
+  a bundled skill joins that path with ticket 30.)
 - **Projects, GitHub** and the rest of the Dashboard (tickets 16, 17, 30–34).
   Ticket 11's three levels (`#/`, `#/sessions/{id}`, `#/sessions/{id}/agents/{slot}`)
   and the configuration pages of Environments, Secrets (ticket 09), Skills
@@ -2741,8 +2909,6 @@ Linux or the launchd agent on macOS) is a CLI command, not an API route: see
 - **A browser notification for a Session's pause by the Operator, or for a
   Session's abort**: those are the Operator's own actions, not events they need
   to be told about.
-- **Per-Slot Environments** (ticket 18): a launch names one Environment and
-  every Agent of the Session runs in it.
 - **Removing Environment images** and measuring them: a deleted Environment's
   image stays in Podman's store, and `GET /api/storage` measures the data
   directory only — an Environment image lives in Podman's storage, outside it.

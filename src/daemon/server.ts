@@ -23,6 +23,7 @@ import { SecretFile } from "../secrets/secrets-file.ts";
 import { SecretsService } from "../secrets/service.ts";
 import {
   CompleteSetupRequest,
+  CreateAgentDefinitionRequest,
   CreateEnvironmentRequest,
   CreateProviderRequest,
   CreateSecretRequest,
@@ -39,6 +40,7 @@ import {
   SetSecretValueRequest,
   UpdateProviderRequest,
   ModelMetadataPatch,
+  UpdateAgentDefinitionRequest,
   UpdateEnvironmentRequest,
   UpdateSettingsRequest,
   type EventView,
@@ -393,6 +395,78 @@ async function handleSecrets(
 }
 
 /**
+ * The Agent definition routes (ticket 18): the Agent definitions, as editable
+ * Markdown files with frontmatter under `<data dir>/agent-definitions`.
+ *
+ *   GET    /api/agent-definitions              -> 200 { definitions: [AgentDefinition], problems: [AgentDefinitionProblem] }
+ *   POST   /api/agent-definitions              -> 201 AgentDefinition   (body CreateAgentDefinitionRequest)
+ *   GET    /api/agent-definitions/{id}         -> 200 AgentDefinition
+ *   PUT    /api/agent-definitions/{id}         -> 200 AgentDefinition   (body UpdateAgentDefinitionRequest)
+ *   DELETE /api/agent-definitions/{id}         -> 204
+ *   POST   /api/agent-definitions/{id}/reset   -> 200 AgentDefinition   (a bundled definition: restore its text)
+ *
+ * Failures: `400 invalid_agent_definition` (the file cannot be parsed: the
+ * message names the file and the line), `400 invalid_request` (a bad body),
+ * `400 not_bundled` (resetting a custom definition), `404 not_found`,
+ * `409 already_exists` (creating an id that is taken) and `409
+ * bundled_definition` (deleting a bundled definition: edit it or reset it).
+ */
+async function handleAgentDefinitions(
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  parts: string[],
+  factory: Factory,
+): Promise<void> {
+  const method = req.method ?? "GET";
+  const pathname = url.pathname;
+  const definitions = factory.agentDefinitions;
+
+  if (parts.length === 2) {
+    if (READ_METHODS.has(method)) {
+      sendJson(res, 200, definitions.list());
+      return;
+    }
+    if (method === "POST") {
+      const request = validateBody(CreateAgentDefinitionRequest, await readJsonBody(req));
+      const definition = definitions.create(request);
+      sendJson(res, 201, definition, { Location: `/api/agent-definitions/${encodeURIComponent(definition.id)}` });
+      return;
+    }
+    return methodNotAllowed(res, req, pathname);
+  }
+
+  const id = decodeSegment(parts[2] ?? "");
+  if (parts.length === 3) {
+    if (READ_METHODS.has(method)) {
+      sendJson(res, 200, definitions.require(id));
+      return;
+    }
+    if (method === "PUT") {
+      const request = validateBody(UpdateAgentDefinitionRequest, await readJsonBody(req));
+      sendJson(res, 200, definitions.update(id, request));
+      return;
+    }
+    if (method === "DELETE") {
+      definitions.delete(id);
+      res.writeHead(204, { "Cache-Control": "no-store" });
+      res.end();
+      return;
+    }
+    return methodNotAllowed(res, req, pathname);
+  }
+
+  if (parts.length === 4 && parts[3] === "reset") {
+    if (method !== "POST") return methodNotAllowed(res, req, pathname);
+    validateBody(SessionControlRequest, await readJsonBody(req));
+    sendJson(res, 200, definitions.reset(id));
+    return;
+  }
+
+  sendApiError(res, 404, "not_found", `no API route ${method} ${pathname}`);
+}
+
+/**
  * The Skill library routes (ticket 10): install a skill from a local folder or
  * from skills.sh (through the `skills` CLI on the host), list, pin, unpin and
  * remove them.
@@ -632,6 +706,19 @@ async function handleApi(
     return methodNotAllowed(res, req, pathname);
   }
 
+  // /api/workflows: the Workflows this build runs (ticket 18), with the Slots
+  // a launch must bind. Workflows are code in the bundle, not dashboard data:
+  // there is no route to create or edit one.
+  if (parts[1] === "workflows") {
+    if (parts.length !== 2) {
+      sendApiError(res, 404, "not_found", `no API route ${method} ${pathname}`);
+      return;
+    }
+    if (!READ_METHODS.has(method)) return methodNotAllowed(res, req, pathname);
+    sendJson(res, 200, { workflows: factory.workflows.list() });
+    return;
+  }
+
   // /api/uploads: an uploaded archive for the `archive` Sandbox source.
   if (parts[1] === "uploads") {
     if (parts.length !== 2) {
@@ -659,6 +746,10 @@ async function handleApi(
 
   if (parts[1] === "secrets") {
     return await handleSecrets(req, res, url, parts, factory);
+  }
+
+  if (parts[1] === "agent-definitions") {
+    return await handleAgentDefinitions(req, res, url, parts, factory);
   }
 
   if (parts[1] === "skills") {

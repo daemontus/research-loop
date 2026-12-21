@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent, type JSX } from "react";
 
 import {
+  fetchAgentDefinitions,
   fetchEnvironments,
   fetchProviders,
   fetchSecrets,
@@ -9,8 +10,10 @@ import {
   fetchSkills,
   fetchStorage,
   fetchTombstones,
+  fetchWorkflows,
   launchSession,
   uploadArchive,
+  type AgentDefinition,
   type Environment,
   type Provider,
   type SandboxSourceSpec,
@@ -18,8 +21,10 @@ import {
   type Session,
   type SessionStorage,
   type Skill,
+  type SlotBindingRequest,
   type StorageReport,
   type Tombstone,
+  type WorkflowInfo,
 } from "../api.ts";
 import { costLabel, sumUsage, tokensLabel } from "../cost.ts";
 import { useEventView, type EventClient } from "../events.ts";
@@ -95,6 +100,14 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
   const [recipients, setRecipients] = useState("");
   /** The Operator's own address, the placeholder: the default when the field is empty. */
   const [operatorEmail, setOperatorEmail] = useState("");
+  /** The Workflows this build runs and the Agent definitions a Slot may be bound to (ticket 18). */
+  const [workflows, setWorkflows] = useState<WorkflowInfo[]>([]);
+  const [definitions, setDefinitions] = useState<AgentDefinition[]>([]);
+  const [workflowName, setWorkflowName] = useState("");
+  /** Per-Slot binding drafts, keyed by Slot id: definition, model, Environment and skills overrides. */
+  const [slotBindings, setSlotBindings] = useState<
+    Record<string, { definition: string; model: string; environment: string; skills: string[] }>
+  >({});
   const [busy, setBusy] = useState(false);
   const [launchError, setLaunchError] = useState<string | null>(null);
   /** `GET /api/storage`: free space, the disk guard and every Session's disk use (ticket 14). */
@@ -238,6 +251,73 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
     return () => controller.abort();
   }, [token]);
 
+  // The Workflows and the Agent definitions (ticket 18): the launch form
+  // chooses a Workflow and binds each of its Slots to a definition of the
+  // Role the Slot requires.
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchWorkflows(token, controller.signal)
+      .then((list) => {
+        if (controller.signal.aborted) return;
+        setWorkflows(list);
+        setWorkflowName((current) =>
+          list.some((entry) => entry.name === current) ? current : (list[0]?.name ?? ""),
+        );
+      })
+      .catch(() => {
+        // Without the list the launch simply sends no Workflow and no bindings.
+      });
+    return () => controller.abort();
+  }, [token]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchAgentDefinitions(token, controller.signal)
+      .then((list) => {
+        if (controller.signal.aborted) return;
+        setDefinitions(list.definitions);
+      })
+      .catch(() => {
+        // Without the definitions the bundled defaults are still chosen by the daemon.
+      });
+    return () => controller.abort();
+  }, [token]);
+
+  const selectedWorkflow = workflows.find((entry) => entry.name === workflowName) ?? workflows[0] ?? null;
+
+  // Fill each Slot's binding with a sensible default: the Workflow's default
+  // binding, else the first definition of the Role the Slot requires.
+  useEffect(() => {
+    if (selectedWorkflow === null) return;
+    setSlotBindings((current) => {
+      const next: Record<string, { definition: string; model: string; environment: string; skills: string[] }> = {};
+      for (const slot of selectedWorkflow.slots) {
+        const prev = current[slot.id];
+        const preferred = selectedWorkflow.defaultBindings[slot.id] ?? "";
+        const valid =
+          prev !== undefined &&
+          prev.definition !== "" &&
+          definitions.some((entry) => entry.id === prev.definition && entry.role === slot.role);
+        const chosen = valid
+          ? (prev as { definition: string }).definition
+          : (definitions.find((entry) => entry.id === preferred && entry.role === slot.role)?.id ??
+            definitions.find((entry) => entry.role === slot.role)?.id ??
+            "");
+        next[slot.id] = {
+          definition: chosen,
+          model: prev?.model ?? "",
+          environment: prev?.environment ?? "",
+          skills: prev?.skills ?? [],
+        };
+      }
+      return next;
+    });
+  }, [definitions, selectedWorkflow]);
+
+  const slotsReady =
+    selectedWorkflow === null ||
+    selectedWorkflow.slots.every((slot) => (slotBindings[slot.id]?.definition ?? "") !== "");
+
   // The Operator's email address (ticket 15), the default recipient: it is the
   // launch form's placeholder, so an empty field says who the email will go to.
   useEffect(() => {
@@ -358,9 +438,26 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
           .split(/[\n,]/)
           .map((line) => line.trim())
           .filter((line) => line !== "");
+        // Each Slot of the chosen Workflow is bound to its Agent definition,
+        // with optional per-Slot model, Environment and skills overrides
+        // (ticket 18). An empty override is left out so the definition and the
+        // Session-level fields apply.
+        const bindings: Record<string, SlotBindingRequest> = {};
+        for (const slot of selectedWorkflow?.slots ?? []) {
+          const draft = slotBindings[slot.id];
+          if (draft === undefined || draft.definition === "") continue;
+          bindings[slot.id] = {
+            definition: draft.definition,
+            ...(draft.model.trim() === "" ? {} : { model: draft.model.trim() }),
+            ...(draft.environment === "" ? {} : { environment: draft.environment }),
+            ...(draft.skills.length === 0 ? {} : { skills: draft.skills }),
+          };
+        }
         return await launchSession(token, {
           prompt: trimmedPrompt,
           model: trimmedModel,
+          ...(selectedWorkflow === null ? {} : { workflow: selectedWorkflow.name }),
+          ...(Object.keys(bindings).length === 0 ? {} : { bindings }),
           source,
           environment: environmentId,
           ...(granted.length === 0 ? {} : { secrets: granted }),
@@ -394,6 +491,8 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
       onOpen,
       prompt,
       recipients,
+      selectedWorkflow,
+      slotBindings,
       sourceKind,
       sourceReady,
       token,
@@ -500,6 +599,21 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
               />
             </>
           ) : null}
+          <label htmlFor="launch-workflow">Workflow</label>
+          <select
+            id="launch-workflow"
+            data-testid="launch-workflow"
+            name="workflow"
+            value={selectedWorkflow?.name ?? ""}
+            onChange={(event) => setWorkflowName(event.target.value)}
+          >
+            {workflows.length === 0 ? <option value="">(one-shot)</option> : null}
+            {workflows.map((workflow) => (
+              <option key={workflow.name} value={workflow.name}>
+                {workflow.name} — {workflow.title}
+              </option>
+            ))}
+          </select>
           <label htmlFor="launch-environment">Environment</label>
           <select
             id="launch-environment"
@@ -549,6 +663,107 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
               <option key={entry.id} value={`${selectedProvider?.id ?? ""}/${entry.id}`} />
             ))}
           </datalist>
+          {selectedWorkflow === null ? null : (
+            <fieldset className="secret-grants" data-testid="launch-slot-bindings">
+              <legend>Slot bindings</legend>
+              <p className="muted">
+                Each Slot requires a Role; only Agent definitions of that Role are offered. A field left empty
+                falls back to the definition&apos;s default and then to the Session&apos;s.
+              </p>
+              {selectedWorkflow.slots.map((slot) => {
+                const draft = slotBindings[slot.id] ?? { definition: "", model: "", environment: "", skills: [] };
+                const options = definitions.filter((entry) => entry.role === slot.role);
+                return (
+                  <div
+                    key={slot.id}
+                    className="slot-binding"
+                    data-testid={`launch-slot-${slot.id}`}
+                    data-slot={slot.id}
+                    data-role={slot.role}
+                  >
+                    <label htmlFor={`launch-slot-${slot.id}-definition`}>
+                      {slot.name} ({slot.role}) — Agent definition
+                    </label>
+                    <select
+                      id={`launch-slot-${slot.id}-definition`}
+                      data-testid={`launch-slot-${slot.id}-definition`}
+                      value={draft.definition}
+                      onChange={(event) =>
+                        setSlotBindings((current) => ({
+                          ...current,
+                          [slot.id]: { ...draft, definition: event.target.value },
+                        }))
+                      }
+                    >
+                      {options.length === 0 ? <option value="">(no {slot.role} definition)</option> : null}
+                      {options.map((definition) => (
+                        <option key={definition.id} value={definition.id}>
+                          {definition.name} ({definition.id})
+                        </option>
+                      ))}
+                    </select>
+                    <label htmlFor={`launch-slot-${slot.id}-model`}>Model override ({slot.name})</label>
+                    <input
+                      id={`launch-slot-${slot.id}-model`}
+                      data-testid={`launch-slot-${slot.id}-model`}
+                      autoComplete="off"
+                      spellCheck={false}
+                      placeholder="the definition's or the Session's model"
+                      value={draft.model}
+                      onChange={(event) =>
+                        setSlotBindings((current) => ({
+                          ...current,
+                          [slot.id]: { ...draft, model: event.target.value },
+                        }))
+                      }
+                    />
+                    <label htmlFor={`launch-slot-${slot.id}-environment`}>Environment override ({slot.name})</label>
+                    <select
+                      id={`launch-slot-${slot.id}-environment`}
+                      data-testid={`launch-slot-${slot.id}-environment`}
+                      value={draft.environment}
+                      onChange={(event) =>
+                        setSlotBindings((current) => ({
+                          ...current,
+                          [slot.id]: { ...draft, environment: event.target.value },
+                        }))
+                      }
+                    >
+                      <option value="">(the definition&apos;s or the Session&apos;s Environment)</option>
+                      {environments.map((environment) => (
+                        <option key={environment.id} value={environment.id}>
+                          {environment.name} ({environment.id})
+                        </option>
+                      ))}
+                    </select>
+                    <label htmlFor={`launch-slot-${slot.id}-skills`}>Skills override ({slot.name})</label>
+                    <select
+                      id={`launch-slot-${slot.id}-skills`}
+                      data-testid={`launch-slot-${slot.id}-skills`}
+                      multiple
+                      value={draft.skills}
+                      size={Math.min(4, Math.max(2, skills.length))}
+                      onChange={(event) =>
+                        setSlotBindings((current) => ({
+                          ...current,
+                          [slot.id]: {
+                            ...draft,
+                            skills: Array.from(event.target.selectedOptions, (option) => option.value),
+                          },
+                        }))
+                      }
+                    >
+                      {skills.map((skill) => (
+                        <option key={skill.name} value={skill.name}>
+                          {skill.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+                );
+              })}
+            </fieldset>
+          )}
           <fieldset className="secret-grants" data-testid="launch-secrets">
             <legend>Secrets to grant</legend>
             {secrets.length === 0 ? (
@@ -623,7 +838,10 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
             value={recipients}
             onChange={(event) => setRecipients(event.target.value)}
           />
-          <button type="submit" disabled={busy || prompt.trim() === "" || model.trim() === "" || !sourceReady}>
+          <button
+            type="submit"
+            disabled={busy || prompt.trim() === "" || model.trim() === "" || !sourceReady || !slotsReady}
+          >
             {busy ? "Launching…" : "Launch"}
           </button>
         </form>

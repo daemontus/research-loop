@@ -247,8 +247,20 @@ export type PauseReason = Static<typeof PauseReason>;
 /** The reasons that make a paused Session **blocked**: everything but the Operator's own pause. */
 export const BLOCKING_PAUSE_REASONS: readonly PauseReason[] = ["disk_guard", "token_budget"];
 
-/** A Slot's Role: the kind of part an Agent plays. */
-export const AgentRole = Type.Union([Type.Literal("worker"), Type.Literal("reviewer")], { $id: "AgentRole" });
+/**
+ * A Slot's Role: the kind of part an Agent plays (ticket 18). A Slot of a
+ * Workflow requires one of these, and an Agent definition declares exactly one
+ * — binding a definition of another Role to the Slot is refused at launch.
+ */
+export const AgentRole = Type.Union(
+  [
+    Type.Literal("worker"),
+    Type.Literal("reviewer"),
+    Type.Literal("orchestrator"),
+    Type.Literal("planner"),
+  ],
+  { $id: "AgentRole" },
+);
 export type AgentRole = Static<typeof AgentRole>;
 
 /**
@@ -334,6 +346,50 @@ export const AgentSummary = Type.Object(
 );
 export type AgentSummary = Static<typeof AgentSummary>;
 
+/**
+ * An Agent definition's id: one safe path segment. It is the file's name under
+ * `<data dir>/agent-definitions/<id>.md`, so it may not hold a separator, be
+ * empty or hold `..`. The bundled definitions use `worker`, `reviewer`,
+ * `orchestrator`, `planner` and `integration-worker`.
+ */
+export const AgentDefinitionId = Type.String({
+  pattern: "^(?!.*\\.\\.)[a-z0-9][a-z0-9-]{0,63}$",
+  maxLength: 64,
+  description: "the Agent definition's id, e.g. `worker` or `rust-reviewer`",
+  $id: "AgentDefinitionId",
+});
+
+/** The generic tools an Agent can be given; `allowedTools` of a definition is a subset of these. */
+export const AGENT_GENERIC_TOOLS = [
+  "bash",
+  "read_file",
+  "write_file",
+  "edit_file",
+  "list_dir",
+  "grep",
+  "read_image",
+] as const;
+
+/** One Slot binding as resolved at launch: what the Agent actually runs with (persisted on the Session). */
+export const ResolvedSlotBinding = Type.Object(
+  {
+    slot: Type.String(),
+    role: AgentRole,
+    definition: AgentDefinitionId,
+    model: Type.String(),
+    environment: Type.String(),
+    image: Type.Union([Type.String(), Type.Null()]),
+    skills: Type.Array(SkillName, {
+      description: "the skills the definition's `skills` (or the binding's `skills` override) gave this Slot",
+    }),
+    allowedTools: Type.Array(Type.String(), {
+      description: "the generic tools the Slot's definition allows; the Workflow's control tools are added by the engine",
+    }),
+  },
+  { $id: "ResolvedSlotBinding", additionalProperties: false },
+);
+export type ResolvedSlotBinding = Static<typeof ResolvedSlotBinding>;
+
 /** A Session: one unit of requested work. */
 export const Session = Type.Object(
   {
@@ -388,11 +444,173 @@ export const Session = Type.Object(
     usage: UsageTotals,
     createdAt: Type.String({ format: "date-time" }),
     updatedAt: Type.String({ format: "date-time" }),
+    bindings: Type.Array(ResolvedSlotBinding, {
+      description:
+        "the resolved per-Slot bindings of this Session (ticket 18), in Slot order: which Agent definition fills " +
+        "each Slot and the model, Environment and skills that Slot was launched with",
+    }),
     agents: Type.Array(AgentSummary, { description: "every Agent of the Session, in Slot order" }),
   },
   { $id: "Session", additionalProperties: false },
 );
 export type Session = Static<typeof Session>;
+
+// ---------------------------------------------------------------------------
+// Agent definitions and per-Slot bindings (ticket 18)
+// ---------------------------------------------------------------------------
+
+/**
+ * One Agent definition as the API reports it (ticket 18). A definition is a
+ * Markdown file at `<data dir>/agent-definitions/<id>.md`: its YAML frontmatter
+ * holds the fields below, its body is the Agent's system prompt (`body`).
+ *
+ * `allowedTools` lists the **generic** tools the Agent gets (`AGENT_GENERIC_TOOLS`);
+ * the Workflow's control tools are added by the engine and are not listed here.
+ * `model` and `environment` are optional defaults for a Slot binding that does
+ * not name its own.
+ */
+export const AgentDefinition = Type.Object(
+  {
+    id: AgentDefinitionId,
+    name: Type.String({ minLength: 1, maxLength: 120, description: "human-readable name, e.g. `General Worker`" }),
+    role: AgentRole,
+    skills: Type.Array(SkillName, {
+      maxItems: 50,
+      description: "default skills for a Slot bound to this definition (a binding's own `skills` replaces them)",
+    }),
+    allowedTools: Type.Array(Type.String(), {
+      description: "the generic tools an Agent of this definition gets; the Workflow's control tools are added by the engine",
+    }),
+    model: Type.Union([Type.String(), Type.Null()], {
+      description: "optional default model (`<provider>/<model>`) for a Slot binding that names none",
+    }),
+    environment: Type.Union([Type.String(), Type.Null()], {
+      description: "optional default Environment id for a Slot binding that names none",
+    }),
+    body: Type.String({ minLength: 1, description: "the Agent's system prompt (the Markdown body of the file)" }),
+    bundled: Type.Boolean({ description: "true for a definition pat-a-mat ships; a bundled definition can be edited and reset but not deleted" }),
+    createdAt: Type.String({ format: "date-time" }),
+    updatedAt: Type.String({ format: "date-time" }),
+  },
+  { $id: "AgentDefinition", additionalProperties: false },
+);
+export type AgentDefinition = Static<typeof AgentDefinition>;
+
+/** One definition file that cannot be read or parsed: the file (relative to the data directory) and why. */
+export const AgentDefinitionProblem = Type.Object(
+  {
+    file: Type.String({ description: "the file, relative to the data directory: `agent-definitions/<id>.md`" }),
+    message: Type.String({ description: "a clear error with the file and line" }),
+  },
+  { $id: "AgentDefinitionProblem", additionalProperties: false },
+);
+export type AgentDefinitionProblem = Static<typeof AgentDefinitionProblem>;
+
+/** `GET /api/agent-definitions`: every readable definition, and every unreadable file. */
+export const AgentDefinitionListResponse = Type.Object(
+  {
+    definitions: Type.Array(AgentDefinition),
+    problems: Type.Array(AgentDefinitionProblem, {
+      description: "files that could not be read or parsed; the other definitions work normally",
+    }),
+  },
+  { $id: "AgentDefinitionListResponse", additionalProperties: false },
+);
+export type AgentDefinitionListResponse = Static<typeof AgentDefinitionListResponse>;
+
+/** `POST /api/agent-definitions`: create a definition. `id` is derived from `name` when absent. */
+export const CreateAgentDefinitionRequest = Type.Object(
+  {
+    id: Type.Optional(AgentDefinitionId),
+    name: Type.String({ minLength: 1, maxLength: 120 }),
+    role: AgentRole,
+    skills: Type.Optional(Type.Array(SkillName, { maxItems: 50 })),
+    allowedTools: Type.Optional(Type.Array(Type.String(), { maxItems: 20 })),
+    model: Type.Optional(Type.Union([Type.String({ minLength: 1 }), Type.Null()])),
+    environment: Type.Optional(Type.Union([Type.String({ minLength: 1, maxLength: 100 }), Type.Null()])),
+    body: Type.String({ minLength: 1, maxLength: 200_000 }),
+  },
+  { $id: "CreateAgentDefinitionRequest", additionalProperties: false },
+);
+export type CreateAgentDefinitionRequest = Static<typeof CreateAgentDefinitionRequest>;
+
+/** `PUT /api/agent-definitions/{id}`: replace a definition's fields (the id comes from the path). */
+export const UpdateAgentDefinitionRequest = Type.Object(
+  {
+    name: Type.String({ minLength: 1, maxLength: 120 }),
+    role: AgentRole,
+    skills: Type.Optional(Type.Array(SkillName, { maxItems: 50 })),
+    allowedTools: Type.Optional(Type.Array(Type.String(), { maxItems: 20 })),
+    model: Type.Optional(Type.Union([Type.String({ minLength: 1 }), Type.Null()])),
+    environment: Type.Optional(Type.Union([Type.String({ minLength: 1, maxLength: 100 }), Type.Null()])),
+    body: Type.String({ minLength: 1, maxLength: 200_000 }),
+  },
+  { $id: "UpdateAgentDefinitionRequest", additionalProperties: false },
+);
+export type UpdateAgentDefinitionRequest = Static<typeof UpdateAgentDefinitionRequest>;
+
+/**
+ * One Slot's binding at launch (ticket 18): the Agent definition that fills the
+ * Slot, plus optional per-Slot overrides for its model, Environment and skills.
+ * An omitted field falls back to the definition's default, and then to the
+ * launch's Session-level field (`model`, `environment`, `skills`).
+ */
+export const SlotBinding = Type.Object(
+  {
+    definition: AgentDefinitionId,
+    model: Type.Optional(Type.String({ minLength: 1, description: "overrides the definition's default model and the Session's" })),
+    environment: Type.Optional(
+      Type.String({ minLength: 1, maxLength: 100, description: "overrides the definition's default Environment and the Session's" }),
+    ),
+    skills: Type.Optional(
+      Type.Array(SkillName, {
+        maxItems: 50,
+        description: "replaces the definition's default skills for this Slot (the Session's launch skills still apply to it)",
+      }),
+    ),
+  },
+  { $id: "SlotBinding", additionalProperties: false },
+);
+export type SlotBinding = Static<typeof SlotBinding>;
+
+/** The per-Slot bindings of a launch: keyed by Slot id (e.g. `worker`, `reviewer`). */
+export const SlotBindings = Type.Record(Type.String({ minLength: 1, maxLength: 64 }), SlotBinding, {
+  $id: "SlotBindings",
+  description: "one binding per Slot of the chosen Workflow, keyed by Slot id; a Slot may fall back to the Workflow's default binding",
+});
+export type SlotBindings = Static<typeof SlotBindings>;
+
+/** One Slot of a Workflow, as `GET /api/workflows` reports it. */
+export const WorkflowSlotInfo = Type.Object(
+  {
+    id: Type.String(),
+    role: AgentRole,
+    name: Type.String(),
+  },
+  { $id: "WorkflowSlotInfo", additionalProperties: false },
+);
+export type WorkflowSlotInfo = Static<typeof WorkflowSlotInfo>;
+
+/** One Workflow this build runs, with the Slots a launch must bind. */
+export const WorkflowInfo = Type.Object(
+  {
+    name: Type.String(),
+    title: Type.String(),
+    slots: Type.Array(WorkflowSlotInfo),
+    defaultBindings: Type.Record(Type.String(), Type.String(), {
+      description: "the Agent definition id each Slot is bound to when a launch names none",
+    }),
+  },
+  { $id: "WorkflowInfo", additionalProperties: false },
+);
+export type WorkflowInfo = Static<typeof WorkflowInfo>;
+
+/** `GET /api/workflows`: every Workflow this build runs (workflows are code, not dashboard data). */
+export const WorkflowListResponse = Type.Object(
+  { workflows: Type.Array(WorkflowInfo) },
+  { $id: "WorkflowListResponse", additionalProperties: false },
+);
+export type WorkflowListResponse = Static<typeof WorkflowListResponse>;
 
 // ---------------------------------------------------------------------------
 // Secrets (ticket 09)
@@ -641,6 +859,9 @@ export const LaunchSessionRequest = Type.Object(
     prompt: Type.String({ minLength: 1, description: "the task to carry out" }),
     model: Type.String({ minLength: 1, description: "model string, `<provider>/<model>`" }),
     workflow: Type.Optional(WorkflowName),
+    bindings: Type.Optional(
+      SlotBindings,
+    ),
     autoApproveFinal: Type.Optional(
       Type.Boolean({ description: "skip waiting for Final approval (default false)" }),
     ),

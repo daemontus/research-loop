@@ -21,10 +21,11 @@
  * flight when the Factory died, and continues the phase the status names —
  * nothing is re-sent and no turn is repeated.
  *
- * The Workflow of this ticket is one-shot (see `one-shot.ts`); the shape here
- * — one phase per Agent turn, a control handoff that moves the state machine
- * on, a nudge when a turn ends without one — is what ticket 18's generic
- * engine will re-express.
+ * The Workflow itself is a module under `src/workflows/` (ticket 18: the
+ * generic engine `runWorkflow`, with `one-shot.ts` as its built-in example);
+ * this class supplies the engine's host: one phase per Agent turn, a view per
+ * state, the control handoff that moves the state machine on, a nudge when a
+ * turn ends without one, and the idempotent effects a transition may call.
  *
  * **Secrets (ticket 09).** A Session records the **names** of the Secrets it
  * was granted; a value is never stored on the Session, in SQLite, in a launch
@@ -78,7 +79,7 @@ import {
   storeFilePath,
   type SandboxStore,
 } from "../sandbox/store.ts";
-import { SandboxError, type Checkpoint, type ExportResult, type Overlay, type ReviewView } from "../sandbox/types.ts";
+import { SandboxError, type ExportResult, type Overlay } from "../sandbox/types.ts";
 import type { SandboxSource } from "../sandbox/types.ts";
 import { SettingsService } from "../settings.ts";
 import { SetupService } from "../setup/service.ts";
@@ -95,6 +96,7 @@ import { sessionCachesRoot } from "./caches.ts";
 import { isValidSkillName, type SkillListing } from "../skills/skill-files.ts";
 import { UploadStore } from "../uploads.ts";
 import {
+  AGENT_GENERIC_TOOLS,
   SMTP_PASSWORD_SECRET,
   TERMINAL_SESSION_STATUSES,
   UsageTotals as UsageTotalsSchema,
@@ -112,7 +114,9 @@ import {
   type OwnerNotice,
   type PurgeResponse,
   type SandboxSourceSpec,
+  type ResolvedSlotBinding,
   type Session,
+  type SlotBinding,
   type SessionStatus,
   type StorageReport,
   type Tombstone,
@@ -144,48 +148,21 @@ import { makeGenericTools } from "../tools/generic.ts";
 import { bindControlTools, newControlState, type ControlState, type Handoff } from "./control-tools.ts";
 import { SessionGate } from "./gate.ts";
 import { humanMessageText, toHumanMessage } from "./human.ts";
-import { resultFromHandoff, sessionTitleOf, type AcceptedResult } from "../notifications/content.ts";
+import { sessionTitleOf, type AcceptedResult } from "../notifications/content.ts";
 import { NotificationService, type RaiseNotificationInput } from "../notifications/service.ts";
 import type { MailTransport } from "../notifications/mail.ts";
 import { normalizeEmailRecipients } from "../notifications/recipients.ts";
 import { IdleMonitor } from "./idle.ts";
-import {
-  ACCEPT_RESULT,
-  APPROVE_SKILL_INSTALL,
-  ONE_SHOT_CONTROL_TOOLS,
-  ONE_SHOT_SLOTS,
-  ONE_SHOT_WORKFLOW,
-  PROPOSE_SKILL_INSTALL,
-  REJECT_SKILL_INSTALL,
-  REQUEST_RESULT_CHANGES,
-  REVIEWER_SYSTEM_PROMPT,
-  SUBMIT_RESULT,
-  WORKER_SYSTEM_PROMPT,
-  changesRequestedMessage,
-  nudgeMessage,
-  reviewerSkillProposalMessage,
-  reviewerTaskMessage,
-  skillApprovedMessage,
-  skillInstallFailedMessage,
-  skillProposalOf,
-  skillRejectedMessage,
-  stringParam,
-  workerTaskMessage,
-  type SkillProposal,
-} from "./one-shot.ts";
-
-/** How many turns in a row may end without a control tool before a phase fails. */
-export const MAX_NUDGES = 3;
-/**
- * The name of the reviewer's persistent Notes directory in the Sandbox store.
- * It is opened when the Session's Agents are opened and deleted when the
- * reviewer accepts the result (ticket 06); a reviewer Container binds that
- * host path, so a turn that starts one after the acceptance opens the Notes
- * again for the length of the turn (ticket 12, `#humanTurnView`).
- */
-const REVIEWER_NOTES = "reviewer";
-/** How many times the reviewer may send the result back before the Session fails. */
-export const MAX_REVIEW_ROUNDS = 25;
+import { AgentDefinitionService } from "../agents/definitions.ts";
+import { MAX_NUDGES, nudgeMessage, runWorkflow, type PhaseRequest, type WorkflowEngineHost } from "../workflows/engine.ts";
+import { WorkflowRegistry, type RegisteredWorkflow } from "../workflows/registry.ts";
+import { ONE_SHOT_WORKFLOW } from "../workflows/one-shot.ts";
+import type {
+  SkillProposal,
+  SlotSpec,
+  ViewRequest,
+  WorkflowHost,
+} from "../workflows/types.ts";
 /** Most entries one transcript page returns (re-exported from the transcript pager). */
 export { MAX_TRANSCRIPT_PAGE, DEFAULT_TRANSCRIPT_PAGE };
 
@@ -208,7 +185,13 @@ class SessionAborted extends Error {}
 interface AgentRun {
   slot: string;
   role: AgentRole;
+  /** The Slot of the Workflow this Agent fills: its overlay kind and Notes name. */
+  spec: SlotSpec;
   agentId: string;
+  /** The Environment this Agent's Container runs in (per-Slot, ticket 18). */
+  environment: Environment;
+  /** The image this Agent's Container runs in. */
+  image: EnvironmentImage;
   container: ManagedContainer;
   transcript: TranscriptWriter;
   control: ControlState;
@@ -224,6 +207,13 @@ interface AgentRun {
    * grace period.
    */
   idle: boolean;
+}
+
+/** What one Slot of a running Session was launched with (ticket 18). */
+interface RunningSlot {
+  binding: ResolvedSlotBinding;
+  environment: Environment;
+  image: EnvironmentImage;
 }
 
 /** A Session the daemon is running now. */
@@ -245,13 +235,15 @@ interface RunningSession {
   wake: (() => void) | null;
   /** The conversation whose turn is running, for an abort on shutdown. */
   active: AgentConversation | null;
-  /** The Environment the Session runs in (its Cache paths, for tool mounts). */
-  environment: Environment | null;
+  /** What each Slot was launched with: its binding, model, Environment and image (ticket 18). */
+  slots: Map<string, RunningSlot>;
+  /** Each persistent Slot's Overlay, by Slot id: the Agent works in it and Checkpoints freeze from it. */
+  overlays: Map<string, Overlay>;
+  /** Every Slot Environment's Cache paths, as the Sandbox store's derived paths. */
+  derivedPaths: string[];
   agents: AgentRun[];
   /** The Session's Sandbox store, opened for the run. */
   store: SandboxStore | null;
-  /** The worker's Overlay: the Agent works in it and Checkpoints freeze from it. */
-  workerOverlay: Overlay | null;
   /** The Session's Cache path overlays (ticket 08). */
   caches: SessionCaches | null;
   /** The names of the Secrets granted to the Session (always names, never values). */
@@ -264,7 +256,7 @@ interface PhaseSpec {
   /** The Agent whose turn it is. */
   agent: AgentRun;
   /** The Session status the phase runs in (also the Workflow's state name). */
-  status: SessionStatus;
+  status: string;
   /** The control tools the Agent may call in this phase. */
   legal: readonly string[];
   /** The purpose of the Factory message that opens a round of this phase. */
@@ -315,6 +307,14 @@ export interface FactoryOptions {
   environments?: EnvironmentService;
   /** The Skill library; defaults to `<home>/skills` with the `skills` CLI on the host. */
   skills?: SkillsService;
+  /** The Agent definitions; defaults to the files under `<home>/agent-definitions`. */
+  agentDefinitions?: AgentDefinitionService;
+  /**
+   * Extra Workflows to register beside the built-ins (ticket 18). A test
+   * hands in a small Workflow of its own to prove the engine is generic; the
+   * daemon never passes any.
+   */
+  workflows?: readonly RegisteredWorkflow[];
   /**
    * Where live events go (ticket 11: the daemon's WebSocket hub). Absent in
    * tests that do not care; the Factory then publishes nothing.
@@ -347,17 +347,6 @@ function newSessionId(): string {
 
 function newAgentId(): string {
   return `agt_${crypto.randomBytes(4).toString("hex")}`;
-}
-
-/**
- * The accepted result a `submit_result` handoff holds (ticket 15), or null
- * when the run has no submission in hand. It is what a notification email
- * carries inline, so a recipient who cannot open the Dashboard still reads
- * what the worker did.
- */
-function resultOf(handoff: Handoff | null): AcceptedResult | null {
-  if (handoff === null) return null;
-  return resultFromHandoff(handoff.params);
 }
 
 /** True when a Session is over: it never runs again. */
@@ -508,12 +497,67 @@ function toSession(row: SessionRow, agents: AgentSummary[], usage: UsageTotals):
     usage,
     createdAt: row.createdAt,
     updatedAt: row.updatedAt,
+    bindings: row.bindings,
     agents,
   };
 }
 
 function invalid(message: string): FactoryError {
   return new FactoryError(400, "invalid_request", message);
+}
+
+/** The text of a replayed system-prompt entry, or null when there is none. */
+function systemPromptOf(entry: TranscriptEntry | undefined): string | null {
+  if (entry === undefined || entry.role !== "system") return null;
+  const content = (entry.message as { content?: unknown }).content;
+  if (typeof content === "string") return content.trim() === "" ? null : content;
+  if (!Array.isArray(content)) return null;
+  const text = content
+    .filter(
+      (block): block is { type: string; text: string } =>
+        typeof block === "object" &&
+        block !== null &&
+        (block as { type?: unknown }).type === "text" &&
+        typeof (block as { text?: unknown }).text === "string",
+    )
+    .map((block) => block.text)
+    .join("");
+  return text.trim() === "" ? null : text;
+}
+
+/**
+ * The skills one Slot's Agent is told about: the ones its binding gives it,
+ * plus any the Session gained at runtime (a skill no Slot's binding names).
+ * Another Slot's default skills are not this Slot's.
+ */
+function slotSkillListing(
+  binding: ResolvedSlotBinding,
+  bindings: readonly ResolvedSlotBinding[],
+  sessionSkills: readonly SkillListing[],
+): SkillListing[] {
+  const own = new Set(binding.skills);
+  const others = new Set<string>();
+  for (const other of bindings) {
+    if (other.slot === binding.slot) continue;
+    for (const name of other.skills) if (!own.has(name)) others.add(name);
+  }
+  return sessionSkills.filter((skill) => own.has(skill.name) || !others.has(skill.name));
+}
+
+/** A list of skill names without duplicates, in order. */
+function uniqueSkills(names: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const name of names) if (!out.includes(name)) out.push(name);
+  return out;
+}
+
+/** Every Cache path any Slot's Environment declares, as the Sandbox store's derived paths. */
+function derivedPathsForSlots(slots: Map<string, RunningSlot>): string[] {
+  const paths = new Set<string>();
+  for (const slot of slots.values()) {
+    for (const derived of derivedPathsOf(slot.environment)) paths.add(derived);
+  }
+  return [...paths];
 }
 
 /**
@@ -702,6 +746,8 @@ export class Factory {
   #environments: EnvironmentService;
   #secrets: SecretsService;
   #skills: SkillsService;
+  #definitions: AgentDefinitionService;
+  #workflows: WorkflowRegistry;
   #helpers: HarnessHelpers | null | undefined;
   #nestedConfig: string | null = null;
   #events: FactoryEventSink | undefined;
@@ -812,6 +858,25 @@ export class Factory {
         env: this.#env,
         log: this.#log,
       });
+    // The Agent definitions (ticket 18): plain files under the data directory,
+    // seeded with the bundled ones when missing. Seeding happens here, on every
+    // start, so an existing data directory gains any new bundled definition
+    // and an edited one is never overwritten.
+    this.#definitions =
+      options.agentDefinitions ?? new AgentDefinitionService({ home: this.#home, log: this.#log });
+    // The Workflows this Factory can run (ticket 18): the built-ins, plus any
+    // a test registered. An authoring error in a definition throws here.
+    this.#workflows = new WorkflowRegistry(options.workflows ?? []);
+  }
+
+  /** The Agent definitions: editable Markdown files with frontmatter (ticket 18). */
+  get agentDefinitions(): AgentDefinitionService {
+    return this.#definitions;
+  }
+
+  /** The Workflows this build runs (ticket 18): they are code, not dashboard data. */
+  get workflows(): WorkflowRegistry {
+    return this.#workflows;
   }
 
   /** The Skill library: installed skills, pins, and each Session's `/skills` view. */
@@ -1540,43 +1605,45 @@ export class Factory {
           "when free space recovers, and Sessions you want to continue are resumed by the Operator",
       );
     }
-    const workflow: WorkflowName = request.workflow ?? ONE_SHOT_WORKFLOW;
-    if (workflow !== ONE_SHOT_WORKFLOW) {
-      throw invalid(`this build runs only the ${ONE_SHOT_WORKFLOW} Workflow (got ${JSON.stringify(workflow)})`);
+    const workflowName: string = request.workflow ?? ONE_SHOT_WORKFLOW;
+    const workflow = this.#workflows.get(workflowName);
+    if (workflow === null) {
+      throw invalid(
+        `unknown Workflow ${JSON.stringify(workflowName)}: this build runs ` +
+          this.#workflows.names().map((name) => JSON.stringify(name)).join(", "),
+      );
     }
 
     // The Secrets the Operator grants to this Session, checked before anything
     // is created: a name with no stored Secret is a 400 and leaves no Session
     // and no Sandbox behind. Only the names are kept.
     const grants = this.#secrets.requireGranted(request.secrets ?? []);
-    // The skills the Session is launched with, checked before anything is
-    // created: a name that is not in the Skill library is a 400 and leaves no
-    // Session, no Sandbox and no `/skills` copy behind.
-    const chosenSkills = this.#skills.requireForLaunch(request.skills ?? []);
     // Who the Session's notifications are emailed to (ticket 15): the launch's
     // list, or the Operator's own address when it names none. An address that
     // is not a plain email address is `400 invalid_recipient` before anything
     // is created; no Operator address and no list means no email at all.
     const recipients = normalizeEmailRecipients(request.recipients, this.#settings.operatorEmail());
 
-    for (const { slot } of ONE_SHOT_SLOTS) {
-      resolveModel(request.model, { slot, env: this.#env, providers: this.#providers });
-    }
-    // The Environment is chosen at launch; an Environment that is not there, or
-    // has no image for its Dockerfile, is a 400 before anything is created.
-    const resolved = await this.#environments.resolveForLaunch(request.environment);
-    const environment = resolved.environment;
-    const image: EnvironmentImage = {
-      tag: resolved.image.tag,
-      hash: resolved.image.hash,
-      built: resolved.image.built,
-    };
+    // The per-Slot bindings (ticket 18), resolved and validated before anything
+    // is created: every Slot bound to an Agent definition of the Role the Slot
+    // requires, with its model, Environment and skills resolved. A wrong Role,
+    // an unknown definition, a missing binding, an unknown skill, a model that
+    // cannot be used or an unknown/unbuilt Environment is a 400 here, leaving
+    // no Session, no Sandbox, no consumed upload and no Container behind.
+    const { bindings, slots } = await this.#resolveBindings(workflow, request);
+
+    // The Session's `/skills` view holds every skill any Slot was given: the
+    // launch's own skills and each Slot's definition defaults (or binding
+    // override), deduplicated by name.
+    const chosenSkills = uniqueSkills(bindings.flatMap((binding) => binding.skills));
+    const verifiedSkills = this.#skills.requireForLaunch(chosenSkills);
 
     const sessionId = newSessionId();
     const autoApproveFinal = request.autoApproveFinal === true;
-    const status: SessionStatus = "worker_working";
+    const status = workflow.initialState as SessionStatus;
     const upload = request.source?.kind === "archive" ? request.source.upload : null;
     const sessionDir = path.join(this.#home, "sessions", sessionId);
+    const primary = bindings[0] as ResolvedSlotBinding;
     try {
       createSandbox(
         {
@@ -1584,12 +1651,12 @@ export class Factory {
           source: this.#sandboxSourceOf(request.source),
           importRoots: this.#settings.importRoots(),
         },
-        { log: this.#log, derivedPaths: derivedPathsOf(environment) },
+        { log: this.#log, derivedPaths: derivedPathsForSlots(slots) },
       );
       // The Session's `/skills` view: one copy of each chosen skill in
       // `<home>/sessions/<sessionId>/skills`, bound read-only into every
       // Agent's Container at `/skills` (ticket 10).
-      this.#skills.prepareSession(sessionId, chosenSkills);
+      this.#skills.prepareSession(sessionId, verifiedSkills);
     } catch (error) {
       removeTree(sessionDir);
       throw sourceError(error);
@@ -1600,35 +1667,131 @@ export class Factory {
     try {
       this.#store.createSession({
         id: sessionId,
-        workflow,
+        workflow: workflow.name,
         prompt: request.prompt,
         model: request.model,
         autoApproveFinal,
         status,
-        environment: environment.id,
-        image: image.tag,
+        environment: primary.environment,
+        image: primary.image,
         secrets: grants,
-        skills: chosenSkills.map((skill) => ({ name: skill.name, contentHash: skill.contentHash })),
+        skills: verifiedSkills.map((skill) => ({ name: skill.name, contentHash: skill.contentHash })),
+        bindings,
         recipients,
       });
-      for (const { slot, role } of ONE_SHOT_SLOTS) {
-        this.#store.createAgent({ id: newAgentId(), sessionId, slot, role, model: request.model, status: "idle" });
+      for (const binding of bindings) {
+        this.#store.createAgent({
+          id: newAgentId(),
+          sessionId,
+          slot: binding.slot,
+          role: binding.role,
+          model: binding.model,
+          status: "idle",
+        });
       }
     } catch (error) {
       removeTree(sessionDir);
       throw error;
     }
+    const bindingLog = bindings
+      .map((binding) => `${binding.slot}=${binding.definition}[${binding.model}]`)
+      .join(" ");
     this.#log(
-      `session ${sessionId}: launched (${workflow}, model ${request.model}, ` +
-        `environment ${environment.id} [${image.tag}], ` +
+      `session ${sessionId}: launched (${workflow.name}, model ${request.model}, ` +
+        `environment ${primary.environment} [${primary.image}], ` +
         `source ${request.source?.kind ?? "empty"}` +
         `${grants.length === 0 ? "" : `, Secrets granted: ${grants.join(", ")}`}` +
-        `${chosenSkills.length === 0 ? "" : `, skills: ${chosenSkills.map((skill) => skill.name).join(", ")}`}` +
-        `${autoApproveFinal ? ", final approval auto-approved" : ""})` +
+        `${verifiedSkills.length === 0 ? "" : `, skills: ${verifiedSkills.map((skill) => skill.name).join(", ")}`}` +
+        `${autoApproveFinal ? ", final approval auto-approved" : ""}; slots ${bindingLog})` +
         `${recipients.length === 0 ? "" : `; notifications go to ${recipients.join(", ")}`}`,
     );
-    this.#startRun(sessionId, new SessionGate(false), image, environment, grants);
+    this.#startRun(sessionId, new SessionGate(false), slots, grants);
     return this.getSession(sessionId);
+  }
+
+  /**
+   * Resolve and validate the per-Slot bindings of a launch (ticket 18),
+   * before anything is created. For each Slot of the Workflow: the binding
+   * the launch gave it, or the Workflow's default binding (a Slot with neither
+   * is `400 missing_slot_binding`); the Agent definition it names
+   * (`400 unknown_agent_definition` or `400 invalid_agent_definition`), whose
+   * Role must be the Slot's (`400 role_mismatch`); then the Slot's model
+   * (`binding.model ?? definition.model ?? request.model`), its Environment
+   * (`binding.environment ?? definition.environment ?? request.environment`),
+   * and its skills (`binding.skills ?? definition.skills`, plus the launch's
+   * own `skills`).
+   */
+  async #resolveBindings(
+    workflow: RegisteredWorkflow,
+    request: LaunchSessionRequest,
+  ): Promise<{ bindings: ResolvedSlotBinding[]; slots: Map<string, RunningSlot> }> {
+    const requested = (request.bindings ?? {}) as Record<string, SlotBinding | undefined>;
+    const slotIds = workflow.slots.map((slot) => slot.id);
+    for (const key of Object.keys(requested)) {
+      if (!slotIds.includes(key)) {
+        throw invalid(
+          `unknown Slot ${JSON.stringify(key)} for the ${workflow.name} Workflow (its Slots: ${slotIds.join(", ")})`,
+        );
+      }
+    }
+    const sessionSkills = this.#skills.requireForLaunch(request.skills ?? []);
+    const sessionSkillNames = sessionSkills.map((skill) => skill.name);
+    const bindings: ResolvedSlotBinding[] = [];
+    const slots = new Map<string, RunningSlot>();
+    const environmentCache = new Map<string, { environment: Environment; image: EnvironmentImage }>();
+    for (const slot of workflow.slots) {
+      const binding = requested[slot.id];
+      const definitionId = binding?.definition ?? workflow.defaultBindings?.[slot.id]?.definition;
+      if (definitionId === undefined) {
+        throw new FactoryError(
+          400,
+          "missing_slot_binding",
+          `the ${workflow.name} Workflow's Slot ${JSON.stringify(slot.id)} (${slot.role}) was not bound to an Agent ` +
+            `definition: give bindings.${slot.id}.definition; GET /api/agent-definitions lists the definitions`,
+        );
+      }
+      const definition = this.#definitions.resolveForLaunch(definitionId);
+      if (definition.role !== slot.role) {
+        throw new FactoryError(
+          400,
+          "role_mismatch",
+          `the Agent definition ${JSON.stringify(definition.id)} has the Role ${definition.role}, but the Slot ` +
+            `${JSON.stringify(slot.id)} of the ${workflow.name} Workflow requires a ${slot.role}`,
+        );
+      }
+      const model = binding?.model ?? definition.model ?? request.model;
+      resolveModel(model, { slot: slot.id, env: this.#env, providers: this.#providers });
+      const environmentRef = binding?.environment ?? definition.environment ?? request.environment;
+      const cacheKey = environmentRef ?? "";
+      let resolved = environmentCache.get(cacheKey);
+      if (resolved === undefined) {
+        const outcome = await this.#environments.resolveForLaunch(environmentRef);
+        resolved = {
+          environment: outcome.environment,
+          image: { tag: outcome.image.tag, hash: outcome.image.hash, built: outcome.image.built },
+        };
+        environmentCache.set(cacheKey, resolved);
+      }
+      // The binding's own `skills` replace the definition's defaults; the
+      // Session's launch skills apply to every Slot.
+      const extraSkills = binding?.skills ?? definition.skills;
+      this.#skills.requireForLaunch(extraSkills);
+      const skills = [...sessionSkillNames];
+      for (const name of extraSkills) if (!skills.includes(name)) skills.push(name);
+      const resolvedBinding: ResolvedSlotBinding = {
+        slot: slot.id,
+        role: slot.role,
+        definition: definition.id,
+        model,
+        environment: resolved.environment.id,
+        image: resolved.image.tag,
+        skills,
+        allowedTools: [...definition.allowedTools],
+      };
+      bindings.push(resolvedBinding);
+      slots.set(slot.id, { binding: resolvedBinding, environment: resolved.environment, image: resolved.image });
+    }
+    return { bindings, slots };
   }
 
   /** Turn the API's source into the store's: an archive names an upload, the store a file. */
@@ -1743,33 +1906,30 @@ export class Factory {
     if (unfinished.length === 0) return;
     for (const row of unfinished) {
       if (this.#running.has(row.id)) continue;
-      // The Session runs in the Environment it was launched in, with the image
-      // it ran in — an edit of that Environment since then does not move it.
-      let environment: Environment;
-      let image: EnvironmentImage;
+      const workflow = this.#workflows.get(row.workflow);
+      if (workflow === null) {
+        this.#failResume(row, `the Session runs the Workflow ${JSON.stringify(row.workflow)}, which this build does not have`);
+        continue;
+      }
+      // The Session runs in the Environments it was launched in, with the
+      // images it ran in — an edit of an Environment since then does not move
+      // it. A Session recorded before ticket 18 has no bindings: it gets the
+      // Workflow's default bindings with the Session's own model and
+      // Environment.
+      const bindings = row.bindings.length > 0 ? row.bindings : this.#fallbackBindings(row, workflow);
+      let slots: Map<string, RunningSlot>;
       try {
-        const resumed = await this.#resumeEnvironment(row);
-        environment = resumed.environment;
-        image = resumed.image;
+        slots = await this.#resumeSlots(workflow, bindings);
       } catch (error) {
         // Nothing to run in: the Session cannot be resumed, and saying so is
         // better than picking another Environment behind the Operator's back.
-        const message = errorMessage(error);
-        const safe = this.#secrets.redactAll(message);
-        this.#log(`session ${row.id}: cannot be resumed: ${safe}`);
-        this.#store.setSessionStatus(row.id, "failed", `the Session could not be resumed: ${safe}`);
-        this.#skills.removeSessionSkills(row.id);
-        // A Session that cannot be resumed has failed: its recipients are told
-        // (ticket 15), once, like any other failure.
-        this.#notifyForTransition(row.id, "session_failed", {
-          reason: `the Session could not be resumed: ${safe}`,
-          lookUpResult: true,
-        });
+        this.#failResume(row, `the Session could not be resumed: ${errorMessage(error)}`);
         continue;
       }
+      const primary = slots.values().next().value as RunningSlot | undefined;
       this.#log(
         `session ${row.id}: resuming (${row.status}${row.paused ? ", paused" : ""}) after the Factory restarted, ` +
-          `in environment ${environment.id} [${image.tag}]`,
+          `in environment ${primary?.environment.id ?? row.environment} [${primary?.image.tag ?? row.image ?? "?"}]`,
       );
       try {
         // A Container from before the crash may still be running, with the
@@ -1783,23 +1943,85 @@ export class Factory {
       // The Secrets the Session was granted are names on its row: the values
       // are read from the secrets file again as its Agents' tools run, so a
       // restarted Factory injects exactly the same ones.
-      this.#startRun(row.id, new SessionGate(row.paused), image, environment, row.secrets);
+      this.#startRun(row.id, new SessionGate(row.paused), slots, row.secrets);
     }
   }
 
-  /**
-   * What a Session that is being resumed runs in: its Environment and the
-   * image it ran in. The image has to be there (or, for the built-in default
-   * Environment, be buildable as it always was); anything else fails the
-   * Session's resume with a message that says why.
-   */
-  async #resumeEnvironment(row: SessionRow): Promise<{ environment: Environment; image: EnvironmentImage }> {
-    const stored = this.#store.getEnvironment(row.environment);
-    if (stored === null) {
-      throw new Error(`the Environment ${row.environment} of this Session no longer exists`);
+  /** A Session that cannot be resumed fails, once, with its redacted reason. */
+  #failResume(row: SessionRow, reason: string): void {
+    const safe = this.#secrets.redactAll(reason);
+    this.#log(`session ${row.id}: cannot be resumed: ${safe}`);
+    this.#store.setSessionStatus(row.id, "failed", safe);
+    this.#skills.removeSessionSkills(row.id);
+    // A Session that cannot be resumed has failed: its recipients are told
+    // (ticket 15), once, like any other failure.
+    this.#notifyForTransition(row.id, "session_failed", { reason: safe, lookUpResult: true });
+  }
+
+  /** A pre-ticket-18 Session's bindings: the Workflow's defaults with the Session's own model and Environment. */
+  #fallbackBindings(row: SessionRow, workflow: RegisteredWorkflow): ResolvedSlotBinding[] {
+    return workflow.slots.map((slot) => {
+      const definitionId = workflow.defaultBindings?.[slot.id]?.definition ?? slot.id;
+      let allowedTools: string[] = [...AGENT_GENERIC_TOOLS];
+      try {
+        const definition = this.#definitions.get(definitionId);
+        if (definition !== null) allowedTools = [...definition.allowedTools];
+      } catch {
+        // A broken definition file must not stop a Session resuming: the
+        // recorded transcript already holds its system prompt.
+      }
+      return {
+        slot: slot.id,
+        role: slot.role,
+        definition: definitionId,
+        model: row.model,
+        environment: row.environment,
+        image: row.image,
+        skills: row.skills.map((entry) => entry.name),
+        allowedTools,
+      };
+    });
+  }
+
+  /** Resolve the Environments and images of a resumed Session's Slots. */
+  async #resumeSlots(
+    workflow: RegisteredWorkflow,
+    bindings: readonly ResolvedSlotBinding[],
+  ): Promise<Map<string, RunningSlot>> {
+    const slots = new Map<string, RunningSlot>();
+    for (const slot of workflow.slots) {
+      const binding = bindings.find((entry) => entry.slot === slot.id);
+      if (binding === undefined) {
+        throw new Error(`it has no binding for the ${workflow.name} Slot ${JSON.stringify(slot.id)} (${slot.role})`);
+      }
+      if (binding.role !== slot.role) {
+        throw new Error(
+          `the binding of the Slot ${JSON.stringify(slot.id)} has the Role ${binding.role} but the ${workflow.name} ` +
+            `Workflow requires a ${slot.role}`,
+        );
+      }
+      const resumed = await this.#resumeEnvironment(binding.environment, binding.image);
+      slots.set(slot.id, { binding, environment: resumed.environment, image: resumed.image });
     }
-    let environment = this.#environments.get(row.environment);
-    const tag = row.image ?? environment.image;
+    return slots;
+  }
+
+  /**
+   * What a Slot of a Session that is being resumed runs in: its Environment
+   * and the image it ran in. The image has to be there (or, for the built-in
+   * default Environment, be buildable as it always was); anything else fails
+   * the Session's resume with a message that says why.
+   */
+  async #resumeEnvironment(
+    environmentId: string,
+    storedImage: string | null,
+  ): Promise<{ environment: Environment; image: EnvironmentImage }> {
+    const stored = this.#store.getEnvironment(environmentId);
+    if (stored === null) {
+      throw new Error(`the Environment ${environmentId} of this Session no longer exists`);
+    }
+    let environment = this.#environments.get(environmentId);
+    const tag = storedImage ?? environment.image;
     if (tag !== null && (await this.#containers.imageExists(tag))) {
       return {
         environment,
@@ -1807,7 +2029,7 @@ export class Factory {
       };
     }
     if (!environment.builtIn) {
-      throw new Error(`the image ${tag ?? "(none)"} of the Environment ${row.environment} is not in Podman's store`);
+      throw new Error(`the image ${tag ?? "(none)"} of the Environment ${environmentId} is not in Podman's store`);
     }
     // The built-in default Environment has always been built when it is needed.
     const outcome = await this.#environments.build(environment.id);
@@ -1817,7 +2039,7 @@ export class Factory {
     environment = outcome.environment;
     return {
       environment,
-      image: { tag: outcome.environment.image, hash: environment.dockerfileHash, built: outcome.environment.built },
+      image: { tag: outcome.environment.image, hash: environment.dockerfileHash, built: environment.built },
     };
   }
 
@@ -1973,8 +2195,7 @@ export class Factory {
   #startRun(
     sessionId: string,
     gate: SessionGate,
-    image: EnvironmentImage,
-    environment: Environment,
+    slots: Map<string, RunningSlot>,
     grants: readonly string[],
   ): void {
     if (this.#running.has(sessionId)) return;
@@ -1986,16 +2207,17 @@ export class Factory {
       approved: false,
       wake: null,
       active: null,
-      environment,
+      slots,
+      overlays: new Map(),
+      derivedPaths: [],
       agents: [],
       store: null,
-      workerOverlay: null,
       caches: null,
       grants: [...grants],
       done: Promise.resolve(),
     };
     this.#running.set(sessionId, running);
-    running.done = this.#run(running, image, environment)
+    running.done = this.#run(running)
       .catch((error: unknown) => {
         // `#run` reports its own failures; this is the last line of defence.
         if (error instanceof SessionAborted || running.aborted) {
@@ -2010,25 +2232,48 @@ export class Factory {
       });
   }
 
-  async #run(running: RunningSession, image: EnvironmentImage, environment: Environment): Promise<void> {
+  /**
+   * Run one Session's Workflow (ticket 18): open its Sandbox store, its
+   * Agents (each in its own Environment, with its Agent definition's tools)
+   * and the persistent views, then hand the state machine to the generic
+   * engine (`runWorkflow`). Everything after the engine — disposal, flatten,
+   * cleanup — is the same for every Workflow.
+   */
+  async #run(running: RunningSession): Promise<void> {
     const sessionId = running.id;
     const row = this.#store.getSession(sessionId);
     if (row === null) throw new Error(`the Session ${sessionId} disappeared from the store`);
+    const workflow = this.#workflows.get(row.workflow);
+    if (workflow === null) {
+      throw new Error(
+        `the Session ${sessionId} runs the Workflow ${JSON.stringify(row.workflow)}, which this build does not have`,
+      );
+    }
+    // The Slots of the Workflow, each with its launch binding, Environment and
+    // image: the bindings were resolved at launch and stored on the Session,
+    // so recovery rebuilds exactly the Agents the Session had.
+    const slotList = workflow.slots.map((slot) => {
+      const slotRun = running.slots.get(slot.id);
+      if (slotRun === undefined) {
+        throw new Error(
+          `the Session ${sessionId} has no binding for the ${workflow.name} Slot ${JSON.stringify(slot.id)} (${slot.role})`,
+        );
+      }
+      return { slot, binding: slotRun.binding, environment: slotRun.environment, image: slotRun.image };
+    });
+    const environments = [...new Map(slotList.map((entry) => [entry.environment.id, entry.environment])).values()];
+    running.derivedPaths = [...new Set(environments.flatMap((environment) => derivedPathsOf(environment)))];
+    const derivedPaths = running.derivedPaths;
     const root = sandboxStoreRoot(this.#home, sessionId);
-    const derivedPaths = derivedPathsOf(environment);
     const sandbox = fs.existsSync(storeFilePath(root))
       ? openSandbox({ root }, { log: this.#log, derivedPaths })
       : createSandbox({ root, source: { kind: "empty" } }, { log: this.#log, derivedPaths });
     running.store = sandbox;
-    const notesName = REVIEWER_NOTES;
-    // The Session's Cache path overlays: every Agent gets its own view over
-    // the shared caches, and none of them survives this run.
-    const caches = new SessionCaches({
-      home: this.#home,
-      sessionId,
-      cachePaths: environment.cachePaths,
-      log: this.#log,
-    });
+    // The Session's Cache path overlays: every Agent gets its own views over
+    // the shared caches of every Slot Environment, and none of them survives
+    // this run.
+    const cachePaths = [...new Set(environments.flatMap((environment) => environment.cachePaths))];
+    const caches = new SessionCaches({ home: this.#home, sessionId, cachePaths, log: this.#log });
     running.caches = caches;
     let completed = false;
 
@@ -2036,243 +2281,76 @@ export class Factory {
       this.#checkStopped(running);
       // Nothing of a previous run's per-Agent caches may survive into this one.
       caches.discardAgents();
-      // The worker works in its Overlay over the Sandbox stack. A resumed
-      // Session re-attaches the same Overlay, upper directory included.
-      const workerOverlay = sandbox.openOverlay({ id: "worker", label: "worker" });
-      running.workerOverlay = workerOverlay;
-      sandbox.openNotes(notesName);
+      // Each persistent Slot works in its own Overlay over the Sandbox stack
+      // (a resumed Session re-attaches the same Overlay, upper directory
+      // included); each Slot with Notes gets its Notes directory.
+      for (const { slot } of slotList) {
+        if (slot.overlay === "persistent") {
+          running.overlays.set(slot.id, sandbox.openOverlay({ id: slot.id, label: slot.id }));
+        }
+        if (slot.notes !== undefined) sandbox.openNotes(slot.notes);
+      }
       // The skills this Session's `/skills` view holds (the ones chosen at
       // launch and any the reviewer has approved since): a copy that is missing
       // is restored from the library when the library still has it, and what
-      // is actually there is listed in every Agent's system prompt.
-      const skillsListing = this.#skills.ensureSessionSkills(sessionId, row.skills);
+      // is actually there is listed in each Agent's system prompt — filtered
+      // to what its Slot was bound with (plus anything installed at runtime).
+      const sessionSkills = this.#skills.ensureSessionSkills(sessionId, row.skills);
+      const bindings = slotList.map((entry) => entry.binding);
       const agents = new Map<string, AgentRun>();
-      for (const { slot, role } of ONE_SHOT_SLOTS) {
-        const agentRow = this.#store.getAgent(sessionId, slot);
-        if (agentRow === null) throw new Error(`the Slot ${slot} has no Agent`);
+      const data: unknown = workflow.initialData();
+      const host = this.#workflowHost(running, workflow, agents, data);
+      for (const { slot, binding, environment, image } of slotList) {
+        const agentRow = this.#store.getAgent(sessionId, slot.id);
+        if (agentRow === null) throw new Error(`the Slot ${slot.id} has no Agent`);
+        const overlay = running.overlays.get(slot.id);
         agents.set(
-          slot,
-          this.#openAgent(running, agentRow, row.model, image, role, environment, caches, {
-            // The reviewer's Container is pointed at each round's fresh Review
-            // view before its phase starts; this placeholder is never mounted.
-            sandboxHost: role === "worker" ? workerOverlay.view : path.join(root, "views", "pending"),
-            ...(role === "reviewer" ? { notesHost: sandbox.openNotes(notesName) } : {}),
-            skillsListing,
+          slot.id,
+          this.#openAgent(running, {
+            agentRow,
+            slot,
+            binding,
+            modelSpec: binding.model,
+            environment,
+            image,
+            caches,
+            workflow,
+            host,
+            data,
+            // The Slot's persistent Overlay view; a scratch or review Slot's
+            // Container is pointed at the phase's view before its turn.
+            sandboxHost: overlay === undefined ? path.join(root, "views", "pending") : overlay.view,
+            ...(slot.notes === undefined ? {} : { notesHost: sandbox.openNotes(slot.notes) }),
+            definitionBody: this.#definitionBody(binding.definition),
+            skillsListing: slotSkillListing(binding, bindings, sessionSkills),
           }),
         );
       }
-      const worker = agents.get("worker");
-      const reviewer = agents.get("reviewer");
-      if (worker === undefined || reviewer === undefined) throw new Error("the one-shot Workflow needs both Slots");
 
-      // Freeze the worker's Overlay into a Checkpoint. The worker's Container
-      // goes first: the store unmounts and remounts the Overlay's view.
-      const freezeSubmission = async (roundNumber: number): Promise<Checkpoint> => {
-        await worker.container.remove();
-        return sandbox.checkpoint(workerOverlay, {
-          label: `worker round ${roundNumber}`,
-          key: `submit:${roundNumber}`,
-        });
-      };
-
-      // The one-shot Workflow's loop. Each worker phase ends with one of its
-      // two legal control tools: a result submission, or a skill proposal
-      // that the reviewer decides in a `reviewer_skill_review` phase before
-      // the worker carries on. Every causal chain has its own counter
-      // (worker handoffs, skill-review verdicts, result submissions), so a
-      // replayed transcript after a restart lands in the same phase: the
-      // counters follow the handoffs the transcript already holds.
-      const skillReviewViewId = "skillreview";
-      const runSkillReview = async (roundNumber: number, proposal: SkillProposal): Promise<Handoff> => {
-        this.#checkStopped(running);
-        const current = this.#store.getSession(sessionId);
-        const spec: PhaseSpec = {
-          agent: reviewer,
-          status: "reviewer_skill_review",
-          legal: [APPROVE_SKILL_INSTALL, REJECT_SKILL_INSTALL],
-          purpose: "skill-review",
-          round: roundNumber,
-          opening: () =>
-            reviewerSkillProposalMessage(proposal, roundNumber, {
-              library: this.#skills.find(proposal.name),
-              inSession: current?.skills.some((entry) => entry.name === proposal.name) ?? false,
-            }),
-        };
-        // A verdict already in the transcript is replayed without touching the
-        // reviewer's Container (nothing to ask the model).
-        const known = inspectPhase(reviewer.entries, {
-          slot: reviewer.slot,
-          legal: spec.legal,
-          purpose: spec.purpose,
-          round: spec.round,
-        });
-        if (known.handoff !== null) return await this.#phase(running, spec);
-        // A skill review reads the proposal, not the Sandbox: the reviewer
-        // gets a throw-away Overlay view over the current stack (its writes
-        // vanish), removed with its Container when the decision is in.
-        const overlay = sandbox.openOverlay({ id: skillReviewViewId, label: "skill review" });
-        try {
-          this.#pointSandboxAt(reviewer, overlay.view, environment);
-          return await this.#phase(running, spec);
-        } finally {
-          await reviewer.container.remove();
-          sandbox.discardOverlay(overlay);
-        }
-      };
-
-      let workerRound = 0;
-      let skillReviewRound = 0;
-      let reviewRound = 0;
-      let workerPurpose: "task" | "changes-requested" | "skill-approved" | "skill-rejected" = "task";
-      let changes: Handoff | null = null;
-      let skillOutcome:
-        | { installed: true; name: string; description: string }
-        | { installed: false; name: string; error: string }
-        | { installed: false; name: string; reason: string }
-        | null = null;
-      const openingForWorker = (): string => {
-        if (workerPurpose === "task") return workerTaskMessage(row.prompt);
-        if (workerPurpose === "changes-requested") {
-          return changesRequestedMessage(changes as Handoff);
-        }
-        const outcome = skillOutcome;
-        if (workerPurpose === "skill-approved") {
-          if (outcome !== null && outcome.installed) {
-            return skillApprovedMessage({ name: outcome.name, description: outcome.description });
-          }
-          return skillInstallFailedMessage(
-            outcome?.name ?? "",
-            outcome !== null && "error" in outcome ? outcome.error : "unknown error",
-          );
-        }
-        return skillRejectedMessage(
-          outcome?.name ?? "",
-          outcome !== null && "reason" in outcome ? outcome.reason : "(no reason given)",
-        );
-      };
-      let submission: Handoff | null = null;
-      let checkpoint: Checkpoint | null = null;
-      let stage: "worker" | "review" = "worker";
-      for (;;) {
-        this.#checkStopped(running);
-        if (stage === "worker") {
-          workerRound += 1;
-          const purpose = workerPurpose;
-          const handoff = await this.#phase(running, {
-            agent: worker,
-            status: "worker_working",
-            legal: [SUBMIT_RESULT, PROPOSE_SKILL_INSTALL],
-            purpose,
-            round: workerRound,
-            opening: openingForWorker,
-          });
-          if (handoff.tool === PROPOSE_SKILL_INSTALL) {
-            const proposed = skillProposalOf(handoff.params);
-            skillReviewRound += 1;
-            const verdict = await runSkillReview(skillReviewRound, proposed);
-            if (verdict.tool === APPROVE_SKILL_INSTALL) {
-              const outcome = await this.#installSkillForSession(running, proposed);
-              skillOutcome = outcome.ok
-                ? { installed: true, name: outcome.name, description: outcome.description }
-                : { installed: false, name: proposed.name, error: outcome.error };
-              workerPurpose = "skill-approved";
-              this.#log(
-                `session ${sessionId}: the reviewer approved installing the skill ${proposed.name}` +
-                  (outcome.ok ? "; it is in the Session's /skills view" : `; the install failed: ${outcome.error}`),
-              );
-            } else {
-              const reason = stringParam(verdict.params.reason, "(no reason given)");
-              skillOutcome = { installed: false, name: proposed.name, reason };
-              workerPurpose = "skill-rejected";
-              this.#log(`session ${sessionId}: the reviewer rejected installing the skill ${proposed.name}: ${reason}`);
-            }
-            continue;
-          }
-          // submit_result: freeze the worker's Overlay into a Checkpoint and
-          // hand it to the reviewer.
-          submission = handoff;
-          reviewRound += 1;
-          checkpoint = await freezeSubmission(reviewRound);
-          stage = "review";
-          continue;
-        }
-        if (submission === null || checkpoint === null) {
-          throw new Error("the one-shot Workflow reached a review with nothing submitted");
-        }
-        // Every review round gets a fresh Review view on the Checkpoint and
-        // the same persistent Notes directory.
-        const round = reviewRound;
-        const view: ReviewView = sandbox.openReviewView(checkpoint, { notes: notesName });
-        let verdict: Handoff;
-        try {
-          this.#pointSandboxAt(reviewer, view.view, environment);
-          verdict = await this.#phase(running, {
-            agent: reviewer,
-            status: "reviewer_reviewing",
-            legal: [ACCEPT_RESULT, REQUEST_RESULT_CHANGES],
-            purpose: "review",
-            round,
-            opening: () => reviewerTaskMessage(row.prompt, submission as Handoff, round),
-          });
-        } finally {
-          // The reviewer's Container holds the view mount: remove it, then
-          // discard the view (its writes vanish with the upper directory).
-          await reviewer.container.remove();
-          sandbox.discardView(view);
-        }
-        if (verdict.tool === ACCEPT_RESULT) break;
-        if (reviewRound >= MAX_REVIEW_ROUNDS) {
-          throw new Error(`the reviewer asked for changes ${MAX_REVIEW_ROUNDS} times; the Session is giving up`);
-        }
-        changes = verdict;
-        workerPurpose = "changes-requested";
-        stage = "worker";
-      }
-
-      // The reviewer accepted: the Notes are deleted, and the worker's
-      // Checkpoints are integrated fast-forward, in order, into the stack.
-      sandbox.deleteNotes(notesName);
-      for (const checkpointId of workerOverlay.checkpoints) {
-        const result = sandbox.integrate(sandbox.checkpointInfo(checkpointId), {
-          exclude: (path) => isDerivedPath(path, derivedPaths),
-        });
-        if (result.status === "conflict") {
-          throw new Error(
-            `Integration Conflict: the Checkpoint ${checkpointId} changes paths that moved in the Sandbox ` +
-              `since its base: ${result.paths.join(", ")}`,
-          );
-        }
-      }
-
-      // Final approval is either the launch flag's auto-approval or the
-      // Operator's, given through the API. While the Session waits for it, both
-      // Agents are idle — their Containers are stopped after the idle grace
-      // period — and a human message the Operator sends wakes the Agent it is
-      // addressed to (ticket 12).
-      if (!row.autoApproveFinal) {
-        this.#setStatus(running, "awaiting_final_approval");
-        this.#log(`session ${sessionId}: awaiting Final approval`);
-        // The Operator (and the Session's recipients) are told once per
-        // Session: "Final approval needed", with the accepted result inline.
-        this.#notifyForTransition(sessionId, "final_approval_needed", { result: resultOf(submission) });
-        await this.#awaitFinalApproval(running);
-        running.wake = null;
-      }
+      // The generic Workflow engine (ticket 18) drives the state machine. A
+      // recovery replays it from the initial state; every phase whose handoff
+      // is already in the transcript is answered from there, every effect is
+      // idempotent, and the data is rebuilt by the transitions on the way.
+      const outcome = await runWorkflow(workflow, host, data);
       this.#checkStopped(running);
+      if (outcome.outcome === "aborted") throw new SessionAborted();
+      if (outcome.outcome === "failed") {
+        throw new Error(outcome.message ?? `the ${workflow.name} Workflow ended in state ${outcome.state}`);
+      }
       // A completed Session has nothing left running: the Containers go
-      // first, then the worker's Overlay is discarded, the stack is flattened
-      // (a safe point: no view is mounted) and the status moves on.
+      // first, then every persistent Overlay is discarded, the stack is
+      // flattened (a safe point: no view is mounted) and the status moves on.
       await this.#disposeContainers(running);
-      sandbox.discardOverlay(workerOverlay);
+      for (const overlay of running.overlays.values()) sandbox.discardOverlay(overlay);
       sandbox.flatten();
       sandbox.close();
       completed = true;
       for (const agent of agents.values()) this.#store.setAgentStatus(sessionId, agent.slot, "done");
       this.#setStatus(running, "completed");
-      this.#log(
-        `session ${sessionId}: completed${row.autoApproveFinal ? " (Final approval auto-approved by the launch flag)" : ""}`,
-      );
-      this.#notifyForTransition(sessionId, "session_finished", { result: resultOf(submission) });
+      this.#log(`session ${sessionId}: ${outcome.log}`);
+      this.#notifyForTransition(sessionId, "session_finished", {
+        result: workflow.result?.(outcome.data) ?? null,
+      });
     } catch (error) {
       if (error instanceof SessionAborted || running.aborted) {
         this.#store.setSessionPaused(sessionId, false);
@@ -2304,17 +2382,22 @@ export class Factory {
           } catch (error) {
             this.#log(`session ${sessionId}: could not discard a Review view: ${errorMessage(error)}`);
           }
-          try {
-            if (running.workerOverlay !== null) sandbox.discardOverlay(running.workerOverlay);
-          } catch (error) {
-            this.#log(`session ${sessionId}: could not discard the worker Overlay: ${errorMessage(error)}`);
+          for (const overlay of running.overlays.values()) {
+            try {
+              sandbox.discardOverlay(overlay);
+            } catch (error) {
+              this.#log(`session ${sessionId}: could not discard the ${overlay.id} Overlay: ${errorMessage(error)}`);
+            }
           }
-          // A failed or aborted Session was never accepted: its reviewer's
-          // Notes must not pile up until the next daemon start sweeps them.
-          try {
-            sandbox.deleteNotes(notesName);
-          } catch (error) {
-            this.#log(`session ${sessionId}: could not delete its Notes: ${errorMessage(error)}`);
+          // A failed or aborted Session was never accepted: its Notes must not
+          // pile up until the next daemon start sweeps them.
+          for (const { slot } of slotList) {
+            if (slot.notes === undefined) continue;
+            try {
+              sandbox.deleteNotes(slot.notes);
+            } catch (error) {
+              this.#log(`session ${sessionId}: could not delete the ${slot.id} Notes: ${errorMessage(error)}`);
+            }
           }
           try {
             sandbox.close();
@@ -2337,7 +2420,7 @@ export class Factory {
       }
       // The Session's `/skills` view goes when it is over (completed, failed or
       // aborted). A graceful Factory shutdown keeps it for the resumed Session,
-      // like the worker's Overlay and the shared caches.
+      // like the persistent Overlays and the shared caches.
       if (completed || running.aborted || !running.closed) {
         try {
           this.#skills.removeSessionSkills(sessionId);
@@ -2353,6 +2436,202 @@ export class Factory {
         agent.transcript.close();
       }
     }
+  }
+
+  /** The Agent definition body a Slot's prompt is built from, or null when its file is gone or unreadable. */
+  #definitionBody(id: string): string | null {
+    try {
+      return this.#definitions.get(id)?.body ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  /** The Factory side of the Workflow engine: phases, status, Final approval, effects and logging. */
+  #workflowHost(
+    running: RunningSession,
+    workflow: RegisteredWorkflow,
+    agents: Map<string, AgentRun>,
+    data: unknown,
+  ): WorkflowEngineHost<unknown> {
+    const sessionId = running.id;
+    const row = this.#store.getSession(sessionId);
+    if (row === null) throw new Error(`the Session ${sessionId} disappeared from the store`);
+    const sandbox = running.store;
+    if (sandbox === null) throw new Error(`the Session ${sessionId} has no Sandbox store open`);
+    const effects: WorkflowHost = {
+      log: (line) => this.#log(`session ${sessionId}: ${line}`),
+      checkpoint: async (slotId, options) => {
+        const agent = agents.get(slotId);
+        const overlay = running.overlays.get(slotId);
+        if (agent === undefined || overlay === undefined) {
+          throw new Error(
+            `the ${workflow.name} Workflow asked to checkpoint the Slot ${JSON.stringify(slotId)}, which has no persistent Overlay`,
+          );
+        }
+        // The worker's Container goes first: the store unmounts and remounts
+        // the Overlay's view.
+        await agent.container.remove();
+        return sandbox.checkpoint(overlay, { label: options.label, key: options.key });
+      },
+      integrate: async (slotId) => {
+        const overlay = running.overlays.get(slotId);
+        if (overlay === undefined) {
+          throw new Error(
+            `the ${workflow.name} Workflow asked to integrate the Slot ${JSON.stringify(slotId)}, which has no persistent Overlay`,
+          );
+        }
+        for (const checkpointId of overlay.checkpoints) {
+          const result = sandbox.integrate(sandbox.checkpointInfo(checkpointId), {
+            exclude: (path) => isDerivedPath(path, running.derivedPaths),
+          });
+          if (result.status === "conflict") {
+            throw new Error(
+              `Integration Conflict: the Checkpoint ${checkpointId} changes paths that moved in the Sandbox ` +
+                `since its base: ${result.paths.join(", ")}`,
+            );
+          }
+        }
+      },
+      deleteNotes: async (name) => {
+        sandbox.deleteNotes(name);
+      },
+      installSkill: async (proposal) => await this.#installSkillForSession(running, proposal),
+      skillLookup: (name) => {
+        const current = this.#store.getSession(sessionId);
+        return {
+          library: this.#skills.find(name),
+          inSession: current?.skills.some((entry) => entry.name === name) ?? false,
+        };
+      },
+      validateSkillProposal: (params) => this.#validateSkillProposal(running, params),
+    };
+    return {
+      prompt: row.prompt,
+      autoApproveFinal: row.autoApproveFinal,
+      data: () => data,
+      runPhase: async (request: PhaseRequest) => {
+        const agent = agents.get(request.slot);
+        if (agent === undefined) {
+          throw new Error(
+            `the ${workflow.name} Workflow asked the Slot ${JSON.stringify(request.slot)} to act, but it has no Agent`,
+          );
+        }
+        return await this.#runPhase(running, workflow, agent, request);
+      },
+      setStatus: (state) => this.#setStatus(running, state),
+      awaitFinalApproval: async (_state, result) => {
+        // The Operator (and the Session's recipients) are told once per
+        // Session: "Final approval needed", with the accepted result inline.
+        this.#notifyForTransition(sessionId, "final_approval_needed", { result });
+        await this.#awaitFinalApproval(running);
+        running.wake = null;
+        // The wait also ends when the Session is aborted or the Factory stops.
+        this.#checkStopped(running);
+      },
+      effects,
+      log: (line) => this.#log(`session ${sessionId}: ${line}`),
+    };
+  }
+
+  /**
+   * Run one Agent phase of a Workflow state: open the state's view (unless
+   * the transcript already holds the phase's handoff), run the phase, and
+   * release the view afterwards.
+   */
+  async #runPhase(
+    running: RunningSession,
+    workflow: RegisteredWorkflow,
+    agent: AgentRun,
+    request: PhaseRequest,
+  ): Promise<Handoff> {
+    const spec: PhaseSpec = {
+      agent,
+      status: request.state,
+      legal: request.legal,
+      purpose: request.purpose,
+      round: request.round,
+      opening: () => request.text,
+    };
+    const inspection = inspectPhase(agent.entries, {
+      slot: agent.slot,
+      legal: request.legal,
+      purpose: request.purpose,
+      round: request.round,
+    });
+    // A phase the transcript already holds is answered from there: no view is
+    // opened and no model is asked.
+    if (inspection.handoff !== null) return await this.#phase(running, spec);
+    const view = await this.#openPhaseView(running, workflow, agent, request.view);
+    try {
+      return await this.#phase(running, spec);
+    } finally {
+      await view?.release();
+    }
+  }
+
+  /**
+   * Put an Agent's `/sandbox` at the view a state asks for: its Slot's own
+   * Overlay (persistent) or a throw-away one (scratch), or a fresh Review
+   * view on a Checkpoint. Returns what to release when the phase is over;
+   * a persistent Overlay's view needs nothing.
+   */
+  async #openPhaseView(
+    running: RunningSession,
+    workflow: RegisteredWorkflow,
+    agent: AgentRun,
+    viewRequest: ViewRequest | null,
+  ): Promise<{ release: () => Promise<void> } | null> {
+    const sandbox = running.store;
+    if (sandbox === null) return null;
+    const request: ViewRequest = viewRequest ?? { kind: "slot" };
+    const overlay = running.overlays.get(agent.slot);
+    if (request.kind === "slot") {
+      if (overlay !== undefined) {
+        ensureCacheMountPoints(overlay.view, agent.environment.cachePaths);
+        return null;
+      }
+      return await this.#openScratchOverlay(running, agent, { id: agent.slot, label: agent.slot });
+    }
+    if (request.kind === "scratch") {
+      return await this.#openScratchOverlay(running, agent, { id: request.id, label: request.label });
+    }
+    const checkpointId = request.checkpoint;
+    if (checkpointId.trim() === "") {
+      throw new Error(
+        `the ${workflow.name} state ${JSON.stringify(agent.control.status)} asked for a Review view with no Checkpoint`,
+      );
+    }
+    const review = sandbox.openReviewView(checkpointId, request.notes === undefined ? {} : { notes: request.notes });
+    await agent.container.remove();
+    this.#pointSandboxAt(agent, review.view, agent.environment);
+    return {
+      release: async (): Promise<void> => {
+        // The reviewer's Container holds the view mount: remove it, then
+        // discard the view (its writes vanish with the upper directory).
+        await agent.container.remove();
+        sandbox.discardView(review);
+      },
+    };
+  }
+
+  /** A throw-away Overlay over the current Sandbox stack for one phase; its writes vanish. */
+  async #openScratchOverlay(
+    running: RunningSession,
+    agent: AgentRun,
+    options: { id: string; label: string },
+  ): Promise<{ release: () => Promise<void> }> {
+    const sandbox = running.store;
+    if (sandbox === null) throw new Error(`the Session ${running.id} has no Sandbox store open`);
+    const overlay = sandbox.openOverlay(options);
+    await agent.container.remove();
+    this.#pointSandboxAt(agent, overlay.view, agent.environment);
+    return {
+      release: async (): Promise<void> => {
+        await agent.container.remove();
+        sandbox.discardOverlay(overlay);
+      },
+    };
   }
 
   /** Throw when the run must stop instead of doing more work. */
@@ -2512,26 +2791,46 @@ export class Factory {
     );
   }
 
+  /**
+   * Open one Agent of a Session: its Container (in its own Environment), its
+   * transcript (replayed, with interrupted calls answered), its model, its
+   * tools — the generic tools its Agent definition allows plus the Workflow's
+   * control tools — and its system prompt: the definition's body plus its
+   * Environment and its skills (ticket 18). On recovery the transcript already
+   * holds the system prompt the Agent was launched with, and that is the one
+   * used: editing a definition affects later Sessions only.
+   */
   #openAgent(
     running: RunningSession,
-    agentRow: AgentRow,
-    modelSpec: string,
-    image: EnvironmentImage,
-    role: AgentRole,
-    environment: Environment,
-    caches: SessionCaches,
-    views: { sandboxHost: string; notesHost?: string; skillsListing: readonly SkillListing[] },
+    input: {
+      agentRow: AgentRow;
+      slot: SlotSpec;
+      binding: ResolvedSlotBinding;
+      modelSpec: string;
+      environment: Environment;
+      image: EnvironmentImage;
+      caches: SessionCaches;
+      workflow: RegisteredWorkflow;
+      host: WorkflowEngineHost<unknown>;
+      data: unknown;
+      sandboxHost: string;
+      notesHost?: string;
+      definitionBody: string | null;
+      skillsListing: readonly SkillListing[];
+    },
   ): AgentRun {
+    const { agentRow, slot: slotSpec, binding, modelSpec, environment, image, caches, workflow, host, data } = input;
     const sessionId = running.id;
-    const slot = agentRow.slot;
+    const slot = slotSpec.id;
+    const role = slotSpec.role;
     const agentDir = path.join(this.#home, "sessions", sessionId, "agents", slot);
     fs.mkdirSync(agentDir, { recursive: true, mode: 0o700 });
     // This Agent's own Cache path views, over the Session's shared caches.
-    const agentCaches = caches.openAgent(slot);
+    const agentCaches = caches.openAgent(slot, environment.cachePaths);
     // The mount point of each cache view has to exist in the Sandbox view: the
     // mount itself is what the Agent writes into, and the store leaves a Cache
     // path out of its changes, Checkpoints and flatten.
-    ensureCacheMountPoints(views.sandboxHost, environment.cachePaths);
+    ensureCacheMountPoints(input.sandboxHost, environment.cachePaths);
     const helpers = this.#harnessHelpers();
     const container = new ManagedContainer({
       runtime: this.#containers,
@@ -2539,11 +2838,12 @@ export class Factory {
         sessionId,
         slot,
         image: image.tag,
-        // The worker's /sandbox is its Overlay view; the reviewer's is a fresh
-        // Review view per round; the reviewer also gets its persistent Notes.
-        sandbox: { host: views.sandboxHost, readOnly: false },
+        // A persistent Slot's /sandbox is its Overlay view; a scratch or
+        // review Slot's is pointed at each phase's fresh view; a Slot with
+        // Notes also gets its persistent Notes directory.
+        sandbox: { host: input.sandboxHost, readOnly: false },
         scratch: { host: path.join(agentDir, "scratch") },
-        ...(views.notesHost === undefined ? {} : { notes: { host: views.notesHost } }),
+        ...(input.notesHost === undefined ? {} : { notes: { host: input.notesHost } }),
         ...(agentCaches.mounts.length === 0 ? {} : { caches: agentCaches.mounts }),
         // The Session's skills, mounted read-only at /skills (ticket 10). The
         // host directory is bound in by path, so a skill installed into it at
@@ -2574,6 +2874,13 @@ export class Factory {
     // a crash interrupted so the model hears about them.
     const entries: TranscriptEntry[] = [...transcript.existing];
     const history: Message[] = entries.map((entry) => entry.message as Message);
+    // A failed or aborted turn (a request that failed or was cut off while the
+    // Factory stopped) is recorded in the transcript for the record, but it is
+    // no turn of the conversation: pi cannot continue a conversation whose
+    // last message is an assistant failure, and the model must not be shown a
+    // half-answer it never finished. The transcript keeps the entry; the
+    // replayed history leaves it out.
+    while (history.length > 0 && isFailedTurn(history[history.length - 1] as Message)) history.pop();
     for (const call of openToolCalls(history)) {
       const message = interruptedToolResult(call);
       const interrupted = transcript.append({ source: "tool", message });
@@ -2595,36 +2902,55 @@ export class Factory {
     });
     const control = newControlState();
     const conversationRef: { current: AgentConversation | null } = { current: null };
-    // A Session's grants are Session-wide: the worker and the reviewer both
-    // get them, on every tool exec, and nowhere else (never in the Container's
-    // own environment). The values are looked up per exec, so a replaced value
+    // A Session's grants are Session-wide: every Agent of it gets them, on
+    // every tool exec, and nowhere else (never in the Container's own
+    // environment). The values are looked up per exec, so a replaced value
     // applies to the next call and a deleted Secret stops being injected.
     const agentToolsContainer = containerWithSecretEnv(container, () => secretEnvOf(grantedSecrets()));
+    // The Agent definition's allowed tools filter the generic tools; the
+    // Workflow's control tools are always offered (an illegal one is refused
+    // with a correction when it is called).
+    const allowed = new Set(binding.allowedTools);
+    const genericTools = makeGenericTools({
+      container: agentToolsContainer,
+      log: this.#log,
+      redact: (): Redactor => new Redactor(grantedSecrets()),
+    }).filter((tool) => allowed.has(tool.name));
     const tools: AgentTool[] = [
-      ...makeGenericTools({
-        container: agentToolsContainer,
-        log: this.#log,
-        redact: (): Redactor => new Redactor(grantedSecrets()),
-      }),
-      ...bindControlTools(ONE_SHOT_CONTROL_TOOLS, {
+      ...genericTools,
+      ...bindControlTools(workflow.controlTools, {
         slot,
+        role,
         state: control,
         toolCallsInCurrentTurn: () => conversationRef.current?.toolCallsInCurrentTurn() ?? 0,
         onIllegal: ({ tool, reason }) => this.#log(`session ${sessionId}: ${slot} called ${tool} illegally: ${reason}`),
-        validateTool: (tool, params) =>
-          tool === PROPOSE_SKILL_INSTALL ? this.#validateSkillProposal(running, params) : null,
+        // The current state's own check of a control tool's arguments (ticket
+        // 10: a skill proposal; ticket 18: per-state validators).
+        validateTool: (tool, params) => {
+          const state = workflow.states[control.status];
+          if (state === undefined || state.kind !== "agent" || state.validate === undefined) return null;
+          return state.validate(tool, params, { data, prompt: host.prompt, host: host.effects });
+        },
       }),
     ];
+    // The system prompt: the definition's body plus the Environment and the
+    // Slot's skills. A recovered Agent keeps the prompt in its transcript.
+    const replayedPrompt = systemPromptOf(entries[0]);
+    let systemPrompt: string;
+    if (replayedPrompt !== null) {
+      systemPrompt = replayedPrompt;
+    } else {
+      if (input.definitionBody === null) {
+        throw new Error(
+          `the Agent definition ${JSON.stringify(binding.definition)} of Slot ${slot} is missing or unreadable, ` +
+            "and the Agent has no system prompt in its transcript yet",
+        );
+      }
+      systemPrompt = systemPromptFor(input.definitionBody, environment, input.skillsListing);
+    }
     const conversation = this.#runtime.open({
       slot,
-      // The Environment's agent-facing description (ticket 08) is part of every
-      // Agent's system prompt, with its Cache paths and nested-Podman flag; the
-      // Session's skills are listed next to it (ticket 10).
-      systemPrompt: systemPromptFor(
-        role === "worker" ? WORKER_SYSTEM_PROMPT : REVIEWER_SYSTEM_PROMPT,
-        environment,
-        views.skillsListing,
-      ),
+      systemPrompt,
       model,
       tools,
       ...(history.length === 0 ? {} : { history }),
@@ -2671,6 +2997,9 @@ export class Factory {
     const agent: AgentRun = {
       slot,
       role,
+      spec: slotSpec,
+      environment,
+      image,
       agentId: agentRow.id,
       container,
       transcript,
@@ -2688,7 +3017,7 @@ export class Factory {
   }
 
   /**
-   * Point an Agent's `/sandbox` at another host view (the reviewer gets a fresh
+   * Point an Agent's `/sandbox` at another host view (a reviewer gets a fresh
    * Review view every round) and make sure the Cache paths' mount points exist
    * in it: the Container is removed first, so a running mount never moves.
    */
@@ -2904,43 +3233,45 @@ export class Factory {
   /**
    * The Sandbox view an Agent sees during a human-message turn (ticket 12).
    *
-   * The worker's is its own Overlay, as it has been all Session, so everything
-   * it wrote is there. The reviewer's last Review view was discarded with its
-   * review round: it gets a throw-away Overlay over the current Sandbox stack,
-   * discarded with the turn (whatever it writes there vanishes, as in a review
-   * round). The reviewer also binds its **Notes** at `/notes`, and those were
-   * deleted when the reviewer accepted the result: a Container cannot start
-   * with a bind mount whose host directory is gone, so the Notes are opened
-   * again for the turn — empty — and deleted again with it. Returns what to
-   * release when the turn is over.
+   * A Slot with a persistent Overlay keeps its own Overlay, as it has all
+   * Session, so everything it wrote is there. A scratch Slot's last Review
+   * view was discarded with its review round: it gets a throw-away Overlay
+   * over the current Sandbox stack, discarded with the turn (whatever it
+   * writes there vanishes, as in a review round). A Slot with Notes also binds
+   * them at `/notes`, and those may have been deleted when the result was
+   * accepted: a Container cannot start with a bind mount whose host directory
+   * is gone, so the Notes are opened again for the turn — empty — and deleted
+   * again with it. Returns what to release when the turn is over.
    */
   async #humanTurnView(
     running: RunningSession,
     agent: AgentRun,
   ): Promise<{ release: () => Promise<void> } | null> {
-    const environment = running.environment;
     const sandbox = running.store;
-    if (environment === null || sandbox === null) return null;
-    if (agent.role === "worker") {
-      ensureCacheMountPoints(agent.container.spec.sandbox.host, environment.cachePaths);
+    if (sandbox === null) return null;
+    if (agent.spec.overlay === "persistent") {
+      ensureCacheMountPoints(agent.container.spec.sandbox.host, agent.environment.cachePaths);
       return null;
     }
-    sandbox.openNotes(REVIEWER_NOTES);
+    const notesName = agent.spec.notes;
+    if (notesName !== undefined) sandbox.openNotes(notesName);
     const overlay = sandbox.openOverlay({ label: "operator message" });
     await agent.container.remove();
-    this.#pointSandboxAt(agent, overlay.view, environment);
+    this.#pointSandboxAt(agent, overlay.view, agent.environment);
     return {
       release: async (): Promise<void> => {
         try {
           await agent.container.remove();
         } finally {
           sandbox.discardOverlay(overlay);
-          try {
-            sandbox.deleteNotes(REVIEWER_NOTES);
-          } catch (error) {
-            this.#log(
-              `session ${running.id}: could not delete the reviewer's Notes after a human-message turn: ${errorMessage(error)}`,
-            );
+          if (notesName !== undefined) {
+            try {
+              sandbox.deleteNotes(notesName);
+            } catch (error) {
+              this.#log(
+                `session ${running.id}: could not delete the ${agent.slot} Notes after a human-message turn: ${errorMessage(error)}`,
+              );
+            }
           }
         }
       },
@@ -3063,7 +3394,7 @@ export class Factory {
     return recorded as Handoff;
   }
 
-  #setStatus(running: RunningSession, status: SessionStatus, error: string | null = null): void {
+  #setStatus(running: RunningSession, status: string, error: string | null = null): void {
     this.#store.setSessionStatus(running.id, status, error);
     if (isTerminalStatus(status)) this.#store.setSessionPaused(running.id, false);
   }

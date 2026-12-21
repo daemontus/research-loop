@@ -52,6 +52,8 @@ export interface ControlToolSpec {
 export interface BindControlToolsOptions {
   /** The Slot of the Agent that gets the tools. */
   slot: string;
+  /** The Role of the Agent that gets the tools: a control tool whose Roles do not include it is refused. */
+  role: AgentRole;
   /** The live Workflow state, shared with the code that runs the phase. */
   state: ControlState;
   /** How many tool calls the assistant turn being executed holds. */
@@ -84,8 +86,11 @@ export function invalidReason(
   if (state.activeSlot !== slot) {
     return `it is not the ${slot}'s turn (${state.activeSlot === null ? "nothing is running" : `${state.activeSlot} is working`}).`;
   }
-  if (!spec.roles.includes(slot as AgentRole)) {
-    return `${spec.name} belongs to the ${spec.roles.join(" or ")} Role; you are the ${slot}.`;
+  if (!spec.roles.includes(options.role)) {
+    return (
+      `${spec.name} belongs to the ${spec.roles.join(" or ")} Role; ` +
+      `you are the ${options.role}${slot !== options.role ? ` (Slot ${slot})` : ""}.`
+    );
   }
   if (!state.legal.includes(spec.name)) {
     return `${spec.name} is not a legal control tool in the state ${state.status}.`;

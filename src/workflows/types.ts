@@ -1,0 +1,221 @@
+/**
+ * What a Workflow is (ticket 18): TypeScript code in the bundle that declares
+ * its **Slots** (each requiring a Role), its **Control tools**, and the
+ * **state machine** that moves a Session from state to state.
+ *
+ * A Workflow is author code, never data: it is not editable in the Dashboard
+ * (`docs/v2/SPEC.md` → Out of Scope), and it runs only inside the Factory, so
+ * a Workflow's transitions can ask the Factory for the handful of effects a
+ * Session has — freeze a Checkpoint, integrate it fast-forward, delete Notes,
+ * install a skill — and nothing else. Everything else (pause, resume, abort,
+ * human messages, idle Containers, recovery from transcripts) is engine-level
+ * and identical for every Workflow.
+ *
+ * See `docs/v2/workflows.md` for the guide, and `one-shot.ts` for the worked
+ * example.
+ */
+import type { AgentRole, Skill, TranscriptPurpose } from "../schema.ts";
+import type { Handoff } from "../sessions/control-tools.ts";
+import type { ControlToolSpec } from "../sessions/control-tools.ts";
+import type { AcceptedResult } from "../notifications/content.ts";
+
+/**
+ * One Slot of a Workflow: a named position that requires a Role and is filled
+ * at launch by an Agent definition whose Role matches.
+ */
+export interface SlotSpec {
+  /** The Slot's id, unique within the Workflow (e.g. `worker`, `reviewer`). */
+  id: string;
+  /** The Role an Agent bound to this Slot must have. */
+  role: AgentRole;
+  /** Human-readable name, for the Dashboard and messages. */
+  name: string;
+  /**
+   * How the Slot's Agent sees the Sandbox when it is not reviewing a
+   * Checkpoint: `persistent` gives it one Overlay of its own for the whole
+   * Session (its work is checkpointed from it); `scratch` gives it a fresh
+   * throw-away view whenever it acts (its writes vanish).
+   */
+  overlay: "persistent" | "scratch";
+  /** The name of the Notes directory the Slot's Agent gets at `/notes`, if any. */
+  notes?: string;
+}
+
+/** What a Slot proposes to install: a skill's name, why, and an optional skills.sh source. */
+export interface SkillProposal {
+  name: string;
+  reason: string;
+  from?: string;
+}
+
+/** What installing an approved skill produced: the skill, or why it could not be installed. */
+export type SkillInstallOutcome =
+  | { ok: true; name: string; description: string }
+  | { ok: false; error: string };
+
+/** What the Factory knows about a skill when a reviewer decides a proposal. */
+export interface SkillProposalContext {
+  /** The library record, when the Skill library holds the skill. */
+  library: Skill | null;
+  /** True when the Session's `/skills` view already holds the skill. */
+  inSession: boolean;
+}
+
+/** The Sandbox view an Agent acts in during one state. */
+export type ViewRequest =
+  /** The Slot's own overlay: persistent, or a throw-away scratch view. */
+  | { kind: "slot" }
+  /** A throw-away Overlay over the current Sandbox stack; its writes vanish. */
+  | { kind: "scratch"; id: string; label: string }
+  /** A fresh Review view on a Checkpoint, with the Slot's Notes when it has any. */
+  | { kind: "review"; checkpoint: string; notes?: string };
+
+/**
+ * The actions a Workflow author may call: the Factory's effects. Every one is
+ * idempotent or safe to repeat, because a restart replays the transitions
+ * that already ran (a `checkpoint` with the same key returns the Checkpoint it
+ * froze, `integrate` of an integrated Checkpoint changes nothing, installing a
+ * Session skill that is already there is a no-op).
+ */
+export interface WorkflowHost {
+  /** A log line for the daemon log; the Factory prefixes the Session id. */
+  log(line: string): void;
+  /**
+   * Freeze the Slot's persistent Overlay into a Checkpoint. The Slot's
+   * Container is removed first (the store remounts the Overlay's view). The
+   * `key` makes it idempotent across a recovery replay.
+   */
+  checkpoint(slot: string, options: { key: string; label: string }): Promise<{ id: string }>;
+  /**
+   * Integrate every Checkpoint of the Slot's persistent Overlay into the
+   * Sandbox stack, fast-forward only. A Conflict throws (the Session fails
+   * with a message naming the paths): there is no automatic content merge.
+   */
+  integrate(slot: string): Promise<void>;
+  /** Delete a Notes directory (its name is the Slot's `notes`). */
+  deleteNotes(name: string): Promise<void>;
+  /** Install a skill the reviewer approved into the Session's `/skills` view. Never throws. */
+  installSkill(proposal: SkillProposal): Promise<SkillInstallOutcome>;
+  /** What the Factory knows about a skill for this Session (for a reviewer's decision message). */
+  skillLookup(name: string): SkillProposalContext;
+  /**
+   * The Factory's own check of a `propose_skill_install` call: a safe skill
+   * name, a reason, and a skill that is either in the library or names a
+   * skills.sh source. Returns why the call is refused, or null when it is fine.
+   */
+  validateSkillProposal(params: Record<string, unknown>): string | null;
+}
+
+/** What a state's opening message is: the Factory message that starts a visit to the state. */
+export interface OpeningMessage {
+  /** Why the Factory sent it (recorded on the transcript entry). */
+  purpose: TranscriptPurpose;
+  text: string;
+}
+
+/** The context an Agent state's `opening` computes its message from. */
+export interface OpeningContext<D> {
+  data: D;
+  /** The Session's prompt (what the Operator asked for). */
+  prompt: string;
+  /** Which visit to this state this is, 1-based (the state's round). */
+  visit: number;
+  host: WorkflowHost;
+}
+
+/** The context a transition runs in. */
+export interface TransitionContext<D> {
+  /** The Workflow's data for this run: rebuild it as you go (recovery replays every transition). */
+  data: D;
+  /** The accepted control tool call that ended the phase. */
+  handoff: Handoff;
+  /** The Factory's effects. */
+  host: WorkflowHost;
+  prompt: string;
+  autoApproveFinal: boolean;
+}
+
+/** The context a state's own argument check runs in. */
+export interface ValidateContext<D> {
+  data: D;
+  prompt: string;
+  host: WorkflowHost;
+}
+
+/** An Agent acts in this state: one Slot's turn, until a legal control tool ends it. */
+export interface AgentState<D> {
+  kind: "agent";
+  /** The Slot whose Agent acts (it must be one of the Workflow's Slots). */
+  slot: string;
+  /** The control tools legal in this state (declared in the Workflow's `controlTools`). */
+  legal: readonly string[];
+  /** The view the Agent acts in; omitted means the Slot's own (`{ kind: "slot" }`). */
+  view?: (data: D) => ViewRequest;
+  /** The message that opens each visit to this state. */
+  opening: (context: OpeningContext<D>) => OpeningMessage;
+  /**
+   * The state's own check of a control tool's arguments, run after the
+   * engine's checks (right Role, this state, alone in its turn). Return why
+   * the call is refused, or null.
+   */
+  validate?: (tool: string, params: Record<string, unknown>, context: ValidateContext<D>) => string | null;
+  /**
+   * Apply the accepted handoff: mutate `data` (so a recovery replay rebuilds
+   * it), run any effects through `host`, and return the next state's id.
+   * Throwing fails the Session with the message.
+   */
+  transition: (context: TransitionContext<D>) => string | Promise<string>;
+}
+
+/** The Session waits here for the Operator's Final approval. */
+export interface FinalApprovalState<D> {
+  kind: "final-approval";
+  /** The log line written on entering the state, without the Session prefix (e.g. `awaiting Final approval`). */
+  log: string;
+  /** The next state's id once the Operator gives Final approval. */
+  onApproved: (context: { data: D; host: WorkflowHost; prompt: string }) => string | Promise<string>;
+}
+
+/** A state a Session ends in. */
+export interface TerminalState<D> {
+  kind: "terminal";
+  outcome: "completed" | "failed" | "aborted";
+  /** Why a failed state failed (the Session's error). */
+  message?: string;
+  /** The log line written on reaching the state, without the Session prefix. */
+  log?: (context: { data: D; autoApproveFinal: boolean }) => string;
+}
+
+/** One state of a Workflow's state machine. Its id is also the Session status the Factory writes. */
+export type WorkflowState<D> = AgentState<D> | FinalApprovalState<D> | TerminalState<D>;
+
+/**
+ * A Workflow: Slots, Control tools, and a state machine. `D` is the
+ * Workflow's own data — whatever a transition needs to carry from one state to
+ * the next. It must be rebuilt from scratch by replaying the transitions, so
+ * `initialData` returns a fresh value and transitions only mutate their own
+ * `data`.
+ */
+export interface WorkflowDefinition<D = unknown> {
+  /** The Workflow's name; `WorkflowName` in the API schema lists the built-ins. */
+  name: string;
+  /** One line describing the Workflow, for `GET /api/workflows`. */
+  title: string;
+  /** The Workflow's Slots, in the order a launch binds them. */
+  slots: readonly SlotSpec[];
+  /** Every Control tool the Workflow offers, its Roles and its parameters. */
+  controlTools: readonly ControlToolSpec[];
+  /**
+   * The default binding of each Slot: the Agent definition a launch uses when
+   * it names none. A Slot with no default binding must be bound at launch.
+   */
+  defaultBindings?: Readonly<Record<string, { definition: string }>>;
+  /** The state a Session starts in. */
+  initialState: string;
+  /** A fresh data value for one run (also the start of a recovery replay). */
+  initialData: () => D;
+  /** The states, keyed by state id (which is the Session status while it is in the state). */
+  states: Readonly<Record<string, WorkflowState<D>>>;
+  /** The accepted result a notification carries inline, read from the data (ticket 15). */
+  result?: (data: D) => AcceptedResult | null;
+}

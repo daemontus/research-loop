@@ -1,0 +1,431 @@
+# Writing a Workflow
+
+A **Workflow** says which **Slots** take part in a Session, which control tools
+move it from state to state, and what the Factory does at every handoff. It is
+**TypeScript code in the bundle**:
+
+- a Workflow is a module under `src/workflows/` — never data, and not editable
+  in the Dashboard (see `docs/v2/SPEC.md` → Out of Scope);
+- it is registered in `src/workflows/registry.ts` and its name is added to the
+  `WorkflowName` union in `src/schema.ts` (the API schema and the CLI's
+  `--workflow` check both read that union);
+- the Agents that fill its Slots are **Agent definitions** — Markdown files
+  with frontmatter, edited in the Dashboard (`#/agents`) and bound to the
+  Slots at launch.
+
+`src/workflows/one-shot.ts` is the worked example: the whole one-shot flow in
+one file.
+
+## Slots and Roles
+
+```ts
+import type { SlotSpec } from "./types.ts";
+
+const slots: readonly SlotSpec[] = [
+  { id: "worker", role: "worker", name: "Worker", overlay: "persistent" },
+  { id: "reviewer", role: "reviewer", name: "Reviewer", overlay: "scratch", notes: "reviewer" },
+];
+```
+
+- **`id`** is the Slot's name in the API (`bindings.worker`,
+  `GET /api/workflows`, the Agent's `slot` on the Session).
+- **`role`** is the Role a bound Agent definition must have: `worker`,
+  `reviewer`, `orchestrator` or `planner`. Binding a definition of another
+  Role is `400 role_mismatch` at launch, before anything is created.
+- **`overlay: "persistent"`** gives the Slot one Overlay of its own for the
+  whole Session: its work accumulates there and Checkpoints are frozen from it.
+  **`"scratch"`** gives it a throw-away view whenever it acts (its writes
+  vanish).
+- **`notes`** is the name of the Notes directory the Slot's Agent gets at
+  `/notes` (reviewers keep their Notes across rounds; the Workflow decides when
+  to delete them).
+
+A launch binds every Slot to an Agent definition (see "How bindings, model,
+Environment and skills reach an Agent" below). A Workflow may declare
+`defaultBindings` for Slots the Operator usually does not change:
+
+```ts
+defaultBindings: { worker: { definition: "worker" }, reviewer: { definition: "reviewer" } },
+```
+
+A Slot with neither a launch binding nor a default is `400
+missing_slot_binding`.
+
+## Control tools
+
+A Control tool is a tool the Agent calls to hand over; the Workflow validates
+every call. Declare them with TypeBox parameters (the same schemas the model
+sees):
+
+```ts
+import { Type } from "typebox";
+import type { ControlToolSpec } from "../sessions/control-tools.ts";
+
+const tools: readonly ControlToolSpec[] = [
+  {
+    name: "submit_result",
+    label: "Submit Result",
+    description: "Hand your result to the reviewer. ...",
+    roles: ["worker"],
+    parameters: Type.Object({
+      summary: Type.String(),
+      report: Type.String(),
+    }),
+    accepted: "Your result was submitted to the reviewer. End your turn and wait for its verdict.",
+  },
+];
+```
+
+- **`roles`** is which Roles may call the tool. Every Agent of the Session is
+  offered every control tool of the Workflow, so a wrong-Role call gets a
+  correction rather than a missing tool.
+- **`accepted`** is the tool result the Agent sees when the call is legal. A
+  legal call **ends the Agent's turn** (`terminate: true`).
+- The binder (`bindControlTools` in `src/sessions/control-tools.ts`) refuses an
+  illegal call and changes nothing:
+
+  | Illegal move | `Correction:` message starts |
+  | --- | --- |
+  | not the active Slot's turn | `it is not the <slot>'s turn (<slot> is working).` |
+  | the wrong Role | `<tool> belongs to the <role> Role; you are the <role>.` |
+  | a tool that is not legal in the state | `<tool> is not a legal control tool in the state <state>.` |
+  | called alongside other tools in the turn | `a control tool must be the only tool call in its turn, and this turn calls <n> tools.` |
+  | a second control tool in one turn | `you already called <tool> in this turn; a turn takes one control tool call.` |
+  | the state's own check refused the arguments | whatever the state's `validate` returned |
+
+  Every correction ends with `Nothing changed, and the Session has not moved
+  on. Legal control tools for you now: <list>.` and is an error tool result, so
+  the model can call a legal tool on its own.
+- A turn that ends **without** any control tool is not an error: the Factory
+  sends a nudge (`nudgeMessage`, purpose `nudge`) naming the state and the
+  legal tools, and fails the phase after `MAX_NUDGES` (3) turns without one.
+
+## States: the state machine
+
+A Workflow lists its states by id. **A state's id is the Session status the
+Factory writes while the Session is in it** — `worker_working`,
+`reviewer_reviewing`, `awaiting_final_approval`, `completed`, ... — so the
+Dashboard's status badge is the Workflow's state.
+
+There are three kinds of state:
+
+```ts
+import type { WorkflowDefinition } from "./types.ts";
+
+const workflow: WorkflowDefinition<MyData> = {
+  name: "my-workflow",
+  title: "One line for GET /api/workflows",
+  slots,
+  controlTools: tools,
+  initialState: "worker_working",
+  initialData: () => ({ /* a fresh data value for one run */ }),
+  states: {
+    worker_working: {
+      kind: "agent",
+      slot: "worker",
+      legal: ["submit_result"],
+      opening: ({ prompt, visit }) => ({ purpose: "task", text: `## Task\n${prompt}\n\n...` }),
+      transition: async ({ data, handoff, host }) => {
+        await host.checkpoint("worker", { key: "submit:1", label: "the worker's result" });
+        return "reviewer_reviewing";
+      },
+    },
+    awaiting_final_approval: {
+      kind: "final-approval",
+      log: "awaiting Final approval",
+      onApproved: () => "completed",
+    },
+    completed: { kind: "terminal", outcome: "completed", log: () => "completed" },
+  },
+};
+```
+
+### An `agent` state
+
+- **`slot`** names the Slot whose Agent acts (one Agent acts at a time).
+- **`legal`** lists the control tools legal in this state. Each must be
+  declared in `controlTools` and its `roles` must include the Slot's Role:
+  `validateWorkflowDefinition` throws on a definition that gets this wrong.
+- **`opening({ data, prompt, visit, host })`** returns the Factory message that
+  starts each visit: `{ purpose, text }`. `purpose` is one of the transcript
+  purposes (`task`, `review`, `changes-requested`, `nudge`, `skill-review`,
+  `skill-approved`, `skill-rejected`, `human`) and is what transcript recovery
+  looks for. `visit` is 1-based: the nth time this state is entered in the run.
+- **`view(data)`** (optional) picks the Sandbox view the Agent acts in:
+  - `{ kind: "slot" }` (the default) — the Slot's own Overlay: its persistent
+    one, or a throw-away scratch view for a `scratch` Slot;
+  - `{ kind: "scratch", id, label }` — a throw-away Overlay over the current
+    Sandbox stack, discarded when the phase ends;
+  - `{ kind: "review", checkpoint, notes? }` — a fresh Review view on a
+    Checkpoint plus the Slot's Notes. The `reviewer_reviewing` state of the
+    one-shot uses `{ kind: "review", checkpoint: data.checkpointId, notes:
+    "reviewer" }`.
+- **`validate(tool, params, { data, prompt, host })`** (optional) is the
+  state's own check of a control tool's arguments, run after the engine's
+  checks. Return a reason to refuse the call (it becomes a `Correction:`) or
+  null. The one-shot's `worker_working` calls `host.validateSkillProposal` for
+  `propose_skill_install`.
+- **`transition({ data, handoff, host, prompt, autoApproveFinal })`** runs
+  after a legal handoff. It **mutates `data`**, calls the Factory's effects
+  through `host`, and returns the **next state's id**. Throwing fails the
+  Session with the message (a Conflict is one of those: see "Effects").
+
+### A `final-approval` state
+
+The Session waits for the Operator's Final approval (`awaiting_final_approval`
+in the one-shot). `log` is the daemon log line; `onApproved` returns the next
+state's id. The Factory raises the `final_approval_needed` notification with
+`workflow.result(data)` inline. While the Session waits, a human message the
+Operator sends wakes the Agent it is addressed to without leaving the state.
+
+### A `terminal` state
+
+`outcome` is `completed`, `failed` or `aborted`. `log(data, autoApproveFinal)`
+is the daemon log line (defaults to the outcome). A `failed` state may carry a
+`message` for the Session's `error`. Every Workflow must have a `completed`
+terminal state.
+
+The rest of a Session's life is **engine-level**, identical for every Workflow:
+pausing and resuming (the pause gate holds new model requests), aborting,
+human messages, the idle-monitor stopping Containers, and recovery from
+transcripts.
+
+## Effects: what a transition may ask the Factory to do
+
+Everything that touches the Sandbox store or the Skill library goes through
+`host` (the `WorkflowHost` in `src/workflows/types.ts`):
+
+| Effect | What it does |
+| --- | --- |
+| `host.checkpoint(slot, { key, label })` | Removes the Slot's Container and freezes its persistent Overlay into a Checkpoint. **Keyed and idempotent**: a replay with the same key returns the same Checkpoint. |
+| `host.integrate(slot)` | Integrates every Checkpoint of the Slot's persistent Overlay into the stack, fast-forward only. A Conflict throws (`Integration Conflict: the Checkpoint ... changes paths ...`), failing the Session — there is no automatic content merge. |
+| `host.deleteNotes(name)` | Deletes a Notes directory (the Slot's `notes` name). |
+| `host.installSkill(proposal)` | Installs a skill the reviewer approved into the Session's `/skills` view. Never throws; returns `{ ok, ... }`. Repeating it is a no-op. |
+| `host.skillLookup(name)` | What the Factory knows about a skill for this Session (library record, already installed) — for a decision message. |
+| `host.validateSkillProposal(params)` | The Factory's check of a `propose_skill_install` call. |
+| `host.log(line)` | A daemon log line (the Factory prefixes the Session id). |
+
+**Replay rule:** a transition may run again after a restart, so every effect
+must be idempotent (the built-ins are) and `data` must be rebuildable by the
+transitions from `initialData()`. Never keep run state anywhere but `data`.
+
+## Recovery: how a restart lands in the same state
+
+The daemon persists the Session's **workflow name**, its **resolved per-Slot
+bindings** (`sessions.bindings`, schema version 13) and its status (the state
+id), and each Agent's transcript. On a restart the engine starts again from
+`initialState` with a fresh `initialData()`, and for every Agent state it asks
+the transcript:
+
+- Has this phase's handoff already been recorded? For the `visit`-th visit of
+  the state, the `visit`-th non-error tool result naming a tool in `legal` is
+  the handoff: the phase is answered from the transcript, no view is opened
+  and the model is not asked again.
+- Was the opening message delivered? Has the last turn ended with a nudge?
+  Whatever the transcript says decides whether the next step sends the
+  opening, continues the conversation, or nudges.
+- A `final-approval` state re-raises its notification (deduplicated) and waits
+  again.
+
+Then the transitions run in order with the recorded handoffs, rebuilding
+`data`. That is why `initialData` must return a fresh value and transitions
+must only mutate their own `data`.
+
+A failed or aborted turn (a request the Factory stopped mid-stream) stays in
+the transcript for the record but is left out of the model context replay.
+
+## How bindings, model, Environment and skills reach an Agent
+
+At launch, each Slot is bound to an **Agent definition**:
+
+```json
+{
+  "prompt": "…",
+  "model": "faux/m1",
+  "workflow": "one-shot",
+  "bindings": {
+    "worker":   { "definition": "worker" },
+    "reviewer": { "definition": "rust-reviewer", "model": "anthropic/claude-sonnet", "environment": "rust", "skills": ["rust-guidelines"] }
+  }
+}
+```
+
+Precedence, field by field:
+
+- **definition**: `bindings.<slot>.definition`, else the Workflow's
+  `defaultBindings.<slot>.definition`, else `400 missing_slot_binding`. Its
+  Role must be the Slot's Role (`400 role_mismatch`); an unknown or malformed
+  definition is `400 unknown_agent_definition` / `invalid_agent_definition`.
+- **model**: `bindings.<slot>.model`, else the definition's `model`, else the
+  launch's `model`.
+- **environment**: `bindings.<slot>.environment`, else the definition's
+  `environment`, else the launch's `environment` (then the built-in
+  `default`). Each Slot's Agent gets its own Container image and Cache paths.
+- **skills**: the launch's `skills` always apply, plus
+  `bindings.<slot>.skills` (which replace the definition's default `skills`).
+  The Session's `/skills` view holds the union; each Agent's system prompt
+  lists its own Slot's skills.
+- **allowedTools**: from the definition only (a binding cannot change it).
+  It filters the **generic** tools (`bash`, `read_file`, `write_file`,
+  `edit_file`, `list_dir`, `grep`, `read_image`) the Agent gets; the
+  Workflow's control tools are always added by the engine.
+
+The Agent's **system prompt** is built once, at launch:
+
+```
+<the definition's body (Markdown after the frontmatter)>
+## Environment      <- the Slot's Environment description, Cache paths, nested Podman
+## Skills           <- the Slot's skills, only when it has any
+```
+
+The prompt is recorded as the conversation's first transcript entry. Editing a
+definition afterwards changes later Sessions only: a running Session keeps the
+prompt it launched with (and a recovered Session replays it from the
+transcript).
+
+## Adding a Workflow to the build
+
+1. Write the module under `src/workflows/` (definition, control tools,
+   messages). Import paths: types from `./types.ts`, control tool types from
+   `../sessions/control-tools.ts`, schemas from `../schema.ts`, content helpers
+   from `../notifications/content.ts`.
+2. Add names the state machine uses to `SessionStatus` in `src/schema.ts` when
+   they are new statuses.
+3. Add the Workflow's name to the `WorkflowName` union in `src/schema.ts`.
+4. Register the definition in `BUILTIN_WORKFLOWS` in
+   `src/workflows/registry.ts`:
+
+   ```ts
+   import { MY_WORKFLOW } from "./my-workflow.ts";
+   export const BUILTIN_WORKFLOWS = [ONE_SHOT_DEFINITION, MY_WORKFLOW];
+   ```
+
+   `WorkflowRegistry` validates every definition when it is built
+   (`validateWorkflowDefinition`): a state naming an unknown Slot, a legal tool
+   whose Role the Slot does not have, a missing `completed` terminal state and
+   a name the schema does not list all throw at start-up (and in tests). The
+   registry throws too if the schema's `WorkflowName` union and the built-ins
+   ever disagree.
+5. For a new control tool, nothing else changes: the engine binds every
+   control tool to every Agent and validates the call.
+
+## Testing a Workflow
+
+Two seams, both without Podman:
+
+- **The engine with a fake host** (`test/workflow-engine.test.ts`): call
+  `runWorkflow(workflow, host)` with a `WorkflowEngineHost` that records
+  `runPhase` requests and effects and returns scripted handoffs. That tests the
+  state machine, the openings, the transitions, the effects and a recovery
+  replay (run it twice with the same handoffs and compare the data and
+  effects). `bindControlTools` can be called directly to test every illegal
+  move.
+- **A Factory with a fake ContainerRuntime** (`test/workflows-generic.test.ts`):
+  script the faux Provider (`PAT_A_MAT_FAUX_SCRIPT`, keyed by Slot id) with
+  turns that only call control tools — no Container starts — and drive a real
+  Session through `Factory.launch` with `workflows: [myWorkflow]` (the
+  `FactoryOptions.workflows` seam adds a Workflow beside the built-ins for
+  tests). A graceful `Factory.close()` plus a new `Factory.recover()` on the
+  same data directory is a restart: the replayed engine fast-forwards the
+  finished phases and completes the Session without a second model request.
+
+End to end (real rootless Podman, real daemon) a built-in Workflow is launched
+over `POST /api/sessions` with `bindings`, like `test/slot-bindings-e2e.test.ts`
+and `test/session-e2e.test.ts` do for the one-shot.
+
+## The one-shot flow, annotated
+
+`ONE_SHOT_DEFINITION` in `src/workflows/one-shot.ts`:
+
+| State | Slot | Legal tools | Opening (`purpose`) | Transition |
+| --- | --- | --- | --- | --- |
+| `worker_working` | `worker` | `submit_result`, `propose_skill_install` | `workerTaskMessage` (`task`), `changesRequestedMessage` (`changes-requested`), `skillApprovedMessage` / `skillInstallFailedMessage` (`skill-approved`), `skillRejectedMessage` (`skill-rejected`) | `submit_result`: freeze a keyed Checkpoint (`submit:<n>`), remember the submission, → `reviewer_reviewing`. `propose_skill_install`: remember the proposal, → `reviewer_skill_review`. |
+| `reviewer_skill_review` | `reviewer` | `approve_skill_install`, `reject_skill_install` | `reviewerSkillProposalMessage` (`skill-review`) | approve: `host.installSkill`, remember the outcome (installed or failed), → `worker_working`. reject: remember the reason, → `worker_working`. |
+| `reviewer_reviewing` | `reviewer` | `accept_result`, `request_result_changes` | `reviewerTaskMessage` (`review`), in a fresh Review view on the Checkpoint | accept: `host.deleteNotes("reviewer")`, `host.integrate("worker")`, → `completed` (auto-approve) or `awaiting_final_approval`. request changes: remember the handoff (fails after 25 rounds), → `worker_working`. |
+| `awaiting_final_approval` | — | — | — | on approval → `completed`. |
+| `completed` / `failed` / `aborted` | — | — | — | terminal. |
+
+The views: `worker_working` uses the worker's persistent Overlay;
+`reviewer_skill_review` a throw-away `scratch` view (`skillreview`);
+`reviewer_reviewing` a fresh Review view on the latest Checkpoint with the
+reviewer's Notes.
+
+## A compact custom Workflow
+
+```ts
+// src/workflows/probe.ts
+import { Type } from "typebox";
+import type { ControlToolSpec } from "../sessions/control-tools.ts";
+import type { WorkflowDefinition } from "./types.ts";
+
+interface ProbeData {
+  built: string | null;
+  checked: string | null;
+}
+
+const tools: readonly ControlToolSpec[] = [
+  {
+    name: "build_done",
+    label: "Build Done",
+    description: "Hand the build to the checker.",
+    roles: ["worker"],
+    parameters: Type.Object({ note: Type.String() }),
+    accepted: "The build is handed over to the checker.",
+  },
+  {
+    name: "check_ok",
+    label: "Check Ok",
+    description: "Accept the build.",
+    roles: ["orchestrator"],
+    parameters: Type.Object({ verdict: Type.String() }),
+    accepted: "The build is accepted.",
+  },
+];
+
+export const PROBE_WORKFLOW: WorkflowDefinition<ProbeData> = {
+  name: "probe",
+  title: "Probe: a builder builds, a checker checks.",
+  slots: [
+    { id: "builder", role: "worker", name: "Builder", overlay: "persistent" },
+    { id: "checker", role: "orchestrator", name: "Checker", overlay: "scratch", notes: "checker" },
+  ],
+  controlTools: tools,
+  defaultBindings: { builder: { definition: "worker" } },
+  initialState: "builder_building",
+  initialData: () => ({ built: null, checked: null }),
+  states: {
+    builder_building: {
+      kind: "agent",
+      slot: "builder",
+      legal: ["build_done"],
+      opening: ({ prompt }) => ({ purpose: "task", text: `Build this: ${prompt}` }),
+      transition: async ({ data, handoff, host }) => {
+        const checkpoint = await host.checkpoint("builder", { key: "build:1", label: "the build" });
+        data.built = `${String(handoff.params.note)}@${checkpoint.id}`;
+        return "checker_checking";
+      },
+    },
+    checker_checking: {
+      kind: "agent",
+      slot: "checker",
+      legal: ["check_ok"],
+      view: (data) => ({ kind: "review", checkpoint: data.built?.split("@")[1] ?? "", notes: "checker" }),
+      opening: ({ prompt }) => ({ purpose: "review", text: `Check the build of: ${prompt}` }),
+      transition: async ({ data, handoff, host }) => {
+        await host.deleteNotes("checker");
+        data.checked = String(handoff.params.verdict);
+        return "completed";
+      },
+    },
+    completed: { kind: "terminal", outcome: "completed" },
+    failed: { kind: "terminal", outcome: "failed" },
+    aborted: { kind: "terminal", outcome: "aborted" },
+  },
+};
+```
+
+To make it launchable over the API: add `"probe"` to `WorkflowName` in
+`src/schema.ts` and `PROBE_WORKFLOW` to `BUILTIN_WORKFLOWS` in
+`src/workflows/registry.ts`. To test it without touching the schema, pass it to
+a Factory in-process: `new Factory({ home, store, containers: fakeRuntime,
+workflows: [PROBE_WORKFLOW] })` (see `test/workflows-generic.test.ts`).

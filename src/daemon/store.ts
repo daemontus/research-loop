@@ -28,11 +28,12 @@ import {
   type UsageReport,
   type UsageSessionTotal,
   type UsageTotals,
+  type ResolvedSlotBinding,
 } from "../schema.ts";
 import { utcDayOf } from "../usage/cost.ts";
 
 /** Schema version written by this build. */
-export const SCHEMA_VERSION = 12;
+export const SCHEMA_VERSION = 13;
 
 const MIGRATIONS: string[] = [
   // 1: the configuration records and the Factory's own metadata.
@@ -276,7 +277,16 @@ const MIGRATIONS: string[] = [
   ALTER TABLE sessions ADD COLUMN pause_reason TEXT;
   ALTER TABLE sessions ADD COLUMN recipients TEXT NOT NULL DEFAULT '[]';
   `,
+  // 13: the resolved per-Slot bindings of a Session (ticket 18): which Agent
+  // definition fills each Slot and with which model, Environment and skills,
+  // so recovery rebuilds the Session's Agents exactly.
+  `
+  ALTER TABLE sessions ADD COLUMN bindings TEXT NOT NULL DEFAULT '[]';
+  `,
 ];
+
+/** One Slot's resolved binding as stored on a Session (ticket 18). */
+export type ResolvedSlotBindingRow = ResolvedSlotBinding;
 
 /** A Session as stored. */
 export interface SessionRow {
@@ -299,6 +309,8 @@ export interface SessionRow {
   secrets: string[];
   /** The skills installed into the Session's /skills view, with their content hashes. */
   skills: SessionSkillRow[];
+  /** The resolved per-Slot bindings (ticket 18), in Slot order. */
+  bindings: ResolvedSlotBindingRow[];
   error: string | null;
   /** True once the Session was archived (ticket 14): its Layers, caches and scratch are gone. */
   archived: boolean;
@@ -571,6 +583,8 @@ export interface NewSession {
   secrets?: readonly string[];
   /** The skills installed into the Session's /skills view. */
   skills?: readonly SessionSkillRow[];
+  /** The resolved per-Slot bindings (ticket 18), in Slot order. */
+  bindings?: readonly ResolvedSlotBindingRow[];
   /** The email addresses the Session's notifications go to (ticket 15). */
   recipients?: readonly string[];
 }
@@ -606,6 +620,7 @@ interface RawSession {
   image: string | null;
   secrets: string;
   skills: string;
+  bindings: string;
   error: string | null;
   archived: number;
   archived_at: string | null;
@@ -900,7 +915,7 @@ function toProviderModelRow(row: RawProviderModel): ProviderModelRow {
 }
 
 const SESSION_COLUMNS =
-  "SELECT id, workflow, prompt, model, auto_approve_final, status, paused, pause_reason, recipients, environment, image, secrets, skills, error, archived, archived_at, finished_at, created_at, updated_at";
+  "SELECT id, workflow, prompt, model, auto_approve_final, status, paused, pause_reason, recipients, environment, image, secrets, skills, bindings, error, archived, archived_at, finished_at, created_at, updated_at";
 const TOMBSTONE_COLUMNS =
   "SELECT session_id, workflow, model, title, project, created_at, finished_at, archived_at, deleted_at, outcome_status, outcome_error, usage, pr_links";
 const NOTIFICATION_COLUMNS =
@@ -941,6 +956,44 @@ function parseSessionSkills(raw: string | null | undefined): SessionSkillRow[] {
   }
 }
 
+/** Parse the stored per-Slot bindings; anything unreadable is dropped rather than crashing the daemon. */
+function parseBindings(raw: string | null | undefined): ResolvedSlotBindingRow[] {
+  if (raw === null || raw === undefined || raw.trim() === "") return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const out: ResolvedSlotBindingRow[] = [];
+    for (const entry of parsed) {
+      if (typeof entry !== "object" || entry === null) continue;
+      const record = entry as Record<string, unknown>;
+      if (
+        typeof record.slot !== "string" ||
+        typeof record.role !== "string" ||
+        typeof record.definition !== "string" ||
+        typeof record.model !== "string" ||
+        typeof record.environment !== "string"
+      ) {
+        continue;
+      }
+      out.push({
+        slot: record.slot,
+        role: record.role as ResolvedSlotBinding["role"],
+        definition: record.definition,
+        model: record.model,
+        environment: record.environment,
+        image: typeof record.image === "string" ? record.image : null,
+        skills: Array.isArray(record.skills) ? record.skills.filter((item): item is string => typeof item === "string") : [],
+        allowedTools: Array.isArray(record.allowedTools)
+          ? record.allowedTools.filter((item): item is string => typeof item === "string")
+          : [],
+      });
+    }
+    return out;
+  } catch {
+    return [];
+  }
+}
+
 function toSkillRow(row: RawSkill): SkillRow {
   return {
     name: row.name,
@@ -971,6 +1024,7 @@ function toSessionRow(row: RawSession): SessionRow {
     image: row.image ?? null,
     secrets: parseSecretNames(row.secrets),
     skills: parseSessionSkills(row.skills),
+    bindings: parseBindings(row.bindings),
     error: row.error,
     archived: row.archived === 1,
     archivedAt: row.archived_at ?? null,
@@ -1233,8 +1287,8 @@ export class FactoryStore {
       .prepare(
         `INSERT INTO sessions
            (id, workflow, prompt, model, auto_approve_final, status, paused, pause_reason, recipients, environment,
-            image, secrets, skills, error, archived, archived_at, finished_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, NULL, 0, NULL, ?, ?, ?)`,
+            image, secrets, skills, bindings, error, archived, archived_at, finished_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, NULL, 0, NULL, ?, ?, ?)`,
       )
       .run(
         session.id,
@@ -1249,6 +1303,7 @@ export class FactoryStore {
         session.image ?? null,
         JSON.stringify([...(session.secrets ?? [])]),
         JSON.stringify([...(session.skills ?? [])]),
+        JSON.stringify([...(session.bindings ?? [])]),
         finished,
         now,
         now,
