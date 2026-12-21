@@ -948,10 +948,29 @@ that stopped reading is closed with **1008** after 30 s of congestion.
 ```json
 { "type": "auth", "token": "pat_…" }
 { "type": "subscribe", "view": { "kind": "overview" } }
+{ "type": "subscribe", "view": { "kind": "inbox" } }
 { "type": "subscribe", "view": { "kind": "session", "sessionId": "ses_ab12" } }
 { "type": "subscribe", "view": { "kind": "transcript", "sessionId": "ses_ab12", "slot": "worker" } }
 { "type": "unsubscribe", "view": { "kind": "transcript", "sessionId": "ses_ab12", "slot": "worker" } }
 ```
+
+The four views:
+
+| View | What it carries |
+| --- | --- |
+| `overview` | `session` and `session.removed` events for **every** Session |
+| `inbox` | every `notification` and `notice`, plus the `session` and `session.removed` events that can open or clear an inbox item |
+| `session` `{ sessionId }` | `session` and `session.removed` for that Session only |
+| `transcript` `{ sessionId, slot }` | `transcript.entry` and `transcript.delta` for that Agent, plus its Session's `session` and `session.removed` |
+
+A connection may hold **several** subscriptions (a client frame per view). The
+Dashboard uses two: the view of the page it is showing, and `inbox`, which the
+shell subscribes to on every page because the needs-you badge, the owner-notice
+banner and the browser notifications are not tied to one page. Notifications
+and notices go to `inbox` **only** — never to an `overview`, `session` or
+`transcript` subscription — so a connection subscribed to one Session learns
+nothing about another (ticket 15 broadcast them to every subscription; R1 gave
+them this view so that ADR-0005's per-view rule holds without exception).
 
 The view shapes are the `EventView` schema (`src/schema.ts`). Subscribing is
 idempotent and is answered with `{ "type": "subscribed", "view": … }` (so a
@@ -992,6 +1011,10 @@ A `session` event is also published when a usage record is added (ticket 13):
 the Session's `usage` totals changed, so the overview and the Session page
 update their cost mid-Session, and the Usage page — which subscribes to the
 `overview` view — fetches `/api/usage` again instead of polling.
+
+`notice` (ticket 14), `notification` (ticket 15) and `session.removed` (ticket
+14) are the other three kinds; they are described in their own sections below
+and all reach the `inbox` view described above.
 
 `transcript.delta` phases: `start` (a new assistant message began streaming;
 clear the partial text), `delta` (append `text` to the partial message's
@@ -2011,6 +2034,20 @@ constructor option only — there is no setting, no environment variable and no
 API field that swaps the probe — so a production Factory always measures the
 real filesystem.
 
+**`PAT_A_MAT_TEST_DISK_GUARD_FREE_BYTES` — test-only.** A cap on the threshold
+the guard compares against, for a test daemon whose data directory lives under
+the shared host's temp folder: with less free space there than the default
+10 GiB, every test daemon's guard would be active and every launch refused
+(`409 disk_guard_active`), so the test suite would depend on the host's disk
+rather than on the code. The cap is 1 MiB when the variable is set without a
+value (or to anything unusable), and the number of bytes it names otherwise. It
+can only **lower** the threshold and it never disables the guard: the Setting
+(`disk.guardFreeBytes`, what `GET /api/settings` and `GET /api/storage`'s
+`guard.thresholdBytes` report) and the `409` message are the Operator's
+threshold as always, and a Factory handed a **fake probe** is not capped at
+all. `test/helpers/daemon.ts` sets it for every daemon a test starts; a
+production daemon never sets it.
+
 ### `GET /api/sessions/{id}/hazards` — the git hazard scan
 
 `200` `GitHazardReport`:
@@ -2260,9 +2297,9 @@ removes one.
 Two `FactoryEvent` kinds join the session and transcript events (ticket 11):
 
 - `{ "kind": "notice", "notice": OwnerNotice }` — an owner notice was raised.
-  It is delivered to **every subscription**, of any view, because a notice is
-  about the Factory rather than one page: the Dashboard shows it as a banner on
-  whatever page is open.
+  It is delivered to the **`inbox` view** only; a notice is about the Factory
+  rather than one page, so the Dashboard subscribes to `inbox` on every page
+  and shows it as a banner wherever the Operator is. No other view receives it.
 - `{ "kind": "session.removed", "sessionId": "ses_..." }` — the Session's record
   is gone: it was **deleted** or **purged**. It goes to an `overview`
   subscription, that Session's `session` subscription and the `transcript`
@@ -2270,14 +2307,15 @@ Two `FactoryEvent` kinds join the session and transcript events (ticket 11):
   An archive needs no new event: the archived `Session` arrives as an ordinary
   `session` event.
 
-Ticket 15 adds one more `FactoryEvent` kind, delivered like `notice` to **every
-subscription** of every view:
+Ticket 15 adds one more `FactoryEvent` kind, delivered like `notice` to the
+**`inbox` view** and to nothing else:
 
 - `{ "kind": "notification", "notification": Notification }` — a notification
   was raised, with how its email went. The Dashboard's needs-you badge and its
   browser notifications follow this one event, so they work on whatever page is
-  open. An owner-only notification is published twice: as `notice` (the owner
-  notice record the banner follows) and as `notification`.
+  open — the shell subscribes to `inbox` beside the page's own view. An
+  owner-only notification is published twice: as `notice` (the owner notice
+  record the banner follows) and as `notification`.
 
 
 ## Notifications (ticket 15)

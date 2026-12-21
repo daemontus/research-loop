@@ -6,8 +6,10 @@ to issue-to-PR work on GitHub.
 
 - **One Factory daemon per machine** runs every **Agent** loop and owns all configuration.
   It is started with `pat-a-mat serve` and is reachable only from localhost by default.
-- **One Dashboard** covers everything running on the machine: **Sessions**, **Providers**,
-  **Secrets**, **Git identities**, **Environments**, skills and **Projects**.
+- **One Dashboard** covers everything running on the machine: the **Sessions** and their
+  transcripts, a needs-you inbox, usage and cost, **Providers**, **Secrets**,
+  **Environments**, skills, disk and retention, and the **Factory**'s settings. (Git
+  identities and **Projects** arrive with the GitHub integration, ticket 30.)
 - **Layered Sandboxes.** Each **Session** has one **Sandbox**, a stack of immutable
   **Layers**. An **Agent** works in its own **Overlay**; a submitted result becomes a
   **Checkpoint** that reviewers inspect and that is integrated fast-forward-only.
@@ -159,14 +161,24 @@ The **Dashboard** at `http://127.0.0.1:8787/` asks for the token once and keeps 
 page's `localStorage`; it is sent as an `Authorization: Bearer` header and never appears
 in a URL (the one WebSocket authenticates with the token in its first frame). The
 Dashboard has three levels: the **factory overview** of every Session (status, rough
-progress, active Agents, and placeholders for cost and disk), the **Session page** (task
-tree, Plans, statuses and reviews — no transcripts), and each Agent's **transcript page**
-(a windowed list loaded in pages by cursor, streaming live). A one-shot Session opens
-straight to its Agent's transcript. Updates arrive over the page's one WebSocket, with a
-subscription per view. It also launches a Session with a prompt (typed, or loaded from a
-prompt file) and a model, takes the **Final approval**, exports the **Sandbox** as a tar
-download, and has **Providers**, **Secrets**, **Environments**, **Skills** and
-**Settings** pages.
+progress, active Agents, cost and disk use, and free space against the disk guard's
+threshold), the **Session page** (task tree, Plans, statuses, reviews, its own disk use
+per **Layer**, and the retention actions — no transcripts), and each Agent's **transcript
+page** (a windowed list loaded in pages by cursor, streaming live). A one-shot Session
+opens straight to its Agent's transcript. Updates arrive over the page's one WebSocket,
+with a subscription per view. The shell also subscribes to the `inbox` view, so the
+needs-you badge, the owner-notice banner and browser notifications reach every page. It
+launches a Session with a prompt (typed, or loaded from a prompt file), a model, an
+**Environment**, **Skills**, **Secret** grants, recipients and a **Sandbox** source; it
+takes the **Final approval**, exports the **Sandbox** as a tar download, and has an
+**Inbox** page, a **Usage** page and **Providers**, **Secrets**, **Environments**,
+**Skills** and **Settings** pages.
+
+A Session is not deleted for being old: the overview and the Session page offer the three
+retention actions — **archive** (free its Layers, keep the record), **delete** (drop the
+transcripts too, keep a **Tombstone**) and **purge** — and each first asks the daemon for a
+git hazard scan (unpushed commits, local-only branches, stashes, uncommitted changes) so
+nothing unpushed is thrown away unseen.
 
 The REST API and its schemas are described in [`docs/v2/api.md`](docs/v2/api.md).
 
@@ -363,10 +375,18 @@ a real service unit (`pat-a-mat install-service` is always pointed at a temporar
 directory).
 
 The temporary data directories go under the system temp folder (`os.tmpdir()`, which
-honours `TMPDIR`). On a machine whose filesystem holding it has less than the disk
-guard's default 10 GiB free, every test daemon's guard is active and Sessions refuse to
-launch (`409 disk_guard_active`): point `TMPDIR` at a roomier filesystem for the run,
-e.g. `TMPDIR=/dev/shm/tmp npm test` when `/dev/shm` is a large tmpfs.
+honours `TMPDIR`). The free space of that filesystem is the host's business, not the
+suite's: a test daemon is started with the test-only
+`PAT_A_MAT_TEST_DISK_GUARD_FREE_BYTES` cap (1 MiB, set by `test/helpers/daemon.ts`), so
+its **disk guard** cannot pause everything and refuse launches just because the temp
+filesystem has less than the default 10 GiB free. The cap only ever lowers the threshold
+the guard compares against; the Setting, `GET /api/settings`, `GET /api/storage` and a
+production daemon are untouched, and the disk-guard tests use a **fake free-space probe**
+instead. See `docs/v2/api.md` → "The disk guard".
+
+`scripts/v2/check-glossary.sh` checks the code, the comments, the UI text and the docs
+for the words `GLOSSARY.md` says to avoid; it exits non-zero and names the file, line and
+term when it finds one. `npm test` runs it (`test/glossary-check.test.ts`).
 
 The Dashboard browser test needs Playwright's Chromium once:
 
@@ -409,7 +429,7 @@ src/transcripts/         append-only JSONL transcripts per Agent
 src/util/                small shared helpers (child processes)
 web/                     the Dashboard (React + Vite), built to dist/web
 test/                    node --test suites over TypeScript
-scripts/v2/              v2 tooling (the ticket 01 Overlay prototype)
+scripts/v2/              v2 tooling: the ticket 01 Overlay prototype and the glossary check
 docs/                    specification, ADRs, the API reference, protocol, tickets, progress log
 v1/                      frozen previous implementation
 ```

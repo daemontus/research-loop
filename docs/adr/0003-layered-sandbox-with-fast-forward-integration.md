@@ -13,7 +13,7 @@
 - **Git worktrees per worker.** Rejected: they break for Sandboxes with several repositories or no repository.
 - **Shared directory with orchestrator-assigned disjoint paths.** Rejected: there's no enforcement, and build output collides.
 - **Automatic three-way content merging.** Rejected: an unbounded tail of edge cases (renames, deletes against edits, binaries) that fail silently. Agents resolve Conflicts better than heuristics do.
-- **Full copies per worker or reviewer.** Rejected: this is what blew v1's disk up (8.4 GB in one advisor sandbox).
+- **Full copies per worker or reviewer.** Rejected: this is what blew v1's disk up (8.4 GB in a single copy for one advisor).
 
 ## Consequences
 
