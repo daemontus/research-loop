@@ -3048,7 +3048,7 @@ export class Factory {
    */
   #notifyForTransition(
     sessionId: string,
-    kind: "final_approval_needed" | "session_finished" | "session_failed" | "session_blocked",
+    kind: "final_approval_needed" | "session_finished" | "session_failed",
     extra: { result?: AcceptedResult | null; reason?: string | null; lookUpResult?: boolean } = {},
   ): void {
     const input: RaiseNotificationInput = {
