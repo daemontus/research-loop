@@ -67,9 +67,21 @@ export function writeRunningMarker(file: string, marker: RunningMarker): void {
   fs.renameSync(temporary, file);
 }
 
-/** Remove the running marker (a clean shutdown). Missing is fine. */
-export function removeRunningMarker(file: string): void {
+/**
+ * Remove the running marker (a clean shutdown). Missing is fine.
+ *
+ * Pass the marker this daemon wrote as `ours`: the file is then removed only
+ * while it is still that marker. A second daemon started on the same data
+ * directory has replaced it with its own, and that marker is not this
+ * daemon's to remove — removing it would hide the other daemon's crash from
+ * the next start.
+ */
+export function removeRunningMarker(file: string, ours?: RunningMarker): void {
   try {
+    if (ours !== undefined) {
+      const current = readRunningMarker(file);
+      if (current !== null && (current.pid !== ours.pid || current.startedAt !== ours.startedAt)) return;
+    }
     fs.rmSync(file, { force: true });
   } catch {
     // nothing to do: the next start would raise a crash notice, which is the

@@ -55,6 +55,7 @@ import {
 } from "../src/notifications/mail.ts";
 import { normalizeEmailRecipients, recipientsProblem } from "../src/notifications/recipients.ts";
 import { NotificationService, toNotification } from "../src/notifications/service.ts";
+import { readRunningMarker, removeRunningMarker, writeRunningMarker } from "../src/daemon/running-marker.ts";
 import { DEFAULT_SMTP_SETTINGS, SettingsService } from "../src/settings.ts";
 import { SecretsService } from "../src/secrets/service.ts";
 import { SecretFile } from "../src/secrets/secrets-file.ts";
@@ -656,3 +657,28 @@ test("the needs-you inbox lists Final approvals and blocked Sessions and clears 
 function fail(): never {
   throw new Error("unreachable");
 }
+
+test("a daemon removes only its own running marker, never the one a second daemon wrote", (t) => {
+  const dir = tempDir(t, "pat-a-mat-marker-");
+  const file = path.join(dir, "daemon.running");
+  const first = { pid: 111, startedAt: "2026-01-01T00:00:00.000Z", version: "0.1.0" };
+  const second = { pid: 222, startedAt: "2026-01-01T00:05:00.000Z", version: "0.1.0" };
+
+  writeRunningMarker(file, first);
+  assert.deepEqual(readRunningMarker(file), first);
+  // A second daemon on the same data directory replaces the marker with its
+  // own: the first daemon is still running, but the file now names the second.
+  writeRunningMarker(file, second);
+  // The first daemon shutting down must not take the second's marker with it —
+  // that would hide the second daemon's crash from the next start.
+  removeRunningMarker(file, first);
+  assert.deepEqual(readRunningMarker(file), second, "another daemon's marker survives this daemon's shutdown");
+  // Its own shutdown does remove it.
+  removeRunningMarker(file, second);
+  assert.equal(readRunningMarker(file), null, "a clean shutdown leaves no marker");
+  // Missing is fine, with or without a marker to compare against.
+  removeRunningMarker(file, second);
+  writeRunningMarker(file, first);
+  removeRunningMarker(file);
+  assert.equal(readRunningMarker(file), null, "no marker given: whatever is there goes");
+});
