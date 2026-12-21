@@ -720,6 +720,19 @@ async function handleApi(
     return;
   }
 
+  // /api/compaction-strategies: the Compaction strategies a Slot may be bound
+  // to (ticket 26). Like Workflows they are code in the bundle: the list is
+  // what the launch form offers.
+  if (parts[1] === "compaction-strategies") {
+    if (parts.length !== 2) {
+      sendApiError(res, 404, "not_found", `no API route ${method} ${pathname}`);
+      return;
+    }
+    if (!READ_METHODS.has(method)) return methodNotAllowed(res, req, pathname);
+    sendJson(res, 200, factory.compactionStrategyList());
+    return;
+  }
+
   // /api/uploads: an uploaded archive for the `archive` Sandbox source.
   if (parts[1] === "uploads") {
     if (parts.length !== 2) {
@@ -885,6 +898,15 @@ async function handleApi(
       if (!READ_METHODS.has(method)) return methodNotAllowed(res, req, pathname);
       const slot = decodeSegment(parts[4] ?? "");
       sendJson(res, 200, { jobs: factory.jobs(sessionId, slot) });
+      return;
+    }
+
+    // /api/sessions/{id}/agents/{slot}/compactions: the Agent's compaction log
+    // (ticket 26): what each compaction did to the context it was sent with.
+    if (parts.length === 6 && parts[3] === "agents" && parts[5] === "compactions") {
+      if (!READ_METHODS.has(method)) return methodNotAllowed(res, req, pathname);
+      const slot = decodeSegment(parts[4] ?? "");
+      sendJson(res, 200, { compactions: factory.compactions(sessionId, slot) });
       return;
     }
 

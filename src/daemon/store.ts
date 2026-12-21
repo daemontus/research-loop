@@ -38,11 +38,12 @@ import {
   type Subagent,
   type Tier,
 } from "../schema.ts";
+import type { CompactionRecord } from "../compaction/types.ts";
 import { normalizeSessionLimits } from "../sessions/limits.ts";
 import { utcDayOf } from "../usage/cost.ts";
 
 /** Schema version written by this build. */
-export const SCHEMA_VERSION = 19;
+export const SCHEMA_VERSION = 20;
 
 const MIGRATIONS: string[] = [
   // 1: the configuration records and the Factory's own metadata.
@@ -389,6 +390,35 @@ const MIGRATIONS: string[] = [
   );
   CREATE INDEX wait_wakes_agent ON wait_wakes(session_id, agent_slot, delivered_at);
   CREATE UNIQUE INDEX wait_wakes_record ON wait_wakes(session_id, agent_slot, kind, ref);
+  `,
+  // 20: context compaction (ticket 26). One row per compaction of one Agent's
+  // conversation: the strategy, the token estimate before and after, the
+  // budget that was exceeded, whether the result was still over it, the
+  // compaction model (when the Slot named one) with the cost of its calls, and
+  // the base of the usage keys those calls were recorded under. `seq` numbers
+  // an Agent's compactions from 1, so the row's id and the usage keys are
+  // deterministic and a retried compaction never logs or bills twice. The rows
+  // go with their Session (ON DELETE CASCADE); an archive keeps them.
+  `
+  CREATE TABLE compactions (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    agent_id TEXT,
+    agent_slot TEXT NOT NULL,
+    seq INTEGER NOT NULL,
+    at TEXT NOT NULL,
+    request INTEGER NOT NULL,
+    strategy TEXT NOT NULL,
+    tokens_before INTEGER NOT NULL,
+    tokens_after INTEGER NOT NULL,
+    budget INTEGER NOT NULL,
+    over_budget INTEGER NOT NULL DEFAULT 0,
+    compaction_model TEXT,
+    cost_micros INTEGER,
+    usage_key TEXT,
+    notes TEXT
+  );
+  CREATE INDEX compactions_agent ON compactions(session_id, agent_slot, seq);
   `,
 ];
 
@@ -1210,6 +1240,9 @@ function parseBindings(raw: string | null | undefined): ResolvedSlotBindingRow[]
       ) {
         continue;
       }
+      // A binding recorded before ticket 26 has no compaction: it was
+      // `truncation` with no compaction model, which is what the defaults say.
+      const compaction = record.compaction as { strategy?: unknown; model?: unknown } | undefined;
       out.push({
         slot: record.slot,
         role: record.role as ResolvedSlotBinding["role"],
@@ -1221,6 +1254,10 @@ function parseBindings(raw: string | null | undefined): ResolvedSlotBindingRow[]
         allowedTools: Array.isArray(record.allowedTools)
           ? record.allowedTools.filter((item): item is string => typeof item === "string")
           : [],
+        compaction: {
+          strategy: typeof compaction?.strategy === "string" ? compaction.strategy : "truncation",
+          model: typeof compaction?.model === "string" ? compaction.model : null,
+        },
       });
     }
     return out;
@@ -1531,6 +1568,55 @@ function toWaitWakeRow(row: RawWaitWake): WaitWakeRow {
 
 /** The columns every wake query selects, in one place. */
 const WAKE_COLUMNS = "id, session_id, agent_slot, kind, ref, wait_id, text, created_at, delivered_at";
+
+/** One compaction as SQLite returns it (ticket 26). */
+interface RawCompaction {
+  id: string;
+  session_id: string;
+  agent_id: string | null;
+  agent_slot: string;
+  seq: number;
+  at: string;
+  request: number;
+  strategy: string;
+  tokens_before: number;
+  tokens_after: number;
+  budget: number;
+  over_budget: number;
+  compaction_model: string | null;
+  cost_micros: number | null;
+  usage_key: string | null;
+  notes: string | null;
+}
+
+/** One compaction as the Factory and the API see it (ticket 26). */
+export type CompactionRow = CompactionRecord;
+
+function toCompactionRow(row: RawCompaction): CompactionRow {
+  return {
+    id: row.id,
+    sessionId: row.session_id,
+    agentId: row.agent_id,
+    slot: row.agent_slot,
+    seq: Number(row.seq),
+    at: row.at,
+    request: Number(row.request),
+    strategy: row.strategy,
+    tokensBefore: Number(row.tokens_before),
+    tokensAfter: Number(row.tokens_after),
+    budget: Number(row.budget),
+    overBudget: Number(row.over_budget) === 1,
+    compactionModel: row.compaction_model,
+    costMicros: row.cost_micros === null ? null : Number(row.cost_micros),
+    usageKey: row.usage_key,
+    notes: row.notes,
+  };
+}
+
+/** The columns every compaction query selects, in one place. */
+const COMPACTION_COLUMNS =
+  "id, session_id, agent_id, agent_slot, seq, at, request, strategy, tokens_before, tokens_after, budget, " +
+  "over_budget, compaction_model, cost_micros, usage_key, notes";
 
 /** The Factory's SQLite store. Close it when the daemon stops. */
 export class FactoryStore {
@@ -2385,6 +2471,78 @@ export class FactoryStore {
   clearSessionWaits(sessionId: string): void {
     this.#db.prepare("DELETE FROM agent_waits WHERE session_id = ?").run(sessionId);
     this.#db.prepare("DELETE FROM wait_wakes WHERE session_id = ?").run(sessionId);
+  }
+
+  // -- Compactions (ticket 26) --------------------------------------------
+
+  /**
+   * Record one compaction of one Agent's context. The row's id is
+   * deterministic (`cmp_<session>_<slot>_<seq>`), so recording the same
+   * compaction again — a retried request after a crash — changes nothing and
+   * returns the row that is there.
+   */
+  insertCompaction(record: CompactionRecord): CompactionRow {
+    this.#db
+      .prepare(
+        `INSERT INTO compactions (
+           id, session_id, agent_id, agent_slot, seq, at, request, strategy,
+           tokens_before, tokens_after, budget, over_budget, compaction_model, cost_micros, usage_key, notes
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO NOTHING`,
+      )
+      .run(
+        record.id,
+        record.sessionId,
+        record.agentId,
+        record.slot,
+        record.seq,
+        record.at,
+        record.request,
+        record.strategy,
+        record.tokensBefore,
+        record.tokensAfter,
+        record.budget,
+        record.overBudget ? 1 : 0,
+        record.compactionModel,
+        record.costMicros,
+        record.usageKey,
+        record.notes,
+      );
+    const stored = this.getCompaction(record.id);
+    if (stored === null) throw new Error(`the compaction ${record.id} was not stored`);
+    return stored;
+  }
+
+  /** One compaction record by id, or null. */
+  getCompaction(id: string): CompactionRow | null {
+    const row = this.#db.prepare(`SELECT ${COMPACTION_COLUMNS} FROM compactions WHERE id = ?`).get(id) as unknown as
+      | RawCompaction
+      | undefined;
+    return row === undefined ? null : toCompactionRow(row);
+  }
+
+  /** Every compaction of one Agent, oldest first (by its ordinal `seq`). */
+  listCompactions(sessionId: string, slot: string): CompactionRow[] {
+    const rows = this.#db
+      .prepare(`SELECT ${COMPACTION_COLUMNS} FROM compactions WHERE session_id = ? AND agent_slot = ? ORDER BY seq`)
+      .all(sessionId, slot) as unknown as RawCompaction[];
+    return rows.map(toCompactionRow);
+  }
+
+  /** How many compactions one Agent has had: the next one's ordinal is this plus one. */
+  countCompactions(sessionId: string, slot: string): number {
+    const row = this.#db
+      .prepare("SELECT COUNT(*) AS n FROM compactions WHERE session_id = ? AND agent_slot = ?")
+      .get(sessionId, slot) as { n: number } | undefined;
+    return Number(row?.n ?? 0);
+  }
+
+  /** Every compaction of a Session, oldest first (the compaction log of a Session). */
+  listCompactionsForSession(sessionId: string): CompactionRow[] {
+    const rows = this.#db
+      .prepare(`SELECT ${COMPACTION_COLUMNS} FROM compactions WHERE session_id = ? ORDER BY agent_slot, seq`)
+      .all(sessionId) as unknown as RawCompaction[];
+    return rows.map(toCompactionRow);
   }
 
   // -- Providers ----------------------------------------------------------

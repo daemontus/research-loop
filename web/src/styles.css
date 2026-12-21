@@ -487,6 +487,37 @@ label.check input {
   font-variant-numeric: tabular-nums;
 }
 
+/* Context compaction (ticket 26): the compaction log on the agent page. */
+.compactions {
+  margin: 0.75rem 0;
+}
+
+.compaction-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: grid;
+  gap: 0.35rem;
+}
+
+.compaction {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 0.5rem;
+  font-size: 0.9rem;
+}
+
+.badge.compaction-strategy {
+  background: color-mix(in srgb, var(--accent) 15%, transparent);
+}
+
+.compaction-tokens,
+.compaction-cost,
+.compaction-time {
+  font-variant-numeric: tabular-nums;
+}
+
 .badge.container-running {
   background: color-mix(in srgb, var(--accent) 22%, transparent);
 }

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEv
 
 import {
   fetchAgentDefinitions,
+  fetchCompactionStrategies,
   fetchEnvironments,
   fetchProviders,
   fetchSecrets,
@@ -14,6 +15,7 @@ import {
   launchSession,
   uploadArchive,
   type AgentDefinition,
+  type CompactionStrategyInfo,
   type Environment,
   type Provider,
   type SandboxSourceSpec,
@@ -30,6 +32,18 @@ import {
 import { costLabel, sumUsage, tokensLabel } from "../cost.ts";
 import { useEventView, type EventClient } from "../events.ts";
 import { activeAgentsLabel, formatBytes, progressLabel, statusLabel, timeLabel } from "../format.ts";
+
+/** One Slot's binding draft in the launch form (ticket 18; compaction added by ticket 26). */
+interface SlotBindingDraft {
+  definition: string;
+  model: string;
+  environment: string;
+  skills: string[];
+  /** The Compaction strategy this Slot uses; empty means the daemon's default. */
+  compactionStrategy: string;
+  /** The Slot's compaction model (`<provider>/<model>`), when it names one. */
+  compactionModel: string;
+}
 
 /** The four Sandbox sources the launch form offers (ticket 07). */
 export type SourceKind = "empty" | "clone" | "host-path" | "archive";
@@ -125,10 +139,14 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
   const [maxReview, setMaxReview] = useState("");
   const [maxReviewUnlimited, setMaxReviewUnlimited] = useState(false);
   const [tokenBudget, setTokenBudget] = useState("");
-  /** Per-Slot binding drafts, keyed by Slot id: definition, model, Environment and skills overrides. */
-  const [slotBindings, setSlotBindings] = useState<
-    Record<string, { definition: string; model: string; environment: string; skills: string[] }>
-  >({});
+  /**
+   * Per-Slot binding drafts, keyed by Slot id: definition, model, Environment
+   * and skills overrides, plus the Slot's compaction strategy and compaction
+   * model (ticket 26).
+   */
+  const [slotBindings, setSlotBindings] = useState<Record<string, SlotBindingDraft>>({});
+  /** The Compaction strategies this build registers, for the per-Slot strategy select (ticket 26). */
+  const [compactionStrategies, setCompactionStrategies] = useState<CompactionStrategyInfo[]>([]);
   const [busy, setBusy] = useState(false);
   const [launchError, setLaunchError] = useState<string | null>(null);
   /** `GET /api/storage`: free space, the disk guard and every Session's disk use (ticket 14). */
@@ -291,6 +309,23 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
     return () => controller.abort();
   }, [token]);
 
+  // The Compaction strategies a Slot may be bound to (ticket 26): `truncation`
+  // today, and whatever tickets 27–29 register. Without the list the form
+  // offers the default alone.
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchCompactionStrategies(token, controller.signal)
+      .then((body) => {
+        if (controller.signal.aborted) return;
+        setCompactionStrategies(body.strategies);
+      })
+      .catch(() => {
+        // The launch sends no compaction binding without a choice, so the
+        // daemon's default applies.
+      });
+    return () => controller.abort();
+  }, [token]);
+
   useEffect(() => {
     const controller = new AbortController();
     fetchAgentDefinitions(token, controller.signal)
@@ -311,7 +346,7 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
   useEffect(() => {
     if (selectedWorkflow === null) return;
     setSlotBindings((current) => {
-      const next: Record<string, { definition: string; model: string; environment: string; skills: string[] }> = {};
+      const next: Record<string, SlotBindingDraft> = {};
       for (const slot of selectedWorkflow.slots) {
         const prev = current[slot.id];
         const preferred = selectedWorkflow.defaultBindings[slot.id] ?? "";
@@ -329,6 +364,8 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
           model: prev?.model ?? "",
           environment: prev?.environment ?? "",
           skills: prev?.skills ?? [],
+          compactionStrategy: prev?.compactionStrategy ?? "",
+          compactionModel: prev?.compactionModel ?? "",
         };
       }
       return next;
@@ -499,11 +536,21 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
         for (const slot of selectedWorkflow?.slots ?? []) {
           const draft = slotBindings[slot.id];
           if (draft === undefined || draft.definition === "") continue;
+          const compactionStrategy = draft.compactionStrategy.trim();
+          const compactionModel = draft.compactionModel.trim();
+          const compaction =
+            compactionStrategy === "" && compactionModel === ""
+              ? undefined
+              : {
+                  ...(compactionStrategy === "" ? {} : { strategy: compactionStrategy }),
+                  ...(compactionModel === "" ? {} : { model: compactionModel }),
+                };
           bindings[slot.id] = {
             definition: draft.definition,
             ...(draft.model.trim() === "" ? {} : { model: draft.model.trim() }),
             ...(draft.environment === "" ? {} : { environment: draft.environment }),
             ...(draft.skills.length === 0 ? {} : { skills: draft.skills }),
+            ...(compaction === undefined ? {} : { compaction }),
           };
         }
         return await launchSession(token, {
@@ -526,6 +573,7 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
           setGranted([]);
           setChosenSkills([]);
           setRecipients("");
+          setSlotBindings({});
           setMaxDepth("");
           setMaxDepthUnlimited(false);
           setMaxActive("");
@@ -744,7 +792,14 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
                 falls back to the definition&apos;s default and then to the Session&apos;s.
               </p>
               {selectedWorkflow.slots.map((slot) => {
-                const draft = slotBindings[slot.id] ?? { definition: "", model: "", environment: "", skills: [] };
+                const draft: SlotBindingDraft = slotBindings[slot.id] ?? {
+                  definition: "",
+                  model: "",
+                  environment: "",
+                  skills: [],
+                  compactionStrategy: "",
+                  compactionModel: "",
+                };
                 const options = definitions.filter((entry) => entry.role === slot.role);
                 return (
                   <div
@@ -832,6 +887,43 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
                         </option>
                       ))}
                     </select>
+                    <label htmlFor={`launch-slot-${slot.id}-compaction-strategy`}>
+                      Compaction strategy ({slot.name})
+                    </label>
+                    <select
+                      id={`launch-slot-${slot.id}-compaction-strategy`}
+                      data-testid={`launch-slot-${slot.id}-compaction-strategy`}
+                      value={draft.compactionStrategy}
+                      onChange={(event) =>
+                        setSlotBindings((current) => ({
+                          ...current,
+                          [slot.id]: { ...draft, compactionStrategy: event.target.value },
+                        }))
+                      }
+                    >
+                      <option value="">(the default: truncation)</option>
+                      {compactionStrategies.map((strategy) => (
+                        <option key={strategy.name} value={strategy.name}>
+                          {strategy.name}
+                          {strategy.requiresModel ? " (needs a compaction model)" : ""}
+                        </option>
+                      ))}
+                    </select>
+                    <label htmlFor={`launch-slot-${slot.id}-compaction-model`}>Compaction model ({slot.name})</label>
+                    <input
+                      id={`launch-slot-${slot.id}-compaction-model`}
+                      data-testid={`launch-slot-${slot.id}-compaction-model`}
+                      autoComplete="off"
+                      spellCheck={false}
+                      placeholder="a model of any Provider, e.g. faux/m1 (truncation needs none)"
+                      value={draft.compactionModel}
+                      onChange={(event) =>
+                        setSlotBindings((current) => ({
+                          ...current,
+                          [slot.id]: { ...draft, compactionModel: event.target.value },
+                        }))
+                      }
+                    />
                   </div>
                 );
               })}

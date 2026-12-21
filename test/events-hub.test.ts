@@ -532,3 +532,60 @@ test("a notification reaches the inbox view alone, like an owner notice (ticket 
   assert.deepEqual(idle.sink.events(), []);
   assert.equal(inbox.sink.events().length, 2, "the inbox subscription keeps receiving them");
 });
+
+test("a compaction reaches the Agent's transcript view, its Session's view and the overview (ticket 26)", () => {
+  const hub = makeHub();
+  const transcriptA = connected(hub);
+  const transcriptReviewer = connected(hub);
+  const transcriptB = connected(hub);
+  const sessionA = connected(hub);
+  const overview = connected(hub);
+  const inbox = connected(hub);
+  transcriptA.connection.receive(
+    JSON.stringify({ type: "subscribe", view: { kind: "transcript", sessionId: "ses_a", slot: "worker" } }),
+  );
+  transcriptReviewer.connection.receive(
+    JSON.stringify({ type: "subscribe", view: { kind: "transcript", sessionId: "ses_a", slot: "reviewer" } }),
+  );
+  transcriptB.connection.receive(
+    JSON.stringify({ type: "subscribe", view: { kind: "transcript", sessionId: "ses_b", slot: "worker" } }),
+  );
+  sessionA.connection.receive(JSON.stringify({ type: "subscribe", view: { kind: "session", sessionId: "ses_a" } }));
+  overview.connection.receive(JSON.stringify({ type: "subscribe", view: { kind: "overview" } }));
+  inbox.connection.receive(JSON.stringify({ type: "subscribe", view: { kind: "inbox" } }));
+
+  const compaction = {
+    id: "cmp_ses_a_worker_1",
+    sessionId: "ses_a",
+    agentId: "agt_worker_ses_a",
+    slot: "worker",
+    seq: 1,
+    at: "2026-01-01T00:00:02.000Z",
+    request: 2,
+    strategy: "truncation",
+    tokensBefore: 9000,
+    tokensAfter: 4000,
+    budget: 8000,
+    overBudget: false,
+    compactionModel: null,
+    costMicros: null,
+    usageKey: null,
+    notes: "dropped 12 older messages",
+  };
+  hub.compaction({ kind: "compaction", sessionId: "ses_a", slot: "worker", compaction });
+
+  // The Agent's own page (its transcript view) is told, and the panel updates
+  // from the event — the same routing a Job has.
+  assert.deepEqual(transcriptA.sink.events()[0]?.event, {
+    kind: "compaction",
+    sessionId: "ses_a",
+    slot: "worker",
+    compaction,
+  });
+  assert.equal(sessionA.sink.events()[0]?.event.kind, "compaction");
+  assert.equal(overview.sink.events()[0]?.event.kind, "compaction");
+  // Another Agent of the same Session, another Session, and the inbox hear nothing.
+  assert.deepEqual(transcriptReviewer.sink.events(), [], "a compaction is one Agent's business");
+  assert.deepEqual(transcriptB.sink.events(), []);
+  assert.deepEqual(inbox.sink.events(), []);
+});

@@ -461,6 +461,14 @@ export function resolveFauxModel(
     modelId: string;
     env: NodeJS.ProcessEnv;
     consumed?: number;
+    /**
+     * The Operator's metadata for this model (ticket 26): a pinned
+     * `contextWindow` / `maxTokens` is what the faux model reports, so a test
+     * can set a small context window and watch a Session compact. pi-ai's
+     * defaults (128 000 / 16 384) apply when nothing is pinned.
+     */
+    contextWindow?: number | null;
+    maxTokens?: number | null;
   },
 ): ResolvedModel {
   const file = options.env[FAUX_SCRIPT_ENV];
@@ -492,7 +500,15 @@ export function resolveFauxModel(
   const remaining = turns.slice(Math.min(consumed, turns.length));
   const faux = fauxProvider({
     provider: FAUX_PROVIDER,
-    models: [{ id: options.modelId }],
+    models: [
+      {
+        id: options.modelId,
+        ...(typeof options.contextWindow === "number" && options.contextWindow > 0
+          ? { contextWindow: options.contextWindow }
+          : {}),
+        ...(typeof options.maxTokens === "number" && options.maxTokens > 0 ? { maxTokens: options.maxTokens } : {}),
+      },
+    ],
     ...(script.tokensPerSecond === undefined ? {} : { tokensPerSecond: script.tokensPerSecond }),
   });
   faux.setResponses(fauxTurnsToResponses(remaining));

@@ -51,7 +51,7 @@ test("the store records Jobs, numbers them per Agent, finishes them once and kee
   const dir = tempDir(t, "pat-a-mat-jobs-store-");
   const store = new FactoryStore(path.join(dir, "factory.db"));
   t.after(() => store.close());
-  assert.equal(SCHEMA_VERSION, 19, "the Jobs migration is schema version 18; waits and wakes are 19");
+  assert.equal(SCHEMA_VERSION, 20, "the Jobs migration is schema version 18; waits and wakes are 19; the compaction log is 20");
   const session = store.createSession({
     id: "s1",
     workflow: "one-shot",

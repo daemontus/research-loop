@@ -157,6 +157,7 @@ function recordingSink(): Sink {
     notice: () => {},
     notification: () => {},
     jobUpdated: () => {},
+    compaction: () => {},
   };
 }
 

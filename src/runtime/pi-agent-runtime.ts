@@ -12,6 +12,7 @@
  */
 import { Agent } from "@earendil-works/pi-agent-core";
 import type { AgentEvent } from "@earendil-works/pi-agent-core";
+import { normalizeContext } from "@earendil-works/pi-ai";
 import type { AssistantMessage, Message, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
 
 import type {
@@ -49,6 +50,8 @@ class PiAgentConversation implements AgentConversation {
   #onDelta: ((delta: StreamDelta) => void) | undefined;
   #maxRequestsPerRun: number;
   #requests = 0;
+  /** Model requests this conversation has made, across every run of it (ticket 26: the compaction record's `request`). */
+  #conversationRequests = 0;
   #toolCallsInCurrentTurn = 0;
   /** The label of the factory message sent next, until its `message_end` arrives. */
   #pendingPurpose: SendOptions["purpose"] | null = null;
@@ -90,18 +93,37 @@ class PiAgentConversation implements AgentConversation {
       streamFn: async (model, context, streamOptions) => {
         // The gate: a pause waits here, a Provider slot is taken here.
         this.#requests += 1;
+        this.#conversationRequests += 1;
+        const requestIndex = this.#requests;
+        const signal = streamOptions?.signal ?? new AbortController().signal;
         try {
-          await options.beforeRequest?.(
-            { slot: options.slot, requestIndex: this.#requests },
-            streamOptions?.signal ?? new AbortController().signal,
-          );
+          await options.beforeRequest?.({ slot: options.slot, requestIndex }, signal);
         } catch (error) {
           // No request was made: the stream function is not called, so no
           // response is consumed and no turn is recorded.
           this.#refused = true;
           throw error;
         }
-        return options.model.streamSimple(model, context, streamOptions);
+        // Compaction (ticket 26): after the gate (a paused Agent compacts
+        // nothing and spends nothing) and before the request. It changes what
+        // is sent, never the conversation: the Agent's messages, and so its
+        // transcript, keep every turn. One compaction per request — whatever
+        // the strategy returned is what goes out, even when it is still over
+        // the budget.
+        let messages = context.messages;
+        if (options.compaction !== undefined) {
+          try {
+            const outcome = await options.compaction.compact(context.messages, {
+          requestIndex: this.#conversationRequests,
+        });
+            if (outcome !== null && outcome !== undefined) messages = outcome.messages;
+          } catch {
+            // A compaction must never fail a Session: send the context as it is.
+          }
+        }
+        const outgoing =
+          messages === context.messages ? context : normalizeContext({ messages: [...messages] });
+        return options.model.streamSimple(model, outgoing, streamOptions);
       },
       finishTurn: () => {
         // A runaway loop must not spin forever; the Factory decides what a

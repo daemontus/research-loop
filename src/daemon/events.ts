@@ -46,6 +46,7 @@
  */
 import { Value } from "typebox/value";
 import type {
+  CompactionEvent,
   EventView,
   FactoryEvent,
   JobUpdatedEvent,
@@ -135,6 +136,13 @@ export interface FactoryEventSink {
    * that owns it — the agent page's Jobs panel follows it without polling.
    */
   jobUpdated(event: JobUpdatedEvent): void;
+  /**
+   * An Agent's context was compacted (ticket 26). Sent to the `overview`, to
+   * that Session's `session` view and to the `transcript` view of the Agent
+   * that was compacted — the agent page's Compaction panel follows it without
+   * polling.
+   */
+  compaction(event: CompactionEvent): void;
 }
 
 /** Which views name something that exists: the hub asks before subscribing. */
@@ -378,6 +386,17 @@ export class EventConnection {
           (view.kind === "transcript" && view.sessionId === event.sessionId && view.slot === event.slot),
       );
     }
+    // A compaction of one Agent's context (ticket 26): the Agent's own page
+    // (the Compaction panel), its Session's view and the overview follow it,
+    // like a Job.
+    if (event.kind === "compaction") {
+      return this.#anySubscription(
+        (view) =>
+          view.kind === "overview" ||
+          (view.kind === "session" && view.sessionId === event.sessionId) ||
+          (view.kind === "transcript" && view.sessionId === event.sessionId && view.slot === event.slot),
+      );
+    }
     // A Session's record changed, or it was removed: the overview, the inbox
     // (an item opens or clears) and that Session's own views are told.
     const sessionId = event.kind === "session" ? event.session.id : event.sessionId;
@@ -537,6 +556,10 @@ export class EventHub implements FactoryEventSink {
   }
 
   jobUpdated(event: JobUpdatedEvent): void {
+    this.publish(event);
+  }
+
+  compaction(event: CompactionEvent): void {
     this.publish(event);
   }
 }

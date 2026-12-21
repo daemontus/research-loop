@@ -537,6 +537,51 @@ export const AGENT_GENERIC_TOOLS = [
   "read_image",
 ] as const;
 
+/**
+ * A Compaction strategy's name (ticket 26): lower-case letters, digits and
+ * dashes. The registry decides which names exist; `truncation` is the default
+ * and the one this build registers.
+ */
+export const CompactionStrategyName = Type.String({
+  pattern: "^[a-z][a-z0-9-]{0,31}$",
+  maxLength: 32,
+  description: "the name of a registered Compaction strategy, e.g. `truncation`",
+  $id: "CompactionStrategyName",
+});
+
+/**
+ * How a Slot compacts its context (ticket 26): the strategy and the compaction
+ * model, which may be a model of **any** configured Provider (SPEC feature 86:
+ * compaction has to work even when the Agent's own Provider limits output
+ * tokens per Session).
+ *
+ * A Slot that names no compaction at all gets `truncation` and no compaction
+ * model. A strategy that requires a model (tickets 27–29) without one is a
+ * `400 compaction_model_required` at launch; `truncation` never needs one.
+ */
+export const CompactionBinding = Type.Object(
+  {
+    strategy: Type.Optional(CompactionStrategyName),
+    model: Type.Optional(
+      Type.String({ minLength: 1, description: "the compaction model as `<provider>/<model>`, e.g. `faux/m1`" }),
+    ),
+  },
+  { $id: "CompactionBinding", additionalProperties: false },
+);
+export type CompactionBinding = Static<typeof CompactionBinding>;
+
+/** One Slot's compaction as resolved at launch and persisted on the Session (ticket 26). */
+export const ResolvedCompactionBinding = Type.Object(
+  {
+    strategy: CompactionStrategyName,
+    model: Type.Union([Type.String(), Type.Null()], {
+      description: "the compaction model string, or null when the Slot names none",
+    }),
+  },
+  { $id: "ResolvedCompactionBinding", additionalProperties: false },
+);
+export type ResolvedCompactionBinding = Static<typeof ResolvedCompactionBinding>;
+
 /** One Slot binding as resolved at launch: what the Agent actually runs with (persisted on the Session). */
 export const ResolvedSlotBinding = Type.Object(
   {
@@ -552,6 +597,7 @@ export const ResolvedSlotBinding = Type.Object(
     allowedTools: Type.Array(Type.String(), {
       description: "the generic tools the Slot's definition allows; the Workflow's control tools are added by the engine",
     }),
+    compaction: ResolvedCompactionBinding,
   },
   { $id: "ResolvedSlotBinding", additionalProperties: false },
 );
@@ -996,6 +1042,7 @@ export const SlotBinding = Type.Object(
         description: "replaces the definition's default skills for this Slot (the Session's launch skills still apply to it)",
       }),
     ),
+    compaction: Type.Optional(CompactionBinding),
   },
   { $id: "SlotBinding", additionalProperties: false },
 );
@@ -1823,6 +1870,104 @@ export const JobUpdatedEvent = Type.Object(
 export type JobUpdatedEvent = Static<typeof JobUpdatedEvent>;
 
 // ---------------------------------------------------------------------------
+// Compaction (ticket 26)
+// ---------------------------------------------------------------------------
+
+/**
+ * One compaction of one Agent's context, as the API reports it (ticket 26).
+ *
+ * `tokensBefore` and `tokensAfter` are the estimate of the context the model
+ * request would carry before and after the strategy ran, in tokens, by the one
+ * counting rule of the build (`src/compaction/tokens.ts`); `budget` is the
+ * Agent's `promptBudget` for that model, which `tokensBefore` exceeded.
+ * `overBudget` says the result was still over the budget and the request went
+ * out anyway (the framework never re-runs a strategy). `costMicros` is the
+ * estimated cost of the compaction model's calls, or null when the strategy
+ * called no model (`truncation` does not) or the model was unpriced.
+ *
+ * Compaction changes only what is **sent** to the model: the Agent's transcript
+ * keeps every entry, so `inspectPhase`, the wait, Job and child lookups, usage
+ * and recovery read the whole conversation as they always did.
+ */
+export const Compaction = Type.Object(
+  {
+    id: Type.String({ description: "deterministic: `cmp_<sessionId>_<slot>_<seq>`" }),
+    sessionId: Type.String(),
+    agentId: Type.Union([Type.String(), Type.Null()], { description: "the Agent row id, when the Agent has one" }),
+    slot: Type.String({ description: "the Agent's key: a Slot id, or `<subagentId>.<slot>`" }),
+    seq: Type.Integer({ minimum: 1, description: "the compaction's ordinal for this Agent: 1, 2, 3 …" }),
+    at: Type.String({ format: "date-time" }),
+    request: Type.Integer({
+      minimum: 1,
+      description: "which model request of the Agent's conversation triggered it",
+    }),
+    strategy: CompactionStrategyName,
+    tokensBefore: Type.Integer({ minimum: 0 }),
+    tokensAfter: Type.Integer({ minimum: 0 }),
+    budget: Type.Integer({ minimum: 0, description: "the prompt budget that was exceeded" }),
+    overBudget: Type.Boolean({ description: "true when the result was still over the budget and the request went out anyway" }),
+    compactionModel: Type.Union([Type.String(), Type.Null()], {
+      description: "the compaction model the Slot named (`<provider>/<model>`), or null when it named none",
+    }),
+    costMicros: Type.Union([Type.Integer({ minimum: 0 }), Type.Null()], {
+      description: "the estimated cost of the compaction model's calls in micro-USD; null when no model was called or it was unpriced",
+    }),
+    usageKey: Type.Union([Type.String(), Type.Null()], {
+      description:
+        "the base of the usage records the compaction model's calls were recorded under " +
+        "(`aux:compaction:<session>:<slot>:<seq>`, one key per call with `:<call>` appended); null when no model was called",
+    }),
+    notes: Type.Union([Type.String(), Type.Null()], { description: "the strategy's own short note" }),
+  },
+  { $id: "Compaction", additionalProperties: false },
+);
+export type Compaction = Static<typeof Compaction>;
+
+/** One Compaction strategy this build registers, as `GET /api/compaction-strategies` reports it (ticket 26). */
+export const CompactionStrategyInfo = Type.Object(
+  {
+    name: CompactionStrategyName,
+    description: Type.String({ description: "one line saying what the strategy does" }),
+    requiresModel: Type.Boolean({
+      description: "true when the strategy compacts with a model of its own (a Slot using it must name one)",
+    }),
+  },
+  { $id: "CompactionStrategyInfo", additionalProperties: false },
+);
+export type CompactionStrategyInfo = Static<typeof CompactionStrategyInfo>;
+
+/** `GET /api/compaction-strategies`: the Compaction strategies a Slot may be bound to, in registration order. */
+export const CompactionStrategyListResponse = Type.Object(
+  { strategies: Type.Array(CompactionStrategyInfo), default: CompactionStrategyName },
+  { $id: "CompactionStrategyListResponse", additionalProperties: false },
+);
+export type CompactionStrategyListResponse = Static<typeof CompactionStrategyListResponse>;
+
+/** `GET /api/sessions/{id}/agents/{slot}/compactions`: every compaction of one Agent, oldest first. */
+export const CompactionListResponse = Type.Object(
+  { compactions: Type.Array(Compaction) },
+  { $id: "CompactionListResponse", additionalProperties: false },
+);
+export type CompactionListResponse = Static<typeof CompactionListResponse>;
+
+/**
+ * One compaction as the Dashboard hears about it (a `compaction` event): the
+ * Agent's compactions, in the `transcript` view of that Agent (and in the
+ * Session's views), so the agent page's Compaction panel updates without
+ * polling.
+ */
+export const CompactionEvent = Type.Object(
+  {
+    kind: Type.Literal("compaction"),
+    sessionId: Type.String(),
+    slot: Type.String(),
+    compaction: Compaction,
+  },
+  { $id: "CompactionEvent", additionalProperties: false },
+);
+export type CompactionEvent = Static<typeof CompactionEvent>;
+
+// ---------------------------------------------------------------------------
 // Transcripts
 // ---------------------------------------------------------------------------
 
@@ -2343,6 +2488,7 @@ export const FactoryEvent = Type.Union(
     TranscriptEntryEvent,
     TranscriptDeltaEvent,
     JobUpdatedEvent,
+    CompactionEvent,
     NoticeEvent,
     SessionRemovedEvent,
     NotificationEvent,

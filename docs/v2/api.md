@@ -1062,6 +1062,8 @@ The events (`FactoryEvent`):
 | `session` | `{ kind: "session", session: Session }` — the Session's whole record (status, `paused`, Agents — each with its `status`, its `container` state (ticket 12) and its `usage` (ticket 13) — error, Secrets **names**, skills, and the Session's `usage`) | `overview` (every Session), the matching `session` view, and a `transcript` view of an Agent of that Session |
 | `transcript.entry` | `{ kind: "transcript.entry", sessionId, slot, entry: TranscriptEntry }` — one **finalized** entry was appended | only the `transcript` view of that Session and Slot |
 | `transcript.delta` | `{ kind: "transcript.delta", sessionId, slot, phase, field?, text? }` — **partial tokens** of the assistant message streaming right now | only the `transcript` view of that Session and Slot |
+| `job.updated` | `{ kind: "job.updated", sessionId, slot, job: Job }` — a background Job started, ended, was delivered or was interrupted (ticket 24) | `overview`, that Session's `session` view and the owning Agent's `transcript` view |
+| `compaction` | `{ kind: "compaction", sessionId, slot, compaction: Compaction }` — an Agent's context was compacted (ticket 26) | `overview`, that Session's `session` view and the compacted Agent's `transcript` view |
 
 A `session` event is also published when a usage record is added (ticket 13):
 the Session's `usage` totals changed, so the overview and the Session page
@@ -4320,8 +4322,216 @@ Both tables cascade with their Session (`ON DELETE CASCADE`).
   `waiting` with `.status-waiting`, the overview's Active Agents line says
   `worker (waiting)`, and both follow the wake live over the WebSocket.
 
+## Context compaction (ticket 26)
+
+Every Agent compacts its context before a model request whose context is over
+its **budget**. A **Compaction strategy** is a pure transform from messages, a
+budget and an optional compaction model to messages; the strategy and the
+compaction model are chosen **per Slot**; every compaction is logged with its
+strategy, the token estimates before and after and its cost. The full contract
+for a strategy author is `docs/v2/compaction.md`; the decision is
+[ADR-0011](../adr/0011-compaction-is-a-pure-transform-before-each-request.md).
+
+### Per Slot at launch
+
+`POST /api/sessions` → `bindings.<slot>.compaction`:
+
+```json
+{
+  "prompt": "…", "model": "faux/m1", "workflow": "one-shot",
+  "bindings": {
+    "worker": { "definition": "worker", "compaction": { "strategy": "truncation", "model": "faux/m1" } }
+  }
+}
+```
+
+| field | meaning |
+| --- | --- |
+| `strategy` | a name `GET /api/compaction-strategies` lists; omitted = `truncation`, the default |
+| `model` | the **compaction model**, `<provider>/<model>` — a model of **any** configured Provider; omitted = none |
+
+The resolved pair is persisted on the Session's bindings (`Session.bindings[].
+compaction = { strategy, model|null }`), so a Session detail says how each Slot
+compacts and a restart keeps it. A child Workflow's Slot compacts the way the
+Session's binding for the same Slot id (or else the same Role) does; a child
+Slot with neither truncates. Tiers do not override compaction.
+
+Errors, all `400` before anything exists:
+
+| code | when |
+| --- | --- |
+| `unknown_compaction_strategy` | the name is not registered; the message lists what is |
+| `compaction_model_required` | the strategy compacts with a model of its own and the Slot named none |
+| `unsupported_model` / `provider_not_configured` | the compaction model string does not resolve (the same errors an Agent's model gives) |
+| `faux_script_invalid` | a compaction model on the faux Provider with no turns under its key (`agents["<slot>:compaction"]`) |
+
+A compaction model is resolved exactly like an Agent's model — any configured
+Provider, with its Provider limits and key — with one difference: a faux
+compaction model's script key is `<slot>:compaction`, so it never eats the
+Agent's own turns.
+
+### `GET /api/compaction-strategies`
+
+```json
+{
+  "strategies": [
+    { "name": "truncation", "description": "v1's heuristics: …", "requiresModel": false }
+  ],
+  "default": "truncation"
+}
+```
+
+What this build registers, in registration order: `truncation` today; tickets
+27–29 add `threshold-summary`, `triage-walk` and `handoff-restart`. The launch
+form offers this list per Slot (`launch-slot-<slot>-compaction-strategy` and
+`launch-slot-<slot>-compaction-model`). `404` on any sub-path, `405` on a
+non-read method.
+
+### The trigger, the budget and the counting rule
+
+One counting rule for the trigger, the strategies and the tests
+(`src/compaction/tokens.ts`):
+
+- `estimateMessageTokens(message) = ceil(JSON.stringify(message).length / 4)`;
+  `estimateMessagesTokens(list)` = their sum. A character estimate on purpose:
+  it does not depend on what a Provider reported, so a test can compute the
+  numbers it expects.
+- `contextBudgetFor({ contextWindow, maxTokens })`: `outputReserve =
+  min(maxTokens, floor(contextWindow / 4))`, `promptBudget = contextWindow -
+  outputReserve`. `contextWindow` and `maxTokens` are the model's effective
+  metadata (ticket 05: the Operator's overrides win). Missing or non-positive
+  values fall back to pi-ai's faux defaults (128 000 / 16 384); the budget is
+  never negative.
+- a request is compacted when its estimate is **greater** than `promptBudget`:
+  exactly at the budget is not over it. An empty history never compacts.
+
+The threshold is therefore a model's metadata, which is what makes it testable:
+`PUT /api/providers/faux/models/m1 {"contextWindow": 12000, "maxTokens": 2000}`
+makes a Session's prompt budget 10 000 tokens, and a pinned window applies to
+every Session on that model from then on.
+
+### What a compaction changes, and what it never touches
+
+The transform runs inside the Agent runtime **after** the before-request gate
+(a paused or aborted Session compacts nothing) and **before** the request: it
+replaces the context handed to the model and nothing else.
+
+- The Agent's JSONL transcript keeps **every** entry: an entry the request no
+  longer carried is still in the transcript, in order. `inspectPhase`, the
+  wait, Job and child lookups, usage dedupe and recovery read the whole
+  transcript, exactly as before.
+- A request is compacted **at most once**: the strategy is never run on its own
+  output. If the result is still over the budget the request goes out anyway
+  and the record says `overBudget: true` (the system prompt alone can be over a
+  small window).
+- A strategy that throws is logged and the request goes out uncompacted: a
+  compaction never fails a Session.
+- A compaction-model call is an ordinary model request of its own Provider: it
+  takes a Provider slot through `limitedStream` and its usage is recorded
+  (below).
+
+### `GET /api/sessions/{id}/agents/{slot}/compactions`
+
+`{ "compactions": [Compaction] }`, oldest first (`seq` 1, 2, 3 …). `slot` is
+the Agent's key: a Slot id, or `<subagentId>.<slot>` for a Subagent's Agent.
+`404 not_found` for a Session or an Agent that does not exist.
+
+One `Compaction`:
+
+| field | meaning |
+| --- | --- |
+| `id` | deterministic: `cmp_<sessionId>_<slot>_<seq>` |
+| `sessionId`, `agentId`, `slot` | the Agent the compaction was of |
+| `seq` | the compaction's ordinal for this Agent |
+| `at` | when it ran |
+| `request` | the ordinal of the model request in the Agent's conversation that triggered it (the counter starts again when a Session is recovered and the runtime reopened) |
+| `strategy` | the strategy's name |
+| `tokensBefore`, `tokensAfter` | `estimateMessagesTokens` of the context the request would have carried, and of what was sent instead |
+| `budget` | the `promptBudget` that was exceeded |
+| `overBudget` | true when the result was still over it and the request went out anyway |
+| `compactionModel` | the compaction model string the Slot named, or null |
+| `costMicros` | the estimated cost of the compaction model's calls in micro-USD; null when no model was called (truncation calls none) or a call's model was unpriced |
+| `usageKey` | the base of the usage records those calls were made under (`aux:compaction:<session>:<slot>:<seq>`), or null |
+| `notes` | the strategy's own line: what it dropped, summarised or kept |
+
+The log lives in the `compactions` table (migration 20, `SCHEMA_VERSION` 20)
+and goes with its Session: a purge removes it, an archive keeps it. A
+compaction that is retried after a crash lands on the same `id` and is not
+logged twice.
+
+### Usage and cost of a compaction model
+
+Each `CompactionModel.complete` call is recorded through `Factory.recordUsage`
+under a durable key, `aux:compaction:<session>:<slot>:<seq>:<call>`:
+
+- the cost is the model's price at that moment, like any other request, and
+  rolls up into the Session's, the Agent's, the Provider's and the day's usage;
+- it counts towards the Session's token budget (ticket 22) — the block is the
+  ordinary `token_budget` one;
+- the key is deterministic, so a compaction whose request is retried after a
+  crash cannot be billed twice;
+- the compaction record's `costMicros` is the sum of those rows, and null when a
+  call answered on an unpriced model (like an unpriced request in the rollups).
+
+### On the agent page
+
+The agent page (the transcript page) has a **Compaction panel**, fed by
+`GET …/compactions` on load and by the `compaction` event live. Test ids:
+`compactions` (`data-count`), `compactions-empty`, `compaction`
+(`data-compaction-id`, `data-seq`, `data-strategy`, `data-over-budget`),
+`compaction-seq`, `compaction-strategy`, `compaction-tokens`
+(`"1,234 → 567 tokens"`), `compaction-budget`, `compaction-cost` (`"no cost"`
+when `costMicros` is null), `compaction-model`, `compaction-notes`,
+`compaction-at`. The cost cell uses the Dashboard's own money formatting
+(`$0.0042`), and shows the raw micro-USD next to it so a test can match either.
+
+### Tests (ticket 26)
+
+- `test/compaction-truncation.test.ts` — seam 3: the counting rule and the
+  budget boundaries (at the budget, one over, empty, missing metadata), the
+  shared invariants (no mutation, bootstrap kept, tool calls and results
+  paired, fits the budget, deterministic), the pairing across a drop boundary
+  with several calls in one turn, a budget too small for the bootstrap, a
+  one-message history, a huge history, v1's parity tests, `repairPairing`, and
+  the registry.
+- `test/compaction-provider.test.ts` — the Factory's provider: nothing under
+  the budget, one compaction per request with the record's fields, **no thrash**
+  (a strategy whose result is still over the budget runs once and the request
+  proceeds), a strategy that throws, a compaction model's usage keys and summed
+  cost, an unpriced model, a model that reports no tokens, deterministic ids
+  and keys.
+- `test/compaction-factory.test.ts` — an in-process Factory: per-Slot strategy
+  and compaction model, the usage rows and their cost rolled into the Session,
+  the token budget crossed by a compaction model's usage, the launch refusals,
+  truncation as the default, and the store's log (idempotent, numbered per
+  Agent, dropped with its Session).
+- `test/compaction-e2e.test.ts` — a real daemon, a real rootless Podman
+  Sandbox and the faux Provider: a Session crossing its threshold compacts,
+  completes, logs two compactions, the faux trace shows the compacted request
+  (bootstrap kept, the last turn's result clipped, then the omitted note), the
+  transcript still holds the whole 100 kB tool output, and the daemon's own log
+  line carries the numbers the API reports; plus the launch validation and
+  `GET /api/compaction-strategies`.
+- `test/dashboard-compaction.test.ts` (Chromium) — the launch form offers the
+  Slot's strategy and compaction model and binds it to the Session; the agent
+  page shows the compaction rows live (before → after, budget, cost, notes) and
+  after a reload.
+
 ## Deliberately not here yet
 
+- **The three other Compaction strategies**: `threshold-summary` (ticket 27),
+  `triage-walk` (ticket 28) and `handoff-restart` (ticket 29) are not
+  registered, so a Slot naming one is `400 unknown_compaction_strategy` until
+  then. The framework, the compaction-model handle, the usage and cost
+  accounting, the log and the agent page are in place for them.
+- **A compaction setting per Tier, per Agent definition or on the Session**:
+  compaction is per Slot at launch only (a child Workflow's Slot inherits the
+  Session's binding for its Slot id or Role) — there is no `compaction` field
+  on a Tier binding, on an Agent definition, or a `PUT` to change it after the
+  launch.
+- **Compaction of a `handoff-restart`'s fresh context** (ticket 29): replacing
+  an Agent's conversation is not something this framework does — a compaction
+  only changes what one request carries.
 - **CLI flags for the limits and the budget**: `pat-a-mat launch` has no
   `--max-depth`, `--max-active`, `--max-total`, `--max-review-rejections` or
   `--token-budget` flag and no command to raise a budget; `POST /api/sessions`

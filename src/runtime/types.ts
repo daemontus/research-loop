@@ -17,6 +17,7 @@ import type { AgentTool } from "@earendil-works/pi-agent-core";
 import type { Api, Message, Model } from "@earendil-works/pi-ai";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 
+import type { CompactionProvider } from "../compaction/types.ts";
 import type { TranscriptPurpose, TranscriptSource } from "../schema.ts";
 
 /** The model an Agent runs on, resolved from a model string. */
@@ -142,6 +143,14 @@ export interface OpenConversationOptions {
    * delivers the results in call order; `sequential` runs them one at a time.
    */
   toolExecution?: "sequential" | "parallel";
+  /**
+   * Compaction (ticket 26): asked **after** the before-request gate and before
+   * every model request, with the messages the request would carry. It returns
+   * the messages to send instead, or `null` to send them as they are. The
+   * conversation keeps its own messages: compaction changes what is sent, never
+   * what is recorded.
+   */
+  compaction?: CompactionProvider;
 }
 
 /** One Agent's conversation. */

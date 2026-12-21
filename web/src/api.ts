@@ -113,6 +113,8 @@ export interface SlotBindingRequest {
   model?: string;
   environment?: string;
   skills?: string[];
+  /** How this Slot compacts its context (ticket 26): a strategy and an optional compaction model. */
+  compaction?: { strategy?: string; model?: string };
 }
 
 /** Whether an Agent's Container is up right now (ticket 12). */
@@ -508,11 +510,20 @@ export interface JobUpdatedEvent {
   job: Job;
 }
 
+/** An Agent's context was compacted (ticket 26). */
+export interface CompactionEvent {
+  kind: "compaction";
+  sessionId: string;
+  slot: string;
+  compaction: Compaction;
+}
+
 export type FactoryEvent =
   | SessionEvent
   | TranscriptEntryEvent
   | TranscriptDeltaEvent
   | JobUpdatedEvent
+  | CompactionEvent
   | NoticeEvent
   | SessionRemovedEvent
   | NotificationEvent;
@@ -930,6 +941,34 @@ export interface Job {
   completionDelivered: boolean;
 }
 
+/** One compaction of an Agent's context (ticket 26): what it did to the context the request carried. */
+export interface Compaction {
+  id: string;
+  sessionId: string;
+  agentId: string | null;
+  slot: string;
+  /** The compaction's ordinal for this Agent: 1, 2, 3 … */
+  seq: number;
+  at: string;
+  /** Which model request of the Agent's conversation triggered it. */
+  request: number;
+  strategy: string;
+  /** The estimate of the context before the compaction, in tokens. */
+  tokensBefore: number;
+  /** The estimate of what was sent instead, in tokens. */
+  tokensAfter: number;
+  /** The prompt budget that was exceeded. */
+  budget: number;
+  /** True when the result was still over the budget and the request went out anyway. */
+  overBudget: boolean;
+  /** The compaction model the Slot named (`<provider>/<model>`), or null when it named none. */
+  compactionModel: string | null;
+  /** The estimated cost of the compaction model's calls in micro-USD; null when no model was called or it was unpriced. */
+  costMicros: number | null;
+  usageKey: string | null;
+  notes: string | null;
+}
+
 /** A human message the Operator sent to one Agent of a Session (ticket 12). */
 export interface HumanMessage {
   id: string;
@@ -1271,6 +1310,26 @@ export async function fetchWorkflows(token: string, signal?: AbortSignal): Promi
   return body.workflows;
 }
 
+/** One Compaction strategy a Slot may be bound to (ticket 26). */
+export interface CompactionStrategyInfo {
+  name: string;
+  description: string;
+  /** True when the strategy compacts with a model of its own, so the Slot must name one. */
+  requiresModel: boolean;
+}
+
+/** `GET /api/compaction-strategies`: the Compaction strategies a Slot may be bound to (ticket 26). */
+export async function fetchCompactionStrategies(
+  token: string,
+  signal?: AbortSignal,
+): Promise<{ strategies: CompactionStrategyInfo[]; default: string }> {
+  return await request<{ strategies: CompactionStrategyInfo[]; default: string }>(
+    token,
+    "/api/compaction-strategies",
+    signal === undefined ? {} : { signal },
+  );
+}
+
 /** `GET /api/secrets`: every stored Secret's metadata. The API never returns a value. */
 export async function fetchSecrets(token: string, signal?: AbortSignal): Promise<Secret[]> {
   const body = await request<{ secrets: Secret[] }>(token, "/api/secrets", signal === undefined ? {} : { signal });
@@ -1339,6 +1398,21 @@ export async function fetchJobs(
     signal === undefined ? {} : { signal },
   );
   return body.jobs;
+}
+
+/** `GET /api/sessions/{id}/agents/{slot}/compactions`: the Agent's compaction log, oldest first (ticket 26). */
+export async function fetchCompactions(
+  token: string,
+  sessionId: string,
+  slot: string,
+  signal?: AbortSignal,
+): Promise<Compaction[]> {
+  const body = await request<{ compactions: Compaction[] }>(
+    token,
+    `/api/sessions/${encodeURIComponent(sessionId)}/agents/${encodeURIComponent(slot)}/compactions`,
+    signal === undefined ? {} : { signal },
+  );
+  return body.compactions;
 }
 
 /** `POST /api/uploads`: send an archive's bytes and get the id to launch with. */

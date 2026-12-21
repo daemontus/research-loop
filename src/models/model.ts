@@ -75,12 +75,17 @@ export function resolveModel(
   }
   const providers = options.providers;
   if (parsed.provider === FAUX_PROVIDER) {
+    // The Operator's metadata for a faux model (ticket 26): its context window
+    // and output cap are what the compaction budget is computed from, so a
+    // pinned pair is how a test makes a Session cross its threshold.
+    const metadata = providers?.modelMetadata(FAUX_PROVIDER, parsed.modelId) ?? null;
     const base = resolveFauxModel(spec.trim(), {
       slot: options.slot,
       ...(options.slotName === undefined ? {} : { slotName: options.slotName }),
       modelId: parsed.modelId,
       env: options.env,
       ...(options.consumed === undefined ? {} : { consumed: options.consumed }),
+      ...(metadata === null ? {} : { contextWindow: metadata.contextWindow, maxTokens: metadata.maxTokens }),
     });
     const limiter = providers?.limiterFor(FAUX_PROVIDER) ?? null;
     if (limiter === null) return base;

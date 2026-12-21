@@ -12,15 +12,18 @@ import {
 import { useVirtualizer } from "@tanstack/react-virtual";
 
 import {
+  fetchCompactions,
   fetchJobs,
   fetchSession,
   fetchTranscript,
   sendHumanMessage,
+  type Compaction,
   type Job,
   type Session,
   type TranscriptDeltaEvent,
   type TranscriptEntry,
 } from "../api.ts";
+import { formatCostMicros, formatTokens } from "../cost.ts";
 import { useEventView, type EventClient, type ResyncInfo } from "../events.ts";
 import { entryRoleTitle, isTerminalStatus, readMessage, skipsSessionPage } from "../format.ts";
 import { SessionControls } from "./SessionControls.tsx";
@@ -130,6 +133,60 @@ function JobRow({ job }: { job: Job }): JSX.Element {
   );
 }
 
+/**
+ * One compaction of this Agent's context (ticket 26): the strategy, the token
+ * estimate before → after, the budget it exceeded and the cost of the
+ * compaction model's calls (— when the strategy called no model, as
+ * truncation does not).
+ */
+function CompactionRow({ compaction }: { compaction: Compaction }): JSX.Element {
+  const cost =
+    compaction.costMicros === null
+      ? "no cost"
+      : `${formatCostMicros(compaction.costMicros)} (${compaction.costMicros} micro-USD)`;
+  return (
+    <li
+      className="compaction"
+      data-testid="compaction"
+      data-compaction-id={compaction.id}
+      data-seq={compaction.seq}
+      data-strategy={compaction.strategy}
+      data-over-budget={compaction.overBudget ? "true" : "false"}
+    >
+      <span className="compaction-seq" data-testid="compaction-seq">
+        #{compaction.seq}
+      </span>
+      <span className="badge compaction-strategy" data-testid="compaction-strategy">
+        {compaction.strategy}
+      </span>
+      <span className="compaction-tokens" data-testid="compaction-tokens">
+        {`${formatTokens(compaction.tokensBefore)} → ${formatTokens(compaction.tokensAfter)} tokens`}
+      </span>
+      <span className="muted" data-testid="compaction-budget">
+        {compaction.overBudget
+          ? `still over the budget of ${formatTokens(compaction.budget)}`
+          : `budget ${formatTokens(compaction.budget)}`}
+      </span>
+      <span className="compaction-cost" data-testid="compaction-cost">
+        {cost}
+      </span>
+      {compaction.compactionModel === null ? null : (
+        <span className="muted" data-testid="compaction-model">
+          {compaction.compactionModel}
+        </span>
+      )}
+      {compaction.notes === null ? null : (
+        <span className="muted" data-testid="compaction-notes">
+          {compaction.notes}
+        </span>
+      )}
+      <span className="muted compaction-time" data-testid="compaction-at">
+        {compaction.at}
+      </span>
+    </li>
+  );
+}
+
 /** The assistant message that is streaming right now: partial tokens, never a transcript entry. */
 function PartialRow({ partial }: { partial: PartialMessage }): JSX.Element {
   return (
@@ -182,6 +239,8 @@ export function TranscriptView({
   const [sending, setSending] = useState(false);
   /** This Agent's background Jobs (ticket 24), oldest first. */
   const [jobs, setJobs] = useState<Job[]>([]);
+  /** This Agent's compactions (ticket 26), oldest first. */
+  const [compactions, setCompactions] = useState<Compaction[]>([]);
 
   const entriesRef = useRef<TranscriptEntry[]>([]);
   const hasOlderRef = useRef(false);
@@ -214,6 +273,32 @@ export function TranscriptView({
     },
     [sessionId, slot, token],
   );
+
+  /** Read this Agent's compactions over REST (the initial load, and after a reconnect). */
+  const refreshCompactions = useCallback(
+    (signal?: AbortSignal): void => {
+      fetchCompactions(token, sessionId, slot, signal)
+        .then((list) => {
+          if (signal?.aborted === true) return;
+          setCompactions(list);
+        })
+        .catch(() => {
+          // The transcript's own error covers a Session that cannot be read yet.
+        });
+    },
+    [sessionId, slot, token],
+  );
+
+  /** One compaction happened (a `compaction` event): replace it, or add it if it is new. */
+  const applyCompaction = useCallback((compaction: Compaction): void => {
+    setCompactions((current) => {
+      const index = current.findIndex((entry) => entry.id === compaction.id);
+      if (index === -1) return [...current, compaction];
+      const next = current.slice();
+      next[index] = compaction;
+      return next;
+    });
+  }, []);
 
   /** One Job changed (a `job.updated` event): replace it, or add it if it is new. */
   const applyJob = useCallback((job: Job): void => {
@@ -382,8 +467,10 @@ export function TranscriptView({
     loadedRef.current = false;
     setLoaded(false);
     setJobs([]);
+    setCompactions([]);
     refreshSession();
     refreshJobs(controller.signal);
+    refreshCompactions(controller.signal);
     loadInitial(controller.signal).catch((cause: unknown) => {
       if (controller.signal.aborted) return;
       setError(errorText(cause));
@@ -393,7 +480,7 @@ export function TranscriptView({
       controller.abort();
       generationRef.current += 1;
     };
-  }, [loadInitial, refreshJobs, refreshSession]);
+  }, [loadInitial, refreshJobs, refreshCompactions, refreshSession]);
 
   useEventView(
     events,
@@ -414,6 +501,12 @@ export function TranscriptView({
         if (event.sessionId === sessionId && event.slot === slot) applyJob(event.job);
         return;
       }
+      // A compaction of this Agent's context (ticket 26): the Compaction
+      // panel follows it without polling.
+      if (event.kind === "compaction") {
+        if (event.sessionId === sessionId && event.slot === slot) applyCompaction(event.compaction);
+        return;
+      }
       if (event.kind === "transcript.entry" || event.kind === "transcript.delta") {
         if (event.sessionId !== sessionId || event.slot !== slot) return;
       }
@@ -431,6 +524,7 @@ export function TranscriptView({
     (_info: ResyncInfo) => {
       refreshSession();
       refreshJobs();
+      refreshCompactions();
       void catchUp();
     },
   );
@@ -570,6 +664,21 @@ export function TranscriptView({
                 <ul className="job-list">
                   {jobs.map((job) => (
                     <JobRow key={job.id} job={job} />
+                  ))}
+                </ul>
+              )}
+            </section>
+            <section className="compactions" data-testid="compactions" data-count={compactions.length}>
+              <h3>Context compaction</h3>
+              {compactions.length === 0 ? (
+                <p className="muted" data-testid="compactions-empty">
+                  No compaction yet. A compaction runs before a model request whose context is over the Agent&apos;s
+                  budget, and changes only what is sent: the transcript keeps every entry.
+                </p>
+              ) : (
+                <ul className="compaction-list">
+                  {compactions.map((compaction) => (
+                    <CompactionRow key={compaction.id} compaction={compaction} />
                   ))}
                 </ul>
               )}

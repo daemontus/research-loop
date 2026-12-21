@@ -667,6 +667,20 @@ export class ProviderService {
     return metadataOf(stored).cost;
   }
 
+  /**
+   * The Operator's metadata for one model as it stands now (the pins over
+   * whatever discovery recorded), or null when the Provider has no such model
+   * row. The faux Provider has no `endpoint()` (its model comes from pi-ai's
+   * faux provider), so this is how `resolveModel` reads the `contextWindow`
+   * and `maxTokens` an Operator pinned for a faux model — which is what a test
+   * uses to make a Session cross its compaction threshold.
+   */
+  modelMetadata(providerId: string, modelId: string): ModelMetadata | null {
+    const stored = this.#store.getProviderModel(providerId, modelId);
+    if (stored === null) return null;
+    return metadataOf(stored);
+  }
+
   /** The limiter of one Provider, or null when there is no such record. */
   limiterFor(providerId: string): ReturnType<ProviderLimiters["for"]> | null {
     const row = this.#store.getProvider(providerId);

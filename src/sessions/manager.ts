@@ -42,8 +42,23 @@ import fs from "node:fs";
 import path from "node:path";
 
 import type { AgentTool } from "@earendil-works/pi-agent-core";
+import { normalizeContext } from "@earendil-works/pi-ai";
 import type { AssistantMessage, Message, ToolResultMessage } from "@earendil-works/pi-ai";
 
+import type {
+  CompactionModelRequest,
+  CompactionModelResponse,
+  CompactionProvider,
+  CompactionStrategyEntry,
+} from "../compaction/types.ts";
+import {
+  CompactionRegistry,
+  DEFAULT_COMPACTION_STRATEGY,
+  defaultCompactionRegistry,
+  truncationEntry,
+} from "../compaction/registry.ts";
+import { createCompactionProvider } from "../compaction/provider.ts";
+import { contextBudgetFor } from "../compaction/tokens.ts";
 import { ManagedContainer } from "../container/managed.ts";
 import { NESTED_PODMAN_CONFIG, PodmanRuntime, containerName } from "../container/podman.ts";
 import type { CacheMount, Container, ContainerRuntime, EnvironmentImage } from "../container/types.ts";
@@ -55,6 +70,7 @@ import { systemPromptFor } from "./environment-prompt.ts";
 import type {
   AgentRow,
   AgentWaitRow,
+  CompactionRow,
   FactoryStore,
   HumanMessageRow,
   JobRow,
@@ -106,7 +122,11 @@ import {
   type AgentRole,
   type AgentStatus,
   type AgentSummary,
+  type Compaction,
+  type CompactionBinding,
+  type CompactionStrategyListResponse,
   type ContainerState,
+  type ResolvedCompactionBinding,
   type Environment,
   type GitHazardReport,
   type HumanMessage,
@@ -606,6 +626,14 @@ export interface FactoryOptions {
    */
   workflows?: readonly RegisteredWorkflow[];
   /**
+   * Extra Compaction strategies to register beside the built-in `truncation`
+   * (ticket 26). Tickets 27–29 register theirs here; a test registers a
+   * strategy of its own to prove the framework's model, usage and cost
+   * accounting. The daemon passes nothing, so a Slot may only name a strategy
+   * this build registers (`truncation`).
+   */
+  compactionStrategies?: readonly CompactionStrategyEntry[];
+  /**
    * Where live events go (ticket 11: the daemon's WebSocket hub). Absent in
    * tests that do not care; the Factory then publishes nothing.
    */
@@ -637,6 +665,83 @@ function newSessionId(): string {
 
 function newAgentId(): string {
   return `agt_${crypto.randomBytes(4).toString("hex")}`;
+}
+
+/**
+ * The key a Slot's compaction model resolves under (ticket 26). A compaction
+ * model is resolved exactly like an Agent's model, except that its faux script
+ * key is `<slot>:compaction`: a scripted compaction model has turns of its own
+ * and never eats the Agent's.
+ */
+function compactionModelSlotKey(slot: string): string {
+  return `${slot}:compaction`;
+}
+
+/** Resolve one Slot's compaction model (ticket 26): any configured Provider's model. */
+function resolveCompactionModel(
+  spec: string,
+  options: { slot: string; env: NodeJS.ProcessEnv; providers?: ProviderService },
+): ResolvedModel {
+  return resolveModel(spec.trim(), {
+    slot: compactionModelSlotKey(options.slot),
+    env: options.env,
+    ...(options.providers === undefined ? {} : { providers: options.providers }),
+  });
+}
+
+/**
+ * The `CompactionModel` handle of a resolved model (ticket 26): one
+ * `complete()` call is one model request of the compaction model, answered with
+ * its text and the token counts it reported. A request that fails or is aborted
+ * throws, which the compaction provider treats as a failed compaction (the
+ * request then goes out uncompacted).
+ */
+function compactionModelHandle(resolved: ResolvedModel): {
+  providerId: string;
+  modelId: string;
+  spec: string;
+  complete: (
+    request: CompactionModelRequest,
+    options?: { signal?: AbortSignal },
+  ) => Promise<CompactionModelResponse>;
+} {
+  return {
+    providerId: resolved.provider,
+    modelId: resolved.modelId,
+    spec: resolved.spec,
+    complete: async (request, options) => {
+      const context = normalizeContext({
+        ...(request.systemPrompt === undefined ? {} : { systemPrompt: request.systemPrompt }),
+        messages: [...request.messages],
+      });
+      const stream = await resolved.streamSimple(resolved.model, context, {
+        ...(options?.signal === undefined ? {} : { signal: options.signal }),
+        ...(request.maxOutputTokens === undefined ? {} : { maxTokens: request.maxOutputTokens }),
+      });
+      const message = await stream.result();
+      if (message.stopReason === "error" || message.stopReason === "aborted") {
+        throw new Error(
+          `the compaction model ${resolved.spec} answered ${message.stopReason}` +
+            `${message.errorMessage === undefined ? "" : `: ${message.errorMessage}`}`,
+        );
+      }
+      const text = message.content
+        .filter((block) => block.type === "text")
+        .map((block) => (block as { text?: string }).text ?? "")
+        .join("\n");
+      const usage = (message as { usage?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number } })
+        .usage;
+      return {
+        text,
+        usage: {
+          input: usage?.input ?? 0,
+          output: usage?.output ?? 0,
+          cacheRead: usage?.cacheRead ?? 0,
+          cacheWrite: usage?.cacheWrite ?? 0,
+        },
+      };
+    },
+  };
 }
 
 /** True when a Session is over: it never runs again. */
@@ -1158,6 +1263,8 @@ export class Factory {
   #skills: SkillsService;
   #definitions: AgentDefinitionService;
   #workflows: WorkflowRegistry;
+  /** The Compaction strategies a Slot may name (ticket 26): `truncation`, plus any a test registered. */
+  #compactionStrategies: CompactionRegistry;
   #helpers: HarnessHelpers | null | undefined;
   #nestedConfig: string | null = null;
   #events: FactoryEventSink | undefined;
@@ -1287,6 +1394,9 @@ export class Factory {
     // The Workflows this Factory can run (ticket 18): the built-ins, plus any
     // a test registered. An authoring error in a definition throws here.
     this.#workflows = new WorkflowRegistry(options.workflows ?? []);
+    // The Compaction strategies (ticket 26): v1's truncation heuristics, plus
+    // any a test registered. A name nothing registered is refused at launch.
+    this.#compactionStrategies = defaultCompactionRegistry(options.compactionStrategies ?? []);
     // Background Jobs (ticket 24): one watcher for the Factory, which notices
     // from the exit file in the Agent's scratch space that a Job's command
     // ended, and — much more rarely — asks the runtime whether a Job's
@@ -2171,6 +2281,46 @@ export class Factory {
     };
   }
 
+  /** Tell the live-event subscribers that one Agent's context was compacted (ticket 26). */
+  #publishCompaction(row: CompactionRow): void {
+    this.#events?.compaction({
+      kind: "compaction",
+      sessionId: row.sessionId,
+      slot: row.slot,
+      compaction: row as Compaction,
+    });
+  }
+
+  /**
+   * The Compaction strategies a Slot may be bound to
+   * (`GET /api/compaction-strategies`, ticket 26): `truncation`, plus any this
+   * Factory was given (tickets 27–29).
+   */
+  compactionStrategyList(): CompactionStrategyListResponse {
+    return {
+      strategies: this.#compactionStrategies.list().map((entry) => ({
+        name: entry.name,
+        description: entry.description,
+        requiresModel: entry.requiresModel,
+      })),
+      default: DEFAULT_COMPACTION_STRATEGY,
+    };
+  }
+
+  /**
+   * Every compaction of one Agent, oldest first: the compaction log of the
+   * Agent page (`GET /api/sessions/{id}/agents/{slot}/compactions`, ticket 26).
+   * `slot` is the Agent's key — a Slot id, or `<subagentId>.<slot>`.
+   */
+  compactions(sessionId: string, slot: string): Compaction[] {
+    this.#requireAgentKey(slot);
+    this.#requireSession(sessionId);
+    if (this.#store.getAgent(sessionId, slot) === null) {
+      throw notFound(`the Session ${sessionId} has no Agent in Slot ${JSON.stringify(slot)}`);
+    }
+    return this.#store.listCompactions(sessionId, slot) as Compaction[];
+  }
+
   /** Tell the live-event subscribers that one Job changed (ticket 24). */
   #publishJob(row: JobRow): void {
     this.#events?.jobUpdated({
@@ -3025,6 +3175,7 @@ export class Factory {
       this.#skills.requireForLaunch(extraSkills);
       const skills = [...sessionSkillNames];
       for (const name of extraSkills) if (!skills.includes(name)) skills.push(name);
+      const compaction = this.#resolveCompaction(slot.id, binding?.compaction);
       const resolvedBinding: ResolvedSlotBinding = {
         slot: slot.id,
         role: slot.role,
@@ -3034,6 +3185,7 @@ export class Factory {
         image: resolved.image.tag,
         skills,
         allowedTools: allowedToolsFor(effectiveSlot(slot, options), slot, definition, options),
+        compaction,
       };
       bindings.push(resolvedBinding);
       slots.set(slot.id, { binding: resolvedBinding, environment: resolved.environment, image: resolved.image });
@@ -3087,6 +3239,47 @@ export class Factory {
       out.push({ name, bindings });
     }
     return out;
+  }
+
+  /**
+   * Resolve one Slot's compaction binding at launch (ticket 26), before
+   * anything is created: the strategy must be one the registry holds
+   * (`400 unknown_compaction_strategy`, naming what is registered), a strategy
+   * that needs the compaction model must be given one (`400
+   * compaction_model_required`) and the model must resolve (`400
+   * unsupported_model` / `invalid_request` / `provider_not_configured`, like
+   * any other model string — the compaction model may be a model of **any**
+   * configured Provider). A Slot that names no compaction truncates.
+   */
+  #resolveCompaction(slotId: string, requested: CompactionBinding | undefined): ResolvedCompactionBinding {
+    const strategy = requested?.strategy ?? DEFAULT_COMPACTION_STRATEGY;
+    const entry = this.#compactionStrategies.get(strategy);
+    if (entry === null) {
+      const known = this.#compactionStrategies.names();
+      throw new FactoryError(
+        400,
+        "unknown_compaction_strategy",
+        `Slot ${JSON.stringify(slotId)} names the Compaction strategy ${JSON.stringify(strategy)}, which this build ` +
+          `does not register: it registers ${known.map((name) => JSON.stringify(name)).join(", ")}`,
+      );
+    }
+    const raw = requested?.model?.trim() ?? "";
+    const model = raw === "" ? null : raw;
+    if (entry.requiresModel && model === null) {
+      throw new FactoryError(
+        400,
+        "compaction_model_required",
+        `Slot ${JSON.stringify(slotId)} names the Compaction strategy ${JSON.stringify(strategy)}, which compacts ` +
+          `with a model of its own: give bindings.${slotId}.compaction.model (for example \`faux/m1\`)`,
+      );
+    }
+    if (model !== null) {
+      // The compaction model resolves exactly like an Agent's model, with one
+      // difference: its faux script key is `<slot>:compaction`, so a scripted
+      // compaction model has turns of its own and never eats the Agent's.
+      resolveCompactionModel(model, { slot: slotId, env: this.#env, providers: this.#providers });
+    }
+    return { strategy, model };
   }
 
   /** Turn the API's source into the store's: an archive names an upload, the store a file. */
@@ -3335,6 +3528,8 @@ export class Factory {
         image: row.image,
         skills: row.skills.map((entry) => entry.name),
         allowedTools,
+        // A pre-ticket-18 Session predates compaction too: its Slots truncate.
+        compaction: { strategy: DEFAULT_COMPACTION_STRATEGY, model: null },
       };
     });
   }
@@ -4494,6 +4689,11 @@ export class Factory {
         image: environment.image,
         skills,
         allowedTools: allowedToolsFor(effectiveSlot(slot, row.options), slot, definition, row.options),
+        // A child Workflow's Slot compacts the way the Session's binding for
+        // the same Slot id (or else the same Role) does; a child Slot with
+        // neither truncates (ticket 26).
+        compaction: sessionSlot?.compaction ??
+          sessionRole?.compaction ?? { strategy: DEFAULT_COMPACTION_STRATEGY, model: null },
       };
       bindings.push(resolved);
       slots.set(slot.id, {
@@ -5431,6 +5631,9 @@ export class Factory {
       systemPrompt,
       model,
       tools,
+      // Compaction (ticket 26): the Slot's strategy and budget, asked before
+      // every model request. It changes what is sent, never the transcript.
+      compaction: this.#compactionProviderFor({ running, agentRow, slot, binding, model }),
       ...(history.length === 0 ? {} : { history }),
       onMessage: (record) => {
         const entry = transcript.append(record);
@@ -5507,6 +5710,66 @@ export class Factory {
     // a turn ends, the idle monitor counts the grace period (ticket 12).
     this.#setAgentIdle(running, agent, true);
     return agent;
+  }
+
+  /**
+   * The Compaction hook of one Agent (ticket 26): the Slot's strategy, the
+   * Agent's budget — from the `contextWindow` and `maxTokens` of the model it
+   * runs on, the Operator's metadata overrides winning (ticket 05) — and, when
+   * the Slot names one, its compaction model (any configured Provider's model,
+   * with that Provider's limits and key). Everything the compaction records and
+   * every usage row its model calls make is written here, under deterministic
+   * ids and keys, so a replayed request never logs or bills twice.
+   */
+  #compactionProviderFor(input: {
+    running: RunningSession;
+    agentRow: AgentRow;
+    /** The Agent's key: a Slot id, or `<subagentId>.<slot>`. */
+    slot: string;
+    binding: ResolvedSlotBinding;
+    model: ResolvedModel;
+  }): CompactionProvider {
+    const { running, agentRow, slot, binding, model } = input;
+    const sessionId = running.id;
+    const entry = this.#compactionStrategies.get(binding.compaction.strategy) ?? truncationEntry();
+    const budget = contextBudgetFor(model.model);
+    const spec = binding.compaction.model;
+    const compactionModel =
+      spec === null
+        ? undefined
+        : compactionModelHandle(resolveCompactionModel(spec, { slot, env: this.#env, providers: this.#providers }));
+    return createCompactionProvider({
+      host: {
+        sessionId,
+        agentId: agentRow.id,
+        slot,
+        countCompactions: () => this.#store.countCompactions(sessionId, slot),
+        storeCompaction: (record) => {
+          const stored = this.#store.insertCompaction(record);
+          this.#publishCompaction(stored);
+          return stored;
+        },
+        // The compaction model's usage is an ordinary usage record under a
+        // durable key: it rolls up into the Session's cost and counts towards
+        // its token budget (tickets 13 and 22) like any other model request.
+        recordUsage: (usage) => {
+          const written = this.recordUsage({
+            requestKey: usage.requestKey,
+            sessionId,
+            agentId: agentRow.id,
+            slot,
+            providerId: usage.providerId,
+            modelId: usage.modelId,
+            tokens: usage.tokens,
+          });
+          return written === null ? null : { costMicros: written.row.costMicros };
+        },
+        log: this.#log,
+      },
+      entry,
+      budget,
+      compactionModel,
+    });
   }
 
   /**
