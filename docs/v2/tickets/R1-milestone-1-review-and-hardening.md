@@ -12,7 +12,7 @@
 - List anything that should be revisited under "Decisions for human review" in `PROGRESS.md`.
 
 **Acceptance criteria**
-- [ ] All tests pass, from v1 and v2.
-- [ ] The smoke run is described step by step in `docs/v2/smoke-test.md`, so the human can repeat it, and it works.
-- [ ] `PROGRESS.md` has an M1 summary: what works, known gaps, and deviations from the spec.
+- [x] All tests pass, from v1 and v2.
+- [x] The smoke run is described step by step in `docs/v2/smoke-test.md`, so the human can repeat it, and it works.
+- [x] `PROGRESS.md` has an M1 summary: what works, known gaps, and deviations from the spec.
 

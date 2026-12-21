@@ -241,6 +241,7 @@ pat-a-mat help <command>          # the same
 | `message <session> <agent> <text>` | Send the Operator's message to one Agent of a Session |
 | `export <session> [--out <file>]` | Download a Session's Sandbox as a tar archive |
 | `install-service [options]` | Write (and enable) the systemd user unit on Linux or the launchd agent on macOS |
+| `help [command]` | The same as `--help`: every command, or one command's usage |
 
 ### Connecting to the Factory
 

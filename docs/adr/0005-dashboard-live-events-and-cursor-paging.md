@@ -59,3 +59,8 @@ client refetches its views from the cursors it holds.
   request emits a `reset` delta and records nothing.
 - The transcript index is in-memory and per daemon process; a restart rebuilds
   it on the first page request (~32 ms for 20 000 entries).
+- **Amended by [ADR-0006](0006-a-dedicated-inbox-view-for-notifications.md)
+  (R1):** a fourth view, `inbox`, carries the Factory's own news — every
+  `notification` and `notice` — and nothing else does. The rule above ("an
+  event only for the views a connection subscribed to") holds without
+  exception again.

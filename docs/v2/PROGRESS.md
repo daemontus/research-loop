@@ -2,6 +2,15 @@
 
 Every goal updates this file when it finishes. Newest entries go at the bottom of each section.
 
+**Where to look:**
+
+| Section | What is in it |
+| --- | --- |
+| [Tickets](#tickets) | the goal list and the ticket files, ticked |
+| [Notes for later tickets](#notes-for-later-tickets) | one entry per finished ticket: where the code is, the seams later tickets extend, gotchas, timings |
+| [Decisions for human review](#decisions-for-human-review) | every deviation from the spec, per ticket, oldest first; the acceptance demos of each ticket sit under it |
+| [Milestone summaries](#milestone-summaries) | what a milestone delivers, its known gaps and the revisit list (M1 is there) |
+
 ## Tickets
 
 - [x] 01: Prototype overlay stacking and Checkpoints in rootless Podman  (`01-prototype-overlay-stacking-and-checkpoints-in.md`)
@@ -38,7 +47,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
 - [ ] 32: Planner Workflow  (`32-planner-workflow.md`)
 - [ ] 33: Running an epic  (`33-running-an-epic.md`)
 - [ ] 34: `@mention` commands  (`34-mention-commands.md`)
-- [ ] R1: Milestone 1 review and hardening  (`R1-milestone-1-review-and-hardening.md`)
+- [x] R1: Milestone 1 review and hardening  (`R1-milestone-1-review-and-hardening.md`)
 - [ ] R2: Milestone 2 review and hardening  (`R2-milestone-2-review-and-hardening.md`)
 - [ ] R3: Milestone 4 review and hardening  (`R3-milestone-4-review-and-hardening.md`)
 - [ ] R4: Milestone 3 review and hardening  (`R4-milestone-3-review-and-hardening.md`)
@@ -124,7 +133,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
 
 - **02 (read before touching the root project or `v1/`):**
   - **`v1/` is frozen from here on.** It holds the whole previous implementation
-    (agent, control-plane, orchestrator, config, scripts, tests,
+    (the agent loop, v1's per-run HTTP service, orchestrator, config, scripts, tests,
     `Dockerfile.agent`, `docker-entrypoint.sh`, `pi_config.json`, README,
     package.json, package-lock.json, `.dockerignore`). Touch it only to keep it
     runnable. One command: `cd v1 && npm install && npm test` (229 tests pass,
@@ -2342,8 +2351,8 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     notice). `web/src/browser-notifications.ts` is the seam
     (`BROWSER_NOTIFIED_KINDS`, `showBrowserNotification`).
   - **For 31 (PR ready for review):** the kind `pr_ready` is in
-    `NotificationKind` (and in `OWNER_ONLY_NOTIFICATION_KINDS`? **no** — it is a
-    Session notification) and `content.ts` already has its label
+    `NotificationKind` (a Session notification, not in
+    `OWNER_ONLY_NOTIFICATION_KINDS`) and `content.ts` already has its label
     ("Pull request ready for review") and a message; raise it with
     `this.#notify({ kind: "pr_ready", sessionId, dedupeKey:
     \`pr_ready:<sessionId>:<pr number>\`, result: resultOf(submission) })` and add
@@ -2651,6 +2660,76 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     millisecond timestamps taken microseconds apart and failed ~40% of runs (5
     runs in a row confirmed it). The test now waits 5 ms before the replace; the
     assertion is unchanged.
+
+- **R1 (read before 18 and anything that touches the event views, the tests or the docs):**
+  - **The event views are now four.** `overview`, `session`, `transcript` and
+    **`inbox`** (`EventView` in `src/schema.ts`). `notification` and `notice`
+    events reach an `inbox` subscription and **no other** — ticket 15 had
+    broadcast them to every subscription, which broke ticket 11's per-view
+    isolation and ADR-0005's sentence; R1 gave them a view. The Dashboard's
+    shell (`web/src/App.tsx`) subscribes to `inbox` on every page beside the
+    view the page uses, so the needs-you badge, the owner-notice banner and the
+    browser notifications still work everywhere. `EventClient.subscribe` is
+    refcounted now (`#wanted` holds `{view, callers}`), so the shell and the
+    inbox page can hold the same view. **For 31/32/33:** a new `FactoryEvent`
+    kind must be matched in `EventConnection.#matches` (`src/daemon/events.ts`)
+    and named in the `EventView` doc comment; a GitHub event about one Session
+    goes to `overview`, that `session` and its `transcript` views as
+    `session`/`session.removed` do, not to `inbox` unless the inbox follows it.
+  - **Test-only disk-guard cap.** `PAT_A_MAT_TEST_DISK_GUARD_FREE_BYTES`
+    (`testDiskGuardCap` in `src/storage/disk.ts`) caps the threshold the guard
+    compares free space against — 1 MiB, set by `test/helpers/daemon.ts`
+    (`baseEnv`, `TEST_DISK_GUARD_ENV`) for every daemon a test starts. It can
+    only lower the threshold, never changes the Setting (`GET /api/settings`
+    and `GET /api/storage` still report the Operator's value), disables
+    nothing, and is ignored when a Factory was handed a **fake free-space
+    probe** (`FactoryOptions.freeSpace`) — which is how the disk-guard tests
+    drive it. **A test suite no longer depends on the host's free disk space**:
+    the suite has been run green with `TMPDIR` on a filesystem with 2.6 GiB
+    free (under the 10 GiB default). In-process daemons that use the **real**
+    probe must pass `...TEST_DISK_GUARD_ENV` in their `env`
+    (`test/container-lifecycle.test.ts`, `test/dashboard-notifications.test.ts`
+    first test, `test/idle-monitor.test.ts` do). A new in-process daemon test
+    that launches Sessions should do the same.
+  - **Waits.** `waitFor` (`test/helpers/daemon.ts`) and `waitForStatus`
+    (`test/helpers/session.ts`) default to **120 s**, `startDaemonProcess`
+    gives the daemon **60 s** to print `listening on`, `until` in
+    `test/idle-monitor.test.ts` 10 s and `waitForQueued` in
+    `test/provider-limits.test.ts` 90 s. All of them poll a condition; the
+    bound only decides how long a stuck test waits. Do not add fixed
+    `settle(ms)` before a *positive* assertion — wait for the thing.
+  - **`daemon.close()` removes the running marker only when it is still the
+    one this daemon wrote** (`removeRunningMarker(file, ours)`), so a second
+    daemon on the same data directory keeps its own. `startDaemon` builds the
+    marker object once and passes it to both.
+  - **The vocabulary check.** `bash scripts/v2/check-glossary.sh` (exit 1 and
+    `file:line` on a hit; exclusions listed at the top of the script and in its
+    comment) runs in the suite as `test/glossary-check.test.ts`. Add a pattern
+    there when a new avoided term shows up; a doc that *quotes* an avoided term
+    (SPEC, tickets) is excluded by path, so paraphrase in `PROGRESS.md` and the
+    ADRs.
+  - **The M1 smoke run.** `docs/v2/smoke-test.md` is the step-by-step run
+    (setup → launch → watch → inbox → pause/resume → Final approval → export →
+    archive → inbox/overview) and `node scripts/v2/smoke-run.mjs` performs it
+    against a real daemon and Chromium with the faux Provider. Re-run it after
+    a change to the Dashboard's launch or retention paths (it takes ~2 minutes
+    and cleans up after itself).
+  - **Removed in R1 (do not re-add):** the unused exports `FIRST_EVENT_SEQ`,
+    `DEFAULT_ENVIRONMENT_NAME`, `notificationSubjectOf`, `sessionIdOfItem`,
+    `APPROVAL_ITEM_PREFIX`, `BLOCKED_ITEM_PREFIX`, `NOTICE_ITEM_PREFIX`,
+    `NOTIFICATION_ID_PREFIX`, `resetFuseMechanism`, `redactorOf`,
+    `SETUP_STEP_IDS`, plus a handful of unused imports. None was named as a
+    seam in any note for 18–34. The id prefixes (`approval:`, `blocked:`,
+    `notice:`, `ntc_`) are still the literal strings in `notifications/service.ts`
+    and `daemon/store.ts`.
+  - **Test counts and timings (honest record).** 347 tests (343 + 4: the
+    running-marker unit test, the disk-guard cap test, and the two glossary
+    tests). Final full runs on the submitted tree, `--test-concurrency=2`,
+    `TMPDIR=/dev/shm/tmp`: four green runs in a row — 211 s at load 2–6,
+    **155 s** at load 0.05–3.3, **153.2 s** and **153.7 s** at load 0.4–1.9
+    (the last two on the submitted tree). `cd v1 && npm test` stays
+    **229**. Host load dominates: the same suite was 211 s at load 2–6 and
+    163 s at load 1.4–2 in earlier runs of this session.
 
 ## Decisions for human review
 
@@ -3028,6 +3107,64 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
   - **Not built (out of scope / later):** per-Slot Environments (18), pruning
     Environment images and cache directories (14), restricting network per
     Environment (Out of Scope).
+
+- **R1:** the Milestone 1 review. Decisions that change behaviour, and what is
+  left for the human to judge:
+  - **A fourth event view, `inbox` (new ADR-0006).** Ticket 15 broadcast
+    `notification` (and ticket 14 `notice`) events to *every* subscription of
+    every view. That broke ticket 11's per-view isolation and the first
+    sentence of ADR-0005: a connection subscribed to one Session's transcript
+    received a notification naming another Session (and its title). Protocol
+    change, so a new ADR: notifications and owner notices now reach an `inbox`
+    subscription only, and the Dashboard's shell subscribes to `inbox` beside
+    the view of the page it is showing (the badge, the banner and the browser
+    notifications keep working on every page). **The suite's isolation
+    assertions got stronger, not weaker**: the raw-frame checks in
+    `test/events-websocket.test.ts` no longer exempt anything, and a new
+    `inbox` subscriber proves the notifications still arrive.
+  - **A test-only cap on the disk guard's threshold.** The suite failed
+    wholesale whenever the host's temp filesystem had less than the guard's
+    default 10 GiB free (`409 disk_guard_active` on every launch; ticket 17
+    lost three runs and one to ENOSPC). `PAT_A_MAT_TEST_DISK_GUARD_FREE_BYTES`
+    (1 MiB, set by `test/helpers/daemon.ts`) caps the threshold the guard
+    compares against, for a daemon using the **real** probe only. The Setting,
+    `GET /api/settings`, `GET /api/storage`'s `guard.thresholdBytes` and the
+    `409` message still report the Operator's threshold (10 GiB by default),
+    the cap can only lower it and disables nothing, and a Factory handed a
+    **fake probe** is never capped. A production daemon never sets the
+    variable. Documented in `docs/v2/api.md` → "The disk guard" and in the
+    README's Test section.
+  - **Waits and timeouts in the tests.** `waitFor`/`waitForStatus` 60 s → 120 s,
+    the daemon's start-up bound 20 s → 60 s (`startDaemonProcess`; ticket 16
+    lost a run of 15 tests to it at load 8.7), `until` in
+    `test/idle-monitor.test.ts` 3 s → 10 s, `waitForQueued` 45 s → 90 s
+    (`test/provider-limits.test.ts`), and one fixed `settle(1_000)` before a
+    positive assertion became a wait for the Container's process to be gone.
+    Every one of them polls a condition; the deadline only decides how long a
+    stuck test waits. No assertion was weakened, and no test was deleted.
+    Before/after flakiness is in the acceptance demo below.
+  - **`daemon.close()` removes only its own running marker.** It removed
+    `<home>/daemon.running` unconditionally, which would hide a second daemon's
+    crash on the same data directory. `removeRunningMarker(file, ours)`
+    compares pid and startedAt; a unit test covers it.
+  - **Dead code removed** (nothing referenced anywhere in src, web, tests,
+    scripts or docs, and nothing named as a seam in any note for 18–34):
+    `FIRST_EVENT_SEQ`, `DEFAULT_ENVIRONMENT_NAME`, `notificationSubjectOf`,
+    `sessionIdOfItem`, `APPROVAL_ITEM_PREFIX`, `BLOCKED_ITEM_PREFIX`,
+    `NOTICE_ITEM_PREFIX`, `NOTIFICATION_ID_PREFIX`, `resetFuseMechanism`,
+    `redactorOf`, `SETUP_STEP_IDS`, and the unused imports and local
+    `tsc --noUnusedLocals` reported. **No file was removed and no seam the
+    later tickets' notes name was touched** (checked against the notes for
+    18–34: the seams are `Factory`, the store, `AgentRuntime`,
+    `resolveModel`/`ProviderLimiter`, `SessionCaches`, `IdleMonitor.wake`,
+    `TranscriptWriter`, `EventHub`, the CLI command table and `TaskTree`).
+  - **The provider/model mapping for `faux`** is unchanged; `docs/v2/api.md`
+    and the README were corrected where they had drifted (the Dashboard's page
+    list, the removed cost/disk placeholders, the retention actions, the
+    `help` command, the test-knob paragraph). ADR-0003's phrase "one advisor
+    sandbox" was reworded to the glossary's vocabulary; no decision changed.
+  - **No new features were built in R1**, per the brief. Things the review
+    found that would be features are in the M1 summary's "revisit" list.
 
 ### 02 acceptance demo
 
@@ -4984,4 +5121,298 @@ $ cd v1 && npm test
   229 tests, 229 pass.
 ```
 
+### R1 acceptance demo
+
+Nobody can review M1 in one sitting, so this is the short version of what to
+run and what to look at, plus the exact numbers R1 measured.
+
+**The tests, from a clean tree** (this host: Pop!_OS 24.04, Node 26.15.1,
+rootless Podman 4.9.3, Chromium 161 from Playwright 1.66.1; the host is shared,
+so its load is recorded with every run):
+
+```
+$ npm run typecheck
+  silent (tsc --noEmit for the daemon and the Dashboard)
+
+$ TMPDIR=/dev/shm/tmp npm test            # v2, 347 tests in 65 files
+  run 4:  347 pass, 0 fail — 155.0 s at load 0.05–3.3   (clean tree at that commit)
+  run 5:  347 pass, 0 fail — 153.2 s at load 0.4–1.9    (with the docs of this goal)
+  run 6:  347 pass, 0 fail — 153.7 s at load 0.7–1.9    (the submitted tree)
+  after each: no Containers, no new images, no /tmp residue,
+  no daemon processes, no FUSE mounts left
+
+$ cd v1 && npm test
+  229 pass, 0 fail — 2.0 s
+
+$ bash scripts/v2/check-glossary.sh
+  check-glossary: 197 files checked, no avoided term found
+```
+
+**Flakiness, before and after** (honest record): ticket 17 measured the suite
+at 343 tests, green four times (333 s, 154 s, 155 s, 160 s) but **only** with
+`TMPDIR` on a filesystem with room to spare, and failing wholesale
+(`409 disk_guard_active` on every launch) whenever the temp filesystem had less
+than the disk guard's 10 GiB free — three runs and one ENOSPC in that ticket.
+At load 22–35 the timing-sensitive files flaked (`container-lifecycle`,
+`idle-monitor`, `dashboard-lazy`, `notifications-e2e`). After R1: the suite was
+run green **four times in a row** on the changed code (run 3: 347 tests in
+211 s at load 2–6; run 4: 155 s; run 5: 153 s; run 6 on the submitted tree:
+153.7 s), with the test daemons' guard
+capped so the host's free space cannot decide the outcome, and with the
+poll deadlines fixed rather than raised blindly. No assertion was removed or
+loosened; the isolation assertions in `test/events-websocket.test.ts` and the
+`events-hub` unit tests were **strengthened** (see the `inbox` view below).
+The remaining failure mode at extreme host load is Podman itself being slow,
+which shows as a `waitFor` timeout with the last error printed.
+
+**The manual smoke run** (ticket: "the smoke run is described step by step in
+`docs/v2/smoke-test.md` and works when followed"): performed for real with
+`node scripts/v2/smoke-run.mjs` against a fresh data directory, the faux
+Provider and Chromium — every step in `docs/v2/smoke-test.md` "The run
+recorded for R1" passed, from the first-run setup to the archived Session.
+The write-up is the step-by-step list a person can follow by hand, with the
+commands, the faux script, and what success looks like at each step.
+
+**What R1 changed** (all of it review, none of it a new feature):
+
+| Area | Before | After |
+| --- | --- | --- |
+| test daemons on a full host disk | guard active, every launch `409 disk_guard_active` | `PAT_A_MAT_TEST_DISK_GUARD_FREE_BYTES` cap (1 MiB, test-only; the Setting and the report untouched) |
+| poll deadlines | 60 s `waitFor`, 20 s daemon start, 3 s `until`, 45 s `waitForQueued` | 120 s, 60 s, 10 s, 90 s — condition waits, no fixed sleep before a positive assertion |
+| notifications | broadcast to every subscription (ticket 15), breaking per-view isolation | the `inbox` view (ADR-0006); stronger isolation assertions |
+| `daemon.close()` | removed `<home>/daemon.running` unconditionally | removes it only when it is this daemon's |
+| dead code | 11 unused exports and 9 unused imports | removed (nothing referenced; no seam named for 18–34 touched) |
+| vocabulary | no check | `scripts/v2/check-glossary.sh` + `test/glossary-check.test.ts`; the two real hits it found were fixed (one in `PROGRESS.md`, one in ADR-0003) |
+| docs | README listed pages that do not exist yet and cost/disk "placeholders"; api.md lacked the inbox view | README, api.md, ADR-0005/0003 and this file match the code; `docs/v2/smoke-test.md` is new |
+
+**What is still for the human** (besides the M1 summary's revisit list): the
+test-only environment knobs, the 10 GiB threshold and its "GB" wording, the
+`inbox` view as a protocol addition, and the macOS overlay check that has never
+been run on a Mac.
+
+
 ## Milestone summaries
+
+### M1: factory core (tickets 01–17)
+
+The milestone's acceptance, in one paragraph: one long-running **Factory**
+daemon on the machine runs a whole one-shot **Session** end to end on the
+**faux** Provider — a **worker** writes a file in a real rootless Podman
+**Container**, submits, a **reviewer** reads it and accepts, the **Operator**
+gives **Final approval**, the **Sandbox** is exported and archived — and
+everything around it (Providers and **Provider limits**, **Secrets**,
+**Environments**, the skill library, usage and cost, disk and **retention**,
+notifications, the CLI, the service file and the first-run setup) is
+configured and watched from the one **Dashboard**, with no API key, no GitHub
+and no SMTP anywhere in the tests or in the smoke run.
+
+#### What works
+
+- **The Factory and its data directory.** `pat-a-mat serve` (systemd user unit
+  or launchd agent via `install-service`) owns the SQLite store
+  (`SCHEMA_VERSION` 12, migrated forward), the token file, the owner-only
+  secrets file, transcripts, Environments, skills, uploads, exports, logs and
+  tmp. Token auth on every `/api/*` request including `/api/health`; loopback
+  bind by default; the token is never printed, never in a URL. The first-run
+  setup checks Podman (with per-failure remediation), adds the first Provider,
+  builds the default Environment and marks itself done; a fresh data directory
+  lands on it. `GET /api/setup` is the checklist. A crash is noticed by the
+  running marker and raised as one owner notice.
+- **Sessions and conversations.** One workflow so far — **one-shot**: a worker
+  and a reviewer, legal **Control tools** enforced by the Workflow with a
+  `Correction:` result for an illegal move and a nudge for a turn without one;
+  three nudges then the Session fails. Every Agent's conversation is an
+  append-only JSONL transcript (`<home>/sessions/<id>/agents/<slot>/
+  transcript.jsonl`), written through the redactor, resumed across a restart
+  with `seq` continuity and torn-tail repair. Pause (a gate before every
+  request, so a paused Agent holds no Provider slot), resume, abort,
+  **Final approval** (on by default, `autoApproveFinal` to skip), and recovery
+  of every unfinished Session on start before the port opens.
+- **The layered Sandbox store.** One Sandbox per Session: a bottom **Layer**
+  from a source (`empty`, `clone`, `host-path` inside the **Import roots**, an
+  uploaded `archive`), then immutable **Layers**; **Overlays** per Agent over
+  the stack; **Checkpoints** frozen from an Overlay (a delta Layer, kernel
+  overlayfs format); fresh **Review views** over a Checkpoint plus persistent
+  **Notes** deleted when the reviewed subagent is accepted; **Integration**
+  fast-forward-only (`applied` or a **Conflict** listing paths — never a
+  content merge); **Cache paths** kept out of the layers; flattening at
+  Session completion; `usage()` per Session and per Layer; `export()`,
+  `scanGitHazards()` (hardened: no program of the repository runs on the host,
+  no read or write outside the view) and `archive()`; `delete` leaves a
+  **Tombstone** and `purge` removes the trace, both keeping the usage history.
+  FUSE view mounts are unmounted and swept after a crash.
+- **Containers.** One rootless Podman Container per Agent while it is active
+  (`sleep infinity` + one `podman exec` per tool call), with the Sandbox view,
+  scratch, Notes, the read-only skills view, harness helpers (a static `rg`, a
+  profile) and the Cache path mounts. An Agent idle for the grace (default 600
+  s) has its Container **stopped** (removed) while its mounts survive; it
+  restarts lazily on wake with its files intact. Nested rootless Podman is a
+  per-Environment flag, off by default.
+- **Providers and Provider limits.** pi-ai's catalog (43 Providers, 1693
+  models) with a key per Provider, plus custom OpenAI-compatible endpoints with
+  typed model ids and discovery against the endpoint. Model metadata and prices
+  are editable and persisted; `faux` is a real Provider record with scripted
+  turns (`PAT_A_MAT_FAUX_SCRIPT`). A per-Provider concurrency semaphore and
+  request-budget window with per-model overrides, adaptive backoff on 429 and
+  usage-limit errors, v1's outage retry policy; a waiting Agent shows `queued`;
+  a slot is taken after the pause gate and released when the stream settles.
+- **Environments.** A Dockerfile kept as a plain file, an agent-facing
+  description injected into the system prompt, Cache paths, the nested-Podman
+  flag; images tagged by the Dockerfile's content hash and rebuilt on edit or
+  on request, with the build log streamed into the page; a built-in `default`
+  Environment; harness helpers mounted read-only so an image needs only bash
+  and coreutils.
+- **Secrets.** Named Secrets in an owner-only file (mode 0600), names are the
+  environment variable, granted per Session (a **grant**), injected per exec
+  (`podman exec --env NAME`, never in argv, never in the Container's own
+  environment), and the literal value redacted from tool output before
+  truncation, from transcripts, from logs, from API errors and from emails.
+  The API never returns a value, not even masked.
+- **Skills.** A library installed from skills.sh or added from a local folder,
+  pinned or floating, with a content hash; a Session gets a read-only `/skills`
+  view and a listing in its system prompt; a worker may `propose_skill_install`
+  which its reviewer approves or rejects.
+- **Usage and cost.** One usage record per finalized assistant message that
+  reports tokens (keyed by transcript entry id, so a replay never
+  double-counts), the price applied at that moment, rollups per Agent, Session,
+  Provider and UTC day, `GET /api/usage`, and an `unpriced` count instead of an
+  invented number.
+- **Disk and retention.** `GET /api/storage` (free space, the guard, the data
+  directory's categories, and every Session's Layers and bytes), the **disk
+  guard** (below the threshold: pause every non-terminal Session, notify the
+  owner, refuse new launches with `409 disk_guard_active`; recovery resumes
+  nothing), `archive`/`delete`/`purge` with the git hazard warning first, and
+  the needs-you inbox.
+- **Notifications.** Notification records with the delivery outcome and the
+  reason, the needs-you inbox (items derived from live state), email over SMTP
+  (nodemailer, lazily imported; the Gmail preset; the app password as the
+  Secret `SMTP_PASSWORD`; a `jsonl:` fake for the tests), browser
+  notifications, and owner notices for the disk guard and a crash.
+- **The Dashboard.** Three levels — the factory overview, the Session page
+  (task tree, Plans, reviews, usage, disk per Layer, retention), the Agent
+  transcript (windowed with TanStack Virtual, pages loaded by cursor, partial
+  tokens streamed live) — plus Inbox, Usage, Providers, Secrets, Environments,
+  Skills, Settings and the setup flow. One WebSocket per unlocked page with a
+  subscription per view (four views, ADR-0006), the token in the first frame,
+  no polling anywhere. A 20 000-entry transcript renders in ~110 ms and stays
+  windowed.
+- **The CLI.** `serve`, `launch`, `ls`, `pause`, `resume`, `abort`, `message`,
+  `export`, `install-service`, `help`; every client command is a thin REST
+  client of the same API; `--json` prints exactly one JSON document; exit codes
+  0/1/2; the token comes from `PAT_A_MAT_TOKEN` or `<data dir>/token` and there
+  is deliberately no `--token` option.
+- **The review tooling R1 added.** `scripts/v2/check-glossary.sh` (and its
+  test) for the glossary's vocabulary, `docs/v2/smoke-test.md` and
+  `scripts/v2/smoke-run.mjs` for the manual smoke run.
+
+#### Known gaps (deliberately not in M1)
+
+- **Only one Workflow.** Agent definitions, Slots, Tiers, planned one-shot,
+  multi-task, parallel Subagents, tree limits and the token budget are tickets
+  18–22; a Session's prompts are still the one-shot Workflow's own text.
+- **No GitHub, no Git identity, no Projects** (tickets 30–34): no credential
+  for a private clone, no PR links, nothing raises `pr_ready`, no `watch`, no
+  `@mention`.
+- **No compaction** (tickets 26–29): an Agent's context grows until the
+  Provider's limit; v1's truncation heuristics, which the SPEC lists as a piece
+  to port, are not in v2 yet.
+- **No background jobs, no `wait`, no parallel tool calls** (tickets 23–25):
+  tool calls in a turn run one at a time.
+- **Per-Slot anything**: Secrets grants, skills and the Environment are
+  Session-wide; a Subagent will inherit them (tickets 18/30).
+- **Disk housekeeping**: uploaded archives and exports are never pruned
+  automatically, Environment images are never removed, and `GET /api/storage`
+  does not measure Podman's storage (documented in api.md → "Deliberately not
+  here yet").
+- **macOS**: the overlay mechanism has a documented check script
+  (`scripts/v2/check-macos-overlay.sh`) that has not been run on a Mac; the
+  Sandbox store's seam-2 suite is written to run there.
+- **`Session.source`** is not recorded, so nothing can say which URL or host
+  path a Sandbox came from (ticket 30 adds what it needs).
+
+#### Deviations from the spec (the short version; each ticket's own entry is in "Decisions for human review")
+
+- **Where the overlays live.** Host `fuse-overlayfs` views bound into the
+  Container as the primary mechanism, kernel overlayfs inside the Container
+  with `CAP_SYS_ADMIN` as the fallback — decided by the ticket 01 prototype
+  (ADR-0003's decisions stand, no new ADR). Consequence: a Container that runs
+  an Agent's tools on a FUSE view must be uid 0 inside its own user namespace.
+- **Checkpoints are kernel-format** (xattrs normalised, whiteouts and opaque
+  directories recorded in `store.json`), and a stack is capped below the
+  kernel's 500-Layer limit.
+- **The disk guard's unit** is GiB (10 × 1024³) for the spec's "10 GB", and
+  its threshold is a Setting the Operator can change (0 disables it).
+- **The faux Provider is a real Provider record** (`kind: faux`, built in, no
+  key), so its limits and prices are edited like any other.
+- **Test-only seams on the daemon**: `PAT_A_MAT_FAUX_SCRIPT`,
+  `PAT_A_MAT_FAUX_TRACE`, `PAT_A_MAT_MAIL_TRANSPORT`,
+  `PAT_A_MAT_TEST_DISK_GUARD_FREE_BYTES` (R1) and the injectable
+  free-space probe / mail transport / runtime constructor options. A
+  production daemon sets none of them.
+- **The Dashboard has more pages than the spec lists** (Settings, the setup
+  flow, the inbox, usage, providers, secrets, environments, skills) and one
+  view more than ADR-0005's list (the `inbox` view, ADR-0006, R1).
+- **Environments**: the image tag is the Dockerfile's content hash alone (two
+  Environments with the same Dockerfile share one image), the default
+  Environment is built on demand at launch, and deleting an Environment keeps
+  its image.
+- **The inbox is derived, never stored**; a Tombstone keeps usage history
+  (usage records have no foreign key to Sessions).
+- **Notifications for a Session with no recipients are recorded as
+  `skipped`** with the reason rather than failing the Session.
+
+#### Tests, timings and flakiness
+
+- **Suite**: `npm test` = `pretest` (Vite build of the Dashboard) + `node
+  --test --test-concurrency=2 --test-global-setup=test/global-setup.ts
+  test/*.test.ts`. **347 tests** in 65 files (343 at the end of ticket 17, plus
+  4 from R1: the running-marker rule, the disk-guard cap and the two glossary
+  checks). `cd v1 && npm test` stays **229**.
+- **Final two consecutive green runs on the submitted tree** (recorded below in
+  the R1 acceptance demo): 347/347, **153.2 s** and **153.7 s**. Earlier runs of the
+  same session, for the record: 163 s (343 tests, load 1.4–2.2), 211 s (347,
+  load 2–6), and 299–584 s at load 5–35 in tickets 12–16. `cd v1 && npm test`:
+  229 pass in 1.9 s.
+- **Flakiness**: the causes found in R1 were the host's free disk space (fixed
+  by the test-only disk-guard cap: the suite now runs green with `TMPDIR` on a
+  filesystem with 2.6 GiB free), tight poll deadlines under host load (fixed in
+  the waits listed under Decisions), one fixed `settle` before a positive
+  assertion, and ticket 17's `secrets-redact` millisecond compare. The
+  per-test failures that remain at high load are Podman being slow, not
+  assertions racing; nothing in the suite is known to be order-dependent, and
+  every file runs green on its own.
+- **Leftovers**: the suite's global teardown removes what a run created
+  (labelled Containers, images that were not in the name-based baseline, stray
+  FUSE mounts and temp directories) and fails the run if the real
+  `~/.config/systemd/user` or `~/Library/LaunchAgents` changed. Verified after
+  every full run in R1: no Containers, no new images, no `/tmp` residue, no
+  daemon processes.
+
+#### Revisit list
+
+1. **v1's truncation compaction heuristics** are not ported yet (SPEC:
+   "proven v1 pieces are ported on purpose"); pick it up with ticket 26/27.
+2. **Unused uploads and accumulated exports** are never pruned automatically
+   (ticket 14's decision, documented); an Operator who launches from archives
+   often will want a "prune uploads" action.
+3. **Environment images are never removed** (`docker rmi` by hand today) and
+   `GET /api/storage` does not measure Podman's storage.
+4. **The disk guard's threshold default (10 GiB = 10 × 1024³)** and the
+   Settings unit wording ("GB") — confirm the Operator-facing unit.
+5. **`Session.source` missing**: nothing records where a Sandbox came from;
+   ticket 30 should add it (with the clone URL and branch).
+6. **macOS**: run `scripts/v2/check-macos-overlay.sh` inside a `podman machine`
+   and the seam-2 store suite there; overlays inside the VM are still unproven.
+7. **`GET /api/usage` vs the overview's cost**: the overview sums only the
+   Sessions it lists (a tombstoned Session's cost shows on the Usage page
+   only) — decide whether the overview should read `/api/usage`.
+8. **The inbox view is a protocol addition** (ADR-0006): if the human prefers
+   the ticket-15 broadcast back, it is a two-line change in
+   `EventConnection.#matches` plus the tests.
+9. **The test-only environment knobs** (`PAT_A_MAT_TEST_DISK_GUARD_FREE_BYTES`
+   is the newest): they are documented, but a reader of the daemon code will
+   meet them; consider grouping them behind one `PAT_A_MAT_TEST_*` guard if a
+   fourth appears.
+10. **Tickets 12–16's acceptance demos are recorded as prose** rather than as
+    one re-runnable script; `scripts/v2/smoke-run.mjs` is the pattern to follow
+    if the human wants each acceptance demo scripted.
