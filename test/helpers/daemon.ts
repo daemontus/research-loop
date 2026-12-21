@@ -13,6 +13,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { unmountViewsUnder } from "../../src/sandbox/fuse.ts";
+import { TEST_DISK_GUARD_FREE_BYTES_ENV } from "../../src/storage/disk.ts";
 
 /** Repository root: `test/helpers/daemon.ts` is two levels down. */
 export const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..", "..");
@@ -56,8 +57,31 @@ function testHome(): string {
   return fs.mkdtempSync(path.join(parent, "pat-a-mat-test-"));
 }
 
+/**
+ * The disk guard's threshold a **test** daemon compares free space against: 1
+ * MiB, set through the test-only `PAT_A_MAT_TEST_DISK_GUARD_FREE_BYTES` knob
+ * (see `src/storage/disk.ts`).
+ *
+ * A test data directory lives under the system temp folder, and that
+ * filesystem's free space is the host's business, not the code's: on a shared
+ * host with less than the guard's 10 GiB default free, every test daemon's
+ * guard would be active and refuse every launch (`409 disk_guard_active`).
+ * The cap only makes the guard harder to trip: a test daemon's guard still
+ * trips if its filesystem really is full. The disk-guard tests hand the
+ * Factory a **fake free-space probe** and never use this.
+ */
+export const TEST_DISK_GUARD_FREE_BYTES = 1024 * 1024;
+
+/** The environment a spawned or in-process test daemon gets for the disk guard's threshold. */
+export const TEST_DISK_GUARD_ENV: Record<string, string> = {
+  [TEST_DISK_GUARD_FREE_BYTES_ENV]: String(TEST_DISK_GUARD_FREE_BYTES),
+};
+
 function baseEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env };
+  // The host's free disk space must not decide whether the suite passes: see
+  // TEST_DISK_GUARD_FREE_BYTES.
+  env[TEST_DISK_GUARD_FREE_BYTES_ENV] = String(TEST_DISK_GUARD_FREE_BYTES);
   // The test decides the data directory, port, bind address and token.
   delete env.PAT_A_MAT_HOME;
   delete env.PAT_A_MAT_PORT;
@@ -103,10 +127,14 @@ export async function startDaemonProcess(
 
   let output = "";
   const url = await new Promise<string>((resolve, reject) => {
+    // A start that takes longer than this is a failure, not slowness: the
+    // daemon only opens SQLite and its token file before it listens. On a
+    // shared host at load 8+ a Node process can still be starved for tens of
+    // seconds, so the bound is generous (ticket 16 lost a run to 20 s).
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
-      reject(new Error(`the daemon did not start in 20 s. Output:\n${output}`));
-    }, 20_000);
+      reject(new Error(`the daemon did not start in 60 s. Output:\n${output}`));
+    }, 60_000);
     const onData = (chunk: Buffer): void => {
       output += chunk.toString("utf8");
       const match = /^listening on (http:\/\/\S+)$/m.exec(output);
@@ -275,13 +303,22 @@ export async function completeSetup(daemon: { url: string; token: string }): Pro
   }
 }
 
-/** Poll `probe` until it returns something other than null; fail loudly on timeout. */
+/**
+ * Poll `probe` until it returns something other than null; fail loudly on
+ * timeout. Every poll is one cheap call (an HTTP request, a file read, a
+ * `podman ps`), so the bound only decides how long a genuinely stuck test
+ * waits before it fails: two minutes, because a Session that starts rootless
+ * Podman Containers through the faux Provider has taken over a minute on this
+ * shared host at load 20+ (see `docs/v2/PROGRESS.md` → R1). It is a deadline
+ * for a condition, never a substitute for one — a test that needs to know
+ * *that* something happened waits for it, however long it takes.
+ */
 export async function waitFor<T>(
   what: string,
   probe: () => Promise<T | null>,
   options: { timeoutMs?: number; intervalMs?: number } = {},
 ): Promise<T> {
-  const timeoutMs = options.timeoutMs ?? 60_000;
+  const timeoutMs = options.timeoutMs ?? 120_000;
   const intervalMs = options.intervalMs ?? 200;
   const deadline = Date.now() + timeoutMs;
   let lastError: unknown = null;

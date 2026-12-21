@@ -28,10 +28,10 @@ import {
 } from "../src/schema.ts";
 import { IdleMonitor } from "../src/sessions/idle.ts";
 import { DEFAULT_SMTP_SETTINGS, IDLE_GRACE_SETTING, SettingsService } from "../src/settings.ts";
-import { getJson, putJson, removeTestHome, startDaemonProcess, waitFor } from "./helpers/daemon.ts";
+import { getJson, putJson, removeTestHome, startDaemonProcess, TEST_DISK_GUARD_ENV, waitFor } from "./helpers/daemon.ts";
 
 /** Wait until `probe` is true, or fail after `timeoutMs`. */
-async function until(what: string, probe: () => boolean, timeoutMs = 3000): Promise<void> {
+async function until(what: string, probe: () => boolean, timeoutMs = 10_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (!probe()) {
     if (Date.now() > deadline) throw new Error(`timed out waiting for ${what}`);
@@ -302,7 +302,7 @@ test("the settings API reports and changes the idle grace period, and refuses a 
 test("a Factory started in this process has one idle timer, and closing it clears the timer", async (t) => {
   // No Session is launched here: this is about the Factory's idle timer alone.
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "pat-a-mat-idle-factory-"));
-  const env: NodeJS.ProcessEnv = { ...process.env, PAT_A_MAT_TOKEN: "pat_in-process-factory-token" };
+  const env: NodeJS.ProcessEnv = { ...process.env, ...TEST_DISK_GUARD_ENV, PAT_A_MAT_TOKEN: "pat_in-process-factory-token" };
   const daemon = await startDaemon({ home, port: 0, env, log: () => {} });
   t.after(async () => {
     await daemon.close();

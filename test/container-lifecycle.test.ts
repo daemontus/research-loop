@@ -50,10 +50,11 @@ import {
   removeTestHome,
   sendMethod,
   startDaemonProcess,
+  TEST_DISK_GUARD_ENV,
   waitFor,
   type DaemonHandle,
 } from "./helpers/daemon.ts";
-import { containerId, containerMountsOf, containersWithLabel, podman } from "./helpers/podman.ts";
+import { containerId, containerMountsOf, containersWithLabel } from "./helpers/podman.ts";
 import { flattenedTree, reviewerNotesDir } from "./helpers/sandbox.ts";
 import {
   isErrorResult,
@@ -459,6 +460,10 @@ test("a paused Session's Agents are idle: their Containers stop after the grace,
     processRunning("slee[p] 47") ? true : null,
   );
   await waitForNoContainers(abortId, "the second Session's idle Container to be stopped after the grace");
+  // The Container was removed; Podman kills what ran inside it as it goes, so
+  // the process is gone — waited for rather than assumed, because a host at
+  // load can take a moment to reap it.
+  await waitFor("the Container's process to be gone", async () => (processRunning("slee[p] 47") ? null : true));
   assert.equal(processRunning("slee[p] 47"), false, "stopping the Container killed what ran inside it");
   assert.equal(readTrace(trace).length, 6, "the parked request was never sent");
 
@@ -659,7 +664,7 @@ test("the one idle timer is armed while Agents wait, and a Session that ends or 
   const daemon = await startDaemon({
     home,
     port: 0,
-    env: { ...process.env, PAT_A_MAT_FAUX_SCRIPT: scriptFile, PAT_A_MAT_TOKEN: token },
+    env: { ...process.env, ...TEST_DISK_GUARD_ENV, PAT_A_MAT_FAUX_SCRIPT: scriptFile, PAT_A_MAT_TOKEN: token },
     log: () => {},
   });
   t.after(async () => {

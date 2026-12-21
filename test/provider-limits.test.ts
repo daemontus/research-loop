@@ -72,7 +72,7 @@ async function agentsOf(daemon: DaemonHandle, sessionId: string): Promise<Array<
 }
 
 /** Poll until an Agent of a Session reports `queued`, and return which one. */
-async function waitForQueued(daemon: DaemonHandle, sessionId: string, timeoutMs = 45_000): Promise<string> {
+async function waitForQueued(daemon: DaemonHandle, sessionId: string, timeoutMs = 90_000): Promise<string> {
   return await waitFor(
     `an Agent of ${sessionId} to be queued`,
     async () => {
@@ -84,7 +84,7 @@ async function waitForQueued(daemon: DaemonHandle, sessionId: string, timeoutMs 
 }
 
 /** Poll until an Agent of any of these Sessions reports `queued`. */
-async function waitForAnyQueued(daemon: DaemonHandle, sessionIds: string[], timeoutMs = 45_000): Promise<string> {
+async function waitForAnyQueued(daemon: DaemonHandle, sessionIds: string[], timeoutMs = 90_000): Promise<string> {
   return await waitFor(
     `an Agent of ${sessionIds.join(" or ")} to be queued`,
     async () => {

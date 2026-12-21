@@ -51,6 +51,10 @@ function fakeProbe(freeBytes: number): FreeSpaceProbe & { set(bytes: number): vo
 
 type Frame = Record<string, unknown> & { type?: string };
 
+function viewMatches(actual: unknown, wanted: EventView): boolean {
+  return JSON.stringify(actual) === JSON.stringify(wanted);
+}
+
 /** A minimal WebSocket client: authenticate, subscribe, collect event frames. */
 class Events {
   readonly frames: Frame[] = [];
@@ -80,6 +84,17 @@ class Events {
       intervalMs: 10,
     });
     this.#ws.send(JSON.stringify({ type: "subscribe", view }));
+  }
+
+  /** Subscribe to one more view on the same connection, and wait for its ack. */
+  async subscribe(view: EventView): Promise<void> {
+    this.#ws.send(JSON.stringify({ type: "subscribe", view }));
+    await waitFor(
+      `the subscribed ack for the ${view.kind} view`,
+      async () =>
+        this.frames.find((frame) => frame.type === "subscribed" && viewMatches(frame.view, view)) ? true : null,
+      { timeoutMs: 10_000, intervalMs: 10 },
+    );
   }
 
   events(): FactoryEvent[] {
@@ -234,10 +249,14 @@ test("crossing the threshold pauses the running Session, leaves the finished one
   assert.match((await diskCell.textContent()) ?? "", /^[\d.]+ (B|kB|MB|GB)$/);
   assert.equal((await waitingRow.getByTestId("session-paused").count()), 0, "the Session is not paused yet");
 
-  // -- a WebSocket client watching the factory overview -------------------
+  // -- a WebSocket client watching the factory overview and the inbox -----
+  // Two subscriptions on the one connection, as the Dashboard has: the
+  // overview for the Sessions, the `inbox` view for the Factory's own news —
+  // the disk guard's notice reaches the inbox view and no other (R1).
   const events = new Events(`${daemon.url.replace(/^http/, "ws")}/api/events`);
   t.after(() => events.close());
   await events.start(token, { kind: "overview" });
+  await events.subscribe({ kind: "inbox" });
 
   // -- a human message works while the guard is quiet ---------------------
   const requestsBefore = readTrace(traceFile).length;

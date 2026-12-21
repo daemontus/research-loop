@@ -47,10 +47,7 @@ import { ManagedContainer } from "../container/managed.ts";
 import { NESTED_PODMAN_CONFIG, PodmanRuntime } from "../container/podman.ts";
 import type { CacheMount, ContainerRuntime, EnvironmentImage } from "../container/types.ts";
 import { prepareHarnessHelpers, nestedPodmanConfigFile, type HarnessHelpers } from "../environments/harness-helpers.ts";
-import {
-  EnvironmentService,
-  sandboxRelativeCachePath,
-} from "../environments/service.ts";
+import { EnvironmentService } from "../environments/service.ts";
 import { isDerivedPath, measureDir } from "../sandbox/format.ts";
 import { SessionCaches, derivedPathsOf, ensureCacheMountPoints } from "./caches.ts";
 import { systemPromptFor } from "./environment-prompt.ts";
@@ -85,7 +82,13 @@ import { SandboxError, type Checkpoint, type ExportResult, type Overlay, type Re
 import type { SandboxSource } from "../sandbox/types.ts";
 import { SettingsService } from "../settings.ts";
 import { SetupService } from "../setup/service.ts";
-import { DiskGuard, DEFAULT_DISK_GUARD_INTERVAL_MS, statfsProbe, type FreeSpaceProbe } from "../storage/disk.ts";
+import {
+  DiskGuard,
+  DEFAULT_DISK_GUARD_INTERVAL_MS,
+  statfsProbe,
+  testDiskGuardCap,
+  type FreeSpaceProbe,
+} from "../storage/disk.ts";
 import { StorageService } from "../storage/service.ts";
 import { SkillsService, sessionSkillsDir, sweepSessionSkillDirs } from "../skills/service.ts";
 import { sessionCachesRoot } from "./caches.ts";
@@ -706,6 +709,8 @@ export class Factory {
   #freeSpace: FreeSpaceProbe;
   #diskGuardIntervalMs: number;
   #diskGuard: DiskGuard;
+  /** Test-only cap on the guard's threshold (see `testDiskGuardCap`); null in production. */
+  #diskGuardCap: number | null;
   #storage: StorageService;
   #notifications: NotificationService;
   #setup: SetupService;
@@ -766,13 +771,17 @@ export class Factory {
     });
     this.#freeSpace = options.freeSpace ?? statfsProbe(this.#home);
     this.#diskGuardIntervalMs = options.diskGuardIntervalMs ?? DEFAULT_DISK_GUARD_INTERVAL_MS;
+    // A Factory that was handed a fake free-space probe (a test driving the
+    // guard) keeps the Operator's threshold exactly: the test decides what
+    // free space is, so there is nothing host-dependent to cap.
+    this.#diskGuardCap = options.freeSpace === undefined ? testDiskGuardCap(this.#env) : null;
     // The disk guard (ticket 14): when free space on the data filesystem drops
     // below the Operator's threshold, every Session that is not finished is
     // paused and the owner is notified; new launches are refused while it is
     // active. Nothing resumes on its own when free space recovers.
     this.#diskGuard = new DiskGuard({
       probe: this.#freeSpace,
-      thresholdBytes: () => this.#settings.diskGuardFreeBytes(),
+      thresholdBytes: () => this.#diskGuardThreshold(),
       onBelow: () => this.#pauseAllForDiskGuard(),
       log: this.#log,
     });
@@ -989,6 +998,20 @@ export class Factory {
   startDiskGuard(intervalMs: number = this.#diskGuardIntervalMs): void {
     this.#diskGuard.check();
     this.#diskGuard.arm(intervalMs);
+  }
+
+  /**
+   * The threshold the guard compares free space against, in bytes: the
+   * Operator's `disk.guardFreeBytes` setting (default 10 GiB), capped by the
+   * test-only `PAT_A_MAT_TEST_DISK_GUARD_FREE_BYTES` when a test daemon set it
+   * (see `testDiskGuardCap`). In production the cap is null and this is
+   * exactly the setting. The Setting itself is never changed, and
+   * `GET /api/storage` and the refused-launch error keep reporting the
+   * Operator's Setting, so the API says what the Operator configured.
+   */
+  #diskGuardThreshold(): number {
+    const chosen = this.#settings.diskGuardFreeBytes();
+    return this.#diskGuardCap === null ? chosen : Math.min(chosen, this.#diskGuardCap);
   }
 
   /** `GET /api/storage`: free space, the guard, the data directory and every Session with its Layers. */

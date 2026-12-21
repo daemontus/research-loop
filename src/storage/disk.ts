@@ -41,6 +41,41 @@ import { errorMessage } from "../errors.ts";
 /** How often the disk guard looks at free space, unless configured otherwise (30 s). */
 export const DEFAULT_DISK_GUARD_INTERVAL_MS = 30_000;
 
+/**
+ * **Test-only** cap on the disk guard's threshold, in bytes, set in the
+ * environment of a daemon a test started
+ * (`PAT_A_MAT_TEST_DISK_GUARD_FREE_BYTES`, default 1 MiB when the variable is
+ * set without a value).
+ *
+ * The guard watches the filesystem the **data directory** lives on, and the
+ * test suite's data directories live under the system temp folder — a shared
+ * host whose temp filesystem has less than the default 10 GiB free would
+ * otherwise make every test daemon pause everything and refuse every launch
+ * (`409 disk_guard_active`), so the suite would depend on the host's free
+ * disk space rather than on the code. With this cap a test daemon's guard can
+ * only trip when the filesystem really is full (under a megabyte), which no
+ * test asserts; the disk-guard tests themselves hand the Factory a **fake
+ * free-space probe** and a threshold of their own, and never set this.
+ *
+ * It is not configuration: the Operator's threshold is still the
+ * `disk.guardFreeBytes` setting (default 10 GiB, reported as such by
+ * `GET /api/settings`), and the cap can only lower the threshold the guard
+ * compares against — never raise it, never disable the guard. A production
+ * daemon never sets the variable, so the guard behaves exactly as shipped.
+ */
+export const TEST_DISK_GUARD_FREE_BYTES_ENV = "PAT_A_MAT_TEST_DISK_GUARD_FREE_BYTES";
+
+/** What the test-only threshold cap says, or null when the variable is not set (the production path). */
+export function testDiskGuardCap(env: NodeJS.ProcessEnv): number | null {
+  const raw = env[TEST_DISK_GUARD_FREE_BYTES_ENV];
+  if (raw === undefined) return null;
+  const trimmed = raw.trim();
+  if (trimmed === "") return 1024 * 1024;
+  const value = Number(trimmed);
+  if (!Number.isFinite(value) || value < 0) return 1024 * 1024;
+  return Math.floor(value);
+}
+
 /** Where free space is read from. A test hands the Factory a fake one. */
 export interface FreeSpaceProbe {
   /** Bytes available to this user on the filesystem. */

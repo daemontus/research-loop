@@ -20,7 +20,14 @@ import { FactoryError } from "../src/errors.ts";
 import { DEFAULT_DISK_GUARD_FREE_BYTES, type SessionStatus } from "../src/schema.ts";
 import { Factory } from "../src/sessions/manager.ts";
 import { DISK_GUARD_SETTING } from "../src/settings.ts";
-import { DEFAULT_DISK_GUARD_INTERVAL_MS, DiskGuard, statfsProbe, type FreeSpaceProbe } from "../src/storage/disk.ts";
+import {
+  DEFAULT_DISK_GUARD_INTERVAL_MS,
+  DiskGuard,
+  TEST_DISK_GUARD_FREE_BYTES_ENV,
+  statfsProbe,
+  testDiskGuardCap,
+  type FreeSpaceProbe,
+} from "../src/storage/disk.ts";
 import { removeTestHome, startDaemonProcess, waitFor } from "./helpers/daemon.ts";
 import { seedRetentionSession } from "./helpers/retention.ts";
 
@@ -312,6 +319,103 @@ test("a Factory started in this process arms one guard loop, and closing it clea
   await delay(200);
   const grown = guard.checks - before;
   assert.ok(grown >= 2 && grown <= 8, `one 40 ms loop, not two (got ${grown} checks in 200 ms)`);
+});
+
+test("the test-only threshold cap lowers what the guard compares against, never the Setting itself", async (t) => {
+  // The knob a test daemon sets (see `testDiskGuardCap`) exists so the suite
+  // does not depend on how much free disk the host has. What it must not do:
+  // change the Operator's Setting, raise the threshold, or touch a Factory
+  // that was handed a fake probe.
+  assert.equal(testDiskGuardCap({}), null, "no variable, no cap: production reads the Setting alone");
+  assert.equal(testDiskGuardCap({ [TEST_DISK_GUARD_FREE_BYTES_ENV]: "" }), 1024 * 1024, "an empty value means 1 MiB");
+  assert.equal(testDiskGuardCap({ [TEST_DISK_GUARD_FREE_BYTES_ENV]: "4096" }), 4096);
+  assert.equal(testDiskGuardCap({ [TEST_DISK_GUARD_FREE_BYTES_ENV]: "nonsense" }), 1024 * 1024);
+
+  const storage = async (daemon: { url: string; token: { token: string } }): Promise<{
+    filesystem: { freeBytes: number };
+    guard: { active: boolean; thresholdBytes: number };
+  }> =>
+    (await (
+      await fetch(`${daemon.url}/api/storage`, { headers: { Authorization: `Bearer ${daemon.token.token}` } })
+    ).json()) as { filesystem: { freeBytes: number }; guard: { active: boolean; thresholdBytes: number } };
+  const setting = async (daemon: { url: string; token: { token: string } }): Promise<number> =>
+    (
+      (await (
+        await fetch(`${daemon.url}/api/settings`, { headers: { Authorization: `Bearer ${daemon.token.token}` } })
+      ).json()) as { diskGuardFreeBytes: number }
+    ).diskGuardFreeBytes;
+
+  // (a) A daemon with the cap set to one byte below the Setting's default: the
+  // guard compares free space against the cap, the Setting says 10 GiB.
+  const capped = tempDir(t, "pat-a-mat-guard-cap-");
+  const capDaemon = await startDaemon({
+    home: capped,
+    port: 0,
+    env: { ...process.env, PAT_A_MAT_TOKEN: "pat_guard-cap-token", [TEST_DISK_GUARD_FREE_BYTES_ENV]: "1048576" },
+    log: () => {},
+  });
+  t.after(async () => {
+    await capDaemon.close();
+    removeTestHome(capped);
+  });
+  const cappedStorage = await storage(capDaemon);
+  assert.equal(
+    capDaemon.factory.diskGuard.thresholdBytes,
+    1048576,
+    "the cap is what the guard actually compares free space against",
+  );
+  assert.equal(cappedStorage.guard.thresholdBytes, DEFAULT_DISK_GUARD_FREE_BYTES, "the report names the Operator's Setting");
+  assert.equal(await setting(capDaemon), DEFAULT_DISK_GUARD_FREE_BYTES, "and the Setting is unchanged");
+  assert.equal(cappedStorage.filesystem.freeBytes > 1048576, true, "this host's temp filesystem has more than a megabyte");
+  assert.equal(cappedStorage.guard.active, false, "so a daemon the cap protects is not paused by the host's disk");
+  // The guard loop is still armed and still checks: the cap disables nothing.
+  assert.equal(capDaemon.factory.diskGuard.armed, true);
+
+  // (b) A cap larger than the Setting never raises the threshold.
+  const raised = tempDir(t, "pat-a-mat-guard-cap-high-");
+  const highDaemon = await startDaemon({
+    home: raised,
+    port: 0,
+    env: { ...process.env, PAT_A_MAT_TOKEN: "pat_guard-cap-high-token", [TEST_DISK_GUARD_FREE_BYTES_ENV]: String(1024 ** 5) },
+    log: () => {},
+  });
+  t.after(async () => {
+    await highDaemon.close();
+    removeTestHome(raised);
+  });
+  assert.equal(
+    highDaemon.factory.diskGuard.thresholdBytes,
+    DEFAULT_DISK_GUARD_FREE_BYTES,
+    "the cap only ever lowers: a larger one changes nothing",
+  );
+
+  // (c) A Factory handed a fake probe keeps the Setting exactly: the test
+  // controls free space, so there is nothing host-dependent to cap.
+  const probed = tempDir(t, "pat-a-mat-guard-cap-probe-");
+  const probe = fakeProbe(4 * DEFAULT_DISK_GUARD_FREE_BYTES);
+  const probeDaemon = await startDaemon({
+    home: probed,
+    port: 0,
+    env: { ...process.env, PAT_A_MAT_TOKEN: "pat_guard-cap-probe-token", [TEST_DISK_GUARD_FREE_BYTES_ENV]: "1048576" },
+    log: () => {},
+    freeSpace: probe,
+    diskGuardIntervalMs: 40,
+  });
+  t.after(async () => {
+    await probeDaemon.close();
+    removeTestHome(probed);
+  });
+  assert.equal(
+    probeDaemon.factory.diskGuard.thresholdBytes,
+    DEFAULT_DISK_GUARD_FREE_BYTES,
+    "a Factory with a fake probe is not capped at all",
+  );
+  // ...and the fake probe can still cross the threshold.
+  probe.set(DEFAULT_DISK_GUARD_FREE_BYTES - 1);
+  await waitFor("the guard to cross the Setting's threshold", async () => (probeDaemon.factory.diskGuard.active ? true : null), {
+    timeoutMs: 10_000,
+    intervalMs: 20,
+  });
 });
 
 test("a daemon with the guard loop running exits promptly on SIGTERM", async (t) => {

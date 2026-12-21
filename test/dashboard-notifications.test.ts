@@ -26,7 +26,7 @@ import { chromium, type Page } from "playwright";
 import { startDaemon } from "../src/daemon/server.ts";
 import type { FreeSpaceProbe } from "../src/storage/disk.ts";
 import type { InboxResponse, Notification, Settings, SmtpSettings } from "../src/schema.ts";
-import { getJson, postJson, putJson, removeTestHome, completeSetup } from "./helpers/daemon.ts";
+import { getJson, postJson, putJson, removeTestHome, completeSetup, TEST_DISK_GUARD_ENV } from "./helpers/daemon.ts";
 import { writeScript } from "./helpers/session.ts";
 
 const GiB = 1024 ** 3;
@@ -176,6 +176,7 @@ test("the Gmail preset, the write-only SMTP password, the launch recipients, the
     port: 0,
     env: {
       ...process.env,
+      ...TEST_DISK_GUARD_ENV,
       PAT_A_MAT_FAUX_SCRIPT: scriptFile,
       PAT_A_MAT_MAIL_TRANSPORT: `jsonl:${mailFile}`,
       PAT_A_MAT_TOKEN: token,
@@ -374,6 +375,8 @@ test("the disk guard and crash notices reach the Owner only, and the inbox clear
   const daemon = await startDaemon({
     home,
     port: 0,
+    // No TEST_DISK_GUARD_ENV here: this daemon is handed a fake free-space
+    // probe, so the guard compares against the real threshold the test sets.
     env: {
       ...process.env,
       PAT_A_MAT_FAUX_SCRIPT: scriptFile,
