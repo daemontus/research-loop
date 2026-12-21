@@ -49,6 +49,7 @@ import type {
   WorkflowHost,
 } from "../src/workflows/types.ts";
 import { removeTestHome, waitFor } from "./helpers/daemon.ts";
+import { readFlattenedFile } from "./helpers/sandbox.ts";
 import { maxInFlight, traceSpans } from "./helpers/session.ts";
 
 function handoff(tool: string, params: Record<string, unknown>): Handoff {
@@ -1028,6 +1029,118 @@ test("Workflow options are validated before anything is created and stored on th
     async () => (fix.store.listSessions().every((row) => row.status === "completed") ? true : null),
     { timeoutMs: 60_000, intervalMs: 20 },
   );
+});
+
+test("orchestratorWrites survives a restart: the resumed Session keeps its option and its orchestrator's own Overlay", async (t) => {
+  const fix = fixture(t, "pat-a-mat-ow-resume-", {
+    agents: {
+      orchestrator: [
+        { toolCalls: [{ name: "propose_subagent", arguments: { workflow: "one-shot", brief: "write child.txt" } }] },
+        {
+          toolCalls: [
+            { name: "submit_result", arguments: { summary: "done", report: "The orchestrator wrote orch.txt in its own Overlay." } },
+          ],
+        },
+      ],
+      "sa-1.worker": [{ toolCalls: [{ name: "submit_result", arguments: { summary: "child done", report: "Child." } }] }],
+      // The child's reviewer is slow, so the Factory can be stopped while the
+      // child is in flight and the orchestrator's Overlay already holds its file.
+      "sa-1.reviewer": [
+        { text: "checking", toolCalls: [{ name: "accept_result", arguments: { feedback: "ok" } }], delayMs: 2500 },
+        { toolCalls: [{ name: "accept_result", arguments: { feedback: "ok" } }] },
+      ],
+      reviewer: [{ toolCalls: [{ name: "accept_result", arguments: { feedback: "accepted" } }] }],
+    },
+  });
+  const first = new Factory({
+    home: fix.home,
+    store: fix.store,
+    env: fix.env,
+    containers: fakeRuntime,
+    log: (line) => fix.logs.push(line),
+  });
+  const launched = await first.launch({
+    prompt: "Run a multi-task Session with orchestration left to the orchestrator, and stop it half way.",
+    model: "faux/m1",
+    workflow: "multi-task",
+    autoApproveFinal: true,
+    options: { orchestratorWrites: true },
+  });
+  assert.deepEqual(launched.options, { orchestratorWrites: true });
+  await waitFor(
+    "the child to be in its reviewer's phase",
+    async () => {
+      const row = fix.store.getSession(launched.id);
+      return row?.subagents[0]?.status === "reviewer_reviewing" ? row : null;
+    },
+    { timeoutMs: 30_000, intervalMs: 10 },
+  );
+  // With the fake ContainerRuntime nothing starts a Container, so the file the
+  // orchestrator's tools would have written is put into its Overlay's own upper
+  // directory — the same place a Container's write would land.
+  const upper = path.join(fix.home, "sessions", launched.id, "sandbox", "overlays", "orchestrator", "upper");
+  fs.mkdirSync(upper, { recursive: true });
+  fs.writeFileSync(path.join(upper, "orch.txt"), "written before the restart\n");
+  const before = fix.store.getSession(launched.id);
+  assert.deepEqual(before?.options, { orchestratorWrites: true }, "the option is stored on the Session");
+  assert.equal(
+    fix.logs.some((line) => /froze Overlay orchestrator/.test(line)),
+    false,
+    "nothing of the orchestrator's Overlay was frozen before the stop",
+  );
+  // Stop the Factory as a shutdown does, before the reviewer accepted: the
+  // orchestrator's Overlay keeps its upper directory for the resumed Session.
+  await first.close();
+
+  const logsAfter: string[] = [];
+  const second = new Factory({
+    home: fix.home,
+    store: fix.store,
+    env: fix.env,
+    containers: fakeRuntime,
+    log: (line) => logsAfter.push(line),
+  });
+  t.after(async () => {
+    await second.close();
+    fix.cleanup();
+  });
+  await second.recover();
+  const resumed = await waitFor(
+    "the resumed Session to complete",
+    async () => {
+      const row = fix.store.getSession(launched.id);
+      if (row === null) return null;
+      if (row.status === "failed") {
+        // A lost option would show up here: without `orchestratorWrites` the
+        // orchestrator Slot has no persistent Overlay to checkpoint.
+        throw new Error(
+          `the resumed Session failed: ${row.error ?? ""}\n${[...fix.logs, ...logsAfter].join("\n")}`,
+        );
+      }
+      return row.status === "completed" ? row : null;
+    },
+    { timeoutMs: 60_000, intervalMs: 20 },
+  );
+  assert.equal(resumed.status, "completed");
+  assert.deepEqual(resumed.options, { orchestratorWrites: true }, "the resumed Session runs with the option it was launched with");
+  assert.match(
+    logsAfter.join("\n"),
+    /resuming \(orchestrator_working\) after the Factory restarted/,
+    "the resumed run is the one that carried on",
+  );
+  // The orchestrator's Overlay was reopened as its own persistent Overlay (its
+  // Slot would have no Overlay to checkpoint otherwise), its acceptance froze
+  // it exactly once, and that Checkpoint was integrated.
+  assert.equal(
+    logsAfter.filter((line) => /froze Overlay orchestrator into Checkpoint/.test(line)).length,
+    1,
+    `the orchestrator's Overlay was frozen exactly once, after the restart: ${logsAfter.join(" | ")}`,
+  );
+  assert.match(logsAfter.join("\n"), /the orchestrator's own Checkpoint was integrated/);
+  assert.deepEqual(resumed.subagents.map((entry) => entry.integration), ["applied"], "the child's Checkpoint integrated too");
+  // The pre-close upper directory was reused: the file written before the stop
+  // is in the orchestrator's Checkpoint and in the flattened Sandbox.
+  assert.equal(readFlattenedFile(fix.home, launched.id, "orch.txt"), "written before the restart\n");
 });
 
 // ---------------------------------------------------------------------------

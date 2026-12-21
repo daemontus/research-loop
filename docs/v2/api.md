@@ -3364,9 +3364,13 @@ what the combined result is.
   orchestrator's own files were not in its view. If that Integration is a
   **Conflict** (a Subagent changed a path the orchestrator also changed) the
   Session fails with `Integration Conflict: the Checkpoint L0004 changes paths
-  that moved in the Sandbox since its base: …` and nothing of the orchestrator's
-  Overlay is applied. With the option off (the default) the orchestrator is the
-  read-only one of ticket 20.
+  that moved in the Sandbox since its base: …`; nothing of the orchestrator's
+  Overlay is applied (its Checkpoint stays a Layer outside the stack, and a
+  failed Session does not flatten the Sandbox), and the failed Session's
+  cleanup discards the Overlay itself. With the option off (the default) the
+  orchestrator is the read-only one of ticket 20. The option is stored on the
+  Session, so a resumed Session keeps the orchestrator's own Overlay and
+  reopens it over its pre-restart upper directory.
 
 ### Schema, files and tests
 

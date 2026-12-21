@@ -2,8 +2,8 @@
  * What a **Conflict** hands back to an orchestrator (ticket 21).
  *
  * Integration is fast-forward only: when a Subagent's Checkpoint changes paths
- * that moved in the Sandbox since its base, nothing of it is applied. There is
- * nothing is combined on its own, so the orchestrator — and, typically, the integration
+ * that moved in the Sandbox since its base, nothing of it is applied. Nothing is
+ * combined on its own, so the orchestrator — and, typically, the integration
  * worker it proposes next — needs **both versions** of each conflicting path:
  * what the Sandbox holds now, and what the Subagent produced. This module
  * renders them as bounded plain text, and reads both sides out of the Layer
@@ -16,9 +16,7 @@
  * text: a NUL byte, or invalid UTF-8) is never rendered: its side says
  * `(binary file, N bytes)` and nothing more.
  */
-import type { StackPathVersion } from "./format.ts";
-import type { LowerLayer } from "./format.ts";
-import { readStackPath } from "./format.ts";
+import { readStackPath, type LowerLayer, type StackPathVersion } from "./format.ts";
 
 /** How many conflicting paths a Conflict report renders in full. */
 const MAX_CONFLICT_PATHS = 5;

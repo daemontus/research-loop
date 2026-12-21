@@ -28,7 +28,13 @@ import type { Session, Subagent, TranscriptEntry } from "../src/schema.ts";
 import { getJson, postJson, putJson, startDaemonProcess, waitFor } from "./helpers/daemon.ts";
 import { gitIn } from "./helpers/gitfixtures.ts";
 import { containersWithLabel } from "./helpers/podman.ts";
-import { flattenedEntries, flattenedHas, readFlattenedFile, sandboxRoot } from "./helpers/sandbox.ts";
+import {
+  flattenedEntries,
+  flattenedHas,
+  readFlattenedFile,
+  readStoreState,
+  sandboxRoot,
+} from "./helpers/sandbox.ts";
 import {
   maxInFlight,
   sessionOf,
@@ -583,4 +589,95 @@ test("orchestratorWrites: the orchestrator writes in its own Overlay, no child s
   const task = factoryMessages(orchestrator)[0] ?? "";
   assert.match(task, /orchestratorWrites/);
   assert.match(task, /your own Overlay/);
+});
+
+test("orchestratorWrites: a Conflict on the orchestrator's own Checkpoint fails the Session and nothing of its Overlay is applied", async (t) => {
+  const dir = tempDir(t, "pat-a-mat-orchestrator-conflict-");
+  const scriptFile = writeScript(dir, "faux-script.json", {
+    agents: {
+      orchestrator: [
+        // The orchestrator writes shared.txt into its OWN Overlay.
+        { toolCalls: [{ name: "write_file", arguments: { path: "shared.txt", content: "from the orchestrator\n" } }] },
+        // A Subagent then changes the same path and integrates it.
+        { toolCalls: [{ name: "propose_subagent", arguments: { workflow: "one-shot", brief: "Write shared.txt yourself." } }] },
+        {
+          toolCalls: [
+            {
+              name: "submit_result",
+              arguments: { summary: "shared.txt written", report: "The orchestrator wrote shared.txt in its own Overlay." },
+            },
+          ],
+        },
+      ],
+      "sa-1.worker": [
+        { toolCalls: [{ name: "write_file", arguments: { path: "shared.txt", content: "from the child\n" } }] },
+        {
+          toolCalls: [
+            { name: "submit_result", arguments: { summary: "wrote shared.txt", report: "shared.txt now says what the child wrote." } },
+          ],
+        },
+      ],
+      "sa-1.reviewer": [
+        { toolCalls: [{ name: "read_file", arguments: { path: "shared.txt" } }] },
+        { toolCalls: [{ name: "accept_result", arguments: { feedback: "sa-1 ok", verification: ["read shared.txt"] } }] },
+      ],
+      reviewer: [
+        { toolCalls: [{ name: "read_file", arguments: { path: "shared.txt" } }] },
+        { toolCalls: [{ name: "accept_result", arguments: { feedback: "the child's work is in the Sandbox", verification: ["read shared.txt"] } }] },
+      ],
+    },
+  });
+  const daemon = await startDaemonProcess({ env: { PAT_A_MAT_FAUX_SCRIPT: scriptFile } });
+  t.after(() => daemon.stop());
+
+  const launched = await postJson(`${daemon.url}/api/sessions`, daemon.token, {
+    prompt: "Write shared.txt and have a Subagent change it too.",
+    model: "faux/m1",
+    workflow: "multi-task",
+    autoApproveFinal: true,
+    options: { orchestratorWrites: true },
+  });
+  assert.equal(launched.status, 201, `launch: ${JSON.stringify(launched.body)}`);
+  const session = sessionOf(launched.body);
+
+  const finished = await waitForStatus(daemon, session.id, ["completed", "failed"], 240_000);
+  // The orchestrator's own Checkpoint conflicts with the Subagent's change, and
+  // at the root of a Session that is fatal: the Session fails naming the path.
+  assert.equal(finished.status, "failed", `expected the Session to fail: ${daemon.output()}`);
+  assert.match(
+    finished.error ?? "",
+    /^Integration Conflict: the Checkpoint L\d+ changes paths that moved in the Sandbox since its base: shared\.txt$/,
+  );
+  assert.match(daemon.output(), /failed: Integration Conflict: the Checkpoint L\d+ changes paths/);
+  // The Subagent's own Checkpoint integrated before the orchestrator submitted.
+  const sa1 = subagentOf(finished, "sa-1");
+  assert.equal(sa1.integration, "applied");
+  // The orchestrator's Checkpoint was frozen (its Overlay was complete) but is
+  // NOT in the stack: nothing of its Overlay was applied.
+  const state = readStoreState(daemon.home, session.id);
+  const stack = state.stack ?? [];
+  const treeOf = (layerId: string): string =>
+    path.join(sandboxRoot(daemon.home, session.id), "layers", layerId, "tree", "shared.txt");
+  const stackContents = stack.map((layerId) => (fs.existsSync(treeOf(layerId)) ? fs.readFileSync(treeOf(layerId), "utf8") : null));
+  assert.deepEqual(
+    stackContents.filter((content) => content !== null),
+    ["from the child\n"],
+    `the stack holds the Subagent's version and nothing of the orchestrator's: ${JSON.stringify(stackContents)}`,
+  );
+  const orchestratorLayer = fs
+    .readdirSync(path.join(sandboxRoot(daemon.home, session.id), "layers"))
+    .filter((layerId) => !stack.includes(layerId))
+    .filter((layerId) => fs.existsSync(treeOf(layerId)));
+  assert.equal(orchestratorLayer.length, 1, "the orchestrator's Checkpoint exists as a Layer outside the stack");
+  assert.equal(fs.readFileSync(treeOf(orchestratorLayer[0] as string), "utf8"), "from the orchestrator\n");
+  // The failed Session's Sandbox was never flattened, so the stack is still the
+  // base plus the Subagent's Layer: a single flattened Layer would mean
+  // something of the orchestrator's Overlay had been combined into it.
+  assert.equal(stack.length, 2, `the stack kept the base and the Subagent's Layer only: ${stack.join(", ")}`);
+  // A failed Session discards every Overlay: the orchestrator's upper is gone.
+  assert.equal(
+    fs.existsSync(path.join(sandboxRoot(daemon.home, session.id), "overlays", "orchestrator")),
+    false,
+    "the orchestrator's Overlay was discarded with the failed Session",
+  );
 });
