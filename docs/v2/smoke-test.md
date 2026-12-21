@@ -149,7 +149,7 @@ The page lists four steps, and the ones you can do here are done in order:
    /etc/subgid give worker a subordinate id range`, `/dev/fuse is present and
    fuse-overlayfs is at /usr/bin/fuse-overlayfs`, `Podman's rootless storage at
    ~/.local/share/containers/storage is writable`. A failure is listed with
-   what to do about it and blocks nothing: **Retry the check** runs it again.
+   what to do about it and blocks nothing: **Check Podman again** runs it again.
 2. **Add the first Provider** — choose a catalog Provider (the run used
    `anthropic`), type any dummy string as the key (e.g.
    `sk-smoke-dummy-not-a-real-key`; it is **never** used by anything in this

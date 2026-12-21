@@ -31,6 +31,10 @@
 #   - the synthetic fixture of test/glossary-check.test.ts is written to a temp
 #     folder, never into the repository, and this script is pointed at it
 #
+# The check is line-based: an avoided phrase broken across two lines (a wrapped
+# paragraph) is not seen. Keep such a phrase out of our own prose entirely
+# rather than relying on this script to catch it.
+#
 set -u
 
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."

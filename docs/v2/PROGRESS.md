@@ -2718,16 +2718,25 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     `DEFAULT_ENVIRONMENT_NAME`, `notificationSubjectOf`, `sessionIdOfItem`,
     `APPROVAL_ITEM_PREFIX`, `BLOCKED_ITEM_PREFIX`, `NOTICE_ITEM_PREFIX`,
     `NOTIFICATION_ID_PREFIX`, `resetFuseMechanism`, `redactorOf`,
-    `SETUP_STEP_IDS`, plus a handful of unused imports. None was named as a
-    seam in any note for 18–34. The id prefixes (`approval:`, `blocked:`,
-    `notice:`, `ntc_`) are still the literal strings in `notifications/service.ts`
-    and `daemon/store.ts`.
+    `SETUP_STEP_IDS`, `isApprovalItemId`, `isBlockedItemId`,
+    `metadataOfDiscovered`, `fetchNotifications`, plus a handful of unused
+    imports. None was named as a seam in any note for 18–34. The id prefixes
+    (`approval:`, `blocked:`, `notice:`, `ntc_`) are still the literal strings
+    in `notifications/service.ts` and `daemon/store.ts`; the Dashboard uses
+    `fetchInbox`, not `fetchNotifications`.
+  - **Repeating the dead-code sweep in R2:** `npx tsc -p tsconfig.json --noEmit
+    --noUnusedLocals` (and the same for `web/tsconfig.json`) finds unused
+    imports and locals; it does **not** find an exported symbol nothing
+    imports, so also scan for exported names with no reference outside their
+    own file (R1 used a 30-line Python scan over src, web/src, bin, scripts and
+    test). Both were clean at the end of R1.
   - **Test counts and timings (honest record).** 347 tests (343 + 4: the
     running-marker unit test, the disk-guard cap test, and the two glossary
     tests). Final full runs on the submitted tree, `--test-concurrency=2`,
     `TMPDIR=/dev/shm/tmp`: four green runs in a row — 211 s at load 2–6,
     **155 s** at load 0.05–3.3, **153.2 s** and **153.7 s** at load 0.4–1.9
-    (the last two on the submitted tree). `cd v1 && npm test` stays
+    (the last two on the submitted tree; a seventh run after the review's
+    follow-up was 155.7 s). `cd v1 && npm test` stays
     **229**. Host load dominates: the same suite was 211 s at load 2–6 and
     163 s at load 1.4–2 in earlier runs of this session.
 
@@ -3153,16 +3162,29 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     `sessionIdOfItem`, `APPROVAL_ITEM_PREFIX`, `BLOCKED_ITEM_PREFIX`,
     `NOTICE_ITEM_PREFIX`, `NOTIFICATION_ID_PREFIX`, `resetFuseMechanism`,
     `redactorOf`, `SETUP_STEP_IDS`, and the unused imports and local
-    `tsc --noUnusedLocals` reported. **No file was removed and no seam the
-    later tickets' notes name was touched** (checked against the notes for
-    18–34: the seams are `Factory`, the store, `AgentRuntime`,
-    `resolveModel`/`ProviderLimiter`, `SessionCaches`, `IdleMonitor.wake`,
-    `TranscriptWriter`, `EventHub`, the CLI command table and `TaskTree`).
+    `tsc --noUnusedLocals` reported. A second pass (the review's follow-up)
+    removed what the first pass had orphaned or missed: `isApprovalItemId` and
+    `isBlockedItemId` (used only by the removed `sessionIdOfItem`),
+    `metadataOfDiscovered` (`src/providers/discovery.ts`), `fetchNotifications`
+    (`web/src/api.ts` — the Dashboard uses `fetchInbox`) and the
+    `Notification` import left behind in `src/notifications/content.ts`.
+    **After both passes, `npx tsc -p tsconfig.json --noEmit --noUnusedLocals`
+    and the same for `web/tsconfig.json` print nothing, and a reference scan of
+    src, web/src, bin, scripts and test finds no exported symbol referenced
+    nowhere.** That pair of commands is the cheap way to repeat the sweep in
+    R2. `tsc --noUnusedLocals` alone does **not** find an exported symbol
+    nothing imports (it is not an error in TypeScript), so run the scan too.
+    **No file was removed and no seam the later tickets' notes name was
+    touched** (checked against the notes for 18–34: the seams are `Factory`,
+    the store, `AgentRuntime`, `resolveModel`/`ProviderLimiter`,
+    `SessionCaches`, `IdleMonitor.wake`, `TranscriptWriter`, `EventHub`, the
+    CLI command table and `TaskTree`).
   - **The provider/model mapping for `faux`** is unchanged; `docs/v2/api.md`
     and the README were corrected where they had drifted (the Dashboard's page
     list, the removed cost/disk placeholders, the retention actions, the
-    `help` command, the test-knob paragraph). ADR-0003's phrase "one advisor
-    sandbox" was reworded to the glossary's vocabulary; no decision changed.
+    `help` command, the test-knob paragraph). One phrase in ADR-0003 named the
+    v1 advisor's copy of the workspace with a term the glossary avoids; it was
+    reworded to "a single copy for one advisor". No decision changed.
   - **No new features were built in R1**, per the brief. Things the review
     found that would be features are in the M1 summary's "revisit" list.
 
@@ -5134,10 +5156,12 @@ so its load is recorded with every run):
 $ npm run typecheck
   silent (tsc --noEmit for the daemon and the Dashboard)
 
-$ TMPDIR=/dev/shm/tmp npm test            # v2, 347 tests in 65 files
+$ TMPDIR=/dev/shm/tmp npm test            # v2, 347 tests in 66 files
   run 4:  347 pass, 0 fail — 155.0 s at load 0.05–3.3   (clean tree at that commit)
   run 5:  347 pass, 0 fail — 153.2 s at load 0.4–1.9    (with the docs of this goal)
-  run 6:  347 pass, 0 fail — 153.7 s at load 0.7–1.9    (the submitted tree)
+  run 6:  347 pass, 0 fail — 153.7 s at load 0.7–1.9
+  run 7:  347 pass, 0 fail — 155.7 s at load 0.6–2.3    (the submitted tree,
+          after the review's follow-up: the last dead exports removed)
   after each: no Containers, no new images, no /tmp residue,
   no daemon processes, no FUSE mounts left
 
@@ -5155,9 +5179,9 @@ at 343 tests, green four times (333 s, 154 s, 155 s, 160 s) but **only** with
 than the disk guard's 10 GiB free — three runs and one ENOSPC in that ticket.
 At load 22–35 the timing-sensitive files flaked (`container-lifecycle`,
 `idle-monitor`, `dashboard-lazy`, `notifications-e2e`). After R1: the suite was
-run green **four times in a row** on the changed code (run 3: 347 tests in
-211 s at load 2–6; run 4: 155 s; run 5: 153 s; run 6 on the submitted tree:
-153.7 s), with the test daemons' guard
+run green **five times in a row** on the changed code (run 3: 347 tests in
+211 s at load 2–6; run 4: 155 s; run 5: 153 s; run 6: 153.7 s; run 7 on the
+submitted tree: 155.7 s), with the test daemons' guard
 capped so the host's free space cannot decide the outcome, and with the
 poll deadlines fixed rather than raised blindly. No assertion was removed or
 loosened; the isolation assertions in `test/events-websocket.test.ts` and the
@@ -5365,7 +5389,7 @@ and no SMTP anywhere in the tests or in the smoke run.
 
 - **Suite**: `npm test` = `pretest` (Vite build of the Dashboard) + `node
   --test --test-concurrency=2 --test-global-setup=test/global-setup.ts
-  test/*.test.ts`. **347 tests** in 65 files (343 at the end of ticket 17, plus
+  test/*.test.ts`. **347 tests** in 66 files (343 at the end of ticket 17, plus
   4 from R1: the running-marker rule, the disk-guard cap and the two glossary
   checks). `cd v1 && npm test` stays **229**.
 - **Final two consecutive green runs on the submitted tree** (recorded below in

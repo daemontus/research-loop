@@ -7,9 +7,9 @@ ticket 15 added **notifications** (Final approval needed, a Session finished,
 badge, the notice banner and the browser notifications are not tied to the page
 the Operator is on.
 
-That contradicted this ADR's own rule, and ADR-0005's first paragraph, that the
-server sends an event only for views a connection subscribed to: a connection
-subscribed to Session A's transcript received a notification naming Session B.
+That contradicted ADR-0005's rule that the server sends an event only for
+views a connection subscribed to: a connection subscribed to Session A's
+transcript received a notification naming Session B.
 
 There is a fourth view, **`inbox`**:
 
