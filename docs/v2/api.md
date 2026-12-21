@@ -3624,6 +3624,144 @@ PUT /api/sessions/{id}/budget
   `test/dashboard-limits.test.ts` (1 Playwright: the advanced options and the
   raise-budget control).
 
+## Parallel tool calls (ticket 23)
+
+The tool calls of **one** assistant message run at the same time. An Agent can
+ask the model for several calls in one turn (three `bash` commands, a read and
+a write, a grep and a list) and they execute concurrently in its Container;
+pi-agent-core's own mechanism does it (`Agent` option `toolExecution`, set to
+`"parallel"` by `PiAgentRuntime` since this ticket — the seam keeps
+`"sequential"` for tests).
+
+### What one turn's calls do
+
+- **They start together.** Before any call of the turn is awaited, every call
+  is prepared (arguments, schema validation) in call order and then started.
+  All calls of the turn are in flight at once; nothing waits for the previous
+  call's result. There is no concurrency cap in the Factory: a turn runs as
+  many calls at the same time as the model made (a tool call's own timeout
+  still applies).
+- **Results come back when the whole turn has settled, in call order.** Every
+  call's result is recorded and delivered to the model **in the order the
+  calls were made**, whatever order they finished in, each paired to its
+  `toolCallId`. The transcript gets the assistant message, then one
+  `toolResult` entry per call in that order (schema unchanged, no new fields);
+  `transcript.entry` events and the next model request see the same order. The
+  results of a slow call are not delivered before a fast one in the same turn.
+- **A failure is one call's result and nothing more.** A tool that throws, an
+  unknown tool name, a schema failure or an error result the tool returns
+  itself (e.g. `read_file` of a missing file) is an `isError: true` tool result
+  beside the other calls' successful results: the other calls run to
+  completion, all results are reported, and the Agent's run carries on to its
+  next model request. An abort (`POST /api/sessions/{id}/abort`, a closing
+  Factory) still stops the run: a call that had not started gets pi's
+  `Operation aborted` error result, and a call in flight gets the abort signal
+  (the `bash` and file tools kill their exec and report it aborted).
+- **Recovery is unchanged.** A crash in the middle of a parallel turn leaves
+  the assistant message with its calls and no results (results are recorded
+  only once the turn has settled); on restart every unanswered call is answered
+  with the `interrupted` error result, in call order, and the Agent continues.
+- **Usage, events and the schema are unchanged.** One usage record per
+  finalized assistant response, as before; a turn with tool calls is still one
+  model response whether it made one call or five. Nothing new is stored.
+- **A turn is still one run.** After the tool results, the next model request
+  happens in the same `send`/`continue` of the Agent's run, so the model sees
+  the results (and any `Correction:`) and may act on them at once; only a turn
+  that ends with **no** tool call at all is nudged by the Workflow.
+
+### A Control tool must be the only call in its turn
+
+A **Control tool** is the call that hands control to the Workflow (a
+`one-shot` / `multi-task` / planned one-shot control tool, or `wait` later). It
+must be the only tool call of the assistant message that makes it:
+
+- If a Control tool is called beside **any other call** — a generic tool
+  (`bash`, `read_file`, ...), an unknown tool, or another Control tool — or the
+  same Control tool twice in one turn, the Control tool is **not executed**:
+  nothing changes (no handoff, no state or status change, no Checkpoint, no
+  Notes, no Plan change, no Subagent, no skill install), its call stays in the
+  transcript, and the model gets the same error tool result as any other
+  illegal Control tool call:
+  `Correction: a control tool must be the only tool call in its turn, and this
+  turn calls <N> tools. Nothing changed, and the Session has not moved on.
+  Legal control tools for you now: <list>. Call one of them as the only tool
+  call in its turn.`
+- **The non-Control calls of that turn still run.** They execute normally (in
+  parallel with the refused Control tool), their results are delivered beside
+  the `Correction:`, and the model's next request in the same run sees both.
+  Deliberately nothing is cancelled: a turn is not "rejected as a whole", so a
+  read or a `bash` command the model also asked for is not lost, and the model
+  can call the legal Control tool alone on its next request.
+- Two (or more) Control tools in one turn are all refused, each with that
+  `Correction:` and no effect; the list of legal Control tools in the message
+  is the state's.
+- The check is the binder's (`src/sessions/control-tools.ts`): every Control
+  tool call asks `toolCallsInCurrentTurn()` — the number of tool calls in the
+  assistant message being executed — so it holds for Control tools of every
+  Workflow and under parallel execution alike. The other refusals (wrong Role,
+  wrong state, not the Slot's turn, the Workflow's own argument validation)
+  are unchanged and come before or after it as before.
+- A **lone** Control tool in its turn is accepted exactly as before (and the
+  other outcomes of the turn — its Checkpoint, the next phase — are the
+  Workflow's).
+
+### The Container under concurrent calls
+
+- The Container still starts lazily on the Agent's first tool call. The calls
+  of one turn share **one** start: `ManagedContainer` single-flights
+  `ensureStarted` (the Podman `Container` does too), so three concurrent execs
+  on a not-yet-started Container cause exactly one `podman run`, and then run
+  as three concurrent `podman exec` calls in it.
+- A start that **fails** rejects the calls that waited on it and leaves the
+  handle usable: the next call starts the Container again (nothing is wedged).
+  A `remove` in flight (an idle stop, `setSandboxHost`) is awaited before a
+  start begins, as before.
+- Tools that need the Container's view (`Container.view`: a reviewer's fresh
+  Review view per round) read it per call, as before.
+
+### `bash`'s remembered working directory under concurrency
+
+The `bash` tool keeps one remembered working directory per Agent, starting at
+`/sandbox`; `cd` inside a command never persists. With a turn's calls running
+at the same time the rule is:
+
+- Each `bash` call reads the remembered directory **once, when the call
+  starts**. A `cwd` parameter moves that call (and the remembered directory for
+  anything that starts after it). Without `cwd`, the call runs in whatever is
+  remembered at the moment it starts.
+- Calls of one turn start in **call order**, so an earlier call's `cwd`
+  parameter is visible to a later call of the same turn, and the **last call in
+  call order that names `cwd`** is what later turns remember (whether or not it
+  finishes first). A `cwd` the path resolver refuses (`path escapes the
+  Container view`) throws before anything is remembered.
+- The other generic tools do not read or change the remembered directory:
+  `read_file`, `write_file`, `edit_file`, `list_dir`, `grep` and `read_image`
+  resolve relative paths against `/sandbox` always (they run their commands in
+  the Container's workdir, not in the remembered directory).
+
+Example: a turn with `bash {pwd, cwd: "docs"}`, `bash {pwd}`, `bash {pwd, cwd:
+"other"}` runs them in `/sandbox/docs`, `/sandbox/docs`, `/sandbox/other`, and
+the next turn's `bash {pwd}` runs in `/sandbox/other`. (Files a turn writes are
+not guaranteed to be there for another call of the same turn: a read-back of
+what a call of the same turn wrote belongs in the next turn.)
+
+### Tests (ticket 23)
+
+- `test/parallel-tools-e2e.test.ts`: a real daemon and rootless Podman
+  Containers — three 2 s `bash` calls in one turn (each announces itself in
+  `/scratch` and waits for all three before it sleeps) overlap, results are in
+  call order and paired to their calls, a mixed turn with a failing tool
+  reports every result, the `bash` directory rule, a Control tool beside a
+  generic call, two Control tools in one turn, and a lone Control tool.
+- `test/parallel-tools.test.ts`: without Podman — the runtime's parallel
+  default (a barrier tool proves all three calls execute at once; results keep
+  call order; a throwing tool is one result beside the others; `"sequential"`
+  still works), and `ManagedContainer`'s single-flight start and failed-start
+  retry.
+- `test/workflow-engine.test.ts`: the binder refuses two Control tools in one
+  turn (different tools, the same tool twice) with a `Correction:` and no
+  handoff, and accepts a lone one.
+
 ## Deliberately not here yet
 
 - **CLI flags for the limits and the budget**: `pat-a-mat launch` has no
