@@ -18,7 +18,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
 - [x] 12: Container lifecycle  (`12-container-lifecycle.md`)
 - [x] 13: Usage and cost  (`13-usage-and-cost.md`)
 - [x] 14: Disk and retention  (`14-disk-and-retention.md`)
-- [ ] 15: Notifications  (`15-notifications.md`)
+- [x] 15: Notifications  (`15-notifications.md`)
 - [ ] 16: CLI  (`16-cli.md`)
 - [ ] 17: Service install and first-run setup  (`17-service-install-and-first-run-setup.md`)
 - [ ] 18: Agent definitions, Slots and the generic workflow engine  (`18-agent-definitions-slots-and-the-generic-workflow.md`)
@@ -2175,6 +2175,234 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     ADR-0005's event model (two new event kinds on the same hub, no new
     channel). Nothing in `docs/adr/` is contradicted.
 
+- **15 (read before 16, 17, 11, 19/20/21/22, 30, 31, R1; the API is in
+  `docs/v2/api.md` → "Notifications (ticket 15)"):**
+  - **Where the code is.** `src/notifications/content.ts` (email addresses and
+    the "plain address" rule `EMAIL_PATTERN`, `oneLine`/`clipText`
+    sanitisation, `resultFromHandoff`/`acceptedResultFromTranscript`,
+    `notificationTitle`/`notificationMessage`/`emailSubject`/`emailText`, the
+    inbox item builders, `sessionTitleOf`), `src/notifications/recipients.ts`
+    (`normalizeEmailRecipients`, `recipientsProblem`),
+    `src/notifications/mail.ts` (`MailTransport`, `OutgoingMail`,
+    `JsonlMailTransport` (test-only), `RecordingMailTransport` (in-process
+    fake), `SmtpMailTransport`, `resolveMailTransport`, `smtpConfigProblem`,
+    `MAIL_TRANSPORT_ENV`), `src/notifications/service.ts`
+    (`NotificationService`: `raise`, `flush`, `list`, `notices`, `inbox`,
+    `dismiss`, `markNoticeRead`, `isBlockingReason`),
+    `src/daemon/running-marker.ts` (`readRunningMarker`,
+    `writeRunningMarker`, `removeRunningMarker`; `<home>/daemon.running`),
+    `src/daemon/paths.ts` (`DaemonPaths.running`), `src/settings.ts` (setting
+    `notifications.smtp`, `SMTP_SETTING`, `DEFAULT_SMTP_SETTINGS`,
+    `SettingsService.smtp()`, `.smtpPassword()`, `.operatorEmail()`;
+    `SettingsServiceOptions.smtpPassword` reader), `src/daemon/store.ts`
+    (migration 12, `createNotification`/`getNotification`/
+    `getNotificationByDedupeKey`/`listNotifications`/`setNotificationDelivery`/
+    `markNotificationRead`/`deleteNotificationsForSession`,
+    `setSessionPaused(id, paused, reason)`), `src/sessions/manager.ts`
+    (`Factory.notifications`, `#notify`, `#notifyForTransition`,
+    `raiseCrashNotice`, `inbox`, `dismissInboxItem`, `notificationList`,
+    `notices`/`markNoticeRead` now delegate), `src/daemon/server.ts` (`/api/inbox`,
+    `/api/inbox/{id}/dismiss`, `/api/notifications`; the running marker in
+    `startDaemon` and `daemon.close()`), `src/daemon/events.ts`
+    (`FactoryEventSink.notification`, `#matches`), web
+    `src/browser-notifications.ts`, `web/src/views/InboxView.tsx`,
+    `web/src/App.tsx`, `SettingsView.tsx`, `SessionsView.tsx`,
+    `SessionControls.tsx`, `TranscriptView.tsx`. New dependency:
+    `nodemailer@^10.6.8` (imported lazily, only inside `SmtpMailTransport.send`).
+  - **Schema and shapes.** `SCHEMA_VERSION` is **12**: migration 12 renames
+    `owner_notices` to `notifications`, adds `dedupe_key` (unique partial
+    index), `recipients` (JSON), `email_status`, `email_error`, `email_at`, and
+    `sessions.pause_reason` + `sessions.recipients` (JSON). `Session` gained
+    **two required fields** (`pauseReason`, `recipients`); `Settings` gained
+    `smtp` (required, with the read-only `hasPassword`); `UpdateSettingsRequest`
+    gained an optional `smtp`; `LaunchSessionRequest` gained
+    `recipients?: string[]`. New schemas: `PauseReason` (+
+    `BLOCKING_PAUSE_REASONS`), `SmtpSettings`, `UpdateSmtpSettings`,
+    `SMTP_PASSWORD_SECRET`, `NotificationKind`, `OWNER_ONLY_NOTIFICATION_KINDS`,
+    `EmailDeliveryStatus`, `NotificationDelivery`, `Notification`,
+    `NotificationListResponse`, `InboxItemKind`, `InboxItem`, `InboxResponse`,
+    `InboxDismissResponse`, `NotificationEvent`; `OwnerNotice.kind` is now
+    `disk_guard | crash`. `FactoryEvent` has **six** kinds (`notification` is
+    broadcast to every subscription, like `notice`). New errors:
+    `400 invalid_recipient` (a launch recipients entry that is not a plain
+    address), `400 invalid_request` (an SMTP field), `409 invalid_state`
+    (dismissing a derived inbox item), `404 not_found` (an unknown inbox item or
+    owner notice).
+  - **Triggers.** `final_approval_needed` when a Session enters
+    `awaiting_final_approval` (in `#run`, where the accepted result is in hand);
+    `session_finished` on `completed` (`#run`, and `giveFinalApproval`'s
+    no-live-run path, which looks the result up in the worker's transcript);
+    `session_failed` on `failed` (`#fail`, and the `recover()` "could not be
+    resumed" path); `session_blocked` for every Session the disk guard newly
+    pauses (owner-only recipients); `disk_guard` per crossing (dedupe key
+    `disk_guard:<activatedAt>`); `crash` at startup when the running marker was
+    left behind (dedupe key `crash:<the marker's startedAt>`). **`aborted`
+    notifies nobody** (the Operator did it).
+  - **The blocked definition** (for 22 and 31): a Session is **blocked** when
+    `paused && pauseReason !== null && pauseReason !== "operator"` and it is not
+    terminal, and it is not in `awaiting_final_approval` (that Session gets its
+    Final approval item instead — one item per Session). `pauseReason` is
+    written by `Factory.pause()` (`operator`) and `#pauseAllForDiskGuard()`
+    (`disk_guard`); `resume()` and a terminal status clear it. **A new blocking
+    reason is one more `PauseReason` literal plus a
+    `store.setSessionPaused(id, true, "token_budget")` call**: the inbox picks
+    it up with no other change (22's token-budget pause should do exactly that
+    and raise `session_blocked` with the Session's recipients, not
+    `ownerOnly`).
+  - **Inbox items are derived, never stored**: `approval:<sessionId>`,
+    `blocked:<sessionId>`, `notice:<noticeId>`; `GET /api/inbox` answers
+    `{ items, count }` sorted newest first by `createdAt` (`session.updatedAt`
+    for a Session item, the notice's `createdAt` for a notice). Nothing is
+    cached, so no stale item survives a restart, an approval, a resume, an
+    archive, a delete or a purge. `POST /api/inbox/{id}/dismiss` takes the
+    URL-encoded item id (`notice%3Antc_…`), marks the owner notice read, and
+    refuses a derived item with `409 invalid_state`.
+  - **Notification records and dedupe.** One row per transition, `dedupe_key`
+    unique: `final_approval_needed:<sessionId>`, `session_finished:<sessionId>`,
+    `session_failed:<sessionId>`, `session_blocked:<sessionId>:<reason>:<crossing>`,
+    `disk_guard:<activatedAt>`, `crash:<previous startedAt>`. A duplicate key
+    returns the existing row with `created: false` and sends **no** email — that
+    is what makes a restart that replays a transition silent (tested: a crash
+    while a Session waited for Final approval). **The email's body is never
+    stored**; the record holds the title, the one-paragraph message, the
+    recipients and the delivery outcome.
+  - **Retention.** `deleteSession` and `purgeSession` call
+    `store.deleteNotificationsForSession(id)` (`DELETE FROM notifications WHERE
+    session_id = ?`) and report `notifications` in `PurgeResponse.removed`;
+    `archive` keeps them. Owner notices (`session_id IS NULL`) are never removed
+    by any retention action, and a purge of a Session with no rows left still
+    answers `404` when there is nothing else either.
+  - **The mail seam — do not break it in later tickets.** `resolveMailTransport`
+    checks `PAT_A_MAT_MAIL_TRANSPORT` **first** (`jsonl:<path>` = the test-only
+    fake, `none` = no transport, anything else = no transport plus a log line),
+    and only then the SMTP settings. `smtpConfigProblem` needs `enabled`, a
+    `host`, a `from` and the password; when it fails the delivery is recorded
+    `skipped` with the reason and **no connection is attempted**.
+    `FactoryOptions.mailTransport` / `DaemonOptions.mailTransport` is the
+    in-process seam (a `RecordingMailTransport`); it wins over the settings and
+    over the environment variable. `test/helpers/daemon.ts`'s `baseEnv()`
+    deletes `PAT_A_MAT_MAIL_TRANSPORT` so a value in the test runner's own
+    environment never reaches a child daemon. **No test contacts an SMTP
+    server**: the e2e sets the SMTP host to `127.0.0.1:1` (a closed port) so an
+    attempt would be recorded as `failed` instead of the expected `sent`, and
+    asserts a `skipped` outcome where the configuration cannot send.
+  - **Email content and its bounds** (for 31's PR links and 30's Projects):
+    `emailSubject` = `[pat-a-mat] <kind label>: <title> (<sessionId>)` for a
+    Session, `[pat-a-mat] <kind label>` for an owner-only notice; `oneLine`
+    strips every control character (CR/LF included) and collapses whitespace,
+    so a prompt whose first line holds `Bcc: attacker@evil.example` produces a
+    one-line subject and the address never becomes a recipient (tested in
+    `test/notifications-e2e.test.ts`). `emailText` holds the summary block, the
+    message, the error/reason, then `Result` with `summary`, `report` (clipped
+    to `MAX_RESULT_REPORT_LENGTH` = 4000 characters, cut marked with `…`), and
+    `Artifacts` (at most 20 × 200 characters). **`emailText` clips the result
+    itself**, so a caller handing over an unclipped report cannot blow the
+    bound. Every subject, body, title and message passes
+    `secrets.redactAll`, so a Secret value that reached a prompt or a result
+    arrives as `[REDACTED:<NAME>]` (tested).
+  - **The SMTP password is just a named Secret** (`SMTP_PASSWORD`), read with
+    `settings.smtpPassword()` (installed by the Factory as
+    `() => secrets.values([SMTP_PASSWORD_SECRET])[0]?.value ?? null`), never a
+    grant, never in SQLite, never in a response (`smtp.hasPassword` is a
+    boolean), never in the mail JSONL file, never in the daemon log — the e2e
+    scans all of them plus every file of the Session's directory.
+  - **Crash detection** is the running marker only: written **after** the port
+    is listening (a start that fails leaves none), removed as the last thing
+    `daemon.close()` does. A fresh data directory, a clean `SIGTERM` and the
+    restart after it raise nothing; a `SIGKILL` leaves the marker and the next
+    start raises one owner-only `crash` notice (all three cases tested against a
+    real child daemon). **For 12/16/17:** anything that starts a daemon without
+    going through `startDaemon` must not write or remove the marker; a second
+    daemon on the same data directory while one is running would see the
+    marker and raise a crash notice (there is no pid liveness check — a
+    deliberate choice, since a reused pid would be a false negative).
+  - **Dashboard (for 11, 16, 31, R1).** `#/inbox` (`InboxView`), nav
+    `nav-inbox`, header `inbox-badge` (`data-count`) + `inbox-badge-count`,
+    inbox test ids `inbox-count`, `inbox-empty`, `inbox-list`, `inbox-item`
+    (`data-kind`, `data-item-id`), `inbox-item-title`, `inbox-item-kind`,
+    `inbox-item-text`, `inbox-open-session`, `inbox-give-final-approval`,
+    `inbox-dismiss`, `inbox-notice`, `inbox-error`; browser-notification
+    control `enable-browser-notifications`, `disable-browser-notifications`,
+    `browser-notifications-status` (`data-state` = `on`/`off`/`denied`/
+    `unsupported`/`wanted`); settings test ids `smtp-operator-email`,
+    `gmail-preset`, `smtp-host`, `smtp-port`, `smtp-secure`, `smtp-username`,
+    `smtp-from`, `smtp-password` (`data-has-password`), `smtp-enabled`; launch
+    form `launch-recipients` (a `<textarea>`, one address per line, placeholder
+    = the Operator's address) + `launch-recipients-default`; Session page
+    `session-recipients`, `session-recipient`, `session-recipients-none`, and
+    `session-paused` now carries `data-reason` and says "paused by the disk
+    guard" / "paused by the token budget" / "paused" (its text still matches
+    `/paused/`). The App fetches `GET /api/inbox` on unlock and refetches
+    (coalesced 250 ms) on `notification`, `notice`, `session` and
+    `session.removed` events and on a resync — **no polling**. The browser
+    notification is shown from the `notification` event when
+    `localStorage["pat-a-mat.browserNotifications"] === "on"` and the stub/browser
+    reports `Notification.permission === "granted"`; clicking it sets
+    `window.location.hash` to `#/sessions/<id>` (or `#/inbox` for an owner-only
+    notice). `web/src/browser-notifications.ts` is the seam
+    (`BROWSER_NOTIFIED_KINDS`, `showBrowserNotification`).
+  - **For 31 (PR ready for review):** the kind `pr_ready` is in
+    `NotificationKind` (and in `OWNER_ONLY_NOTIFICATION_KINDS`? **no** — it is a
+    Session notification) and `content.ts` already has its label
+    ("Pull request ready for review") and a message; raise it with
+    `this.#notify({ kind: "pr_ready", sessionId, dedupeKey:
+    \`pr_ready:<sessionId>:<pr number>\`, result: resultOf(submission) })` and add
+    its PR links to `emailText` (the body builder is the one place to change).
+    `BROWSER_NOTIFIED_KINDS` in `web/src/browser-notifications.ts` does not
+    include `pr_ready` yet.
+  - **For 30 (Projects):** Project recipient defaults go in front of
+    `normalizeEmailRecipients` in `Factory.launch` (a Project's list when the
+    launch names none, before the Operator's address); `smtp.operatorEmail` is
+    already the owner-notice recipient and the Session default.
+  - **For 22 (token budget):** add `"token_budget"` use — it is already a
+    `PauseReason` literal and in `BLOCKING_PAUSE_REASONS`; pause the Session with
+    `store.setSessionPaused(id, true, "token_budget")` and raise
+    `session_blocked` **without** `ownerOnly` so the Session's recipients are
+    told. `blockReasonText` already words `token_budget`.
+  - **For 16 (CLI):** `GET /api/inbox`, `POST /api/inbox/{id}/dismiss`,
+    `GET /api/notifications[?sessionId=]`, `launch --recipient <email>`
+    (repeatable), and the new codes `invalid_recipient`, `invalid_state`
+    (dismissing a derived item). A CLI launch with no recipients gets the
+    Operator's address, or none.
+  - **Tests and timings.** New files: `test/notifications-value.test.ts` (11
+    tests, pure unit + in-process Factory, ~0.6 s),
+    `test/notifications-e2e.test.ts` (5 tests, child daemon + JSONL fake +
+    faux, real Podman, ~6 s of test time),
+    `test/notifications-inbox-api.test.ts` (1 test, ~3.6 s),
+    `test/dashboard-notifications.test.ts` (2 Playwright tests on an in-process
+    daemon with a fake free-space probe, ~4 s), plus one test in
+    `test/events-hub.test.ts` (a `notification` reaches every subscription).
+    Additive fixture edits (nothing weakened): `test/events-hub.test.ts`'s
+    `sessionOf` gained `pauseReason`/`recipients`, `test/idle-monitor.test.ts`'s
+    two `Settings` deepEquals, `test/sandbox-sources-api.test.ts`'s four
+    `/api/settings` deepEquals, `test/usage-cost.test.ts`'s `SCHEMA_VERSION ===
+    12`. **One existing assertion was adapted, honestly:**
+    `test/events-websocket.test.ts`'s raw-frame isolation check now exempts
+    `notification` frames (a Factory-level broadcast, like `notice`) while still
+    asserting that no other frame of a client subscribed to Session A carries
+    Session B's id, and that a notification frame holds only the notification
+    record and no transcript content.
+  - **Gotchas.** (1) A Playwright test that opens an in-process daemon must put
+    the daemon's `close()` + `removeTestHome()` + `rmSync(dir)` in ONE `t.after`
+    hook: a separate hook removing the temp dir runs before the views are
+    unmounted and fails with `EBUSY`. (2) The launch form's recipients
+    placeholder comes from `GET /api/settings` when the form mounts: a browser
+    test must wait for the placeholder, not read it on first paint. (3) The
+    inbox page refetches after its own dismiss/approve; a test that polls the
+    API first may still see the old DOM — poll the DOM too. (4) `page.evaluate`
+    with the stubbed `Notification` returns a plain array; the stub is installed
+    with `page.addInitScript({ content })` and `permission = "granted"`, so the
+    page's click on **Enable browser notifications** still runs
+    `requestPermission()`. (5) A `notification` event is published for every
+    notification, owner-only ones included, so a disk-guard crossing produces
+    one `notice` event (the banner) and one or more `notification` events (the
+    badge, the browser notifications): the App handles the banner from `notice`
+    only. (6) `SettingsService.update({ smtp: {...} })` merges — an absent field
+    keeps its value, so the Dashboard always sends the whole block. (7) The
+    `NotificationService` queue is sequential and `Factory.close()` awaits it
+    (bounded), so a daemon that is shut down right after raising a notification
+    still sends its email.
+
 ## Decisions for human review
 
 - **01:** Verdict **viable with changes** (see `docs/v2/prototypes/01-overlay.md`).
@@ -4031,5 +4259,127 @@ podman inspect --format '{{json .Mounts}}' pat-a-mat-<id>-worker -> same Destina
     named `usage()`, `export()`, `scanGitHazards()` and `archive()` as the store
     seam (ticket 14 implements them and hardens the scan), and ADR-0005's hub
     carries two more event kinds unchanged.
+
+
+- **15:** Every choice the ticket left open, with the reason:
+  - **One record type, not two.** Ticket 14's `owner_notices` table **became**
+    the `notifications` table (migration 12: `ALTER TABLE owner_notices RENAME
+    TO notifications`, then the new columns) instead of a second table beside
+    it. An owner notice is a notification whose kind is owner-only
+    (`disk_guard`, `crash`) and whose `session_id` is null; `GET /api/notices`
+    is the owner-only filter of the same rows, so the ticket 14 contract is
+    unchanged. `dedupe_key` has a unique partial index; a second notification
+    with the same key returns the existing row and sends no email.
+  - **Triggers, and what "blocked" means.** `final_approval_needed` on entering
+    `awaiting_final_approval`, `session_finished` on `completed`,
+    `session_failed` on `failed`, `disk_guard` per threshold crossing, `crash`
+    when the running marker was left behind. **`aborted` notifies nobody** (the
+    Operator did it). A Session is **blocked** when the Factory paused it —
+    `paused` with a new `pauseReason` that is not `operator` (`disk_guard`
+    today; `token_budget` is already a literal for ticket 22, and the type has
+    room for ticket 31's "waiting for a human"). An Operator pause is not a
+    block. A Session in `awaiting_final_approval` that the guard also paused
+    gets its Final approval item and no blocked item (one item per Session, the
+    actionable one). This is the smallest honest definition the current system
+    supports; ticket 22 is expected to widen it.
+  - **Dedupe keys.** `final_approval_needed:<sessionId>`,
+    `session_finished:<sessionId>`, `session_failed:<sessionId>`,
+    `session_blocked:<sessionId>:<reason>:<crossing>`,
+    `disk_guard:<the crossing's activatedAt>`, `crash:<the marker's startedAt>`.
+    One notification per transition for the Session's whole life. A daemon
+    restart while free space is still below the threshold is a **new crossing
+    for the new process** and raises one new disk-guard notice — the guard's own
+    semantics; every Session transition (approval needed, finished, failed) is
+    deduplicated across restarts, which is what the recovery tests prove.
+  - **Recipients are resolved once, at launch.** `Session.recipients` holds the
+    resolved list (the launch's list, or the Operator's address, or `[]` when
+    no Operator address is configured). Changing the Operator's address later
+    does not move a Session that has already been launched — recovery keeps
+    exactly what the Session was launched with, and an email goes to exactly
+    those addresses. A Session with no recipients still records its
+    notifications (and the Dashboard still shows them); the email is recorded
+    `skipped` with the reason.
+  - **The guard's Session block is owner-only.** A disk-guard pause raises one
+    `session_blocked` notification per Session it pauses, addressed to the
+    **Owner** — the SPEC says the disk guard notifies the owner only, and the
+    pause is the Factory's disk, not the Session's work. A block for a
+    Session-level reason (ticket 22) will go to the Session's recipients.
+  - **The inbox is derived, not stored.** `GET /api/inbox` computes the items
+    from live Session rows (a `awaiting_final_approval` Session, a blocked
+    Session) plus the unread owner notices; nothing is cached. That is what
+    makes an item clear itself when the Session is approved, resumed, aborted,
+    archived, deleted or purged, and what makes a stale item impossible after a
+    restart. Item ids are `approval:<sessionId>`, `blocked:<sessionId>`,
+    `notice:<noticeId>`; `POST /api/inbox/{id}/dismiss` dismisses an owner
+    notice and answers `409 invalid_state` for a derived item (there is nothing
+    to dismiss: it clears with its condition). A Session that is over is never
+    an actionable item.
+  - **The result in the email.** The worker's accepted result is the
+    `submit_result` control call the reviewer accepted — the handoff the run
+    holds in memory at the transition. Where no run holds it (Final approval
+    given with no live run, a Session that could not be resumed), it is read
+    back from the `worker` Slot's transcript (the last `submit_result` tool
+    call) — a new `Session.result` field was **not** added, so the Session
+    shape stays as it was apart from `recipients` and `pauseReason`. Bounds are
+    documented and applied in `emailText` itself: report 4 000 characters,
+    summary 400, artifacts 20 × 200, subject 200 on one line. The body is never
+    stored. PR links join in ticket 31.
+  - **Mail transport library and the fake seam.** `nodemailer@^10.6.8`, imported
+    **lazily** inside `SmtpMailTransport.send` (a Factory that sends nothing
+    never loads it; a test that selects the fake never constructs it).
+    `secure: true` = implicit TLS on 465, `secure: false` = STARTTLS required on
+    587; timeouts 10 s / 10 s / 30 s. The test-only fake is chosen **by the
+    environment variable `PAT_A_MAT_MAIL_TRANSPORT` only** (`jsonl:<path>`,
+    `none`, anything else = no transport plus a log line): it is not a setting,
+    not an API field, so a production Factory cannot write mail to a file or
+    skip mail by accident. `FactoryOptions.mailTransport` /
+    `DaemonOptions.mailTransport` is the in-process seam for unit tests. The
+    e2e points the SMTP settings at a closed local port (`127.0.0.1:1`) so an
+    attempted connection would show as `failed`, and asserts `skipped` where the
+    configuration cannot send.
+  - **SMTP settings live in `GET/PUT /api/settings`** as `smtp` (one JSON record
+    `notifications.smtp`), not on a route of their own: the Operator configures
+    the Factory in one place, and `hasPassword` (read-only) reports the Secret
+    without ever carrying it. The **password is the named Secret
+    `SMTP_PASSWORD`** (`POST /api/secrets` / `PUT /api/secrets/SMTP_PASSWORD`),
+    read by the mail transport with `secrets.values([...])` — never a grant.
+    The Gmail preset is `smtp.gmail.com`, port 465, implicit TLS, username and
+    From = the address; the Dashboard button fills those fields and the password
+    field is write-only (`data-has-password` says whether one is stored).
+  - **`crash` detection: a running marker file**, `<data dir>/daemon.running`
+    (`{pid, startedAt, version}`), written **after** the port is listening and
+    removed as the last thing a clean shutdown does. No pid liveness check (a
+    reused pid would be a false negative) and no "started" flag in SQLite (a
+    marker file is what an Operator can see and delete). A fresh data directory,
+    a clean `SIGTERM` and the restart after it raise no notice; a `SIGKILL`
+    raises exactly one at the next start, owner-only.
+  - **The `notification` live event is broadcast to every subscription**, like
+    ticket 14's `notice`: the header badge and the browser notifications must
+    work on whatever page is open. It carries the notification record (which
+    names its Session) and no transcript content. Ticket 14's `notice` event is
+    kept unchanged for owner notices, so a disk-guard crossing publishes both
+    (`notice` for the banner, `notification` for the badge and the browser
+    notification). **One existing test was adapted for this:**
+    `test/events-websocket.test.ts`'s raw-frame isolation assertion now exempts
+    `notification` frames and additionally asserts that such a frame holds only
+    the notification record; every other frame of a client subscribed to one
+    Session still never mentions another Session.
+  - **Browser notifications are opt-in per browser** (`localStorage`
+    `pat-a-mat.browserNotifications`), requested only on the Operator's click,
+    and shown only for `granted`. The Dashboard does not (and cannot) control
+    what the OS shows: real OS notifications are the browser's job, and a
+    browser without the `Notification` API simply shows none.
+  - **Retention:** `delete` and `purge` remove the Session's notification rows
+    (`DELETE FROM notifications WHERE session_id = ?`) and report
+    `notifications` in the purge response; `archive` keeps them; owner notices
+    are never removed. The inbox needs no cleanup of its own because it is
+    derived.
+  - **Schema version 12**, one migration (the rename plus the new columns), and
+    additive fixture updates to `test/events-hub.test.ts`,
+    `test/idle-monitor.test.ts`, `test/sandbox-sources-api.test.ts` and
+    `test/usage-cost.test.ts` (nothing weakened).
+  - **No new ADR.** Nothing in `docs/adr/` is contradicted: ADR-0005's hub
+    carries one more event kind unchanged, and the store/secrets/notification
+    choices follow ADR-0003 and ticket 09's Secret model.
 
 ## Milestone summaries

@@ -9,7 +9,7 @@
 - The disk guard and crash notices go to the owner only.
 
 **Acceptance criteria**
-- [ ] End-to-end test with a fake mail transport: Final approval and finish events email exactly the Session's recipients, with the summary inline.
-- [ ] The inbox lists and clears items correctly.
-- [ ] The SMTP password never appears in the API or logs.
+- [x] End-to-end test with a fake mail transport: Final approval and finish events email exactly the Session's recipients, with the summary inline.
+- [x] The inbox lists and clears items correctly.
+- [x] The SMTP password never appears in the API or logs.
 
