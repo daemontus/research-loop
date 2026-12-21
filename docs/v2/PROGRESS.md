@@ -2010,30 +2010,71 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     live in Podman's storage) and nothing removes them.
   - **Hazard scan.** `GET /api/sessions/{id}/hazards` answers the store's
     `scanGitHazards()`: a throw-away read-only fuse view mounted over the
-    **current Layer stack**, host `git -C` inside it, everything discarded with
-    the view. A running Session's worker Overlay is not in the stack, so
-    unsubmitted hazard-bearing work is invisible until a Checkpoint is
-    integrated; an archived Session (no Layers) and a Session with no store
-    answer `{ repos: [], hasHazards: false }`; an unknown id is 404; a missing
-    `git` is `503 git_unavailable`. A repository with **no commits** reports its
-    untracked files, no unpushed commits, no local-only branch (an unborn
-    branch is not a ref) and an empty stash list. **Host hardening (do not
-    weaken it in later tickets):** every scan `git` call goes through
-    `gitArgs()` with `GIT_SCAN_CONFIG` — `--no-optional-locks --no-pager`,
-    `-c core.hooksPath=/dev/null`, `-c core.fsmonitor=false`,
-    `-c core.pager=cat`, `-c core.sshCommand=false`, `-c core.editor=false`,
-    `-c credential.helper=`, `-c protocol.allow=never`,
-    `-c log.showSignature=false`, `-c gpg.program=false`,
-    `-c status.showUntrackedFiles=normal`, `-c status.submoduleSummary=false`,
-    `-c safe.directory=*` — with a minimal environment (`GIT_CONFIG_NOSYSTEM`,
-    `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_SYSTEM=/dev/null`,
-    `GIT_ATTR_NOSYSTEM`, `GIT_TERMINAL_PROMPT=0`, `GIT_OPTIONAL_LOCKS=0`,
-    `GIT_ASKPASS=false`, `SSH_ASKPASS=false`, `GIT_SSH_COMMAND=false`,
-    `GIT_PAGER=cat`, `LC_ALL=C`, `PATH`, `HOME`), `stdio` ignored/piped and a
-    60 s timeout; `findRepos` also refuses a `.git` file whose `gitdir:` resolves
-    outside the view and the daemon logs the skip. `-c` beats the repository's
-    `.git/config`. T30's clone takes its own route (`src/sandbox/sources.ts`,
-    ticket 07's env) and must keep the same discipline.
+    **current Layer stack**, host `git` run with its working directory at each
+    repository's directory inside that view, everything discarded with the view.
+    A running Session's worker Overlay is not in the stack, so unsubmitted
+    hazard-bearing work is invisible until a Checkpoint is integrated; an
+    archived Session (no Layers) and a Session with no store answer `{ repos: [],
+    hasHazards: false }`; an unknown id is 404; a missing `git` is `503
+    git_unavailable`. A repository with **no commits** reports its untracked
+    files, no unpushed commits, no local-only branch (an unborn branch is not a
+    ref) and an empty stash list.
+  - **Host hardening of the scan — the rule (do not weaken it in later
+    tickets): no program a Sandbox repository names can run on the host, and no
+    repository of the Sandbox can make the scan read or write a directory
+    outside the Sandbox.** Every scan `git` call goes through `gitArgs(cwd,
+    args)` with `GIT_SCAN_CONFIG`, per-repository filter overrides and a minimal
+    environment:
+    - `--no-optional-locks --no-pager` and `GIT_OPTIONAL_LOCKS=0`: git writes
+      nothing (no index refresh), `stdio` ignored/piped, 60 s timeout per
+      command;
+    - **`--work-tree=<path.resolve(cwd)>`** — the work tree the scan reads is the
+      repository's directory inside the view, whatever the repository's
+      `core.worktree` says. Found in review: a repo whose `.git/config` set
+      `core.worktree` at a host directory made `git status` list host file names
+      into `GitHazardReport` and the Dashboard; `--work-tree` pins it (tested
+      with a canary file in a host directory: never named, host directory
+      fingerprinted unchanged, the repo's own untracked file reported);
+    - **`-c filter.<name>.clean=cat -c filter.<name>.smudge=cat
+      -c filter.<name>.process=` for every filter driver the repository's config
+      names** — the names are read first with a command that runs nothing
+      (`git config --local --includes --name-only -z --get-regexp
+      '^filter\..*\.(clean|smudge|process)$'`, `filterOverrides()`), which
+      includes whatever `include.path` files name. Found in review: a repo with
+      a committed `.gitattributes` (`* filter=evil`) plus `filter.evil.clean`
+      (or `.process`) ran the script on the host during `git status`; the
+      identity override stops it (`cat` is the identity filter, the empty
+      `process` value disables a long-running filter process). This also protects
+      a repo the Agent legitimately sets up with `git-lfs`;
+    - `-c core.hooksPath=/dev/null`, `-c core.fsmonitor=false`,
+      `-c core.attributesFile=/dev/null`, `-c core.pager=cat` (with `--no-pager`
+      and `GIT_PAGER=cat`), `-c core.sshCommand=false`, `-c core.editor=false`,
+      `-c credential.helper=`, `-c protocol.allow=never`,
+      `-c log.showSignature=false`, `-c gpg.program=false`,
+      `-c status.showUntrackedFiles=normal`, `-c status.submoduleSummary=false`,
+      `-c safe.directory=*`;
+    - environment: `GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`,
+      `GIT_CONFIG_SYSTEM=/dev/null`, `GIT_ATTR_NOSYSTEM=1`,
+      `GIT_TERMINAL_PROMPT=0`, `GIT_OPTIONAL_LOCKS=0`, `GIT_ASKPASS=false`,
+      `SSH_ASKPASS=false`, `GIT_SSH_COMMAND=false`, `GIT_PAGER=cat`, `LC_ALL=C`,
+      and only `PATH` and `HOME` from the host;
+    - `findRepos` refuses a `.git` **file** whose `gitdir:` resolves outside the
+      view (a linked checkout or submodule pointing at a host path) and the
+      daemon logs the skip.
+
+    `-c` beats the repository's `.git/config`, and the environment drops the
+    system and global configs. Tests in `test/retention.test.ts`: the hostile
+    repository (hooks, fsmonitor, gpg, filter drivers) where an unhardened `git
+    status` in a copy drops the marker and the scan does not; a hardened `git
+    status` *without* the filter overrides on a copy, which does run the filter
+    driver; the `core.worktree` canary; the Layer tree fingerprinted unchanged
+    and every manifest re-verified after each scan. **What is not covered:** the
+    rule is about programs and paths; a repository owning its own `.gitignore`
+    can still hide its files from `git status` (that is normal git behaviour and
+    the store's documented exclude rule), and git reads the repository's own
+    objects and refs. `src/sandbox/sources.ts`'s **clone** env (ticket 07) is the
+    other host-side git invocation — ticket 30 must give it the same treatment
+    (no host config, no hooks, no prompts, no filters, a pinned work tree).
   - **New REST surface.** `GET /api/storage`, `GET /api/sessions/{id}/hazards`,
     `POST /api/sessions/{id}/archive|delete|purge` (empty
     `SessionControlRequest` body), `GET /api/tombstones`, `GET /api/notices`
@@ -2079,7 +2120,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     bytes). `TranscriptView` now ignores `notice` and `session.removed` events.
     Overview/Session pages refetch `/api/storage` coalesced at 200 ms on session
     events and `session.removed`; no polling was added anywhere.
-  - **Tests and timings.** New: `test/retention.test.ts` (9 tests, in-process
+  - **Tests and timings.** New: `test/retention.test.ts` (11 tests, in-process
     `Factory`, no Podman, ~2 s), `test/disk-guard.test.ts` (6 tests, unit +
     in-process Factory + a child daemon's SIGTERM, ~2.2 s),
     `test/retention-api.test.ts` (2 tests, a child daemon on a seeded home,
@@ -2095,7 +2136,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     `test/helpers/gitfixtures.ts` (`gitIn`, `makeCleanRepo`, `makeHazardRepo`,
     `makeRepoWithNoCommits`, `makeHostileRepo`, `fingerprintTree`). One test
     was added to `test/events-hub.test.ts` (the two new event kinds' scoping),
-    so the suite is **279 tests** (259 before this ticket + 20). Four full
+    so the suite is **281 tests** (259 before this ticket + 22). Four full
     `--test-concurrency=2` runs: 278 tests in **389.7 s** and **416.5 s**, then
     279 tests in **371.4 s** (green) after a third run caught a bug in *this
     ticket's own* new overview assertion — `assertSizeText` compared the
@@ -3927,20 +3968,34 @@ podman inspect --format '{{json .Mounts}}' pat-a-mat-<id>-worker -> same Destina
     per-repo flag) plus a report-level flag. **A warning only**: no retention
     route consults it and the Operator can confirm past it (asserted in the
     browser test).
-  - **Host-side git hardening** (the advisor's condition, now a rule): every
-    scan invocation drops the host's git configuration, sets
-    `GIT_CONFIG_GLOBAL=/dev/null`, and overrides the repository's own config on
-    the command line with `--no-optional-locks --no-pager` and `-c
-    core.hooksPath=/dev/null -c core.fsmonitor=false -c core.pager=cat -c
-    core.sshCommand=false -c core.editor=false -c credential.helper= -c
-    protocol.allow=never -c log.showSignature=false -c gpg.program=false -c
+  - **Host-side git hardening** (the advisor's condition, now a rule: no program
+    a Sandbox repository names can run on the host, and no repository can make
+    the scan read or write a directory outside the Sandbox): every scan
+    invocation drops the host's git configuration, sets
+    `GIT_CONFIG_GLOBAL=/dev/null`, **pins `--work-tree` to the repository's
+    directory inside the throw-away view**, **overrides every `filter.<name>.clean`
+    / `.smudge` / `.process` driver the repository's config names with the
+    identity (`cat`, and an empty `process` value)** — the names are read first
+    with `git config --name-only --get-regexp`, a command that runs nothing — and
+    overrides the rest of the repository's config on the command line with
+    `--no-optional-locks --no-pager -c core.hooksPath=/dev/null -c
+    core.fsmonitor=false -c core.pager=cat -c core.sshCommand=false -c
+    core.editor=false -c credential.helper= -c protocol.allow=never -c
+    log.showSignature=false -c gpg.program=false -c
     status.showUntrackedFiles=normal -c status.submoduleSummary=false -c
-    safe.directory=*`; `findRepos` refuses a `.git` file whose `gitdir:`
-    resolves outside the view (and the daemon logs the skip). The seam-2 test
-    proves the attack is real (an unhardened `git status` in a copy of the
-    hostile repository runs its fsmonitor script and drops the marker) and that
-    the scan does not run it and leaves the Layer unchanged. `GIT_SCAN_CONFIG`
-    is exported from `src/sandbox/store.ts` so later tickets can reuse it.
+    safe.directory=* -c core.attributesFile=/dev/null`; `findRepos` refuses a
+    `.git` file whose `gitdir:` resolves outside the view (and the daemon logs
+    the skip). **Both filter drivers and `core.worktree` were found as holes in
+    review after the first submission** and are now refused and tested: the
+    hostile fixture carries a committed `.gitattributes` over
+    `filter.evil.clean`/`.smudge` and `filter.evilproc.process`, a copy scanned
+    with all the hardening *except* the filter overrides does run the driver
+    (so the override is what stops it), and a repository whose `core.worktree`
+    names a host directory with a canary file never leaks the canary name while
+    an unhardened `git status` does. `GIT_SCAN_CONFIG` and the git helpers are
+    exported from `src/sandbox/store.ts` so later tickets can reuse them; the
+    clone path in `src/sandbox/sources.ts` (ticket 07, ticket 30's business) is
+    the other host-side git invocation and must get the same treatment.
   - **Storage report shape.** One `GET /api/storage` for everything (free
     space, the guard, the Factory's totals, every Session with its categories
     and Layers) rather than a second per-Session route; the Dashboard's overview

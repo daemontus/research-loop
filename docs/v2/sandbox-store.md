@@ -470,28 +470,48 @@ stays (a few hundred bytes) so a reopened store is still known to be archived
 and reports `stack: []`, no Layers and `usage().totalBytes === 0`.
 
 **The git hazard scan's host hardening.** A Sandbox may hold a repository whose
-`.git/config` an Agent wrote, and `scanGitHazards` runs host `git` in it. Every
-invocation (`GIT_SCAN_CONFIG` + `gitEnv()` in `src/sandbox/store.ts`) therefore
-drops the host's git config and overrides the repository's own on the command
-line: `--no-optional-locks --no-pager`, `-c core.hooksPath=/dev/null`,
-`-c core.fsmonitor=false`, `-c core.pager=cat`, `-c core.sshCommand=false`,
-`-c core.editor=false`, `-c credential.helper=`, `-c protocol.allow=never`,
-`-c log.showSignature=false`, `-c gpg.program=false`,
-`-c status.showUntrackedFiles=normal`, `-c status.submoduleSummary=false`,
-`-c safe.directory=*`; the environment is minimal (`GIT_CONFIG_NOSYSTEM=1`,
-`GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_SYSTEM=/dev/null`,
-`GIT_ATTR_NOSYSTEM=1`, `GIT_TERMINAL_PROMPT=0`, `GIT_OPTIONAL_LOCKS=0`,
-`GIT_ASKPASS=false`, `SSH_ASKPASS=false`, `GIT_SSH_COMMAND=false`,
-`GIT_PAGER=cat`, `LC_ALL=C`, `PATH`, `HOME`), `stdio` is ignored/piped and a
-60-second timeout applies. `-c` beats `.git/config`, so a repository cannot reach
-any of those with its own config, and `status.showUntrackedFiles=normal` keeps
-the report honest when a repository hides its untracked files. `findRepos` also
-skips (and the daemon logs) a `.git` **file** whose `gitdir:` resolves outside
-the view — a linked checkout or submodule pointing at a host path. The seam-2
-test builds a hostile repository (committed `hooks/`, `core.hooksPath`,
-`core.fsmonitor`, `gpg.program`, `log.showSignature`) and asserts that an
-unhardened `git status` in a copy does run the script while the scan does not,
-and that the Layer's tree is unchanged.
+`.git/config` an Agent wrote, and `scanGitHazards` runs host `git` in it. **The
+rule: no program a Sandbox repository names can run on the host, and no
+repository can make the scan read or write a directory outside the Sandbox.**
+Every invocation (`GIT_SCAN_CONFIG`, `filterOverrides()` and `gitEnv()` in
+`src/sandbox/store.ts`) drops the host's git config and overrides the
+repository's own on the command line: `--no-optional-locks --no-pager`,
+**`--work-tree=<the repository's directory inside the throw-away view>`** (so a
+repository's `core.worktree` cannot point the scan at a host directory),
+`-c core.hooksPath=/dev/null`, `-c core.fsmonitor=false`,
+**`-c filter.<name>.clean=cat -c filter.<name>.smudge=cat
+-c filter.<name>.process=` for every filter driver the repository's config
+names** (`git config --local --includes --name-only -z --get-regexp
+'^filter\..*\.(clean|smudge|process)$'` — a read-only command that runs
+nothing, so `.gitattributes` + `filter.*` cannot run a driver, hostile or
+`git-lfs`), `-c core.attributesFile=/dev/null`, `-c core.pager=cat`,
+`-c core.sshCommand=false`, `-c core.editor=false`, `-c credential.helper=`,
+`-c protocol.allow=never`, `-c log.showSignature=false`,
+`-c gpg.program=false`, `-c status.showUntrackedFiles=normal`,
+`-c status.submoduleSummary=false`, `-c safe.directory=*`; the environment is
+minimal (`GIT_CONFIG_NOSYSTEM=1`, `GIT_CONFIG_GLOBAL=/dev/null`,
+`GIT_CONFIG_SYSTEM=/dev/null`, `GIT_ATTR_NOSYSTEM=1`, `GIT_TERMINAL_PROMPT=0`,
+`GIT_OPTIONAL_LOCKS=0`, `GIT_ASKPASS=false`, `SSH_ASKPASS=false`,
+`GIT_SSH_COMMAND=false`, `GIT_PAGER=cat`, `LC_ALL=C`, `PATH`, `HOME`), `stdio`
+is ignored/piped and a 60-second timeout applies per command. `-c` beats
+`.git/config`, so a repository cannot reach any of those with its own config,
+and `status.showUntrackedFiles=normal` keeps the report honest when a repository
+hides its untracked files. `findRepos` also skips (and the daemon logs) a
+`.git` **file** whose `gitdir:` resolves outside the view — a linked checkout or
+submodule pointing at a host path.
+
+The seam-2 tests (`test/retention.test.ts`) prove each refusal is real: a
+**hostile repository** (committed `hooks/`, `core.hooksPath`, `core.fsmonitor`,
+`gpg.program`, `log.showSignature`, `status.showUntrackedFiles=no`, and a
+committed `.gitattributes` with `filter=evil`/`filter=evilproc` over
+`filter.evil.clean`/`.smudge` and `filter.evilproc.process`) where an unhardened
+`git status` in a copy drops the marker and the scan does not; a **hardened
+`git status` without the filter overrides** on a copy, which *does* run the
+filter driver (so the override is what stops it); a repository whose
+**`core.worktree`** names a host directory holding a canary file, where a plain
+`git status` reports the canary and the scan reports the repository's own work
+tree inside the Sandbox and never names the canary; and the Layer's tree
+fingerprint is unchanged after every scan.
 
 `openSandbox({ garbageCollect: false })` is the read-only open the storage
 report uses: it reads `store.json` and measures, and never removes an

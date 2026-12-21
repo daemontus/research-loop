@@ -2012,17 +2012,31 @@ Sandbox can hold several — it reports:
   unknown Session is `404 not_found`.
 
 **Host-side hardening.** A Sandbox may hold a repository whose `.git/config` an
-Agent wrote, and the scan runs host `git` in it. Every invocation therefore
-drops the host's git configuration (`GIT_CONFIG_NOSYSTEM=1`,
+Agent wrote, and the scan runs host `git` in it. **The rule: no program a
+Sandbox repository names can run on the host, and no repository of the Sandbox
+can make the scan read or write a directory outside the Sandbox.** Every
+invocation therefore drops the host's git configuration (`GIT_CONFIG_NOSYSTEM=1`,
 `GIT_CONFIG_GLOBAL=/dev/null`, `GIT_CONFIG_SYSTEM=/dev/null`,
-`GIT_ATTR_NOSYSTEM=1`, a minimal environment with no prompt, no askpass and no
-SSH command) and overrides the repository's own config on the command line — a
-`-c` beats `.git/config`:
+`GIT_ATTR_NOSYSTEM=1`, `GIT_TERMINAL_PROMPT=0`, `GIT_OPTIONAL_LOCKS=0`,
+`GIT_ASKPASS=false`, `SSH_ASKPASS=false`, `GIT_SSH_COMMAND=false`,
+`GIT_PAGER=cat`, `LC_ALL=C`, and only `PATH` and `HOME` from the host) and
+overrides the repository's own config on the command line — a `-c` beats
+`.git/config`:
 
 ```
 --no-optional-locks --no-pager
+--work-tree=<the repository's directory inside the throw-away view>
+                                 the work tree read is the Sandbox's, whatever the repository's
+                                 core.worktree says: a repository cannot point `git status`,
+                                 `git log` or `for-each-ref` at a host directory
 -c core.hooksPath=/dev/null      no hook of the repository can run
 -c core.fsmonitor=false          no fsmonitor program of the repository runs
+-c filter.<name>.clean=cat -c filter.<name>.smudge=cat -c filter.<name>.process=
+                                 for EVERY filter driver the repository's config names:
+                                 `.gitattributes` with `filter=<name>` cannot run a filter
+                                 program (a hostile one, or a `git-lfs` checkout filter) while
+                                 `git status` compares the work tree with the index
+-c core.attributesFile=/dev/null no attributes file of the host takes part
 -c core.pager=cat                nothing is piped to a pager (with GIT_PAGER=cat)
 -c core.sshCommand=false         no transport; with credential.helper= and protocol.allow=never, no fetch
 -c core.editor=false             nothing opens an editor
@@ -2031,6 +2045,14 @@ SSH command) and overrides the repository's own config on the command line — a
                                  the report cannot be shortened by the repo's own config
 -c safe.directory=*              a repository owned by another uid is read, not silently skipped
 ```
+
+The filter driver names are read first, with a command that runs nothing
+(`git config --local --includes --name-only -z --get-regexp
+'^filter\..*\.(clean|smudge|process)$'`), so a repository with filters gets an
+identity override for each of them — including filters a host config pulled in
+through `include.path` names. A repository with no filter drivers needs no
+override, and a config that cannot be read yields none. The environment is
+minimal (`stdio` ignored/piped, a 60-second timeout per command).
 
 `findRepos` also refuses a `.git` **file** whose `gitdir:` resolves outside the
 view (a linked checkout or submodule pointing at a host path): that repository
