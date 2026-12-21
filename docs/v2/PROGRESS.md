@@ -2079,8 +2079,8 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     bytes). `TranscriptView` now ignores `notice` and `session.removed` events.
     Overview/Session pages refetch `/api/storage` coalesced at 200 ms on session
     events and `session.removed`; no polling was added anywhere.
-  - **Tests and timings.** New: `test/retention.test.ts` (8 tests, in-process
-    `Factory`, no Podman, ~1.5 s), `test/disk-guard.test.ts` (6 tests, unit +
+  - **Tests and timings.** New: `test/retention.test.ts` (9 tests, in-process
+    `Factory`, no Podman, ~2 s), `test/disk-guard.test.ts` (6 tests, unit +
     in-process Factory + a child daemon's SIGTERM, ~2.2 s),
     `test/retention-api.test.ts` (2 tests, a child daemon on a seeded home,
     ~1 s), `test/disk-guard-e2e.test.ts` (1 test, **real Podman + faux + fake
@@ -2093,7 +2093,12 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
     priced usage records; `listTree`; `retentionMechanismsOk`, which skips a
     test when `fuse-overlayfs` or `git` is missing) and
     `test/helpers/gitfixtures.ts` (`gitIn`, `makeCleanRepo`, `makeHazardRepo`,
-    `makeRepoWithNoCommits`, `makeHostileRepo`, `fingerprintTree`).
+    `makeRepoWithNoCommits`, `makeHostileRepo`, `fingerprintTree`). One test
+    was added to `test/events-hub.test.ts` (the two new event kinds' scoping),
+    so the suite is **279 tests** (259 before this ticket + 20). Two full
+    `--test-concurrency=2` runs were green: 278 tests, **389.7 s** and **416.5 s**
+    wall (the host was shared; wall time tracks load, the added tests are ~14 s
+    of test time). v1 stays 229.
   - **Gotchas.** (1) `Factory.recover()` (which `startDaemon` always runs)
     removes the shared **caches**, the `/skills` views and the non-integrated
     Checkpoints of every Session it does not resume, so a **seeded daemon**

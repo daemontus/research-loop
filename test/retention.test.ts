@@ -48,6 +48,34 @@ function tempDir(t: { after: (fn: () => void) => void }, prefix: string): string
   return dir;
 }
 
+/**
+ * A PATH with everything the host has except `git`: one symlink per entry of
+ * every PATH directory, `git` left out.
+ */
+function pathWithoutGit(t: { after: (fn: () => void) => void }, dir: string): string {
+  fs.mkdirSync(dir, { recursive: true });
+  for (const entry of (process.env.PATH ?? "").split(path.delimiter)) {
+    if (entry === "") continue;
+    let names: string[] = [];
+    try {
+      names = fs.readdirSync(entry);
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      if (name === "git") continue;
+      const link = path.join(dir, name);
+      if (fs.existsSync(link)) continue;
+      try {
+        fs.symlinkSync(path.join(entry, name), link);
+      } catch {
+        // a name that cannot be linked is simply not on this PATH
+      }
+    }
+  }
+  return dir;
+}
+
 /** An in-process Factory over a data directory, with the store the test reads rows from. */
 function factoryOf(
   t: { after: (fn: () => Promise<void> | void) => void },
@@ -208,6 +236,40 @@ test("a hostile repository's hooks, fsmonitor and gpg program never run during a
   assert.equal(fingerprintTree(layerTree), before, "the scan wrote nothing into the Sandbox");
 });
 
+test("a missing git binary is a 503 git_unavailable rather than a crash or a false clean report", (t) => {
+  const mechanisms = retentionMechanismsOk();
+  if (!mechanisms.ok) {
+    t.skip(mechanisms.reason);
+    return;
+  }
+  const dir = tempDir(t, "pat-a-mat-nogit-");
+  const { fixture } = gitFixture(dir);
+  const home = tempDir(t, "pat-a-mat-nogit-home-");
+  const seeded = seedRetentionSession(home, { fixture });
+  const { factory } = factoryOf(t, home);
+  assert.equal(factory.sessionHazards(seeded.id).hasHazards, true, "with git on the PATH the scan reports the hazards");
+
+  // Hide git from the host PATH for this one scan: the scan runs host `git`,
+  // and its absence must be said out loud, never smoothed into "no hazards".
+  // The rest of the PATH stays (the Sandbox store still needs fuse-overlayfs
+  // to mount the view it scans in).
+  const path_ = process.env.PATH;
+  process.env.PATH = pathWithoutGit(t, path.join(dir, "bin-without-git"));
+  try {
+    assert.throws(
+      () => factory.sessionHazards(seeded.id),
+      (error: unknown) => {
+        assert.equal(codeOf(error), "503 git_unavailable");
+        assert.match((error as Error).message, /git/);
+        return true;
+      },
+    );
+  } finally {
+    process.env.PATH = path_;
+  }
+  assert.equal(factory.sessionHazards(seeded.id).hasHazards, true, "and it works again once git is back");
+});
+
 test("archive removes Layers, caches, scratch and the /skills view, keeps transcripts and Plans, and is idempotent", async (t) => {
   const mechanisms = retentionMechanismsOk();
   if (!mechanisms.ok) {
@@ -329,6 +391,15 @@ test("delete removes the transcripts and Plans and keeps a Tombstone, while usag
   const { fixture } = gitFixture(dir);
   const home = tempDir(t, "pat-a-mat-delete-home-");
   const seeded = seedRetentionSession(home, { fixture, prompt: "Delete me\nsecond line" });
+  // Things that are not the Session's: the Skill library and the owner-only
+  // secrets file. No retention action may touch them.
+  const librarySkill = path.join(home, "skills", "kept-skill", "SKILL.md");
+  fs.mkdirSync(path.dirname(librarySkill), { recursive: true });
+  fs.writeFileSync(librarySkill, "---\nname: kept-skill\n---\n\nKept.\n");
+  const secretsFile = path.join(home, "secrets.json");
+  fs.writeFileSync(secretsFile, JSON.stringify({ version: 1, secrets: { KEPT_SECRET: "a-kept-value-1234" } }), {
+    mode: 0o600,
+  });
   const { factory, store } = factoryOf(t, home);
 
   const before = factory.getSession(seeded.id);
@@ -364,6 +435,8 @@ test("delete removes the transcripts and Plans and keeps a Tombstone, while usag
   assert.equal(fs.existsSync(seeded.paths.sessionDir), false, "the Session's directory is gone");
   assert.equal(fs.existsSync(seeded.paths.transcripts["worker"] as string), false);
   assert.equal(fs.existsSync(seeded.paths.plan), false);
+  assert.equal(fs.existsSync(librarySkill), true, "the Skill library is not a Session's to delete");
+  assert.equal(fs.existsSync(secretsFile), true, "nor is the secrets file");
 
   // The Session's record is gone; a Tombstone is listed instead.
   assert.throws(
