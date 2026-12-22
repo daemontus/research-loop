@@ -4867,6 +4867,10 @@ sorted by option name; absent for `truncation`).
   everything after; a second handoff replaces the first fresh context; the
   bootstrap stops at the earliest of the first assistant entry and the first
   handoff entry.
+- `test/handoff-state.test.ts` — the Session state renderer: one `key: value`
+  line per fact in the documented order (`plan: none`, `subagents: none`,
+  `token budget: none`, `at` last), and a Plan, Subagents, a token budget and a
+  pause rendered with their exact texts.
 - `test/compaction-handoff-restart-e2e.test.ts` (real daemon, real rootless
   Podman, faux, pinned window) — a Session crossing the threshold hands off and
   **continues**: the note is written by the Agent's own model, the compaction
