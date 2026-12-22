@@ -259,14 +259,13 @@ test("an idle Agent's Container is stopped after the grace, and a human message 
   await setGrace(daemon, 2);
 
   const sessionId = await launch(daemon);
-  const label = `pat-a-mat.session=${sessionId}`;
   const name = `pat-a-mat-${sessionId}-worker`;
   await waitForStatus(daemon, sessionId, ["awaiting_final_approval"]);
 
   // The worker's Container was removed to freeze its Checkpoint and the
   // reviewer's went with its Review view: no Container is up while the Session
   // waits — and nothing has been stopped by the grace yet.
-  assert.deepEqual(await containersWithLabel(label), [], "no Container is up at awaiting_final_approval");
+  await waitForNoContainers(sessionId, "no Container is up at awaiting_final_approval");
   assert.equal(await containerStateOf(daemon, sessionId, "worker"), "stopped");
 
   // A human message to the worker wakes it: it runs a turn with the message.
@@ -338,7 +337,7 @@ test("an idle Agent's Container is stopped after the grace, and a human message 
   const approved = await postJson(`${daemon.url}/api/sessions/${sessionId}/final-approval`, daemon.token, {});
   assert.equal(approved.status, 200, JSON.stringify(approved.body));
   assert.equal(sessionOf(approved.body).status, "completed");
-  assert.deepEqual(await containersWithLabel(label), []);
+  await waitForNoContainers(sessionId, "no Container is left after completion");
 
   // Both human messages are recorded exactly once.
   const withHuman = workerEntries.filter((entry) => entry.humanMessageId !== undefined);
@@ -421,7 +420,7 @@ test("a paused Session's Agents are idle: their Containers stop after the grace,
   assert.ok(read !== undefined, "the worker read the file back in a restarted Container");
   assert.match(textOf(read), /saved/, "the file written into /sandbox before the stop survived");
   assert.equal(readTrace(trace).length, 5, "the worker's three requests and the reviewer's two");
-  assert.deepEqual(await containersWithLabel(`pat-a-mat.session=${sessionId}`), []);
+  await waitForNoContainers(sessionId, "the Session's Containers are gone");
 
   // A paused Session whose Container was stopped can be aborted cleanly. The
   // faux script is read at launch, so a rewritten file gives this Session a
@@ -435,7 +434,7 @@ test("a paused Session's Agents are idle: their Containers stop after the grace,
             {
               name: "bash",
               arguments: {
-                command: "(nohup sleep 47 >/dev/null 2>&1 & echo $! > /scratch/pid); sleep 2; echo started",
+                command: "(nohup sleep 45 >/dev/null 2>&1 & echo $! > /scratch/pid); sleep 2; echo started",
               },
             },
           ],
@@ -457,14 +456,14 @@ test("a paused Session's Agents are idle: their Containers stop after the grace,
     (await containerId(abortWorker)) !== null ? true : null,
   );
   await waitFor("the background sleep to run in the Container", async () =>
-    processRunning("slee[p] 47") ? true : null,
+    processRunning("slee[p] 45") ? true : null,
   );
   await waitForNoContainers(abortId, "the second Session's idle Container to be stopped after the grace");
   // The Container was removed; Podman kills what ran inside it as it goes, so
   // the process is gone — waited for rather than assumed, because a host at
   // load can take a moment to reap it.
-  await waitFor("the Container's process to be gone", async () => (processRunning("slee[p] 47") ? null : true));
-  assert.equal(processRunning("slee[p] 47"), false, "stopping the Container killed what ran inside it");
+  await waitFor("the Container's process to be gone", async () => (processRunning("slee[p] 45") ? null : true));
+  assert.equal(processRunning("slee[p] 45"), false, "stopping the Container killed what ran inside it");
   assert.equal(readTrace(trace).length, 6, "the parked request was never sent");
 
   const aborted = await postJson(`${daemon.url}/api/sessions/${abortId}/abort`, daemon.token, {});
@@ -472,7 +471,7 @@ test("a paused Session's Agents are idle: their Containers stop after the grace,
   const abortedSession = sessionOf(aborted.body);
   assert.equal(abortedSession.status, "aborted");
   assert.equal(abortedSession.paused, false);
-  assert.deepEqual(await containersWithLabel(`pat-a-mat.session=${abortId}`), []);
+  await waitForNoContainers(abortId, "the aborted Session's Containers are gone");
   assert.equal(await containerStateOf(daemon, abortId, "worker"), "stopped");
   const requestCount = readTrace(trace).length;
   await settle(600);
@@ -640,7 +639,7 @@ test("a human message waits while the Session is paused, survives a daemon resta
     (listed.body as { messages: HumanMessage[] }).messages.map((message) => message.id),
     [first.id, second.id],
   );
-  assert.deepEqual(await containersWithLabel(`pat-a-mat.session=${sessionId}`), []);
+  await waitForNoContainers(sessionId, "the Session's Containers are gone");
 });
 
 test("the one idle timer is armed while Agents wait, and a Session that ends or is aborted before the grace leaves no pending stop", async (t) => {
@@ -849,7 +848,7 @@ test("a Container is up during a review round and the worker waits idle beside i
   assert.notEqual(await containerId(reviewer), null, "a working Agent's Container is never stopped by the grace");
   const finished = await waitForStatus(daemon, sessionId, ["completed", "failed"]);
   assert.equal(finished.status, "completed", `the Session failed: ${finished.error ?? ""}`);
-  assert.deepEqual(await containersWithLabel(`pat-a-mat.session=${sessionId}`), []);
+  await waitForNoContainers(sessionId, "the Session's Containers are gone");
 });
 
 test("a human message to the reviewer at awaiting_final_approval runs a turn in a throw-away view and fresh Notes, and leaves nothing behind", async (t) => {
@@ -895,7 +894,7 @@ test("a human message to the reviewer at awaiting_final_approval runs a turn in 
   await setGrace(daemon, 60);
   const sessionId = await launch(daemon);
   await waitForStatus(daemon, sessionId, ["awaiting_final_approval"]);
-  assert.deepEqual(await containersWithLabel(`pat-a-mat.session=${sessionId}`), []);
+  await waitForNoContainers(sessionId, "the Session's Containers are gone");
   // The reviewer's Notes were deleted when it accepted the result.
   assert.equal(fs.existsSync(reviewerNotesDir(daemon.home, sessionId)), false);
 
@@ -953,7 +952,7 @@ test("a human message to the reviewer at awaiting_final_approval runs a turn in 
   assert.equal(fs.existsSync(path.join(tree, "a.txt")), true);
   assert.equal(fs.existsSync(path.join(tree, "probe.txt")), false);
   assert.equal(fs.existsSync(path.join(tree, "probe2.txt")), false);
-  assert.deepEqual(await containersWithLabel(`pat-a-mat.session=${sessionId}`), []);
+  await waitForNoContainers(sessionId, "the Session's Containers are gone");
   assert.equal(fs.existsSync(reviewerNotesDir(daemon.home, sessionId)), false);
 });
 
@@ -1042,5 +1041,5 @@ test("a human message sent while the worker works is delivered at the next turn 
   const error = (refused.body as ApiError).error;
   assert.equal(error.code, "invalid_state");
   assert.match(error.message, /aborted/);
-  assert.deepEqual(await containersWithLabel(`pat-a-mat.session=${abortedId}`), []);
+  await waitForNoContainers(abortedId, "the aborted Session's Containers are gone");
 });

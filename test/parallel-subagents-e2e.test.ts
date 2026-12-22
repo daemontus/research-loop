@@ -67,6 +67,21 @@ function makeRepo(dir: string, files: Record<string, string>, gitignore: string)
   return dir;
 }
 
+/**
+ * A bash command that blocks until the test writes `/scratch/release` into the
+ * Agent's scratch bind mount on the host: the child's worker Container then
+ * stays up (and the Subagent live) until the test has seen both Containers,
+ * however slow `podman ps` is on the host.
+ */
+const WAIT_FOR_RELEASE = "i=0; while [ ! -f /scratch/release ]; do i=$((i + 1)); sleep 0.1; done; echo released";
+
+/** Release a child worker waiting in {@link WAIT_FOR_RELEASE} (agent key `sa-1.worker`, ...). */
+function releaseChild(daemon: { home: string }, sessionId: string, agentKey: string): void {
+  const file = path.join(daemon.home, "sessions", sessionId, "agents", agentKey, "scratch", "release");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, "go\n");
+}
+
 /** Import `repo` as the Sandbox source: save the Import root in settings, then launch. */
 async function allowImportRoot(daemon: { url: string; token: string }, root: string): Promise<void> {
   const saved = await putJson(`${daemon.url}/api/settings`, daemon.token, { importRoots: [root] });
@@ -85,7 +100,7 @@ function factoryMessages(entries: readonly TranscriptEntry[]): string[] {
 }
 
 /** Poll `check` until it returns a value, or throw. */
-async function until<T>(what: string, check: () => T | null | undefined, timeoutMs = 120_000): Promise<T> {
+async function until<T>(what: string, check: () => T | null | undefined, timeoutMs = 240_000): Promise<T> {
   return await waitFor(what, async () => check() ?? null, { timeoutMs, intervalMs: 25 });
 }
 
@@ -135,6 +150,11 @@ test("two parallel Subagents touch disjoint files and build gitignored output: b
           toolCalls: [{ name: "write_file", arguments: { path: "a.txt", content: "A\n" } }],
           delayMs: 600,
         },
+        // The worker then waits in its Container until the test releases it
+        // (/scratch/release): both children's worker Containers are up together
+        // for as long as the test needs to see them (R3: `podman ps` can take
+        // up to ~16 s on a loaded host, and the fixed window was ~1.5 s).
+        { toolCalls: [{ name: "bash", arguments: { command: WAIT_FOR_RELEASE, timeoutMs: 600_000 } }] },
         { toolCalls: [{ name: "write_file", arguments: { path: "target/a.o", content: "A object\n" } }] },
         {
           toolCalls: [
@@ -152,6 +172,7 @@ test("two parallel Subagents touch disjoint files and build gitignored output: b
           toolCalls: [{ name: "write_file", arguments: { path: "b.txt", content: "B\n" } }],
           delayMs: 600,
         },
+        { toolCalls: [{ name: "bash", arguments: { command: WAIT_FOR_RELEASE, timeoutMs: 600_000 } }] },
         { toolCalls: [{ name: "write_file", arguments: { path: "target/b.o", content: "B object\n" } }] },
         {
           toolCalls: [
@@ -201,42 +222,62 @@ test("two parallel Subagents touch disjoint files and build gitignored output: b
   // the batch and for each child's own reviewer.
   assert.equal(fs.existsSync(overlayFile("sa-1.worker", "b.txt")), false, "sa-1's Overlay holds nothing of sa-2's work");
   assert.equal(fs.existsSync(overlayFile("sa-2.worker", "a.txt")), false, "sa-2's Overlay holds nothing of sa-1's work");
-  // Both children are live at the same moment: their Subagent records are in
-  // their own states at once, and both of their Containers exist at once. The
-  // two are polled together (R3): a child goes from its worker's Container to
-  // its reviewer's one in between, and a single snapshot taken after the other
-  // condition held could land in that gap on a loaded host. The poll succeeds
-  // only on the iteration where both conditions hold at the same moment, and
-  // records the Container names it saw then.
+  // Both children are live at the same moment and both of their worker
+  // Containers exist at once. The workers are blocked in a bash call on
+  // /scratch/release, so the window lasts until this test releases them and a
+  // slow `podman ps` cannot miss it (R3: 0.1–16 s per call on a loaded host
+  // against a ~1.5 s window when the children raced ahead). The condition is
+  // one poll: both Subagent records non-terminal AND both worker Containers in
+  // one `podman ps`; a terminal Session or a failed child fails at once, since
+  // nothing but this test can release the children.
+  const label = `pat-a-mat.session=${session.id}`;
+  const deadline = Date.now() + 240_000;
   let bothLive = false;
   let containers: string[] = [];
-  await waitFor(
-    "both Subagents to be in flight at the same time, each with its Container up",
-    async () => {
-      const { status, body } = await getJson(`${daemon.url}/api/sessions/${session.id}`, daemon.token);
-      if (status !== 200) return null;
-      const live = sessionOf(body).subagents.filter(
-        (entry) => entry.status !== "completed" && entry.status !== "failed" && entry.status !== "aborted",
-      );
-      if (live.length !== 2) return null;
-      const names = await containersWithLabel(`pat-a-mat.session=${session.id}`);
-      if (
-        !names.some((name) => name.endsWith("-sa-1.worker")) ||
-        !names.some((name) => name.endsWith("-sa-2.worker"))
-      ) {
-        return null;
-      }
+  let lastSeen = "";
+  for (;;) {
+    const { status, body } = await getJson(`${daemon.url}/api/sessions/${session.id}`, daemon.token);
+    if (status !== 200) throw new Error(`the Session ${session.id} could not be read: HTTP ${status}`);
+    const current = sessionOf(body);
+    const live = current.subagents.filter(
+      (entry) => entry.status !== "completed" && entry.status !== "failed" && entry.status !== "aborted",
+    );
+    const names = await containersWithLabel(label);
+    const bothContainers =
+      names.some((name) => name.endsWith("-sa-1.worker")) && names.some((name) => name.endsWith("-sa-2.worker"));
+    lastSeen =
+      `status ${current.status}; subagents ` +
+      `${current.subagents.map((entry) => `${entry.id}:${entry.status}`).join(", ") || "none"}; ` +
+      `containers ${names.join(", ") || "none"}`;
+    if (live.length === 2 && bothContainers) {
       bothLive = true;
       containers = names;
-      return true;
-    },
-    { timeoutMs: 240_000, intervalMs: 25 },
-  );
+      break;
+    }
+    if (
+      current.status === "completed" ||
+      current.status === "failed" ||
+      current.status === "aborted" ||
+      current.subagents.some((entry) => entry.status === "failed")
+    ) {
+      throw new Error(
+        `the Session ended before both children were seen live with their Containers (${lastSeen})\n${daemon.output()}`,
+      );
+    }
+    if (Date.now() > deadline) {
+      throw new Error(`timed out after 240 s waiting for both children and their Containers (${lastSeen})\n${daemon.output()}`);
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
   assert.equal(bothLive, true, "both children of the batch were running before either finished");
   assert.ok(
     containers.some((name) => name.endsWith("-sa-1.worker")) && containers.some((name) => name.endsWith("-sa-2.worker")),
     `both children's Containers exist: ${containers.join(", ")}`,
   );
+  // Let the workers finish: the blocking bash returns, then each writes its
+  // ignored build output and submits.
+  releaseChild(daemon, session.id, "sa-1.worker");
+  releaseChild(daemon, session.id, "sa-2.worker");
 
   const finished = await waitForStatus(daemon, session.id, ["completed", "failed"], 240_000);
   assert.equal(finished.status, "completed", `the Session failed: ${finished.error ?? ""}\n${daemon.output()}`);

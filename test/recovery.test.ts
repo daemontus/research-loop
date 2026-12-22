@@ -16,7 +16,7 @@ import path from "node:path";
 import { test } from "node:test";
 
 import { getJson, postJson, removeTestHome, startDaemonProcess, waitFor, type DaemonHandle } from "./helpers/daemon.ts";
-import { containersWithLabel } from "./helpers/podman.ts";
+import { containersWithLabel, waitForNoContainers } from "./helpers/podman.ts";
 import {
   flattenedHas,
   fuseMountsUnder,
@@ -240,7 +240,7 @@ test("a paused Session stays paused across a crash and completes with no repeate
   const afterSecondRestart = await transcriptOf(daemon, session.id, "worker");
   assert.equal(afterSecondRestart.length, entriesBefore, "repairing a restart never appends to a finished transcript");
   assert.equal(sessionOf((await fetchSession(daemon, session.id)).body).status, "completed");
-  assert.deepEqual(await containersWithLabel(`pat-a-mat.session=${session.id}`), [], "no Container is left");
+  await waitForNoContainers(`pat-a-mat.session=${session.id}`, "no Container is left");
 });
 
 test("a tool call that was in flight during a crash is reported to the model as interrupted", async (t) => {
@@ -252,7 +252,7 @@ test("a tool call that was in flight during a crash is reported to the model as 
       worker: [
         {
           text: "Running a long command.",
-          toolCalls: [{ name: "bash", arguments: { command: "touch /sandbox/at-sleep; echo started; sleep 47" } }],
+          toolCalls: [{ name: "bash", arguments: { command: "touch /sandbox/at-sleep; echo started; sleep 46" } }],
         },
         {
           text: "The command was interrupted; I will submit what I have.",
@@ -345,8 +345,8 @@ test("a tool call that was in flight during a crash is reported to the model as 
   );
 
   // The crash left a Container and a sleeping command behind; both are gone.
-  assert.deepEqual(await containersWithLabel(`pat-a-mat.session=${session.id}`), [], "the Container was removed");
-  assert.equal(processRunning("slee[p] 47"), false, "the interrupted command is not left running");
+  await waitForNoContainers(`pat-a-mat.session=${session.id}`, "the Container was removed");
+  assert.equal(processRunning("slee[p] 46"), false, "the interrupted command is not left running");
 
   // A further restart neither repeats the interrupted result nor asks again.
   const entriesBefore = worker.length;
@@ -407,7 +407,7 @@ test("a Session waiting for Final approval is recovered across two restarts with
   const approved = await postJson(`${daemon.url}/api/sessions/${session.id}/final-approval`, daemon.token, {});
   assert.equal(approved.status, 200, JSON.stringify(approved.body));
   assert.equal(sessionOf(approved.body).status, "completed");
-  assert.deepEqual(await containersWithLabel(`pat-a-mat.session=${session.id}`), []);
+  await waitForNoContainers(`pat-a-mat.session=${session.id}`);
 });
 
 test("a half-written transcript line left by a crash is dropped and the Session completes", async (t) => {
@@ -523,7 +523,7 @@ test("a crash with Overlay and Review views mounted leaves no stale mount: the n
               name: "bash",
               arguments: {
                 command:
-                  "echo 'crash notes' > /notes/check.txt; touch /sandbox/reviewer-ran; echo started; sleep 47",
+                  "echo 'crash notes' > /notes/check.txt; touch /sandbox/reviewer-ran; echo started; sleep 46",
               },
             },
           ],
@@ -617,7 +617,7 @@ test("a crash with Overlay and Review views mounted leaves no stale mount: the n
   assert.ok(interruptedBash !== undefined);
   assert.match(textOf(interruptedBash), /^Interrupted:/);
   assert.equal(toolResults(reviewer, "accept_result").length, 1);
-  assert.equal(processRunning("slee[p] 47"), false, "the interrupted command is gone");
+  assert.equal(processRunning("slee[p] 46"), false, "the interrupted command is gone");
 
   // The resumed Session completed on the worker's Checkpoint: the Sandbox is
   // one flattened Layer with the worker's work, not the reviewer's discarded
@@ -637,5 +637,5 @@ test("a crash with Overlay and Review views mounted leaves no stale mount: the n
       "`mount` shows no view under the data directory",
     );
   }
-  assert.deepEqual(await containersWithLabel(`pat-a-mat.session=${session.id}`), []);
+  await waitForNoContainers(`pat-a-mat.session=${session.id}`);
 });

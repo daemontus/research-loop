@@ -38,7 +38,7 @@ import {
   waitFor,
   type DaemonHandle,
 } from "./helpers/daemon.ts";
-import { containersWithLabel } from "./helpers/podman.ts";
+import { waitForNoContainers } from "./helpers/podman.ts";
 import { workerOverlayView } from "./helpers/sandbox.ts";
 import {
   isErrorResult,
@@ -628,7 +628,7 @@ test("a crash after a runtime approval keeps the Session's skills view, and an a
     scriptFile,
     JSON.stringify({
       agents: {
-        worker: [{ toolCalls: [{ name: "bash", arguments: { command: "touch /sandbox/at-sleep; sleep 47" } }] }],
+        worker: [{ toolCalls: [{ name: "bash", arguments: { command: "touch /sandbox/at-sleep; sleep 42" } }] }],
         reviewer: [{ toolCalls: [{ name: "accept_result", arguments: { feedback: "unused" } }] }],
       },
     }),
@@ -655,7 +655,7 @@ test("a crash after a runtime approval keeps the Session's skills view, and an a
   assert.equal(aborted.status, 200, JSON.stringify(aborted.body));
   assert.equal(sessionOf(aborted.body).status, "aborted");
   assert.equal(fs.existsSync(path.join(home, "sessions", abortedId, "skills")), false, "an aborted Session leaves no /skills view");
-  assert.deepEqual(await containersWithLabel(`pat-a-mat.session=${abortedId}`), [], "the aborted Session's Containers are gone");
+  await waitForNoContainers(`pat-a-mat.session=${abortedId}`, "the aborted Session's Containers are gone");
   // The library copies are untouched by all of this.
   assert.equal(fs.existsSync(path.join(home, "skills", "alpha", "SKILL.md")), true);
   assert.equal(fs.existsSync(path.join(home, "skills", "beta", "SKILL.md")), true);

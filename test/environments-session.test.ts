@@ -18,7 +18,7 @@ import path from "node:path";
 import { test } from "node:test";
 
 import { getJson, postJson, sendMethod, startDaemonProcess, type DaemonHandle } from "./helpers/daemon.ts";
-import { containersWithLabel } from "./helpers/podman.ts";
+import { waitForNoContainers } from "./helpers/podman.ts";
 import { flattenedHas, readFlattenedFile } from "./helpers/sandbox.ts";
 import {
   sessionOf,
@@ -155,7 +155,7 @@ test("a Session runs in the Environment it was launched in", async (t) => {
   assert.equal(flattenedHas(daemon.home, session.id, "target"), false, "the Cache path mount point is not in the Sandbox");
 
   // Nothing is left running.
-  assert.deepEqual(await containersWithLabel(`pat-a-mat.session=${session.id}`), []);
+  await waitForNoContainers(`pat-a-mat.session=${session.id}`);
 });
 
 test("deleting an Environment that a running Session uses is refused; the image stays", async (t) => {

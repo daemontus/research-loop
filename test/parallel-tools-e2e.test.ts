@@ -41,7 +41,7 @@ import {
   waitForStatus,
   writeScript,
 } from "./helpers/session.ts";
-import { containersWithLabel } from "./helpers/podman.ts";
+import { waitForNoContainers } from "./helpers/podman.ts";
 
 const FAUX_SCRIPT_ENV = "PAT_A_MAT_FAUX_SCRIPT";
 const FAUX_TRACE_ENV = "PAT_A_MAT_FAUX_TRACE";
@@ -395,5 +395,5 @@ test("a turn's tool calls run in parallel: three 2 s bash calls overlap, results
   );
   assert.equal(readTrace(trace).filter((line) => line.slot === "worker").length, 7, "worker turns answered once each");
   assert.equal(readTrace(trace).filter((line) => line.slot === "reviewer").length, 3, "reviewer turns answered once each");
-  assert.deepEqual(await containersWithLabel(`pat-a-mat.session=${session.id}`), [], "the Containers were removed");
+  await waitForNoContainers(`pat-a-mat.session=${session.id}`, "the Containers were removed");
 });

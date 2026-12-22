@@ -17,7 +17,7 @@ import { Value } from "typebox/value";
 
 import { ApiError } from "../src/schema.ts";
 import { getJson, postJson, removeTestHome, sendMethod, startDaemonProcess, waitFor, type DaemonHandle } from "./helpers/daemon.ts";
-import { containersWithLabel } from "./helpers/podman.ts";
+import { containersWithLabel, waitForNoContainers } from "./helpers/podman.ts";
 import { workerOverlayView } from "./helpers/sandbox.ts";
 import {
   readTrace,
@@ -169,14 +169,14 @@ test("pause holds every new model request and resume lets the Session continue t
     worker.filter((entry) => entry.role === "assistant").map((entry) => textOf(entry)),
     ["Running a slow command.", "Submitting after the command."],
   );
-  assert.deepEqual(await containersWithLabel(`pat-a-mat.session=${sessionId}`), []);
+  await waitForNoContainers(`pat-a-mat.session=${sessionId}`);
 });
 
 test("abort ends a running Session: no more requests, Containers gone, resume and Final approval rejected", async (t) => {
   const dir = tempDir(t, "pat-a-mat-abort-");
   const home = fs.mkdtempSync(path.join(os.tmpdir(), "pat-a-mat-abort-home-"));
   const trace = path.join(dir, "trace.jsonl");
-  const scriptFile = writeScript(dir, "faux-script.json", slowScript("touch /sandbox/at-sleep; sleep 47"));
+  const scriptFile = writeScript(dir, "faux-script.json", slowScript("touch /sandbox/at-sleep; sleep 43"));
   const daemon = await daemonStarter(home, { PAT_A_MAT_FAUX_SCRIPT: scriptFile, PAT_A_MAT_FAUX_TRACE: trace }, t)();
 
   const sessionId = await launch(daemon, {});
@@ -191,8 +191,8 @@ test("abort ends a running Session: no more requests, Containers gone, resume an
   assert.equal(session.paused, false);
   assert.equal(session.error, null, "an aborted Session did not fail");
   assert.ok(session.agents.every((agent) => agent.status !== "working"), "no Agent is left working");
-  assert.deepEqual(await containersWithLabel(`pat-a-mat.session=${sessionId}`), [], "the Containers were removed");
-  assert.equal(processRunning("slee[p] 47"), false, "the command running in the Container is gone");
+  await waitForNoContainers(`pat-a-mat.session=${sessionId}`, "the Containers were removed");
+  assert.equal(processRunning("slee[p] 43"), false, "the command running in the Container is gone");
 
   // Nothing of the Session makes another request or leaves the aborted state.
   await settle(800);
@@ -236,7 +236,7 @@ test("aborting a paused Session releases the pause and ends it", async (t) => {
   assert.equal(session.paused, false);
   await settle(800);
   assert.equal(readTrace(trace).length, requestsAtPause, "the aborted Session never sends the held request");
-  assert.deepEqual(await containersWithLabel(`pat-a-mat.session=${sessionId}`), []);
+  await waitForNoContainers(`pat-a-mat.session=${sessionId}`);
 });
 
 test("pause, resume and abort reject unknown Sessions, wrong methods, bad bodies and finished Sessions", async (t) => {

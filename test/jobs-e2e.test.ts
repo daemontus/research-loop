@@ -27,7 +27,7 @@ import path from "node:path";
 import { test } from "node:test";
 
 import { getJson, postJson, putJson, removeTestHome, startDaemonProcess, waitFor, type DaemonHandle } from "./helpers/daemon.ts";
-import { containersWithLabel, podman } from "./helpers/podman.ts";
+import { containersWithLabel, podman, waitForNoContainers } from "./helpers/podman.ts";
 import {
   readTrace,
   sessionOf,
@@ -324,7 +324,7 @@ test("a background Job returns at once, reports its exit code at the next turn b
   assert.equal(fs.readFileSync(logFile, "utf8"), "one\ntwo\n");
 
   // No Container is left behind once the Session is over.
-  assert.deepEqual(await containersWithLabel(`pat-a-mat.session=${session.id}`), []);
+  await waitForNoContainers(`pat-a-mat.session=${session.id}`);
 });
 
 test("job_kill stops a long Job's whole process group in its Container and records the kill", async (t) => {
@@ -387,7 +387,7 @@ test("job_kill stops a long Job's whole process group in its Container and recor
   assert.match(fs.readFileSync(exitFile, "utf8").trim(), /^14[37]$/);
 
   // Nothing of the Job is left running in the daemon's Containers either.
-  assert.deepEqual(await containersWithLabel(`pat-a-mat.session=${session.id}`), []);
+  await waitForNoContainers(`pat-a-mat.session=${session.id}`);
 });
 
 test("the idle grace period does not stop a Container with a live Job, and stops it once the Job is over", async (t) => {
@@ -699,7 +699,7 @@ test("a completion message that was pending across a crash is delivered exactly 
   assert.equal(completionEntries(later).length, 1, "and it is never sent a second time");
   const jobAfter = (await jobsOf(daemon, session.id, "worker"))[0] as Job;
   assert.equal(jobAfter.completionDelivered, true);
-  assert.deepEqual(await containersWithLabel(`pat-a-mat.session=${session.id}`), [], "the resumed worker's Container is gone again");
+  await waitForNoContainers(`pat-a-mat.session=${session.id}`, "the resumed worker's Container is gone again");
   // Let the Session finish so the factory closes cleanly.
   await postJson(`${daemon.url}/api/sessions/${session.id}/abort`, daemon.token, {});
 });
@@ -983,5 +983,5 @@ test("a Job whose Container is removed mid-run is interrupted, and the Agent is 
   assert.equal(after.role, "assistant", "and precedes the model's answer to it");
 
   // The Job's process died with its Container: nothing of this Session is left.
-  assert.deepEqual(await containersWithLabel(`pat-a-mat.session=${session.id}`), []);
+  await waitForNoContainers(`pat-a-mat.session=${session.id}`);
 });

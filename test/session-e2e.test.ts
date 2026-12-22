@@ -28,7 +28,7 @@ import {
 } from "../src/schema.ts";
 import { getJson, postJson, sendMethod, startDaemonProcess, waitFor, type DaemonHandle } from "./helpers/daemon.ts";
 import { tinyPng } from "./helpers/png.ts";
-import { containersWithLabel } from "./helpers/podman.ts";
+import { containersWithLabel, waitForNoContainers } from "./helpers/podman.ts";
 import {
   flattenedHas,
   readFlattenedFile,
@@ -458,7 +458,7 @@ test("a one-shot Session runs end to end: tools in Containers, corrections, a nu
       assert.ok(!text.includes(name), `the ${slot} transcript does not even name ${name}`);
     }
   }
-  assert.deepEqual(await containersWithLabel(`pat-a-mat.session=${session.id}`), [], "the Containers were removed");
+  await waitForNoContainers(`pat-a-mat.session=${session.id}`, "the Containers were removed");
 });
 
 test("the autoApproveFinal launch flag completes a Session without waiting for Final approval", async (t) => {
@@ -490,7 +490,7 @@ test("the autoApproveFinal launch flag completes a Session without waiting for F
   const finished = await waitForStatus(daemon, session.id, ["completed", "failed", "awaiting_final_approval"]);
   assert.equal(finished.status, "completed", `the Session failed: ${finished.error ?? ""}`);
   assert.equal(finished.status === "completed" && finished.agents.every((agent) => agent.status === "done"), true);
-  assert.deepEqual(await containersWithLabel(`pat-a-mat.session=${session.id}`), []);
+  await waitForNoContainers(`pat-a-mat.session=${session.id}`);
 
   // A completed Session cannot be approved again.
   const again = await postJson(`${daemon.url}/api/sessions/${session.id}/final-approval`, daemon.token, {});

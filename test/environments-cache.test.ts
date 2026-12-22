@@ -38,7 +38,7 @@ import {
   waitFor,
   type DaemonHandle,
 } from "./helpers/daemon.ts";
-import { containersWithLabel } from "./helpers/podman.ts";
+import { waitForNoContainers } from "./helpers/podman.ts";
 import {
   flattenedEntries,
   flattenedHas,
@@ -370,7 +370,7 @@ test("a Session's Cache paths are its Agents' own and never part of the Sandbox"
   // The Agent's cache, and the Session's caches, are gone once it is over.
   assert.equal(fs.existsSync(path.join(daemon.home, "sessions", session.id, "caches")), false);
   assert.deepEqual(fuseMountsUnder(path.join(daemon.home, "sessions", session.id)), []);
-  assert.deepEqual(await containersWithLabel(`pat-a-mat.session=${session.id}`), []);
+  await waitForNoContainers(`pat-a-mat.session=${session.id}`);
 });
 
 test("an aborted Session leaves no cache directory behind", async (t) => {
@@ -382,7 +382,7 @@ test("an aborted Session leaves no cache directory behind", async (t) => {
           toolCalls: [
             {
               name: "bash",
-              arguments: { command: "mkdir -p /sandbox/target; echo x > /sandbox/target/out.txt; touch /sandbox/at-sleep; sleep 47" },
+              arguments: { command: "mkdir -p /sandbox/target; echo x > /sandbox/target/out.txt; touch /sandbox/at-sleep; sleep 44" },
             },
           ],
         },
@@ -432,7 +432,7 @@ test("an aborted Session leaves no cache directory behind", async (t) => {
 
   assert.equal(fs.existsSync(cachesRoot), false, "the aborted Session left no cache directory");
   assert.deepEqual(fuseMountsUnder(path.join(daemon.home, "sessions", session.id)), [], "no cache mount is left");
-  assert.deepEqual(await containersWithLabel(`pat-a-mat.session=${session.id}`), []);
+  await waitForNoContainers(`pat-a-mat.session=${session.id}`);
 });
 
 test("a crash with a cache view mounted cleans it up and the Session resumes", async (t) => {
@@ -446,7 +446,7 @@ test("a crash with a cache view mounted cleans it up and the Session resumes", a
             {
               name: "bash",
               arguments: {
-                command: "mkdir -p /sandbox/target; echo x > /sandbox/target/out.txt; touch /sandbox/at-sleep; sleep 47",
+                command: "mkdir -p /sandbox/target; echo x > /sandbox/target/out.txt; touch /sandbox/at-sleep; sleep 44",
               },
             },
           ],
@@ -517,7 +517,7 @@ test("a crash with a cache view mounted cleans it up and the Session resumes", a
   assert.deepEqual(fuseMountsUnder(path.join(home, "sessions", session.id)), [], "no cache mount is left");
   assert.deepEqual(fuseMountsUnder(home), [], "no FUSE mount of this Session is left");
   assert.equal(fs.existsSync(cachesRoot), false, "the Session's caches are gone once it is over");
-  assert.deepEqual(await containersWithLabel(`pat-a-mat.session=${session.id}`), []);
+  await waitForNoContainers(`pat-a-mat.session=${session.id}`);
   assert.equal(
     processRunning("fuse-overlayfs.*pat-a-mat-cache-crash-home"),
     false,

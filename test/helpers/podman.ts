@@ -59,6 +59,31 @@ export async function containersWithLabel(label: string): Promise<string[]> {
     .filter((line) => line !== "");
 }
 
+/**
+ * Wait until no Container carries the label. `podman ps -a` can take seconds on
+ * a loaded host and can still list a Container whose `podman rm` has already
+ * returned (R3: 0.1–16 s per `podman ps`, and a paused Agent's stop that was
+ * still listed right after `rm`), so "the stopped Container is gone" is a
+ * condition with a deadline, not a single listing.
+ */
+export async function waitForNoContainers(
+  label: string,
+  message = "no Container is left",
+  timeoutMs = 120_000,
+): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    const names = await containersWithLabel(label);
+    if (names.length === 0) return;
+    if (Date.now() > deadline) {
+      throw new Error(`timed out after ${timeoutMs} ms waiting for: ${message} (still listed: ${names.join(", ")})`);
+    }
+    await new Promise((resolve) => {
+      setTimeout(resolve, 100);
+    });
+  }
+}
+
 /** The id of one Container, or null when there is no Container with that name. */
 export async function containerId(name: string): Promise<string | null> {
   const result = await podman(["inspect", "--format", "{{.Id}}", name]);
