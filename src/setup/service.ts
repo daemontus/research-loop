@@ -22,10 +22,10 @@
  *   podman        the Podman check (`src/setup/podman-check.ts`);
  *   provider      the first Provider with an API key (`POST /api/providers`);
  *   environment   the first built Environment (`POST /api/environments/{id}/build`);
- *   git-identity  **not built yet** — it arrives with ticket 30: the Git identity (a bot
- *                 account and its token, stored as a Secret) arrives with the
- *                 GitHub integration and Projects, so the step is optional and
- *                 cannot be done yet.
+ *   git-identity  optional, and done when at least one Git identity is stored (ticket
+ *                 30): a bot account and its token, stored as a Secret. A Factory
+ *                 runs Sessions fine without one, so the step is never part of
+ *                 `missing`.
  *
  * A failing Podman check does **not** block the flow: the Operator sees every
  * failed check with its remediation, can retry the check, and can finish or
@@ -55,6 +55,12 @@ export interface SetupServiceOptions {
   env?: NodeJS.ProcessEnv;
   /** Replaces the Podman check; a test uses it to describe a host that fails. */
   podmanCheck?: (env: NodeJS.ProcessEnv) => Promise<PodmanCheckReport>;
+  /**
+   * The logins of the stored Git identities (ticket 30). The optional
+   * `git-identity` step is done when this is not empty; without it the step
+   * reports itself as not done.
+   */
+  gitIdentities?: () => string[];
   log?: (line: string) => void;
 }
 
@@ -66,10 +72,11 @@ const STEP_TITLES: Record<SetupStepId, string> = {
   "git-identity": "Add a Git identity (optional)",
 };
 
-/** The honest note of the Git identity step: it cannot be done yet (ticket 30 builds it). */
+/** What the Git identity step says when no identity is stored yet (ticket 30). */
 export const GIT_IDENTITY_NOTE =
-  "Not built yet: the Git identity — a bot account and its token, stored as a Secret — arrives with the GitHub " +
-  "integration and Projects (ticket 30). There is nothing to configure yet; you can skip it.";
+  "No Git identity yet: add one on the Identities page — a GitHub bot user and a fine-grained token, stored as a " +
+  "Secret — so Sessions you launch with it clone, push and open pull requests as the bot. The step is optional: " +
+  "you can skip it.";
 
 /** The Factory's first-run setup state. */
 export class SetupService {
@@ -78,6 +85,7 @@ export class SetupService {
   #environments: EnvironmentService;
   #env: NodeJS.ProcessEnv;
   #podmanCheck: (env: NodeJS.ProcessEnv) => Promise<PodmanCheckReport>;
+  #gitIdentities: () => string[];
   #log: (line: string) => void;
 
   constructor(options: SetupServiceOptions) {
@@ -86,6 +94,7 @@ export class SetupService {
     this.#environments = options.environments;
     this.#env = options.env ?? process.env;
     this.#podmanCheck = options.podmanCheck ?? checkPodman;
+    this.#gitIdentities = options.gitIdentities ?? (() => []);
     this.#log = options.log ?? (() => {});
   }
 
@@ -157,6 +166,11 @@ export class SetupService {
       .map((environment) => environment.name);
     const environmentDone = built.length > 0;
 
+    // The Git identities (ticket 30): the optional step is done as soon as one
+    // is stored. It never counts as missing, so it cannot hold the flow back.
+    const identities = this.#gitIdentities();
+    const identityDone = identities.length > 0;
+
     const failedChecks = podman.checks.filter((check) => !check.ok).map((check) => check.name);
     const steps: SetupStep[] = [
       {
@@ -189,9 +203,9 @@ export class SetupService {
       {
         id: "git-identity",
         title: STEP_TITLES["git-identity"],
-        done: false,
+        done: identityDone,
         optional: true,
-        detail: GIT_IDENTITY_NOTE,
+        detail: identityDone ? `Git identities: ${identities.join(", ")}` : GIT_IDENTITY_NOTE,
       },
     ];
 

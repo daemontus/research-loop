@@ -46,10 +46,10 @@ test("a fresh data directory needs setup: the Podman check runs, and the steps s
   const byId = new Map(status.steps.map((step) => [step.id, step]));
   assert.equal(byId.get("provider")?.done, false, "the built-in faux Provider does not count as configured");
   assert.equal(byId.get("environment")?.done, false, "nothing is built yet");
-  assert.equal(byId.get("git-identity")?.done, false, "the Git identity cannot be done yet");
-  assert.match(byId.get("git-identity")?.detail ?? "", /Not built yet/);
-  assert.match(byId.get("git-identity")?.detail ?? "", /ticket 30/);
-  assert.match(byId.get("git-identity")?.detail ?? "", /Git identity/);
+  assert.equal(byId.get("git-identity")?.done, false, "no Git identity is stored yet");
+  assert.match(byId.get("git-identity")?.detail ?? "", /No Git identity yet/);
+  assert.match(byId.get("git-identity")?.detail ?? "", /Identities page/, "the step says where to add one");
+  assert.match(byId.get("git-identity")?.detail ?? "", /Secret/, "and what a Git identity stores");
 
   // The Podman check on this host: rootless Podman is here, so every check passes.
   assert.equal(status.podman.binary, "podman");
@@ -130,6 +130,39 @@ test("a configured data directory skips the flow, and completing the flow record
   assert.equal(finished.status, 200);
   assert.equal((finished.body as SetupStatus).skipped, false);
   assert.equal((finished.body as SetupStatus).needed, false);
+});
+
+test("a stored Git identity makes the optional step done; it is never part of missing", async (t) => {
+  const daemon = await startDaemonProcess();
+  t.after(() => daemon.stop());
+
+  // Nothing configured: the optional step is not done and says where to add one.
+  let status = await setup(daemon);
+  const before = status.steps.find((step) => step.id === "git-identity");
+  assert.equal(before?.done, false);
+  assert.equal(before?.optional, true);
+  assert.deepEqual(status.missing, ["provider", "environment"], "the optional step is never missing");
+
+  const created = await postJson(`${daemon.url}/api/git-identities`, daemon.token, {
+    login: "pat-a-mat-bot",
+    token: "ghp_T30sentinelSETUPstepTOKEN0123456789",
+  });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+
+  status = await setup(daemon);
+  const after = status.steps.find((step) => step.id === "git-identity");
+  assert.equal(after?.done, true, "a stored Git identity makes the step done");
+  assert.equal(after?.optional, true, "and it stays optional");
+  assert.match(after?.detail ?? "", /pat-a-mat-bot/, "the step names the identities that exist");
+  assert.deepEqual(status.missing, ["provider", "environment"], "the step still never counts as missing");
+  assert.equal(status.needed, true, "the flow is still needed: no Provider and no Environment yet");
+
+  // Deleting the identity makes the optional step say so again.
+  const identityId = (created.body as { id: string }).id;
+  const deleted = await sendMethod(`${daemon.url}/api/git-identities/${identityId}`, daemon.token, "DELETE");
+  assert.equal(deleted.status, 204, JSON.stringify(deleted.body));
+  status = await setup(daemon);
+  assert.equal(status.steps.find((step) => step.id === "git-identity")?.done, false);
 });
 
 test("a Podman check that fails reports a remediation on every failed check and does not block completion", async (t) => {

@@ -944,6 +944,8 @@ compaction (ticket 26)".
 
 ## The run recorded for R2
 
+*(The `setup: git identity` line in the recordings below is from before ticket 30: the step now reports the stored identities — or points at the Identities page — instead of saying "not built yet".)*
+
 Performed on 2026-12-21 on the shared Pop!_OS host (Podman 4.9.3 rootless,
 Node 26.15.1, Chromium 161 from Playwright 1.66.1, host load 1.8–2.1) with:
 

@@ -35,9 +35,10 @@ interface Props {
  * 3. **The first Environment** — the built-in `default` Environment is built
  *    here (the build's log streams into the page). Any other Environment the
  *    Operator made on the Environments page counts too.
- * 4. **A Git identity** — not built yet (ticket 30): the bot account and
- *    its token, stored as a Secret, arrive with the GitHub integration and
- *    Projects. The step is optional and there is nothing to fill in yet.
+ * 4. **A Git identity** (optional) — a GitHub bot account and its fine-grained
+ *    token, stored as a Secret, made on the Identities page (ticket 30). The
+ *    step is done when at least one identity exists; it never holds the flow
+ *    back, so the panel only points at that page.
  *
  * Finishing or skipping posts `POST /api/setup/complete`, which stores the
  * completion, and then goes to the overview.
@@ -180,6 +181,8 @@ export function SetupView({ token, onDone }: Props): JSX.Element {
   const failedChecks = podmanReport === null ? [] : podmanReport.checks.filter((check) => !check.ok);
   const providerDone = stepOf("provider")?.done === true;
   const environmentDone = stepOf("environment")?.done === true;
+  const identityStep = stepOf("git-identity");
+  const identityDone = identityStep?.done === true;
   const unconfigured = catalog.filter((entry) => !entry.configured);
 
   return (
@@ -348,11 +351,19 @@ export function SetupView({ token, onDone }: Props): JSX.Element {
         ) : null}
       </section>
 
-      <section className="panel" data-testid="setup-git-identity-step">
+      <section
+        className="panel"
+        data-testid="setup-git-identity-step"
+        data-done={identityDone ? "true" : "false"}
+      >
         <h3>Add a Git identity (optional)</h3>
         <p className="muted" data-testid="setup-git-identity-note">
-          Not built yet: the Git identity — a bot account and its token, stored as a Secret — arrives with the
-          GitHub integration and Projects (ticket 30). There is nothing to configure yet; you can skip it.
+          {identityStep?.detail ?? "Checking whether a Git identity is stored…"}
+        </p>
+        <p className="muted">
+          <a href="#/identities" data-testid="setup-git-identity-link">
+            {identityDone ? "Open the Identities page" : "Go to the Identities page"}
+          </a>
         </p>
       </section>
 

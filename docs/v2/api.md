@@ -2686,7 +2686,7 @@ through the setup flow.
     { "id": "podman", "title": "Podman", "done": true, "optional": false, "detail": "Podman 4.9.3 is ready (podman)" },
     { "id": "provider", "title": "Add the first Provider", "done": false, "optional": false, "detail": "No Provider has an API key yet: Sessions need one to have a model to run on." },
     { "id": "environment", "title": "Build the first Environment", "done": false, "optional": false, "detail": "No Environment is built yet: the built-in `default` Environment has to be built before a Session can run." },
-    { "id": "git-identity", "title": "Add a Git identity (optional)", "done": false, "optional": true, "detail": "Not built yet: … (ticket 30)" }
+    { "id": "git-identity", "title": "Add a Git identity (optional)", "done": false, "optional": true, "detail": "No Git identity yet: add one on the Identities page — a GitHub bot user and a fine-grained token, stored as a Secret — so Sessions you launch with it clone, push and open pull requests as the bot. The step is optional: you can skip it." }
   ],
   "missing": ["provider", "environment"]
 }
@@ -2712,12 +2712,15 @@ The four **steps**, in the order the Dashboard shows them:
 | `podman` | the Podman check passed | the checks are listed below |
 | `provider` | some Provider other than the built-in `faux` one has `hasKey: true` | the built-in faux Provider needs no key and does not count |
 | `environment` | at least one Environment has `built: true` | the built-in `default` Environment is the one the Dashboard builds here |
-| `git-identity` | never | `optional: true`; **not built yet** — the Git identity arrives with ticket 30 |
+| `git-identity` | at least one Git identity is stored (`GET /api/git-identities`) | `optional: true`; never part of `missing`, so it cannot hold the flow back. `detail` is `Git identities: <logins>` when done, else it points at the Identities page (`#/identities`) |
 
 `missing` lists the ids of the steps that are not done and not optional. The
-`git-identity` step is the **Git identity** — a bot account and its token,
-stored as a **Secret** — which arrives with the GitHub integration and
-**Projects** (ticket 30). Nothing is stored or configurable for it today.
+`git-identity` step is the **Git identity** (ticket 30) — a GitHub bot account
+and its fine-grained token, stored as a named **Secret**. The step is
+`optional: true` and `done` as soon as one identity exists; the Dashboard's
+setup panel links to the Identities page (`#/identities`), where an identity is
+created (`POST /api/git-identities`). The step never adds the flow's `needed`
+and never appears in `missing`.
 
 #### The Podman check
 
@@ -5243,8 +5246,9 @@ helper, the fake `gh` `pr create` recording and the token sweep),
 - **Clone credentials from the launch form**: `SourceOptions.credentials` is
   wired (ticket 30: a Session with a Git identity clones as the bot), but the
   launch form's clone fields do not offer a `gh`-less credential of their own,
-  and the setup flow's `git-identity` step still only points at the identities
-  page (`#/identities`, ticket 30).
+  and the setup flow's `git-identity` step only reports whether an identity
+  exists and links to the identities page (`#/identities`, ticket 30): creating
+  the first identity is not part of the wizard.
 - **A `source` on the Session record** and in `Session` responses: the Sandbox
   store holds the Layers a Session was created from, and the Session shape is
   unchanged by ticket 07.

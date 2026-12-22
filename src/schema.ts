@@ -3487,8 +3487,8 @@ export const SetupStep = Type.Object(
     id: SetupStepId,
     title: Type.String(),
     done: Type.Boolean(),
-    optional: Type.Boolean({ description: "true for a step that need not be done (git-identity, not built yet)" }),
-    detail: Type.String({ description: "what the step found, or why it cannot be done yet" }),
+    optional: Type.Boolean({ description: "true for a step that need not be done (git-identity: a Factory runs without one)" }),
+    detail: Type.String({ description: "what the step found, or what still has to be done (where to add a Git identity)" }),
   },
   { $id: "SetupStep", additionalProperties: false },
 );

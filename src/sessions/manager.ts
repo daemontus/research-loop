@@ -1405,12 +1405,17 @@ export class Factory {
         log: this.#log,
       });
     this.#environments.ensureBuiltin();
+    // The Git identities (ticket 30): their records in SQLite, their tokens in
+    // the named Secrets of the secrets file. Constructed before the setup
+    // service, whose optional `git-identity` step reports whether one exists.
+    this.#identities = new GitIdentitiesService({ store: this.#store, secrets: this.#secrets, log: this.#log });
     // The first-run setup (ticket 17): what a fresh data directory still needs.
     this.#setup = new SetupService({
       store: this.#store,
       providers: this.#providers,
       environments: this.#environments,
       env: this.#env,
+      gitIdentities: () => this.#identities.list().map((identity) => identity.login),
       log: this.#log,
     });
     this.#skills =
@@ -1433,9 +1438,6 @@ export class Factory {
     // The Compaction strategies (ticket 26): v1's truncation heuristics, plus
     // any a test registered. A name nothing registered is refused at launch.
     this.#compactionStrategies = defaultCompactionRegistry(options.compactionStrategies ?? []);
-    // The Git identities (ticket 30): their records in SQLite, their tokens in
-    // the named Secrets of the secrets file.
-    this.#identities = new GitIdentitiesService({ store: this.#store, secrets: this.#secrets, log: this.#log });
     // The Projects (ticket 30): a repository plus the defaults a launch in it
     // starts from. Every record one names is checked when it is written.
     this.#projects = new ProjectsService({

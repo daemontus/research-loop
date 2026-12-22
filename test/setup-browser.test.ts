@@ -64,10 +64,16 @@ test("a fresh data directory leads to the setup flow, and finishing it opens the
   assert.equal(await page.getByTestId("setup-podman-check").count(), 5, "every check is listed");
   assert.equal(await page.getByTestId("setup-podman-error").count(), 0, "and no failure is reported");
 
-  // The Git identity step says honestly that it cannot be done yet.
-  assert.match((await page.getByTestId("setup-git-identity-note").textContent()) ?? "", /Not built yet/);
-  assert.match((await page.getByTestId("setup-git-identity-note").textContent()) ?? "", /ticket 30/);
+  // The optional Git identity step says where to add one (ticket 30's Identities page).
+  assert.match((await page.getByTestId("setup-git-identity-note").textContent()) ?? "", /No Git identity yet/);
+  assert.match((await page.getByTestId("setup-git-identity-note").textContent()) ?? "", /Identities page/);
   assert.equal(await page.getByTestId("setup-git-identity-step").count(), 1);
+  assert.equal(await page.getByTestId("setup-git-identity-step").getAttribute("data-done"), "false");
+  assert.equal(
+    await page.getByTestId("setup-git-identity-link").getAttribute("href"),
+    "#/identities",
+    "the step links to the Identities page, where an identity is created",
+  );
 
   // Step 2: add the first Provider — a catalog Provider with its API key.
   await page.getByTestId("setup-provider-id").selectOption("anthropic");
