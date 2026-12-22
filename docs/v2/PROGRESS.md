@@ -6492,6 +6492,8 @@ $ TMPDIR=/dev/shm/tmp npm test                               # 626 tests, --test
   run 9 (commit 964e5c7, load 3.3→11.5, burst):     621 pass, 5 fail — 974 s
         (dashboard-providers queued 130 s; recovery 62 s; jobs-e2e grace; multi-task-conflict 36 s;
          parallel-tools-e2e span — all in the ticket 26/27 flake list, none in compaction code)
+  run 10 (commit ac06014, the submitted docs commit, load 2.6→5.1):
+                                                     **626 pass, 0 fail — 268 s** (green)
 ```
 
 **Every failing test in runs 1–9 is a pre-existing load-sensitive test outside ticket 28's code** (the list under "Flakes to fix in R3" above; `git diff --stat 30f9e4c..HEAD -- src web bin` touches only `src/compaction/{index,registry,threshold-summary,triage-walk,units}.ts`). On this host the group (`jobs-e2e` grace, `parallel-tools-e2e` spans, `recovery`, `idle-monitor`/`container-lifecycle` timing reads, `provider-limits` 30 s windows, `dashboard-sources`/`dashboard-providers` 90 s browser waits) fails whenever I/O stalls and passes on the quiet stretches — the green run 8 and the 260 s run 7 are the two quiet-window runs, and the new tests passed in **every** run. The `jobs-e2e` grace test (the whole-log assertion) failed in 7 of 9 runs here, including alone (run at 79 s wall where ticket 25 measured jobs-e2e ~50 s); it is the first item in R3's fix list.
