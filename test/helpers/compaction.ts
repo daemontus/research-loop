@@ -24,6 +24,12 @@
  * script of texts, counts its calls and hands out token counts, so a strategy
  * that compacts with a model is tested without a Provider, a daemon or a
  * network.
+ *
+ * Ticket 29's `handoff-restart` keeps every invariant above and adds one of
+ * its own: a result that carries a `handoff` **replaces the conversation**, so
+ * its `messages` are the fresh context — the bootstrap first, then the note,
+ * the Session state and the instruction to continue — and `handoff.entries`
+ * are exactly those new messages, in order.
  */
 import assert from "node:assert/strict";
 import type { Message } from "@earendil-works/pi-ai";
@@ -34,10 +40,12 @@ import type {
   CompactionModelResponse,
   CompactionOptions,
   CompactionResult,
+  CompactionRunContext,
   CompactionStrategy,
 } from "../../src/compaction/types.ts";
 import type { ContextBudget } from "../../src/compaction/tokens.ts";
 import { estimateMessagesTokens } from "../../src/compaction/tokens.ts";
+import { handoffBootstrap } from "../../src/compaction/handoff-restart.ts";
 import type { TokenCounts } from "../../src/usage/cost.ts";
 
 /** Freeze every message (and the array) so a strategy that mutates throws instead of passing. */
@@ -96,6 +104,11 @@ export interface CompactionInvariantInput {
   model?: CompactionModel;
   /** The strategy's resolved options (ticket 27), as its Slot's binding would carry them. */
   options?: CompactionOptions;
+  /**
+   * What the framework tells the strategy about this run (ticket 29): the
+   * Session state a `handoff-restart` compaction puts in its fresh context.
+   */
+  context?: CompactionRunContext;
   /** False when the strategy is allowed to leave the result over the budget (a budget too small for the bootstrap). */
   expectFits?: boolean;
   /** False to skip the determinism run (a strategy whose script is consumed once). */
@@ -115,11 +128,14 @@ export async function expectCompaction(
   const copied: Record<string, number> = { ...(input.options ?? {}) };
   deepFreeze(copied);
   const options: CompactionOptions = copied;
-  const result = await strategy(frozen, input.budget, input.model, options);
+  const runContext: CompactionRunContext = Object.freeze({ ...(input.context ?? {}) });
+  const result = await strategy(frozen, input.budget, input.model, options, runContext);
   assert.equal(JSON.stringify(input.messages), original, "a strategy must not touch the messages it was given");
 
-  // The bootstrap stays, unchanged and first.
-  const bootstrap = bootstrapOf(input.messages);
+  // The bootstrap stays, unchanged and first. A handoff result (ticket 29)
+  // keeps the Agent's **own** bootstrap — what is before the first assistant
+  // message, minus the previous handoff's messages — and replaces the rest.
+  const bootstrap = result.handoff === undefined ? bootstrapOf(input.messages) : handoffBootstrap(input.messages);
   const gotBootstrap = result.messages.slice(0, bootstrap.length);
   assert.deepEqual(
     JSON.parse(JSON.stringify(gotBootstrap)),
@@ -140,7 +156,7 @@ export async function expectCompaction(
     );
   }
   if (input.twice !== false) {
-    const again = await strategy(deepFreezeMessages([...input.messages]), input.budget, input.model, options);
+    const again = await strategy(deepFreezeMessages([...input.messages]), input.budget, input.model, options, runContext);
     assert.equal(
       JSON.stringify(again.messages),
       JSON.stringify(result.messages),

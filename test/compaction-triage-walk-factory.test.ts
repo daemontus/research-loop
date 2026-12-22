@@ -236,7 +236,12 @@ test("triage-walk is in the production registry, its windowSize option validates
   assert.match(triage.options[0]?.description ?? "", /interactions/);
   assert.match(triage.description, /cached prefix/);
   assert.equal(list.default, "truncation");
-  assert.deepEqual(list.strategies.map((entry) => entry.name), ["truncation", "threshold-summary", "triage-walk"]);
+  assert.deepEqual(list.strategies.map((entry) => entry.name), [
+    "truncation",
+    "threshold-summary",
+    "triage-walk",
+    "handoff-restart",
+  ]);
 
   const refuse = async (compaction: unknown, code: string, pattern: RegExp): Promise<void> => {
     await assert.rejects(

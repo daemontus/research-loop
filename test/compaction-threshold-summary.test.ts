@@ -775,7 +775,7 @@ test("options are checked in the strategy too: out-of-range or non-whole values,
 
 test("the registered threshold-summary entry declares its two option specs and needs a compaction model", () => {
   const registry = defaultCompactionRegistry();
-  assert.deepEqual(registry.names(), ["truncation", THRESHOLD_SUMMARY_STRATEGY, "triage-walk"]);
+  assert.deepEqual(registry.names(), ["truncation", THRESHOLD_SUMMARY_STRATEGY, "triage-walk", "handoff-restart"]);
   assert.equal(THRESHOLD_SUMMARY_STRATEGY, "threshold-summary");
   const entry = registry.get(THRESHOLD_SUMMARY_STRATEGY);
   assert.ok(entry !== null);

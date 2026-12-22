@@ -487,18 +487,21 @@ test("v1 parity: the helper functions behave as they did", () => {
 // ---------------------------------------------------------------------------
 
 test("the registry holds the truncation strategy by default and refuses what it does not know", () => {
-  // The SPEC's four strategies; `truncation`, `threshold-summary` (ticket 27)
-  // and `triage-walk` (ticket 28) are registered in this build.
+  // The SPEC's four strategies: all four are registered since ticket 29.
   assert.deepEqual([...PLANNED_COMPACTION_STRATEGIES], ["truncation", "threshold-summary", "triage-walk", "handoff-restart"]);
   assert.equal(COMPACTION_STRATEGY_NAME.test("threshold-summary"), true);
   assert.equal(COMPACTION_STRATEGY_NAME.test("Bad_Name"), false);
   const registry = defaultCompactionRegistry();
-  assert.deepEqual(registry.names(), ["truncation", "threshold-summary", "triage-walk"]);
+  assert.deepEqual(registry.names(), ["truncation", "threshold-summary", "triage-walk", "handoff-restart"]);
   assert.equal(DEFAULT_COMPACTION_STRATEGY, "truncation");
   const entry = registry.get("truncation");
   assert.equal(entry?.requiresModel, false, "truncation never needs a compaction model");
-  assert.equal(registry.has("handoff-restart"), false, "ticket 29's strategy is unknown until it is registered");
-  assert.equal(registry.get("handoff-restart"), null);
+  assert.equal(registry.has("handoff-restart"), true, "ticket 29 registers handoff-restart");
+  assert.equal(registry.get("handoff-restart")?.handoff, true, "and it is the one strategy that restarts the conversation");
+  assert.equal(registry.get("truncation")?.handoff, undefined, "the others only replace one request's messages");
+  // A name that is no strategy of the SPEC at all is still unknown.
+  assert.equal(registry.has("no-such-strategy"), false);
+  assert.equal(registry.get("no-such-strategy"), null);
 
   // A strategy of its own (tickets 28–29, or a test) registers through the same seam.
   const custom: CompactionStrategyEntry = {

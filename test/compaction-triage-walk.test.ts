@@ -1093,7 +1093,7 @@ test("the windowSize option is validated by the strategy too: out-of-range, non-
 
 test("the registered triage-walk entry is in the production registry with its windowSize spec and needs a compaction model", () => {
   const registry = defaultCompactionRegistry();
-  assert.deepEqual(registry.names(), ["truncation", "threshold-summary", TRIAGE_WALK_STRATEGY]);
+  assert.deepEqual(registry.names(), ["truncation", "threshold-summary", TRIAGE_WALK_STRATEGY, "handoff-restart"]);
   assert.equal(TRIAGE_WALK_STRATEGY, "triage-walk");
   const entry = registry.get(TRIAGE_WALK_STRATEGY);
   assert.ok(entry !== null);

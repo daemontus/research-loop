@@ -284,6 +284,14 @@ test("a Slot's compaction binding is validated at launch, and the strategies are
           },
         ],
       },
+      {
+        name: "handoff-restart",
+        description:
+          "the Agent writes its own handoff note (with its own model, or the Slot's compaction model) and continues in a " +
+          "fresh context of bootstrap + note + Session state; the transcript keeps the whole history",
+        requiresModel: false,
+        options: [],
+      },
     ],
     default: "truncation",
   });
@@ -299,8 +307,9 @@ test("a Slot's compaction binding is validated at launch, and the strategies are
       bindings: { worker: { definition: "worker", compaction } },
     });
 
-  // A strategy nothing registered: refused before anything exists.
-  const unknown = await launch({ strategy: "handoff-restart" });
+  // A strategy nothing registered: refused before anything exists. (The
+  // SPEC's four strategies are all registered since ticket 29.)
+  const unknown = await launch({ strategy: "no-such-strategy" });
   assert.equal(unknown.status, 400);
   assert.equal(errorOf(unknown.body).code, "unknown_compaction_strategy");
   assert.match(errorOf(unknown.body).message, /it registers "truncation"/);
