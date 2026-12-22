@@ -11,5 +11,5 @@
 - Nothing ever merges automatically.
 
 **Acceptance criteria**
-- [ ] End-to-end test with the fake GitHub: three issues A, B (blocked by A) and C. A and C run in parallel and open PRs. B starts only after a simulated merge of A, and branches from the new main. All PRs are left for the human.
+- [x] End-to-end test with the fake GitHub: three issues A, B (blocked by A) and C. A and C run in parallel and open PRs. B starts only after a simulated merge of A, and branches from the new main. All PRs are left for the human.
 

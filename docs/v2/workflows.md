@@ -46,7 +46,8 @@ table names every export and where this guide explains it; the built-ins
 | `OpeningContext<D>`, `TransitionContext<D>`, `ValidateContext<D>`, `FinalApprovalContext<D>`, `TerminalLogContext<D>` | the contexts the state callbacks run in (`data`, `prompt`, `visit`, `handoff`, `host`, …) |
 | `WorkflowHost` | the Factory's effects — the table under "Effects" |
 | `SkillProposal`, `SkillInstallOutcome`, `SkillProposalContext` | what a skill proposal is, what installing it produced, and what the Factory knows about it |
-| `SubagentRequest`, `SubagentOutcome`, `SubagentProposalContext` | what a Subagent is spawned from, what it hands back, and where a proposal sits in its batch (`{ index, batchSize }`) |
+| `SubagentRequest`, `SubagentOutcome`, `SubagentProposalContext` | what a Subagent is spawned from (`binding?` binds its worker to a GitHub issue or pull request, ticket 33), what it hands back, and where a proposal sits in its batch (`{ index, batchSize }`) |
+| `EpicHost`, `WorkflowBinding` | what a Workflow can ask the Factory about an **epic** run (ticket 33): `host.epic` — the issue graph, the check of a `start_issues` call and the Binding of a run's Agent — and one Binding as the Workflow sees it (`kind`, `owner`, `repo`, `number`, `url`, `state`) |
 | `runWorkflow`, `WorkflowEngineHost<D>`, `PhaseRequest`, `WorkflowRunResult<D>` | the engine loop the Factory drives, the host it drives it through, and the result a run ends in |
 | `validateWorkflowDefinition`, `WorkflowDefinitionError` | the authoring check `WorkflowRegistry` runs on every definition at start-up |
 | `effectiveSlot`, `slotOverlayFor` | a Slot with its effective overlay for a Session's options |
@@ -316,10 +317,11 @@ effect:
 | `host.savePlan(plan)` | Saves the Session's Plan (ticket 19), so `Session.plan`, the API and the Dashboard show it. `null` clears it. Writing the same Plan twice changes nothing. |
 | `host.saveIssueSet(issueSet)` | Saves the Session's **issue set** (ticket 32), so `Session.issueSet`, the API and the Dashboard show it. `null` clears it. Writing the same issue set twice changes nothing. A Subagent's own run has no Session record of its own: there the issue set stays in the run's data. |
 | `host.validateSubagentProposal(params, context?)` | The Factory's check of **one** `propose_subagent` child (ticket 20): the Workflow exists, the brief is not blank, a named Tier exists, the Session's tree limits allow the proposal (ticket 22), and the child's Slots can be bound. Return a reason to refuse, or null. `context` is `{ index, batchSize }`: the limits count the whole proposal, so they are checked once, on the child at `index: 0`, with `batchSize` Subagents proposed. For a call that names one Subagent or a batch, call `validateSubagentProposals(host, children)` instead — it loops with that context. |
-| `host.runSubagent(request)` | Run one **Subagent** (ticket 20): `{ key, workflow, brief, tier? }` — a child Workflow run in the same Session, to a terminal state, returning a `SubagentOutcome` (id, status, result, verdict, integration, conflict paths, the Conflict report, error). `key` is the Workflow's own deterministic key (the multi-task Workflow passes the ordinal of its `propose_subagent` handoff); the Factory builds the Subagent id from it. Idempotent by that id: a replay returns the recorded outcome without running a finished Subagent and resumes an interrupted one. An Integration Conflict inside a child does not throw — it comes back in the outcome. |
+| `host.runSubagent(request)` | Run one **Subagent** (ticket 20): `{ key, workflow, brief, tier?, binding? }` — a child Workflow run in the same Session, to a terminal state, returning a `SubagentOutcome` (id, status, result, verdict, integration, conflict paths, the Conflict report, error). `key` is the Workflow's own deterministic key (the multi-task Workflow passes the ordinal of its `propose_subagent` handoff); the Factory builds the Subagent id from it. `binding` (ticket 33) is `{ github: "issue" \| "pr", ref }`: the child's **worker** Slot's Agent is bound to that GitHub resource before its run starts, exactly as `watch` would bind it. Idempotent by that id: a replay returns the recorded outcome without running a finished Subagent and resumes an interrupted one. An Integration Conflict inside a child does not throw — it comes back in the outcome. |
 | `host.runSubagents(requests)` | Run several **Subagents** of one proposal **in parallel** (ticket 21), returning their outcomes **in proposal order**. Each request needs its own `key`. Their Integrations are applied when the whole batch is over, in proposal order (see "Parallel Subagents" below). |
 | `host.startSubagents(requests)` | Start several **Subagents** in the **background** (ticket 25) and return their ids at once: the children run while the parent Agent's turn goes on, and each child's outcome reaches it later — as the wake of `wait { for: ["child_finished"] }`, or at its next turn boundary if it did not wait (exactly once). Each request needs its own `key`. The batch's Integrations are applied when the whole batch is over, in proposal order, as for `runSubagents`. |
 | `host.subagentOutcomes()` | Every finished Subagent of this run, in proposal order: the durable outcomes, for a Workflow that hands them on without having waited for them (the multi-task Workflow refreshes its `outcomes` from this before the reviewer reads them). |
+| `host.epic` | The **epic** side of the Factory (ticket 33), an `EpicHost`: `host.epic.graph()` returns the `Epic` the Session was launched on (its issues and their `blocked_by` edges) or `null` for every Session that is not an epic run; `host.epic.validateStart(params)` is the Factory's check of a `start_issues` call — the issue is an open issue of the epic, has no Subagent yet, can start at all, and **every blocker's pull request is merged** — returning a reason to refuse or null; `host.epic.bindingOf(slot, kind)` is the `WorkflowBinding` (`open`, `merged` or `closed`) one Slot's Agent of this run holds of that kind, or null (one Binding per kind per Agent). |
 | `host.options` | The Session's effective Workflow options (ticket 21), by name. |
 | `host.limits` | The Session's effective **tree limits** (ticket 22): `{ maxDepth, maxConcurrentActiveAgents, maxTotalSpawned, maxReviewRejections }`, each a number or `null` for unlimited. Read them to see what the Operator allows. |
 | `host.log(line)` | A daemon log line (the Factory prefixes the Session id). |
@@ -849,6 +851,55 @@ fake host; `test/planner-factory.test.ts` runs a real Factory with a fake
 Container runtime; `test/planner-e2e.test.ts` is the end-to-end test with the
 scripted fake `gh` (its recording — not the Agent's prose — is what the
 assertions read).
+
+## The epic run, annotated (ticket 33)
+
+An **epic run** is the multi-task Workflow launched with an `epic` (its slug or
+its `epic/<slug>` label). `Session.epic` holds the issue graph the Factory read
+from GitHub at launch: the epic's open issues, their `blocked_by` edges,
+blockers outside the epic and issues in a dependency cycle
+(`docs/v2/api.md` → "Running an epic (ticket 33)").
+
+The orchestrator's `orchestrator_working` state gains one control tool,
+`start_issues { issues: [<numbers>], wait? }`, and one opening: the first visit's
+`task` opening carries the epic's issues, the waves they start in and the rules
+of an epic run.
+
+| State | Slot | Legal tools | Opening | Transition |
+| --- | --- | --- | --- | --- |
+| `orchestrator_working` | `orchestrator` | `propose_subagent`, `start_issues`, `submit_result` | `task` (with `epicOpeningSection`), `subagent-spawned` (`issuesStartedMessage` for started issues), `subagent-result`, `changes-requested` | `start_issues { issues, wait: false }`: one background batch **per issue** (`host.startSubagents([request])`), each bound to its issue (`request.binding = { github: "issue", ref: <the issue's URL> }`), → `orchestrator_working` (`issues-started`). `start_issues { issues }` (waiting): `host.runSubagent` / `host.runSubagents`, the outcomes in proposal order, → `orchestrator_working` (`subagent-result`). `submit_result`: as before. |
+
+`start_issues` is declared for every multi-task Session (a Workflow's tool list
+is static); its `validate` calls `parseIssueStarts`, then
+`host.epic.validateStart(params)` (the Factory's epic rules: open issue of the
+epic, no Subagent yet, can start at all, every blocker's pull request
+**merged**), then `validateSubagentProposals` on the `epic-issue` children — so
+an over-limit or blocked call is a `Correction:` with nothing created.
+
+The child Workflow `epic-issue` (`src/workflows/epic-issue.ts`) is one issue,
+one pull request, bound until the human merges or closes it:
+
+| State | Slot | Legal tools | Opening (`purpose`) | Transition |
+| --- | --- | --- | --- | --- |
+| `issue_working` | `worker` | `submit_result` | `issue-task` (`issueTaskMessage`: the brief), then `changes-requested` (`issueChangesRequestedMessage`) | `submit_result`: `host.checkpoint("worker", { key: "issue-submit:<n>" })`, → `issue_reviewing`. |
+| `issue_reviewing` | `reviewer` | `accept_result`, `request_result_changes` | `review` (`issueReviewerMessage`), in a fresh Review view on the Checkpoint | accept: remember the verdict, `host.deleteNotes("reviewer")`, → `issue_pull_request`. request changes (`reviewRejection: true`): `data.opening = "changes-requested"`, → `issue_working` (fails after `MAX_ISSUE_ROUNDS` when the Session sets no `maxReviewRejections`). |
+| `issue_pull_request` | `worker` | `finish_issue` | `issue-pull-request` (`issuePullRequestMessage`: push, `gh pr create`, `watch`, `wait`, `finish_issue` — and the never-merge rule) | `finish_issue`: **refuses while `host.epic.bindingOf("worker", "pr")` is `open` or missing**; then `data.finish = handoff`, → `completed`. |
+
+Three things the epic run never does:
+
+- **Integration**: `epic-issue` never calls `host.integrate`. Its deliverable is
+  the pull request, not a Sandbox Layer; parallel issue workers would otherwise
+  Conflict on the Sandbox's `.git` bookkeeping files. The Subagent's
+  `integration` is therefore `none` and its Checkpoint stays an unreferenced
+  Layer until the Session's `flatten`.
+- **Merging**: nothing in the Factory merges a pull request. The merge is the
+  human's; the `merged` event finishes the worker's Binding, the worker's
+  Subagent then completes, and the orchestrator's `wait { "for":
+  ["child_finished"] }` wakes it to start the issues the merge unblocked.
+- **Skill proposals**: `epic-issue` has no `propose_skill_install` round.
+
+See `docs/v2/api.md` → "Running an epic (ticket 33)" for the launch field, the
+error codes, the wait chain, the completion rule and the tests.
 
 ## Parallel Subagents, exclusions and the integration worker (ticket 21)
 

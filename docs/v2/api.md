@@ -2846,7 +2846,10 @@ and default bindings:
 }
 ```
 
-There is no route to create or edit a Workflow: workflows are code.
+There is no route to create or edit a Workflow: workflows are code. This
+build ships five — `one-shot`, `planned-one-shot`, `multi-task`, `planner` and
+`epic-issue` (ticket 33: one issue of an epic, one pull request) — and the
+response lists them in that order.
 
 ### Agent definitions
 
@@ -5417,8 +5420,14 @@ already existed, and the same error codes as the table above).
   as well as a pull request. A second Binding is `409 already_bound`. The rows
   cascade with their Session, so a deleted Session frees its pull request again;
   an archive keeps them;
-- `(sessionId, agent)` — an Agent holds one Binding at a time
-  (`409 agent_already_bound`).
+- `(sessionId, agent, kind)` — **one Binding per kind per Agent** (ticket 33):
+  an Agent holds at most one pull request Binding and at most one issue
+  Binding (`409 agent_already_bound` for a second one of the same kind). An
+  epic's issue worker is bound to **its issue** from the start and to **its own
+  pull request** once it opens one, which is what lets the pull request's
+  `merged` event reach the very Agent that opened it. (Ticket 31 said "one
+  Binding per Agent"; ticket 33 widened the key to one per kind — see
+  `docs/v2/PROGRESS.md` → "Decisions for human review" → 33.)
 
 **"The Agent finishes when the pull request is merged or closed"** means:
 
@@ -5781,6 +5790,283 @@ own data only.
   `#1`, `#2`, `#3`; the planner read the Project's repository in its read-only
   Container; the token is in no transcript, log, response or recording.
 
+## Running an epic (ticket 33)
+
+The **planner** Workflow (ticket 32) turns a goal into GitHub issues grouped
+under an epic label, with native `blocked_by` edges between them. **Running**
+that epic is the multi-task Workflow launched with an **`epic`**: its
+orchestrator reads the epic's issues and their dependency graph, runs **one
+Subagent per issue** — each bound to its issue, each opening **one** pull
+request and staying bound to it until the human merges or closes it — starts
+independent issues **in parallel**, and starts a dependent issue only once its
+blocker's pull request is merged, from the **updated main**. **Nothing ever
+merges automatically:** no Agent merges, and the Factory has no code path that
+merges a pull request.
+
+### The launch: `epic`
+
+```json
+{
+  "project": "pat-a-mat",
+  "workflow": "multi-task",
+  "epic": "m3-github",
+  "prompt": "Run the m3-github epic.",
+  "source": { "kind": "clone", "url": "https://github.com/example/project", "branch": "main" }
+}
+```
+
+`epic` is the epic's **slug** (`m3-github`) or its whole GitHub label
+(`epic/m3-github`). Everything is checked **before** anything is created, so a
+refusal leaves no Session, no Sandbox and no Container behind:
+
+| Refusal | When |
+| --- | --- |
+| `400 invalid_request` | `epic` is not a slug or `epic/<slug>`; or the launch's Workflow is not `multi-task`; or the launch has no Project, or the Project's `repo.url` is not a GitHub URL (`https://github.com/<owner>/<repo>`) to read the epic from |
+| `400 identity_required` | the Session has no Git identity with a token: the epic's issues are read as the Session's identity |
+| `400 epic_not_found` | no **open** issue of that repository carries the label `epic/<slug>` |
+| `502 github_api_error` | the GitHub API failed while reading the issues or their blockers |
+
+The graph is read through the one GitHub API client
+(`GitHubApiClient.listIssues(owner, repo, { labels: ["epic/<slug>"], state:
+"open", token })` — GitHub's issues endpoint answers pull requests too, and the
+client leaves those out — and then `listBlockedBy(owner, repo, number)` for
+each issue: `GET /repos/<owner>/<repo>/issues/<n>/dependencies/blocked_by`).
+The result is `Session.epic`:
+
+| field | meaning |
+| --- | --- |
+| `slug`, `label` | the epic's slug and its label, `epic/<slug>` |
+| `owner`, `repo` | the GitHub repository the issues live in |
+| `issues[]` | the epic's open issues, in GitHub's order: `number`, `title`, `url`, `author`, `labels`, `body`, `blockedBy[]`, `externalBlockers[]`, `inCycle` |
+
+What the graph means is decided once, when it is built (`src/epic/graph.ts`):
+
+- a blocker that is **closed** is satisfied: it is not listed at all (the main
+  the epic branches from holds it);
+- a blocker that is open and **one of the epic's own issues** is a dependency:
+  `blockedBy`;
+- a blocker that is open and **not part of the epic** is listed in
+  `externalBlockers`: nothing this run does merges it, so the issue can never
+  start;
+- an issue that sits in a **dependency cycle** — or waits, directly or through
+  others, on one — has `inCycle: true`: no Subagent can ever start it.
+
+`Session.epic` is `null` for every Session that was not launched on an epic. It
+is written once, at launch, and a restart replays it without asking GitHub
+again.
+
+### The orchestrator's tool: `start_issues`
+
+The multi-task orchestrator's state (`orchestrator_working`) gains one control
+tool, legal beside `propose_subagent` and `submit_result` for **every**
+multi-task Session (a Workflow's tool list is static; outside an epic run it
+is refused as a `Correction:`):
+
+```
+start_issues { "issues": [1, 3], "wait": false }
+```
+
+- `issues` are GitHub issue numbers: at least one, at most 8, no duplicates;
+- `wait: false` starts them **in the background** (the ids and the issues come
+  back at once, and each outcome arrives as the wake of `wait { "for":
+  ["child_finished"] }`); without it the orchestrator's turn waits for all of
+  them;
+- each issue becomes one `epic-issue` Subagent, its **key** the ordinal of the
+  Subagent in proposal order (`sa-1`, `sa-2`, ...), so a replay derives the
+  same ids, transcripts, Bindings and Checkpoint keys;
+- every Subagent's **worker Agent is bound to its issue** before its run
+  starts — through the same `#bindResource` path `watch` uses, so the store's
+  own keys stay the rule and a replay finds the Binding it already holds
+  without asking GitHub anything;
+- **each background issue is its own batch** (`host.startSubagents([request])`
+  per issue): a batch delivers its outcomes together when every child of it is
+  over, and an epic must go on the moment ONE blocker's pull request is merged.
+
+The Factory answers a `start_issues` call (`host.epic.validateStart`) with a
+`Correction:` and **no side effect** when:
+
+- the Session was not launched on an epic;
+- an issue is not an open issue of the epic;
+- the issue **already has a Subagent** (its issue Binding names one): one
+  Subagent per issue;
+- the issue can never start: `inCycle`, or an open blocker from outside the
+  epic (both are named, with what to do instead: report them);
+- **a blocker's pull request is not merged**: the blocker's issue Binding names
+  its worker Agent and that Agent's pull request Binding says `open` (the human
+  has not merged it yet), or `closed` (closed **without** merging: none of its
+  work is on main, so the dependent issue cannot start — report it), or there
+  is no pull request yet (the blocker was not started, or its worker has not
+  opened one).
+
+The orchestrator's first opening (`purpose: "task"`) carries the epic: the
+issues with what blocks them, the waves they can start in
+(`epicWaves(epic)`), the issues that can never start, and the rules of an epic
+run — including that **agents never merge**.
+
+### The child Workflow: `epic-issue`
+
+`epic-issue` is the fifth built-in Workflow: **one GitHub issue, one pull
+request, bound until the human merges or closes it**. It is the epic's child
+Workflow and it can also be launched on its own for a single issue.
+
+| Slot | Role | Overlay | Default binding |
+| --- | --- | --- | --- |
+| `worker` | `worker` | `persistent` | the bundled `worker` definition |
+| `reviewer` | `reviewer` | `scratch` (Notes `reviewer`) | the bundled `reviewer` definition |
+
+| State | Slot | Legal tools | Opening (`purpose`) |
+| --- | --- | --- | --- |
+| `issue_working` | `worker` | `submit_result` | `issue-task`, then `changes-requested` after a rejection |
+| `issue_reviewing` | `reviewer` | `accept_result`, `request_result_changes` | `review` |
+| `issue_pull_request` | `worker` | `finish_issue` | `issue-pull-request` |
+| `awaiting_final_approval` | — | (Final approval or the launch's `autoApproveFinal`) | — |
+| `completed`, `failed`, `aborted` | — | terminal | — |
+
+1. **`issue_working`** — the worker implements the issue in /sandbox on a
+   branch named `issue/<n>`, cut from `origin/main`
+   (`git fetch origin && git checkout -B issue/<n> origin/main`), commits on it
+   and calls `submit_result`.
+2. **`issue_reviewing`** — the worker's Overlay is frozen into a Checkpoint
+   (key `issue-submit:<n>`) and the reviewer inspects a fresh Review view of it
+   beside its Notes: `accept_result` or `request_result_changes` (a review
+   rejection, counted by ticket 22's `maxReviewRejections`; at most
+   `MAX_ISSUE_ROUNDS` = 25 rounds when the Session sets no limit).
+3. **`issue_pull_request`** — the worker pushes its branch, opens **exactly
+   one** pull request with `gh pr create --base main --head issue/<n>`, binds
+   itself to it with `watch { "github": "pr", "ref": <url> }`, waits for the
+   human with `wait { "for": ["github_state"] }`, and when it is woken that the
+   pull request was merged or closed calls `finish_issue`. The state **refuses**
+   `finish_issue` while the pull request's Binding is still `open`, and when no
+   pull request Binding exists at all: nothing starts a dependent issue on an
+   unmerged main.
+
+Three things it deliberately does not do:
+
+- **it never integrates its Checkpoint into the Session's Sandbox.** The pull
+  request is the deliverable, not a Sandbox Layer: parallel issue workers would
+  otherwise Conflict on the Sandbox's `.git` bookkeeping files (`index`,
+  `logs/HEAD`, `HEAD`) — which have nothing to do with their work — and the
+  Session's Sandbox stays the clone every issue branched from. A Subagent's
+  record therefore says `integration: "none"`, and its Checkpoint is an
+  unreferenced Layer until the Session's `flatten`;
+- **it never merges** (there is no merge path in the Factory at all);
+- it has no skill-proposal round (`propose_skill_install`): an issue worker's
+  Slot runs with the skills the Session started with.
+
+**Where the branch is cut.** Inside the Subagent's own Container, as its first
+step: that is where the git credential helper lives, and the Factory never runs
+git against Sandbox content on the host (ticket 14's hardening rule). Because
+a blocked issue's Subagent is not started until its blocker's pull request was
+merged, its `git fetch origin` sees the merged main when it starts. The issue's
+brief (`issueWorkerBrief`) names the command, the branch, the pull request and
+the never-merge rule, so a worker that reads only its brief knows the whole
+road; the bundle's `github` skill carries the same recipe
+(`running-an-epic.md`).
+
+### Who waits, and how the merge is heard
+
+The **merged** event is what a Binding ends on (ticket 31), and the poller only
+ever emits events for a **Binding's own** resource. The chain is therefore:
+
+1. the human merges A's pull request on GitHub. The `EventSource` (the polling
+   poller in production, the fake in a test) delivers `kind: "merged"` for
+   **A's pull request Binding** — held by A's worker Agent;
+2. A's worker is woken, calls `finish_issue`, and **A's Subagent finishes**;
+3. the orchestrator has been sleeping in `wait { "for": ["child_finished"] }`
+   since it started A: A's outcome wakes it, and only now does it call
+   `start_issues` for B, which the Factory accepts because A's pull request
+   Binding says `merged`;
+4. B's worker fetches, cuts `issue/<n>` from the updated `origin/main`, and
+   works.
+
+So the **blocker's** worker waits with `wait { "for": ["github_state"] }` for
+its own pull request's `merged` event, and the **orchestrator** waits with
+`wait { "for": ["child_finished"] }` for that Subagent to finish. A waiting
+Agent uses no tokens, no Provider slot and (after the idle grace) no Container.
+Name `human_message` too (`{ "for": ["child_finished", "human_message"] }`) if
+the Operator should be able to steer the orchestrator while it waits.
+
+### The epic's completion
+
+The orchestrator calls `submit_result` when it judges the epic done — the
+Workflow expects that once every issue has a **finished** Subagent — and the
+Session's reviewer accepts the overall result as usual (`accept_result`, then
+Final approval, or `autoApproveFinal`). The **pull requests are the human's to
+merge**: an epic Session may well complete (or be aborted) while pull requests
+are still open. Two consequences, both intended:
+
+- a Session whose orchestrator submits while an issue worker still waits for
+  its merge completes; the waiting background Subagents are **stopped with the
+  Session**, their records keep the state they were in (e.g.
+  `issue_pull_request`), and their pull requests and Bindings stay open for the
+  human (a finished Session is never woken again);
+- an Operator who wants a long-running epic to run for days leaves the Session
+  running: every issue worker parks in `wait`, and the Session costs nothing.
+
+### Nothing merges automatically
+
+- `GitHubApiClient` has no method that merges; no file under `src/` calls a
+  merge endpoint or `gh pr merge`; a `merged` Binding state is set **only** by
+  a GitHub event (`#onGitHubEvent`);
+- the Agents' briefs, the epic's opening and the bundled `github` skill say the
+  human merges, in so many words ("**agents never merge a pull request**");
+- `test/epic-factory.test.ts` asserts all three from the code path itself, and
+  `test/epic-e2e.test.ts` asserts it from the run: the fake GitHub API saw
+  nothing but `GET` requests, no `gh` invocation of any Agent merged anything,
+  and the bare repository's `main` moved exactly once — by the test's own
+  "human merge" of A.
+
+### Tests (ticket 33)
+
+- `test/epic-graph.test.ts` — `parseEpicLabel`; `buildEpic` (closed blockers
+  satisfied, `blockedBy`, `externalBlockers`, `inCycle` incl. a cycle's
+  downstream), `epicWaves`, `canNeverStart`; `listIssues`/`listBlockedBy`
+  against the loopback fake GitHub API (label and state filters, the bearer
+  token, the 404, a pull request left out of an issue list); `parseGitHubRepo`;
+  the fake `gh`'s pull request numbering from `--head`.
+- `test/epic-factory.test.ts` — a real Factory with a fake Container runtime,
+  the loopback fake GitHub API and the fake `EventSource`: the graph read at
+  launch and stored on `Session.epic`; A and C started together and bound to
+  their issues; B refused while A's pull request is open, accepted after
+  `merged`; one Subagent per issue; `finish_issue` refused while open; a
+  blocker closed without merging; a cycle and an outside blocker refused by
+  name; every launch refusal; and the "no merge path" scan.
+- `test/epic-e2e.test.ts` — seam 1 end to end: a real daemon, real rootless
+  Podman, the git HTTP remote, the fake-`gh` Environment, the loopback fake
+  GitHub API and the file-backed fake `EventSource`. A and C run in parallel
+  (both Containers in one `podman ps`, both Subagent records live, two worker
+  requests in flight at once); both open pull requests and wait; B has no
+  branch, no pull request, no Subagent, no Binding and no Container **before**
+  the `merged` event; the test merges A's pull request into the bare
+  repository and delivers `merged`; B starts, and `git merge-base --is-ancestor`
+  on the bare repository proves A's commit is an ancestor of `issue/2` while
+  C's unmerged commit is not; every pull request is left open for the human
+  (A's merged by the test, B's and C's open), `main` moved exactly once, and
+  the fake API saw nothing but reads.
+
+### Schema, store, CLI and the Dashboard
+
+- `SCHEMA_VERSION` **25**: migration 25 adds `sessions.epic` (JSON, `Epic`) and
+  widens the Binding key `bindings_agent` from `(session_id, agent)` to
+  `(session_id, agent, kind)`; `bindings_resource` is unchanged. `Session.epic`
+  is required (`null` for every Session that is not an epic run).
+  `SessionStatus` gains `issue_working`, `issue_reviewing`,
+  `issue_pull_request`; `TranscriptPurpose` gains `issue-task`,
+  `issue-pull-request`; `WorkflowName` gains `epic-issue`.
+- `GitHubApiClient` gains `listIssues(owner, repo, { labels?, state?, token })`
+  and `listBlockedBy(owner, repo, number, { token })`; `parseGitHubRepo(url)`
+  reads the owner and repo a Project's GitHub URL names.
+- **CLI** (`pat-a-mat launch --epic <slug>`): one `CliOption` in the table and
+  one line in `runLaunch`. Codes to print: `invalid_request`,
+  `identity_required`, `epic_not_found`, `github_api_error`. `--json` prints
+  `Session.epic` with no CLI change.
+- **Dashboard**: nothing new in this ticket. The launch form has no epic field
+  (an epic is launched through the API or the CLI today) and the Session page
+  shows the epic's Subagents in the task tree like any other Subagent
+  (`epic issue` in the progress label for `issue_working` / `issue_reviewing` /
+  `issue_pull_request`); a dedicated epic panel is listed under "Deliberately
+  not here yet".
+
 ## Deliberately not here yet
 
 - **Compaction of a handoff's fresh context**: the four SPEC strategies are all
@@ -5792,6 +6078,18 @@ own data only.
   Session's binding for its Slot id or Role) — there is no `compaction` field
   on a Tier binding, on an Agent definition, or a `PUT` to change it after the
   launch.
+- **An epic in the Dashboard**: the launch form has no `epic` field and the
+  Session page has no epic panel showing the issues and which of them are
+  merged yet (`Session.epic` and the Subagents' Bindings hold everything a
+  panel needs); `pat-a-mat launch --epic <slug>` and `POST /api/sessions` are
+  the launch surfaces today.
+- **A planner that starts its own epic**: a planner Session ends with its
+  issues created; nothing chains it to the multi-task Session that runs them
+  (`epic` is a launch field, so it is two launches).
+- **A blocker merged outside the epic run**: `start_issues` refuses an issue
+  whose blocker is open and outside the epic for ever; if the Operator merges
+  that blocker later, the epic's graph is not re-read (a new Session reads it
+  again).
 - **CLI flags for the limits and the budget**: `pat-a-mat launch` has no
   `--max-depth`, `--max-active`, `--max-total`, `--max-review-rejections` or
   `--token-budget` flag and no command to raise a budget; `POST /api/sessions`
