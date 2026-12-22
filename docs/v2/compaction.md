@@ -727,3 +727,87 @@ Two differences from v1: the budget is in tokens (one rule, above) and the
 compaction note lives in the transformed request only, never in the transcript
 — so a v2 compaction's input is the full transcript, there is never a marker in
 it, and rule 4 drops nothing (the whole history is "the previous session").
+
+## Comparing the strategies (R3)
+
+The four strategies change a request in different ways, so the only honest
+comparison is the same conversation, the same budget, all four. The harness
+does that offline:
+
+```bash
+node scripts/v2/compare-compaction.ts [transcript.jsonl] [options]
+```
+
+It is a thin driver over the real code: the strategies come from
+`defaultCompactionRegistry()` (nothing is reimplemented), the replay is
+`replayedEntries` from `src/sessions/handoff-replay.ts` (the bootstrap, the
+last handoff group and everything after it, exactly what `#openAgent` replays),
+the budget is `contextBudgetFor`, and the counts are `estimateMessagesTokens`.
+The compaction model is an **offline scripted model**: deterministic answers
+for the strategies that call one, no Provider, no network, no daemon, no keys
+and no Podman, so a run takes milliseconds and prints the same bytes every time.
+
+| Option | Meaning | Default |
+| --- | --- | --- |
+| *(positional path)* or `--transcript <path>` | a `transcript.jsonl` in the daemon's own format (`<home>/sessions/<id>/agents/<slot>/transcript.jsonl`); a torn trailing line is ignored and reported | `scripts/v2/fixtures/long-transcript.jsonl` |
+| `--context-window <n>` | the model's context window in tokens | 32768 |
+| `--max-tokens <n>` | the model's output cap in tokens (`outputReserve = min(maxTokens, window / 4)`) | 4096 |
+| `--threshold-percent <n>` | `threshold-summary`'s X (summarise at X% of the window) | 80 |
+| `--oldest-percent <n>` | `threshold-summary`'s N (oldest N% of the history summarised) | 50 |
+| `--window-size <n>` | `triage-walk`'s window (interactions per model call) | 20 |
+| `--json` | print the same numbers as one JSON document instead of the table | — |
+| `--help` | the usage text | — |
+
+The output starts with a header that states what was run — the transcript and
+how many entries replay to how many messages, the budget (`contextWindow`,
+`maxOutputTokens`, `outputReserve`, `promptBudget`), every strategy's resolved
+options, and the counting rule — then one row per strategy:
+
+```
+strategy           messages  tokens         reduction  over budget?  model calls
+-----------------  --------  -------------  ---------  ------------  -----------
+truncation         87 → 87   54721 → 7979   85.4%      no            0
+threshold-summary  87 → 46   54721 → 27350  50.0%      no            1
+triage-walk        87 → 53   54721 → 26848  50.9%      no            2
+handoff-restart    87 → 5    54721 → 563    99.0%      no            1
+```
+
+- **messages before → after** is the count of messages the request would carry
+  before and after the strategy (`handoff-restart`'s result is the fresh
+  context: the bootstrap plus the note, the Session state and the instruction
+  to continue, so 5 for this transcript);
+- **tokens before → after** is `estimateMessagesTokens` of those messages —
+  the same estimate the compaction trigger and the budget check use, never a
+  Provider's reported usage;
+- **reduction** is `(tokensBefore − tokensAfter) / tokensBefore`;
+- **over budget?** is `tokensAfter > promptBudget`: the framework would still
+  send the result (a strategy runs at most once per request, never on its own
+  output);
+- **model calls** is how many times the strategy called its compaction model
+  (truncation calls none; threshold-summary one per compaction; triage-walk one
+  per window; handoff-restart one for the note).
+
+Below the table each strategy's own `notes` line is printed, and a handoff row
+says that its result replaces the conversation. `--json` gives the same
+numbers with full precision.
+
+**What it cannot tell you.** The scripted compaction model's answers are fixed
+text, not a real model's writing, so the token columns after a model call say
+"how big is the result the strategy builds around an answer of this size", not
+"how good a summary a real model writes". A real comparison is a real Session's
+transcript in `--transcript` with its model's `--context-window` /
+`--max-tokens`; the strategies and the counting rule are then the daemon's
+own. The `handoff-restart` state message is rendered by the harness from the
+transcript (a recorded transcript has no live Session state).
+
+**The fixture.** `scripts/v2/fixtures/long-transcript.jsonl` (87 entries,
+237 967 bytes) is a deterministic synthetic **long one-shot Session
+transcript** in the daemon's own `transcript.jsonl` format — a system prompt,
+the worker's task opening, 30 tool turns (`bash` build and test output,
+`read_file`, `write_file`, `edit_file`, `grep` results of a few kilobytes each)
+with one nudge, and the final `submit_result` call with its result, every tool
+call paired with its result. It was generated by
+`node scripts/v2/make-transcript-fixture.mjs` (no daemon, no Podman, no
+network; the same bytes every run) and is regenerated with that command. Its
+size is why the default budget (32768 / 4096, prompt budget 28672) is exceeded
+by 54 721 tokens, so all four strategies do something at the defaults.

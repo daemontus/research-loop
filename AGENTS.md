@@ -24,7 +24,8 @@ runnable, and its tests are `cd v1 && npm install && npm test`.
 - `web/` — the Dashboard, React + Vite, built to `dist/web` (never committed).
 - `test/` — `node --test` suites over TypeScript; `npm test` at the root builds the
   Dashboard first and runs them.
-- `scripts/v2/` — v2 tooling (the ticket 01 Overlay prototype). Not part of v1.
+- `scripts/v2/` — v2 tooling: the ticket 01 Overlay prototype, the glossary check, the smoke run,
+  the compaction comparison harness (`compare-compaction.ts`) and its transcript fixture. Not part of v1.
 - `docs/` — shared with both: `docs/v2/SPEC.md`, `docs/v2/tickets/`,
   `docs/v2/PROGRESS.md`, `docs/adr/`, `docs/PROTOCOL.md` (the frozen v1 protocol).
 - `GLOSSARY.md` — the domain vocabulary. Use its terms in code, docs and reports, and

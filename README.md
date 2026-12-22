@@ -395,6 +395,46 @@ Provider — first-run setup, a Session, pause and resume, Final approval, expor
 — with no API key, no GitHub and no SMTP. `node scripts/v2/smoke-run.mjs` performs it
 against a real daemon and Chromium in about two minutes and cleans up after itself.
 
+### Comparing compaction strategies
+
+The comparison harness replays a recorded Agent transcript through all four registered
+Compaction strategies — `truncation`, `threshold-summary`, `triage-walk` and
+`handoff-restart` — against the same context budget, and prints one row per strategy:
+
+```bash
+node scripts/v2/compare-compaction.ts
+```
+
+```
+strategy           messages  tokens         reduction  over budget?  model calls
+-----------------  --------  -------------  ---------  ------------  -----------
+truncation         87 → 87   54721 → 7979   85.4%      no            0
+threshold-summary  87 → 46   54721 → 27350  50.0%      no            1
+triage-walk        87 → 53   54721 → 26848  50.9%      no            2
+handoff-restart    87 → 5    54721 → 563    99.0%      no            1
+```
+
+It is fully **offline and deterministic**: no daemon, no Provider, no network, no keys
+and no Podman. The compaction model is a scripted offline model, the transcript is the
+checked-in `scripts/v2/fixtures/long-transcript.jsonl` (a long synthetic one-shot
+Session transcript in the daemon's own format, regenerated with
+`node scripts/v2/make-transcript-fixture.mjs`), and the numbers come from the real
+strategies in `src/compaction/` and the daemon's own counting rule.
+
+For real data, pass your own recorded transcript and its model's budget:
+
+```bash
+node scripts/v2/compare-compaction.ts \
+  "$PAT_A_MAT_HOME/sessions/<id>/agents/<slot>/transcript.jsonl" \
+  --context-window 128000 --max-tokens 16384
+```
+
+`--threshold-percent`, `--oldest-percent` and `--window-size` set the strategies'
+options; `--json` prints the same rows as JSON; `--help` lists every option. The
+header names the transcript, the budget and the resolved options, and each row's note is
+the strategy's own. See `docs/v2/compaction.md` → "Comparing the strategies" for what
+the columns mean and how the fixture was made.
+
 The Dashboard browser test needs Playwright's Chromium once:
 
 ```bash
@@ -439,7 +479,8 @@ src/transcripts/         append-only JSONL transcripts per Agent
 src/util/                small shared helpers (child processes)
 web/                     the Dashboard (React + Vite), built to dist/web
 test/                    node --test suites over TypeScript
-scripts/v2/              v2 tooling: the ticket 01 Overlay prototype, the glossary check, the smoke run
+scripts/v2/              v2 tooling: the ticket 01 Overlay prototype, the glossary check, the smoke run,
+                         the compaction comparison harness (compare-compaction.ts) and its fixture
 docs/                    specification, ADRs, the API reference, protocol, tickets, progress log
 v1/                      frozen previous implementation
 ```
