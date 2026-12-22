@@ -381,7 +381,11 @@ export class PollingEventSource implements EventSource {
     for (const [token, group] of groups) {
       let notifications: GitHubNotification[];
       try {
-        notifications = await this.#github.listNotifications({ since: this.#since, token });
+        notifications = await this.#github.listNotifications({
+          since: this.#since,
+          token,
+          ...(this.#controller === null ? {} : { signal: this.#controller.signal }),
+        });
         this.#track();
       } catch (error) {
         const backoff = this.#backoffFor(error);
@@ -458,7 +462,8 @@ export class PollingEventSource implements EventSource {
   async #pollTarget(target: WatchTarget, token: string, listener: GitHubEventListener): Promise<number> {
     const state = this.#states.get(target.bindingId) ?? newTargetState();
     this.#states.set(target.bindingId, state);
-    const opts = { token };
+    // The stop signal: a shutdown does not wait for a request that is in flight.
+    const opts = { token, ...(this.#controller === null ? {} : { signal: this.#controller.signal }) };
     const pending: GitHubEvent[] = [];
 
     if (target.kind === "pr") {
