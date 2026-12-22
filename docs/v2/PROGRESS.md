@@ -6452,6 +6452,60 @@ One interrupted isolated run (the jobs-e2e grace test's file loop, killed by the
 
 Suite time delta: ticket 26's 558 tests took 331.3 s and 260.6 s at load 1.8–3.4; ticket 27's 587 take 265.1 s and 258.5 s at load 1.6–3.3 — the 29 new tests add ~0.5 s of unit time and ~4–5 s of e2e time (they overlap under `--test-concurrency=2`), so no measurable wall-time increase at comparable load.
 
+### 28 acceptance demo
+
+The acceptance criteria measured on the submitted tree (branch `v2`, `TMPDIR=/dev/shm/tmp`, host Pop!_OS 24.04, Node 26.15.1, rootless Podman 4.9.3, `/dev/shm` 62 GiB). The shared host was **busy** for most of this ticket: its I/O stall (PSI) swung 0–86 %, load 2–21, and Podman e2e tests ran 2–3× slower in the busy stretches; the ticket's own tests are pure or in-process and stayed fast throughout.
+
+```
+$ npm run typecheck                                          # clean (both projects)
+$ npx tsc -p tsconfig.json --noEmit --noUnusedLocals         # clean
+$ npx tsc -p web/tsconfig.json --noEmit --noUnusedLocals     # clean
+$ bash scripts/v2/check-glossary.sh                          # 277 files checked, no avoided term found
+$ cd v1 && npm test                                          # 229 pass, rc=0
+$ TMPDIR=/dev/shm/tmp node scripts/v2/smoke-run.mjs          # exit 0, 100 s (3 Sessions, unchanged)
+
+$ node --test test/compaction-triage-walk.test.ts            # 31 pass, 0.07 s (seam 3, no daemon, no Podman)
+$ node --test test/compaction-triage-walk-factory.test.ts    # 5 pass, 1.1 s (in-process Factory, real SQLite)
+$ TMPDIR=/dev/shm/tmp node --test --test-global-setup=test/global-setup.ts test/dashboard-triage-walk.test.ts
+                                                             # 2 pass, 12.5 s (Chromium; 28 s of that the setup)
+$ node --test test/compaction-{triage-walk,triage-walk-factory,threshold-summary,
+    threshold-summary-factory,truncation,provider,factory}.test.ts
+                                                             # 93 pass (the pure seam-3 + provider + factory files)
+
+$ TMPDIR=/dev/shm/tmp npm test                               # 626 tests, --test-concurrency=2 (587 + 39)
+  run 1 (uncommitted tree, load 2.7–3.6, io calm):  624 pass, 2 fail — 566 s
+        (jobs-e2e grace; parallel-subagents-e2e "both children's Containers exist" — known)
+  run 2 (same, load 2.6–3.3):                       623 pass, 3 fail — 550 s
+        (jobs-e2e grace; parallel-tools-e2e span; wait-container-e2e "no such object")
+  run 3 (commit 964e5c7, load 2.1–4.3):             623 pass, 3 fail — 709 s
+        (dashboard-sources e2e 90 s wait; jobs-e2e grace; parallel-tools-e2e span)
+  run 4 (commit 964e5c7, load 2.0–4.5):             625 pass, 1 fail — 622 s
+        (jobs-e2e grace only)
+  run 5 (commit 964e5c7, load 3.8–5.4):             624 pass, 2 fail — 760 s
+        (jobs-e2e grace; container-lifecycle "the worker's grace is the 10-minute default")
+  run 6 (commit 964e5c7, load 2.6→12.7, big burst): 623 pass, 3 fail — 919 s
+        (jobs-e2e grace; parallel-tools-e2e span; provider-limits 90 s queued wait)
+  run 7 (commit 964e5c7, load 2.6→3.5, quiet start): 625 pass, 1 fail — **260 s**
+        (multi-task-e2e "the orchestrator is read-only": the documented `could not write hack.txt: exit code 1`
+         instead of `/Read-only file system/` flake; same failure as the ticket 26 list)
+  run 8 (commit 964e5c7, load 3.3–4.2):             **626 pass, 0 fail — 316 s** (green)
+  run 9 (commit 964e5c7, load 3.3→11.5, burst):     621 pass, 5 fail — 974 s
+        (dashboard-providers queued 130 s; recovery 62 s; jobs-e2e grace; multi-task-conflict 36 s;
+         parallel-tools-e2e span — all in the ticket 26/27 flake list, none in compaction code)
+```
+
+**Every failing test in runs 1–9 is a pre-existing load-sensitive test outside ticket 28's code** (the list under "Flakes to fix in R3" above; `git diff --stat 30f9e4c..HEAD -- src web bin` touches only `src/compaction/{index,registry,threshold-summary,triage-walk,units}.ts`). On this host the group (`jobs-e2e` grace, `parallel-tools-e2e` spans, `recovery`, `idle-monitor`/`container-lifecycle` timing reads, `provider-limits` 30 s windows, `dashboard-sources`/`dashboard-providers` 90 s browser waits) fails whenever I/O stalls and passes on the quiet stretches — the green run 8 and the 260 s run 7 are the two quiet-window runs, and the new tests passed in **every** run. The `jobs-e2e` grace test (the whole-log assertion) failed in 7 of 9 runs here, including alone (run at 79 s wall where ticket 25 measured jobs-e2e ~50 s); it is the first item in R3's fix list.
+
+Suite time delta: on a quiet host the 626 tests take **260–316 s** against ticket 27's 587 in **258.5–265.1 s** — the 39 new tests add ~13 s of file time (12.5 s of it one Chromium file) that overlaps under `--test-concurrency=2`, so wall time is unchanged (measured 260 s in run 7, 316 s in run 8 at load 3.3–4.2). Under the host's I/O bursts the same suite took 550–974 s with only load flakes failing.
+
+**Acceptance criteria**
+
+| Criterion | Evidence |
+| --- | --- |
+| Seam-3 tests: the decisions are applied correctly, windows cover the whole history exactly once, malformed model output is handled, and the fallback works | `test/compaction-triage-walk.test.ts` (31 tests, 0.07 s, no daemon/Podman, `test/helpers/compaction.ts` + `FauxCompactionModel`). **Decisions** — `keep` unchanged (exact deepEqual, one call); `keep-output` on a two-call turn with text and a thinking block yields exactly `[toolCall k1 bash {}, toolCall k2 read_file {}]` plus both `toolResult`s unchanged, prose/thinking/arguments absent, `pairingProblems` empty; `keep-output` with no tool result (a plain assistant turn, a user message) is `keep`; `summarize` yields exactly one `user` message `[triage note: interaction i0, 2 messages]\n<replacement>`, one text block, no `toolCallId`, timestamp = the replaced interaction's first message, `isTriageNote` only for it; `drop` removes exactly the interaction; a mixed 5-interaction history (keep-output, keep, summarize, drop, keep) asserts the exact resulting list, the bootstrap first and unchanged, order kept, `pairingProblems` empty, input unmutated, deterministic. **Windows** — coverage derived only from the interaction ids in the recorded questions (`It covers interactions: …` cross-checked against the `in this order:` line): 7 interactions with `windowSize` 3 → `[i0..i2] [i3..i5] [i6]`; 45 interactions at the default 20 → `[i0..i19] [i20..i39] [i40..i44]` (and `windowSize` 9 → five windows of nine); boundaries: 5 interactions < one window → one window of all five, exactly `windowSize` → one window, 1 interaction → one window, bootstrap-only → **0 calls** and unchanged with the "only the bootstrap" note. **Malformed output** — non-JSON (`I think you should keep everything.`), empty and whitespace, wrong schema (`[…]`, no `decisions`, `decisions` a string/object, `"drop everything"`, `42`), unknown decision (`discard` on i1 → i1 kept, i0 keep and i2 drop applied), missing id (`{decision:"drop"}` → its interaction kept, the others applied), duplicate id (i0 twice → i0 kept, third mention not recounted), `summarize` with no/blank/non-string text (kept, counted), extra fields and ids outside the window (tolerated, 0 malformed), bare history index `0`/`"0"` as an id (drops i0), prose-wrapped and fenced JSON (applied, 0 malformed), one bad window of three (its 2 interactions kept, the other windows apply), and a model that throws (rejects for the framework's uncompacted path); each asserts the exact resulting messages and the notes' `malformed: K interaction(s) kept by default for malformed model output` count, and none loses an un-decided message. **Fallback** — 6 interactions over a 1 500-token budget, all `keep` → exactly **1** model call (the window), result ≤ 1 500, notes `but still over the budget (… > 1500): …`; 8 interactions in 4 windows → 4 calls and no more; a dropping decision set that fits says no fallback; the impossible case (system prompt alone over budget) stays over with `expectFits: false`, bootstrap kept; `expectCompaction` checks no mutation, bootstrap, pairing, fit and determinism. Also options (`windowSize` 1–200, non-whole/out-of-range/unknown throw before a call), the registry entry and the production registry list. |
+| The request shape keeps the cacheable prefix identical across window calls (tested) | Seam 3, 5 interactions with `windowSize` 2 → **3 calls**: each `request.systemPrompt === TRIAGE_WALK_PROMPT`, each `messages` exactly `[prefix, question]` of two `user` messages, no `maxOutputTokens`; `Buffer.from(JSON.stringify([systemPrompt, messages[0]]))` is **byte-equal across all three calls** (and the prefix text equal), while the three `questions` are all different, each naming only its window's ids (`i0, i1` / `i2, i3` / `i4`) and never the bootstrap sentinels or message text; `questions[1]` equals `triageWindowQuestion({window: 2, windows: 3, ids: ["i2","i3"]})`; the prefix is the documented `renderTriageSession` of the input (bootstrap tagged `[bootstrap]`, interactions tagged `[i0]`…`[i4]`, `toolCall c0a bash {"command":"ls 0"}`, `toolResult c0a (ok):` etc.); the prefix is identical again on a second run and between `windowSize` 20 and `windowSize` 1. At the Factory level (`test/compaction-triage-walk-factory.test.ts`) the faux trace's two `worker:compaction` requests show roles `["system","user","user"]` with **equal clipped prefix text** (the trace clips at 200 chars) and different questions `Triage window 1 of 2. It covers interactions: i0, i1.` / `Triage window 2 of 2. It covers interactions: i2, i3.`. |
+| `npm test` (v2) and the v1 suite pass; at least one commit starting `T28: ` on branch `v2`; working tree clean | Full runs 3–9 above are on commit `964e5c7` (then this docs commit): **run 8 is 626/626 green in 316 s**; run 7 (260 s) failed only the documented `multi-task-e2e` flake and every other loaded run only the documented load-sensitive tests listed under "Flakes to fix in R3" (never a test ticket 28 added or touched; `git diff 30f9e4c..HEAD -- src web bin` is `src/compaction/` only). The in-process Factory file proves multi-call cost (`costMicros` 1000 for two 500-micro-USD calls, usage rows `aux:compaction:<session>:worker:1:1` and `:2`, Session totals 1 580 micro-USD, 6 requests), the token-budget block (the compaction's rows cross a 400-token budget while the Agents' own requests are 250), replay idempotence (a second run of the same compaction re-uses `aux:compaction:<session>:replay:1:1..3`, the store keeps 3 rows, totals unchanged, one compaction row), the production registry and `compactionStrategyList()` (`triage-walk` with `windowSize` 1–200 default 20), launch refusals (`invalid_compaction_option`, `compaction_model_required`, `unsupported_model`; nothing created) and the effective options persisted and reopened; `test/dashboard-triage-walk.test.ts` (2, Chromium) drives `triage-walk` + `windowSize` 2 from the launch form, sees the agent page's row (`data-strategy="triage-walk"`, `$0.001 (1000 micro-USD)`, the notes) and `windowSize 2` on the Session page, plus the default-20 path and the browser's bounds check. `cd v1 && npm test` 229/229; `node scripts/v2/smoke-run.mjs` exit 0; commits `964e5c7` and this docs commit start `T28: ` on `v2`; tree clean, `podman ps -a`/`podman images` empty, no FUSE mount, daemon or temp dir left. |
+
 ## Milestone summaries
 
 ### M1: factory core (tickets 01–17)
