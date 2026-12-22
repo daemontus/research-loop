@@ -12,7 +12,7 @@
 import path from "node:path";
 import { Type } from "typebox";
 
-import type { Container } from "../container/types.ts";
+import type { Container, ExecOptions, ExecResult } from "../container/types.ts";
 import {
   DEFAULT_GREP_RESULTS,
   MAX_GREP_RESULTS,
@@ -54,6 +54,35 @@ interface Probe {
 }
 
 /**
+ * One exec of a Factory command that is **idempotent** — a `stat`, a read, or
+ * writing the same bytes again. Podman under heavy host load has returned exit
+ * code 1 with **no output at all** for an exec whose command really ran and
+ * really failed (`R3`): the exit code came back, the shell's own error message
+ * did not, and the Agent saw only "exit code 1" instead of (for instance) the
+ * read-only mount's "Read-only file system". For the Factory's own file
+ * operations — all of them idempotent — such a silent failure is run once
+ * more, so the Agent gets the real result. Never use this for `bash`: an
+ * Agent's command may have side effects and must run exactly once.
+ */
+async function execFile(container: Container, argv: string[], options: ExecOptions = {}): Promise<ExecResult> {
+  const first = await container.exec(argv, options);
+  if (!isSilentFailure(first)) return first;
+  return await container.exec(argv, options);
+}
+
+/** A non-zero exec that came back with no stdout and no stderr: only an exit code survived. */
+function isSilentFailure(result: ExecResult): boolean {
+  return (
+    result.exitCode === 1 &&
+    !result.timedOut &&
+    !result.aborted &&
+    result.spawnError === null &&
+    result.stdout.length === 0 &&
+    result.stderr.trim() === ""
+  );
+}
+
+/**
  * Ask the Container what a path is: exists, directory, file, size. This is a
  * `stat` inside the Container, so what an Agent sees is what its Container
  * sees (a read-only mount still reports its files).
@@ -64,7 +93,7 @@ async function probe(container: Container, containerPath: string, signal?: Abort
     'if [ -d "$1" ]; then kind=d; elif [ -f "$1" ]; then kind=f; else kind=o; fi',
     'echo "$kind $(wc -c < "$1" 2>/dev/null || echo 0)"',
   ].join("; ");
-  const result = await container.exec(["bash", "-c", script, "pat-a-mat", containerPath], {
+  const result = await execFile(container, ["bash", "-c", script, "pat-a-mat", containerPath], {
     ...(signal === undefined ? {} : { signal }),
   });
   if (result.exitCode === 0) {
@@ -98,7 +127,7 @@ async function writeInContainer(
 ): Promise<void> {
   const sandbox = "pat-a-mat";
   const script = 'mkdir -p -- "$(dirname -- "$1")" && cat > "$1"';
-  const result = await container.exec(["bash", "-c", script, sandbox, containerPath], {
+  const result = await execFile(container, ["bash", "-c", script, sandbox, containerPath], {
     stdin: content,
     ...(signal === undefined ? {} : { signal }),
   });
@@ -112,7 +141,7 @@ async function readInContainer(
   maxBytes: number,
   signal?: AbortSignal,
 ): Promise<Buffer> {
-  const result = await container.exec(["cat", "--", containerPath], {
+  const result = await execFile(container, ["cat", "--", containerPath], {
     maxOutputBytes: maxBytes,
     ...(signal === undefined ? {} : { signal }),
   });
@@ -360,7 +389,7 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
         const info = await probe(container, resolved.container, context.signal);
         if (!info.exists) throw new Error(`no such directory: ${display}`);
         if (!info.isDirectory) throw new Error(`not a directory: ${display}`);
-        const result = await container.exec(["ls", "-1", "-A", "-p", "--", resolved.container], {
+        const result = await execFile(container, ["ls", "-1", "-A", "-p", "--", resolved.container], {
           ...(context.signal === undefined ? {} : { signal: context.signal }),
         });
         if (result.exitCode !== 0) throw new Error(`could not list ${display}: ${failureText(result)}`);
@@ -597,7 +626,7 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
           if (info.size > MAX_IMAGE_BYTES) {
             throw new Error(`image too large (${info.size} bytes; max ${MAX_IMAGE_BYTES})`);
           }
-          const result = await container.exec(["base64", "-w0", "--", resolved.container], {
+          const result = await execFile(container, ["base64", "-w0", "--", resolved.container], {
             maxOutputBytes: MAX_IMAGE_BYTES * 2,
             ...(context.signal === undefined ? {} : { signal: context.signal }),
           });
