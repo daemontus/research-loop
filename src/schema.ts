@@ -2046,6 +2046,13 @@ export type TranscriptSource = Static<typeof TranscriptSource>;
  * timer's or a Subagent's wake arrives as `wait-wake`. `subagent-spawned` is
  * the multi-task Workflow's opening after it started Subagents in the
  * background (ticket 25: `propose_subagent` with `wait: false`).
+ *
+ * Ticket 29's `handoff-restart` Compaction strategy adds three: `handoff-note`
+ * (the handoff note the Agent wrote for itself), `handoff-state` (the Session
+ * state the Factory reported) and `handoff-continue` (the instruction to
+ * continue in the fresh context). They are the only entries that carry a
+ * `handoffId`, they are inserted by the Factory in that order, and they are
+ * what a recovered Agent replays in place of the history the handoff dropped.
  */
 export const TranscriptPurpose = Type.Union(
   [
@@ -2065,6 +2072,9 @@ export const TranscriptPurpose = Type.Union(
     Type.Literal("job-completed"),
     Type.Literal("wait-wake"),
     Type.Literal("subagent-spawned"),
+    Type.Literal("handoff-note"),
+    Type.Literal("handoff-state"),
+    Type.Literal("handoff-continue"),
   ],
   { $id: "TranscriptPurpose" },
 );
@@ -2112,6 +2122,14 @@ export const TranscriptEntry = Type.Object(
         description:
           "for a wake message of a `wait` (ticket 25): the wake the message delivers, so a wake interrupted " +
           "by a crash is delivered exactly once",
+      }),
+    ),
+    handoffId: Type.Optional(
+      Type.String({
+        description:
+          "for the three messages a `handoff-restart` Compaction inserts (ticket 29): the handoff they belong " +
+          "to — the id of the compaction record that made it — so a recovered Agent can find the boundary and " +
+          "replay the fresh context",
       }),
     ),
     message: Type.Unknown({ description: "the pi-ai message object, verbatim" }),

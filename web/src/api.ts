@@ -427,9 +427,22 @@ export interface TranscriptEntry {
     | "skill-review"
     | "skill-approved"
     | "skill-rejected"
-    | "human";
+    | "human"
+    | "plan"
+    | "plan-review"
+    | "task-review"
+    | "amendment-review"
+    | "subagent-result"
+    | "job-completed"
+    | "wait-wake"
+    | "subagent-spawned"
+    | "handoff-note"
+    | "handoff-state"
+    | "handoff-continue";
   /** For an `operator` message: the id of the human message it carries. */
   humanMessageId?: string;
+  /** For the three messages a `handoff-restart` Compaction inserts (ticket 29): the handoff they belong to. */
+  handoffId?: string;
   message: unknown;
 }
 

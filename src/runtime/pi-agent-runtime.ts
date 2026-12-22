@@ -9,12 +9,22 @@
  *
  * A conversation can be reopened from its transcript (`history`) and continued
  * (`continue()`), which is how a Session survives a Factory restart.
+ *
+ * It also hosts the one Compaction effect that is not a one-request
+ * replacement (ticket 29; ADR-0012): a **handoff**. When the compaction
+ * outcome carries a handoff, the Agent's conversation **is replaced** — the
+ * fresh context becomes the Agent's messages, so the request that triggered
+ * the handoff and every later request of this conversation carry the fresh
+ * context and never the history the handoff dropped. The transcript keeps
+ * everything: the runtime appends the handoff's new messages to it (marked
+ * with the handoff's id) through the ordinary `onMessage` path.
  */
 import { Agent } from "@earendil-works/pi-agent-core";
 import type { AgentEvent } from "@earendil-works/pi-agent-core";
 import { normalizeContext } from "@earendil-works/pi-ai";
 import type { AssistantMessage, Message, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
 
+import type { CompactionOutcome } from "../compaction/types.ts";
 import type {
   AgentConversation,
   AgentRuntime,
@@ -68,6 +78,14 @@ class PiAgentConversation implements AgentConversation {
    * message that carries nothing; it is no turn and is not recorded.
    */
   #refused = false;
+  /**
+   * A handoff that replaced the conversation (ticket 29): the fresh messages,
+   * and how long the conversation was when they replaced it. The loop keeps
+   * its own copy of the messages (`currentContext`), which `prepareRequest`
+   * swaps for the fresh context plus whatever the loop appended after the
+   * handoff point.
+   */
+  #handoff: { messages: Message[]; priorLength: number } | null = null;
 
   constructor(options: OpenConversationOptions, maxRequestsPerRun: number) {
     this.slot = options.slot;
@@ -116,7 +134,10 @@ class PiAgentConversation implements AgentConversation {
             const outcome = await options.compaction.compact(context.messages, {
               requestIndex: this.#conversationRequests,
             });
-            if (outcome !== null && outcome !== undefined) messages = outcome.messages;
+            if (outcome !== null && outcome !== undefined) {
+              messages = outcome.messages;
+              if (outcome.handoff !== undefined) this.#applyHandoff(outcome);
+            }
           } catch {
             // A compaction must never fail a Session: send the context as it is.
           }
@@ -124,6 +145,20 @@ class PiAgentConversation implements AgentConversation {
         const outgoing =
           messages === context.messages ? context : normalizeContext({ messages: [...messages] });
         return options.model.streamSimple(model, outgoing, streamOptions);
+      },
+      // The loop keeps the conversation in its own array (`currentContext`),
+      // which `streamAssistantResponse` pushes every answer and tool result
+      // onto. When the previous request handed the conversation off (ticket
+      // 29), the next request must carry the fresh context: swap the loop's
+      // array for the fresh messages plus whatever was appended after the
+      // handoff point, so the answer and tool results of that request survive.
+      prepareRequest: (request) => {
+        const pending = this.#handoff;
+        if (pending === null) return undefined;
+        this.#handoff = null;
+        const current = request.context.messages;
+        const appended = current.length >= pending.priorLength ? current.slice(pending.priorLength) : [];
+        return { context: { ...request.context, messages: [...pending.messages, ...appended] } };
       },
       finishTurn: () => {
         // A runaway loop must not spin forever; the Factory decides what a
@@ -150,6 +185,29 @@ class PiAgentConversation implements AgentConversation {
 
   #record(entry: RecordedMessage): void {
     this.#onMessage(entry);
+  }
+
+  /**
+   * Replace the Agent's conversation with a handoff's fresh context
+   * (ticket 29): the messages become the Agent's state at once, so the request
+   * in flight and every later one carry them, and the handoff's new messages
+   * are recorded in the transcript under the handoff's id. The old history
+   * stays in the transcript: nothing here removes an entry.
+   */
+  #applyHandoff(outcome: CompactionOutcome): void {
+    const handoff = outcome.handoff;
+    if (handoff === undefined) return;
+    for (const entry of handoff.entries) {
+      this.#record({
+        source: "factory",
+        purpose: entry.purpose,
+        handoffId: handoff.id,
+        message: entry.message,
+      });
+    }
+    const fresh = [...outcome.messages];
+    this.#handoff = { messages: fresh, priorLength: this.#agent.state.messages.length };
+    this.#agent.state.messages = [...fresh];
   }
 
   #delta(delta: StreamDelta): void {
@@ -232,6 +290,7 @@ class PiAgentConversation implements AgentConversation {
     };
     this.#requests = 0;
     this.#refused = false;
+    this.#handoff = null;
     this.#pendingPurpose = options.purpose;
     this.#pendingSource = options.source ?? null;
     this.#pendingHumanMessageId = options.humanMessageId ?? null;
@@ -262,6 +321,7 @@ class PiAgentConversation implements AgentConversation {
   async continue(): Promise<RunOutcome> {
     this.#requests = 0;
     this.#refused = false;
+    this.#handoff = null;
     this.#pendingPurpose = null;
     this.#pendingSource = null;
     this.#pendingHumanMessageId = null;

@@ -4,17 +4,17 @@
  * A strategy is looked up by name: at launch, to validate the `strategy` and
  * `options` a Slot's binding names, and at request time, to run it. The
  * registry is the one injection seam: the built-ins `truncation`,
- * `threshold-summary` (ticket 27) and `triage-walk` (ticket 28) are registered
- * by `defaultCompactionRegistry()`, and `FactoryOptions.compactionStrategies`
- * registers more — which is how ticket 29 adds `handoff-restart` and how a
+ * `threshold-summary` (ticket 27), `triage-walk` (ticket 28) and
+ * `handoff-restart` (ticket 29) are registered by `defaultCompactionRegistry()`,
+ * and `FactoryOptions.compactionStrategies` registers more — which is how a
  * test registers a strategy of its own (for instance one that calls a
  * compaction model, to prove the framework's usage and cost accounting without
  * a real Provider).
  *
- * Names of strategies that are planned but not registered yet are refused like
- * any unknown name: `400 unknown_compaction_strategy`, listing what is
- * registered. `PLANNED_COMPACTION_STRATEGIES` exists for the docs, the error
- * message and the progress notes, not for a silent fallback.
+ * A name nothing registered is refused: `400 unknown_compaction_strategy`,
+ * listing what is registered. `PLANNED_COMPACTION_STRATEGIES` (the SPEC's four
+ * names, all registered since ticket 29) exists for the docs and the error
+ * message, not for a silent fallback.
  *
  * A strategy declares the **options** a Slot may set for it
  * (`CompactionOptionSpec`: name, description, default, min, max — all whole
@@ -25,6 +25,7 @@
  * the strategy is handed.
  */
 import type { CompactionOptionSpec, CompactionStrategyEntry } from "./types.ts";
+import { handoffRestartEntry } from "./handoff-restart.ts";
 import { thresholdSummaryEntry } from "./threshold-summary.ts";
 import { triageWalkEntry } from "./triage-walk.ts";
 import { truncationStrategy } from "./truncate.ts";
@@ -32,7 +33,7 @@ import { truncationStrategy } from "./truncate.ts";
 /** The strategy every Slot gets when its binding names none. */
 export const DEFAULT_COMPACTION_STRATEGY = "truncation";
 
-/** The four strategies of the SPEC; this build registers the first three (`handoff-restart`, ticket 29, is still to come). */
+/** The four strategies of the SPEC: all four are registered by `defaultCompactionRegistry`. */
 export const PLANNED_COMPACTION_STRATEGIES = [
   "truncation",
   "threshold-summary",
@@ -180,6 +181,7 @@ export class CompactionRegistry {
       description: entry.description,
       requiresModel: entry.requiresModel === true,
       options: checkOptionSpecs(entry.name, entry.options ?? []),
+      ...(entry.handoff === true ? { handoff: true } : {}),
       run: entry.run,
     });
   }
@@ -204,9 +206,21 @@ export class CompactionRegistry {
   }
 }
 
-/** The registry a daemon starts with: `truncation`, `threshold-summary` and `triage-walk`, plus whatever a test registers. */
+/**
+ * The registry a daemon starts with: the SPEC's four strategies —
+ * `truncation`, `threshold-summary`, `triage-walk` and `handoff-restart` — plus
+ * whatever a test registers. `handoff-restart` (ticket 29) is the only one that
+ * declares `handoff`: its result restarts the Agent in a fresh context instead
+ * of replacing one request's messages.
+ */
 export function defaultCompactionRegistry(
   extra: readonly CompactionStrategyEntry[] = [],
 ): CompactionRegistry {
-  return new CompactionRegistry([truncationEntry(), thresholdSummaryEntry(), triageWalkEntry(), ...extra]);
+  return new CompactionRegistry([
+    truncationEntry(),
+    thresholdSummaryEntry(),
+    triageWalkEntry(),
+    handoffRestartEntry(),
+    ...extra,
+  ]);
 }

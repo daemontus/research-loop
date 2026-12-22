@@ -17,6 +17,13 @@
  * the last complete line (a half-written entry) is ignored, and the writer cuts
  * it off before appending, so the next entry starts on a fresh line.
  *
+ * **Handoffs (ticket 29).** The transcript is append-only whatever a
+ * Compaction strategy does: a `handoff-restart` compaction does not remove a
+ * single line. It inserts the three messages of its fresh context (the note,
+ * the Session state and the instruction to continue) as ordinary entries that
+ * carry the handoff's id (`handoffId`), so the boundary is durable and a
+ * recovered Agent can rebuild the same fresh context from the file alone.
+ *
  * **Secrets (ticket 09).** The writer is given the redactor of the Secrets
  * granted to the Session and applies it to every message before the line is
  * written, so no stored entry — and therefore no transcript page the API serves
@@ -188,6 +195,7 @@ export class TranscriptWriter {
       ...(record.humanMessageId === undefined ? {} : { humanMessageId: record.humanMessageId }),
       ...(record.jobId === undefined ? {} : { jobId: record.jobId }),
       ...(record.waitWakeId === undefined ? {} : { waitWakeId: record.waitWakeId }),
+      ...(record.handoffId === undefined ? {} : { handoffId: record.handoffId }),
       message,
     };
     fs.writeSync(this.#fd, `${JSON.stringify(entry)}\n`);

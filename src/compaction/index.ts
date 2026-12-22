@@ -1,13 +1,15 @@
 /**
- * Compaction (tickets 26–28): the strategies (`truncation`,
- * `threshold-summary`, `triage-walk`), the budget, the option specs and the
- * registry, in one import for a strategy author (tickets 28–29) and for the
- * Factory itself.
+ * Compaction (tickets 26–29): the strategies (`truncation`,
+ * `threshold-summary`, `triage-walk`, `handoff-restart`), the budget, the
+ * option specs and the registry, in one import for a strategy author and for
+ * the Factory itself.
  *
  * See `docs/v2/compaction.md` for the contract a strategy keeps, the budget and
  * counting rules, and the invariant helper the tests share.
  */
 export type {
+  CompactionHandoff,
+  CompactionHandoffEntry,
   CompactionModel,
   CompactionModelRequest,
   CompactionModelResponse,
@@ -17,8 +19,10 @@ export type {
   CompactionProvider,
   CompactionRecord,
   CompactionResult,
+  CompactionRunContext,
   CompactionStrategy,
   CompactionStrategyEntry,
+  HandoffPurpose,
 } from "./types.ts";
 export type { ContextBudget } from "./tokens.ts";
 export {
@@ -87,6 +91,33 @@ export {
   thresholdSummaryStrategy,
 } from "./threshold-summary.ts";
 export { historyStartOf, interactionUnits } from "./units.ts";
+export {
+  HANDOFF_CONTINUE_TEXT,
+  HANDOFF_EMPTY_NOTE_TEXT,
+  HANDOFF_MIN_NOTE_CHARS,
+  HANDOFF_MIN_STATE_CHARS,
+  HANDOFF_NO_STATE_TEXT,
+  HANDOFF_NOTE_CLIPPED,
+  HANDOFF_NOTE_HEADER,
+  HANDOFF_NOTE_PREFIX,
+  HANDOFF_NOTE_PROMPT,
+  HANDOFF_RESTART_STRATEGY,
+  HANDOFF_STATE_CLIPPED,
+  HANDOFF_STATE_HEADER,
+  HANDOFF_STATE_PREFIX,
+  handoffBootstrap,
+  handoffContinueMessage,
+  handoffFreshContext,
+  handoffNoteMessage,
+  handoffRestartEntry,
+  handoffRestartStrategy,
+  handoffStateMessage,
+  isHandoffContinue,
+  isHandoffMessage,
+  isHandoffNote,
+  isHandoffState,
+  normaliseHandoffNote,
+} from "./handoff-restart.ts";
 export {
   DEFAULT_WINDOW_SIZE,
   MAX_WINDOW_SIZE,

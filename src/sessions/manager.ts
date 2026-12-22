@@ -59,6 +59,8 @@ import {
   truncationEntry,
 } from "../compaction/registry.ts";
 import { createCompactionProvider } from "../compaction/provider.ts";
+import { renderHandoffState } from "./handoff-state.ts";
+import { replayedEntries } from "./handoff-replay.ts";
 import { contextBudgetFor } from "../compaction/tokens.ts";
 import { ManagedContainer } from "../container/managed.ts";
 import { NESTED_PODMAN_CONFIG, PodmanRuntime, containerName } from "../container/podman.ts";
@@ -3184,7 +3186,7 @@ export class Factory {
       this.#skills.requireForLaunch(extraSkills);
       const skills = [...sessionSkillNames];
       for (const name of extraSkills) if (!skills.includes(name)) skills.push(name);
-      const compaction = this.#resolveCompaction(slot.id, binding?.compaction);
+      const compaction = this.#resolveCompaction(slot.id, binding?.compaction, model);
       const resolvedBinding: ResolvedSlotBinding = {
         slot: slot.id,
         role: slot.role,
@@ -3264,7 +3266,12 @@ export class Factory {
    * **effective** options: every declared option, the Slot's value or the
    * strategy's default. A Slot that names no compaction truncates.
    */
-  #resolveCompaction(slotId: string, requested: CompactionBinding | undefined): ResolvedCompactionBinding {
+  #resolveCompaction(
+    slotId: string,
+    requested: CompactionBinding | undefined,
+    /** The Slot's own model: what a `handoff` strategy writes its note with when the Slot names no compaction model. */
+    slotModel: string,
+  ): ResolvedCompactionBinding {
     const strategy = requested?.strategy ?? DEFAULT_COMPACTION_STRATEGY;
     const entry = this.#compactionStrategies.get(strategy);
     if (entry === null) {
@@ -3301,6 +3308,13 @@ export class Factory {
       // difference: its faux script key is `<slot>:compaction`, so a scripted
       // compaction model has turns of its own and never eats the Agent's.
       resolveCompactionModel(model, { slot: slotId, env: this.#env, providers: this.#providers });
+    } else if (entry.handoff === true) {
+      // Ticket 29: a strategy that restarts the Agent in a fresh context
+      // writes its handoff note with the Agent's own model when the Slot named
+      // no compaction model. Resolve it here too, under the same script key,
+      // so a script that cannot serve the note is a `400` at launch rather
+      // than a compaction that fails on every request.
+      resolveCompactionModel(slotModel, { slot: slotId, env: this.#env, providers: this.#providers });
     }
     return { strategy, model, options };
   }
@@ -5545,9 +5559,13 @@ export class Factory {
       this.#log(`session ${sessionId}: the ${slot} transcript ended in a half-written line; it was dropped`);
     }
     // The transcript is the conversation: replay it, and answer the tool calls
-    // a crash interrupted so the model hears about them.
+    // a crash interrupted so the model hears about them. A transcript that
+    // holds a handoff-restart Compaction (ticket 29) replays the **fresh
+    // context** the handoff left — the bootstrap, the last handoff's note and
+    // Session state, and everything after it — with the pre-handoff history
+    // left in the file and out of the model's context (`replayedEntries`).
     const entries: TranscriptEntry[] = [...transcript.existing];
-    const history: Message[] = entries.map((entry) => entry.message as Message);
+    const history: Message[] = replayedEntries(entries).map((entry) => entry.message as Message);
     // A failed or aborted turn (a request that failed or was cut off while the
     // Factory stopped) is recorded in the transcript for the record, but it is
     // no turn of the conversation: pi cannot continue a conversation whose
@@ -5770,6 +5788,19 @@ export class Factory {
       spec === null
         ? undefined
         : compactionModelHandle(resolveCompactionModel(spec, { slot, env: this.#env, providers: this.#providers }));
+    // Ticket 29: a strategy that restarts the Agent in a fresh context writes
+    // its handoff note with the Agent's **own** model when the Slot named no
+    // compaction model, and is given the Session state to put in the fresh
+    // context. The note's calls are compaction-model calls in every other
+    // respect: the same handle, the same usage keys, the same cost accounting.
+    const handoff = registered?.handoff === true;
+    const agentModel =
+      handoff && spec === null
+        ? compactionModelHandle(resolveCompactionModel(model.spec, { slot, env: this.#env, providers: this.#providers }))
+        : undefined;
+    const sessionState = handoff
+      ? (): string => this.#handoffState(sessionId, slot, agentRow.role as AgentRole, agentRow.id)
+      : undefined;
     return createCompactionProvider({
       host: {
         sessionId,
@@ -5801,7 +5832,28 @@ export class Factory {
       entry,
       budget,
       compactionModel,
+      ...(agentModel === undefined ? {} : { agentModel }),
+      ...(sessionState === undefined ? {} : { sessionState }),
       options,
+    });
+  }
+
+  /**
+   * The Session state a `handoff-restart` Compaction puts into a fresh context
+   * (ticket 29): the Session record as the API reports it, rendered by
+   * `renderHandoffState`. It is read when the compaction runs, so it says what
+   * is true at the handoff — the Workflow, the status, the Plan, the Subagents
+   * and the usage so far.
+   */
+  #handoffState(sessionId: string, slot: string, role: AgentRole, agentId: string | null): string {
+    const row = this.#store.getSession(sessionId);
+    if (row === null) return "(the Session record is not readable)";
+    return renderHandoffState({
+      session: this.#sessionOf(row),
+      slot,
+      role,
+      agentId,
+      at: new Date().toISOString(),
     });
   }
 

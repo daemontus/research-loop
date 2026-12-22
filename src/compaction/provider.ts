@@ -21,7 +21,17 @@
  *    throws is logged and the request goes out uncompacted: a compaction must
  *    never fail a Session.
  * 4. measures the result, stores the compaction record (idempotent by id) and
- *    publishes it.
+ *    publishes it. A result that carries a **handoff** (ticket 29) is passed on
+ *    with the compaction record's id: the runtime replaces the Agent's
+ *    conversation with the fresh context and records the handoff's entries.
+ *
+ * A `handoff` strategy (ticket 29, `handoff-restart`) writes its note with the
+ * Slot's compaction model when the Slot names one and with the **Agent's own
+ * model** otherwise: both arrive here as a `CompactionModelSpec`, and either
+ * one's calls are recorded under the same deterministic usage keys, so the
+ * note's cost is on the compaction row and counts towards the Session's token
+ * budget. The record's `compactionModel` stays what the Slot named (null when
+ * it named none) — the notes line says which model wrote the note.
  *
  * There is no loop: whatever the strategy returned is what the request carries,
  * even when it is still over the budget (`overBudget` true in the record). One
@@ -39,6 +49,8 @@ import type {
   CompactionOptions,
   CompactionProvider,
   CompactionRecord,
+  CompactionResult,
+  CompactionRunContext,
   CompactionStrategyEntry,
 } from "./types.ts";
 
@@ -104,6 +116,20 @@ export interface CompactionProviderOptions {
   /** The Slot's compaction model, when it names one. */
   compactionModel?: CompactionModelSpec | undefined;
   /**
+   * The Agent's own model, as a compaction-model handle (ticket 29): what a
+   * `handoff` strategy writes its note with when the Slot names no compaction
+   * model. The Factory resolves it the same way as a named compaction model
+   * (its faux script key is `<slot>:compaction`), so its calls get the same
+   * usage keys and cost accounting.
+   */
+  agentModel?: CompactionModelSpec | undefined;
+  /**
+   * The Session state the Factory renders for a `handoff` strategy (ticket 29),
+   * called once per compaction when the strategy runs. Absent for every other
+   * strategy, and never called for them.
+   */
+  sessionState?: (() => string) | undefined;
+  /**
    * The Slot's effective options for the strategy (ticket 27), as persisted on
    * its resolved binding (`ResolvedCompactionBinding.options`); omitted = `{}`.
    * The strategy gets a frozen copy as its fourth argument.
@@ -126,7 +152,11 @@ export function compactionUsageKey(sessionId: string, slot: string, seq: number)
  */
 export function createCompactionProvider(options: CompactionProviderOptions): CompactionProvider {
   const { host, entry, budget } = options;
-  const modelSpec = options.compactionModel;
+  // The model the strategy calls: the Slot's compaction model, or — for a
+  // `handoff` strategy whose Slot named none — the Agent's own model
+  // (ticket 29). The record reports what the Slot named.
+  const slotModelSpec = options.compactionModel;
+  const modelSpec = slotModelSpec ?? options.agentModel;
   // The strategy's resolved options, frozen so a strategy cannot change them
   // for the next request.
   const strategyOptions: CompactionOptions = Object.freeze({ ...(options.options ?? {}) });
@@ -179,9 +209,15 @@ export function createCompactionProvider(options: CompactionProviderOptions): Co
               },
             };
 
-      let result: { messages: Message[]; notes?: string };
+      // What the framework knows about this run: the Session state, for a
+      // `handoff` strategy only (rendering it reads the Session record).
+      const runContext: CompactionRunContext = Object.freeze({
+        ...(options.sessionState === undefined ? {} : { sessionState: options.sessionState() }),
+      });
+
+      let result: CompactionResult;
       try {
-        result = await entry.run(messages, budget, model, strategyOptions);
+        result = await entry.run(messages, budget, model, strategyOptions, runContext);
       } catch (error) {
         host.log(
           `session ${host.sessionId}: the ${host.slot} compaction with strategy ${entry.name} failed, so the request ` +
@@ -203,7 +239,7 @@ export function createCompactionProvider(options: CompactionProviderOptions): Co
         tokensAfter,
         budget: budget.promptBudget,
         overBudget: needsCompaction(tokensAfter, budget),
-        compactionModel: modelSpec === undefined ? null : modelSpec.spec,
+        compactionModel: slotModelSpec === undefined ? null : slotModelSpec.spec,
         // A compaction whose model calls were all unpriced has no cost, like an
         // unpriced request in the usage rollups; no call at all (truncation, or
         // a strategy that left the context unchanged) is null too, and so is
@@ -231,6 +267,10 @@ export function createCompactionProvider(options: CompactionProviderOptions): Co
         costMicros: record.costMicros,
         seq: record.seq,
         id: stored.id,
+        // A handoff (ticket 29): the runtime replaces the Agent's conversation
+        // with these messages and records the entries under the record's id,
+        // which is the id a recovered Agent finds them by.
+        ...(result.handoff === undefined ? {} : { handoff: { id: stored.id, entries: result.handoff.entries } }),
       };
     },
   };

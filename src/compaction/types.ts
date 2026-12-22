@@ -23,18 +23,20 @@
  * changes what is **sent**, never what is recorded: the Agent's transcript
  * keeps every message.
  *
- * Four strategies are planned (SPEC "Compaction"); this build registers
- * `truncation`, v1's heuristics, as the default and `threshold-summary`
- * (ticket 27). The other two register through the same registry without
- * touching the framework:
+ * Four strategies are in the SPEC ("Compaction") and this build registers all
+ * four, through the one registry:
  *
+ * - `truncation` (ticket 26): v1's heuristics, the default; no model;
  * - `threshold-summary` (ticket 27): at X% of the window, the oldest N% becomes
  *   one summary note written by the compaction model;
  * - `triage-walk` (ticket 28): the compaction model reads the whole session as
  *   a cached prefix and decides keep / keep-output / summarize / drop per
  *   interaction, about 20 per call;
  * - `handoff-restart` (ticket 29): the Agent writes its own handoff note and
- *   continues in a fresh context.
+ *   continues in a fresh context — the one strategy that is not a pure
+ *   one-request replacement: it declares `handoff` on its entry and returns a
+ *   `handoff`, and the framework replaces the Agent's conversation with the
+ *   fresh context (ADR-0012).
  *
  * See `docs/v2/compaction.md` for the contract a strategy author must keep and
  * the invariant helper the tests share (`test/helpers/compaction.ts`).
@@ -81,15 +83,43 @@ export interface CompactionModel {
   complete(request: CompactionModelRequest, options?: { signal?: AbortSignal }): Promise<CompactionModelResponse>;
 }
 
+/** The purposes a handoff's new messages carry in the transcript (ticket 29). */
+export type HandoffPurpose = "handoff-note" | "handoff-state" | "handoff-continue";
+
+/** One message a handoff adds to the Agent's transcript, with the purpose it is recorded under. */
+export interface CompactionHandoffEntry {
+  purpose: HandoffPurpose;
+  message: Message;
+}
+
+/**
+ * What a strategy returns when its result is not a replacement for **one**
+ * request but a **restart** (ticket 29, `handoff-restart`; ADR-0012): the
+ * framework replaces the Agent's own conversation with `messages`, so the
+ * request that triggered the handoff and every later request of that
+ * conversation go out in the fresh context — and it appends `entries`, in
+ * order, to the Agent's transcript, marking each one with the handoff's id.
+ * The transcript keeps every earlier message: a handoff never removes a line.
+ *
+ * A strategy that returns no `handoff` is an ordinary pure transform: its
+ * `messages` replace what one request carries and nothing else changes.
+ */
+export interface CompactionHandoff {
+  /** The messages the fresh context adds to the transcript, in order (the note, the Session state, the instruction to continue). */
+  entries: readonly CompactionHandoffEntry[];
+}
+
 /**
  * What a strategy returns: the messages the request should carry instead of
  * the ones it was given. `notes` is a short line for the compaction log (the
  * truncation strategy says how many messages it dropped); it is never sent to
- * the model.
+ * the model. `handoff` is what makes the result a restart rather than a
+ * one-request replacement (ticket 29).
  */
 export interface CompactionResult {
   messages: Message[];
   notes?: string;
+  handoff?: CompactionHandoff;
 }
 
 /**
@@ -117,6 +147,24 @@ export interface CompactionOptionSpec {
 /** A strategy's resolved options: every declared option, with its default filled in. */
 export type CompactionOptions = Readonly<Record<string, number>>;
 
+/**
+ * What the framework tells a strategy about the moment it runs (ticket 29).
+ *
+ * The strategy stays pure — it reads this and nothing else — but the Session
+ * state is the Factory's to render (it holds the Workflow, the status, the
+ * Plan, the usage), so it arrives here. A strategy that declares `handoff` on
+ * its registry entry gets a `sessionState`; nothing else does.
+ */
+export interface CompactionRunContext {
+  /**
+   * The Session state as the Factory rendered it (`renderHandoffState`), a
+   * deterministic text for the fresh context's state message. Absent in a
+   * seam-3 test that does not pass one, and for every strategy that declares
+   * no handoff.
+   */
+  sessionState?: string;
+}
+
 /** A Compaction strategy: a pure transform, synchronous or asynchronous. */
 export type CompactionStrategy = (
   messages: readonly Message[],
@@ -124,6 +172,8 @@ export type CompactionStrategy = (
   compactionModel?: CompactionModel,
   /** The strategy's resolved options (ticket 27): every declared option, defaults filled in. */
   options?: CompactionOptions,
+  /** What the framework knows about this run (ticket 29): the Session state, for a handoff strategy. */
+  context?: CompactionRunContext,
 ) => CompactionResult | Promise<CompactionResult>;
 
 /** One registered Compaction strategy: its name, what it needs, its options and its transform. */
@@ -140,6 +190,15 @@ export interface CompactionStrategyEntry {
   requiresModel: boolean;
   /** The options a Slot may set for this strategy; omitted or empty: it takes none (ticket 27). */
   options?: readonly CompactionOptionSpec[];
+  /**
+   * True when the strategy **restarts** the Agent in a fresh context instead
+   * of replacing one request's messages (ticket 29, `handoff-restart`): the
+   * framework replaces the Agent's conversation with the result, appends its
+   * `handoff.entries` to the transcript, and gives the strategy what a fresh
+   * context needs — the Agent's own model as the compaction-model handle when
+   * the Slot names none, and the Session state in its `CompactionRunContext`.
+   */
+  handoff?: boolean;
   run: CompactionStrategy;
 }
 
@@ -165,6 +224,12 @@ export interface CompactionOutcome {
   seq: number;
   /** The compaction record's id. */
   id: string;
+  /**
+   * Set when the compaction was a **handoff** (ticket 29): the runtime
+   * replaces the Agent's conversation with `messages` and records `entries` in
+   * the transcript under `id`.
+   */
+  handoff?: { id: string; entries: readonly CompactionHandoffEntry[] };
 }
 
 /**

@@ -55,6 +55,13 @@ export interface RecordedMessage {
    * delivers, so a wake interrupted by a crash is delivered exactly once.
    */
   waitWakeId?: string;
+  /**
+   * For the messages a `handoff-restart` Compaction inserts (ticket 29): the id
+   * of the handoff they belong to (the compaction record's id), so a recovered
+   * Agent can find the boundary in its transcript and replay the fresh context
+   * instead of the history the handoff dropped.
+   */
+  handoffId?: string;
   /** The pi-ai message object, verbatim; its `role` says what it is. */
   message: Message;
 }
@@ -90,6 +97,8 @@ export interface SendOptions {
   jobId?: string;
   /** Sets the transcript entry's `waitWakeId` (ticket 25): the wake message of a `wait`. */
   waitWakeId?: string;
+  /** Sets the transcript entry's `handoffId` (ticket 29): a message of a handoff's fresh context. */
+  handoffId?: string;
 }
 
 /** Why a run of the loop ended. */
