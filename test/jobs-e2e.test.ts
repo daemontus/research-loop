@@ -62,6 +62,21 @@ function idleStopsLogged(daemon: DaemonHandle): number {
   return daemon.output().match(/was stopped after/g)?.length ?? 0;
 }
 
+/**
+ * A background Job that runs until the test touches `<scratch>/release` on the
+ * host: the Job's end is then the test's to time, not the host load's (R3: a
+ * fixed 6–8 s `sleep` could end before the test's own pause or check on a
+ * stalled host).
+ */
+const WAIT_FOR_RELEASE = "sh -c 'while [ ! -f /scratch/release ]; do sleep 0.1; done; echo done'";
+
+/** Release a Job started with {@link WAIT_FOR_RELEASE}: create the file in the Agent's scratch bind mount. */
+function releaseJob(daemon: DaemonHandle, sessionId: string, slot: string): void {
+  const file = path.join(daemon.home, "sessions", sessionId, "agents", slot, "scratch", "release");
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, "go\n");
+}
+
 /** One Agent's Jobs, through `GET /api/sessions/{id}/agents/{slot}/jobs`. */
 async function jobsOf(daemon: DaemonHandle, sessionId: string, slot: string): Promise<Job[]> {
   const { status, body } = await getJson(
@@ -392,11 +407,12 @@ test("the idle grace period does not stop a Container with a live Job, and stops
         },
       ],
     },
-    // 3-4: the Operator asks for a long background Job. The human turn ends
-    // with the Agent idle at `awaiting_final_approval` and the Job running.
+    // 3-4: the Operator asks for a background Job that runs until the test
+    // releases it. The human turn ends with the Agent idle at
+    // `awaiting_final_approval` and the Job running.
     {
       toolCalls: [
-        { id: "start", name: "bash", arguments: { command: "sh -c 'sleep 6; echo done'", background: true } },
+        { id: "start", name: "bash", arguments: { command: WAIT_FOR_RELEASE, background: true } },
       ],
     },
     { text: "Started the Job; it reports back when it ends." },
@@ -463,8 +479,9 @@ test("the idle grace period does not stop a Container with a live Job, and stops
     "no Container was stopped while its Agent was idle with a live Job",
   );
 
-  // The Job ends by itself: its completion message is pending (no turn boundary
-  // has come) and the grace period runs out for real now.
+  // The test releases the Job: its completion message is pending (no turn
+  // boundary has come) and the grace period runs out for real now.
+  releaseJob(daemon, session.id, "worker");
   const ended = await waitForJob(daemon, session.id, "worker", "job-1", ["exited", "failed"]);
   assert.equal(ended.status, "exited");
   assert.equal(ended.exitCode, 0);
@@ -477,7 +494,13 @@ test("the idle grace period does not stop a Container with a live Job, and stops
     },
     { timeoutMs: 120_000, intervalMs: 100 },
   );
-  assert.deepEqual(await containersWithLabel(`pat-a-mat.session=${session.id}`), [], "the stopped Container is gone");
+  // `podman rm` resolves before `podman ps` always agrees under a stalled
+  // host: wait for the list to be empty (the condition the test asserts).
+  await waitFor(
+    "the stopped Container to be gone from podman",
+    async () => ((await containersWithLabel(`pat-a-mat.session=${session.id}`)).length === 0 ? true : null),
+    { timeoutMs: 120_000, intervalMs: 100 },
+  );
   assert.ok(
     idleStopsLogged(daemon) > stopsBeforeWindow,
     "the idle grace then stopped the Container and logged it",
@@ -520,13 +543,20 @@ test("the idle grace period does not stop a paused Session's Container with a li
     { toolCalls: [{ id: "warm", name: "bash", arguments: { command: "echo warm" } }] },
     {
       toolCalls: [
-        { id: "start", name: "bash", arguments: { command: "sh -c 'sleep 8; echo done'", background: true } },
+        { id: "start", name: "bash", arguments: { command: WAIT_FOR_RELEASE, background: true } },
       ],
     },
     // This turn's request lasts longer than the pause takes to arrive; when it
     // ends the phase wants a nudge, the Agent parks at the pause gate and is
     // idle — with its Container up and its Job alive.
     { text: "Waiting for the Job.", delayMs: 1_200 },
+    // Spare turns: if a stalled host makes the pause arrive after the turn
+    // above ended, the next nudge is answered by these (each slow) until the
+    // pause gate holds the Agent. Once paused no turn is consumed, and the
+    // Session is never resumed here.
+    { text: "Still waiting for the Job.", delayMs: 4_000 },
+    { text: "Waiting.", delayMs: 4_000 },
+    { text: "Waiting still.", delayMs: 4_000 },
   ];
   const scriptFile = writeScript(dir, "faux-script.json", { agents: { worker: workerTurns, reviewer: [] } });
   const daemon = await startDaemonProcess({ env: { PAT_A_MAT_FAUX_SCRIPT: scriptFile } });
@@ -550,7 +580,8 @@ test("the idle grace period does not stop a paused Session's Container with a li
   const paused = await postJson(`${daemon.url}/api/sessions/${session.id}/pause`, daemon.token, {});
   assert.equal(paused.status, 200, JSON.stringify(paused.body));
   // Long enough for the request in flight to end, the Agent to park and the
-  // grace period (0.5 s) to run out, while the Job (8 s) still runs.
+  // grace period (0.5 s) to run out while the Job still runs (the test
+  // releases it only after these checks).
   await new Promise((resolve) => setTimeout(resolve, 3_000));
   const midway = sessionOf((await getJson(`${daemon.url}/api/sessions/${session.id}`, daemon.token)).body);
   assert.equal(midway.paused, true);
@@ -567,7 +598,9 @@ test("the idle grace period does not stop a paused Session's Container with a li
     "no Container was stopped while the paused Agent still had a live Job",
   );
 
-  // The Job ends; the grace period runs out; the Container is stopped.
+  // The test releases the Job; the grace period runs out; the Container is
+  // stopped.
+  releaseJob(daemon, session.id, "worker");
   const ended = await waitForJob(daemon, session.id, "worker", "job-1", ["exited", "failed"], 120_000);
   assert.equal(ended.exitCode, 0);
   await waitFor(
@@ -578,7 +611,11 @@ test("the idle grace period does not stop a paused Session's Container with a li
     },
     { timeoutMs: 120_000, intervalMs: 100 },
   );
-  assert.deepEqual(await containersWithLabel(`pat-a-mat.session=${session.id}`), []);
+  await waitFor(
+    "the paused Agent's stopped Container to be gone from podman",
+    async () => ((await containersWithLabel(`pat-a-mat.session=${session.id}`)).length === 0 ? true : null),
+    { timeoutMs: 120_000, intervalMs: 100 },
+  );
   assert.ok(
     idleStopsLogged(daemon) > stopsBeforeWindow,
     "the idle grace then stopped the paused Agent's Container and logged it",

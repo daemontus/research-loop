@@ -327,6 +327,15 @@ class PodmanContainer implements Container {
     return true;
   }
 
+  /**
+   * Remove the Container for good.
+   *
+   * Under a stalled host `podman rm` can time out (60 s) or fail without
+   * removing the Container: R3 saw a worker's Container still listed while the
+   * Agent already reported it stopped (load 23). A failed removal is therefore
+   * tried once more, and one that persists is logged — the Agent's state must
+   * not silently disagree with Podman.
+   */
   async remove(): Promise<void> {
     if (this.#removed) return;
     this.#removed = true;
@@ -336,7 +345,13 @@ class PodmanContainer implements Container {
     } catch {
       // It never started; nothing to remove.
     }
-    await this.#podman(["rm", "-f", "-t", "0", this.name], { timeoutMs: 60_000 });
+    for (let attempt = 1; attempt <= 2; attempt += 1) {
+      const result = await this.#podman(["rm", "-f", "-t", "0", this.name], { timeoutMs: 60_000 });
+      if (result.code === 0 || /no such container|no container with name or id/i.test(result.stderr)) break;
+      const detail = describeFailure(result);
+      if (attempt === 2) this.#log(`container ${this.name}: could not remove it: ${detail}`);
+      else this.#log(`container ${this.name}: removal failed (${detail}); trying again`);
+    }
     this.#started = false;
   }
 }

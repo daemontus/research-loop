@@ -151,8 +151,11 @@ test("a waiting Agent's Container stops after the idle grace and starts again on
     "waiting with its Container stopped",
     (agent) => agent.status === "waiting" && agent.container === "stopped",
   );
-  assert.deepEqual(await containersWithLabel(label), [], "the waiting Agent's Container is gone");
-  assert.equal(await containerId(container), null);
+  await waitFor(
+    "the stopped Container to be gone from podman",
+    async () => ((await containersWithLabel(label)).length === 0 && (await containerId(container)) === null ? true : null),
+    { timeoutMs: 120_000, intervalMs: 100 },
+  );
   assert.equal((await agentOf(daemon, session.id, "worker"))?.status, "waiting", "the Agent is still waiting");
 
   // The Operator's message wakes it: the Container starts again for its tool
