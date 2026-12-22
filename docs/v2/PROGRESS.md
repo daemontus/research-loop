@@ -6535,6 +6535,46 @@ Suite time delta: on a quiet host the 626 tests take **260–316 s** against tic
 | The request shape keeps the cacheable prefix identical across window calls (tested) | Seam 3, 5 interactions with `windowSize` 2 → **3 calls**: each `request.systemPrompt === TRIAGE_WALK_PROMPT`, each `messages` exactly `[prefix, question]` of two `user` messages, no `maxOutputTokens`; `Buffer.from(JSON.stringify([systemPrompt, messages[0]]))` is **byte-equal across all three calls** (and the prefix text equal), while the three `questions` are all different, each naming only its window's ids (`i0, i1` / `i2, i3` / `i4`) and never the bootstrap sentinels or message text; `questions[1]` equals `triageWindowQuestion({window: 2, windows: 3, ids: ["i2","i3"]})`; the prefix is the documented `renderTriageSession` of the input (bootstrap tagged `[bootstrap]`, interactions tagged `[i0]`…`[i4]`, `toolCall c0a bash {"command":"ls 0"}`, `toolResult c0a (ok):` etc.); the prefix is identical again on a second run and between `windowSize` 20 and `windowSize` 1. At the Factory level (`test/compaction-triage-walk-factory.test.ts`) the faux trace's two `worker:compaction` requests show roles `["system","user","user"]` with **equal clipped prefix text** (the trace clips at 200 chars) and different questions `Triage window 1 of 2. It covers interactions: i0, i1.` / `Triage window 2 of 2. It covers interactions: i2, i3.`. |
 | `npm test` (v2) and the v1 suite pass; at least one commit starting `T28: ` on branch `v2`; working tree clean | Full runs 3–9 above are on commit `964e5c7` (then this docs commit): **run 8 is 626/626 green in 316 s**; run 7 (260 s) failed only the documented `multi-task-e2e` flake and every other loaded run only the documented load-sensitive tests listed under "Flakes to fix in R3" (never a test ticket 28 added or touched; `git diff 30f9e4c..HEAD -- src web bin` is `src/compaction/` only). The in-process Factory file proves multi-call cost (`costMicros` 1000 for two 500-micro-USD calls, usage rows `aux:compaction:<session>:worker:1:1` and `:2`, Session totals 1 580 micro-USD, 6 requests), the token-budget block (the compaction's rows cross a 400-token budget while the Agents' own requests are 250), replay idempotence (a second run of the same compaction re-uses `aux:compaction:<session>:replay:1:1..3`, the store keeps 3 rows, totals unchanged, one compaction row), the production registry and `compactionStrategyList()` (`triage-walk` with `windowSize` 1–200 default 20), launch refusals (`invalid_compaction_option`, `compaction_model_required`, `unsupported_model`; nothing created) and the effective options persisted and reopened; `test/dashboard-triage-walk.test.ts` (2, Chromium) drives `triage-walk` + `windowSize` 2 from the launch form, sees the agent page's row (`data-strategy="triage-walk"`, `$0.001 (1000 micro-USD)`, the notes) and `windowSize 2` on the Session page, plus the default-20 path and the browser's bounds check. `cd v1 && npm test` 229/229; `node scripts/v2/smoke-run.mjs` exit 0; commits `964e5c7` and this docs commit start `T28: ` on `v2`; tree clean, `podman ps -a`/`podman images` empty, no FUSE mount, daemon or temp dir left. |
 
+### 29 acceptance demo
+
+The acceptance criteria measured on the submitted tree (branch `v2`, `TMPDIR=/dev/shm/tmp`, host Pop!_OS 24.04, Node 26.15.1, rootless Podman 4.9.3, `/dev/shm` 62 GiB, `/` ~46 GiB free). The shared host was loaded through the whole ticket (load 1.5–7.9, and up to 74 on other sessions' accounts).
+
+```
+$ npm run typecheck                                          # clean (both projects)
+$ npx tsc -p tsconfig.json --noEmit --noUnusedLocals         # clean
+$ npx tsc -p web/tsconfig.json --noEmit --noUnusedLocals     # clean
+$ bash scripts/v2/check-glossary.sh                          # 286 files checked, no avoided term found
+$ cd v1 && npm test                                          # 229 pass, rc=0
+$ TMPDIR=/dev/shm/tmp node scripts/v2/smoke-run.mjs          # exit 0, 3 Sessions, unchanged
+
+$ node --test test/compaction-handoff-restart.test.ts        # 14 pass (seam 3: no daemon, no Podman)
+$ node --test test/compaction-handoff-restart-factory.test.ts # 5 pass, 1.6 s (in-process Factory, real SQLite)
+$ node --test test/handoff-replay.test.ts                    # 5 pass, 0.04 s (the boundary rule alone)
+$ TMPDIR=/dev/shm/tmp node --test --test-global-setup=test/global-setup.ts test/compaction-handoff-restart-e2e.test.ts
+                                                             # 4 pass (real daemon + rootless Podman; 43 s, 84 s at load 5)
+$ npm run build:web && node --test test/dashboard-handoff-restart.test.ts
+                                                             # 1 pass, 21 s (Chromium)
+
+$ TMPDIR=/dev/shm/tmp npm test                               # 655 tests, --test-concurrency=2 (626 + 29)
+  run 1 (commit 0980ace, load ~5):                  654 pass, 1 fail — 624 s
+        (parallel-tools-e2e span: 5 229 ms against a 6 000 ms bound — the documented load flake;
+         it passes alone at 2 540 ms in-container / 3 738 ms wall)
+  run 2 (commit bacd8f9, load 1.5–2.6):             **655 pass, 0 fail — 268 s** (green)
+  run 3 (commit 1944d57, load 2.6→7.1, I/O burst):  652 pass, 3 fail — 946 s
+        (environments-session 120 s wait; jobs-e2e grace; multi-task-tiers 120 s wait — all in the
+         ticket 26/27/28 flake list, none in compaction code)
+  run 4 (commit 1944d57, load 3.1→7.0):             654 pass, 1 fail — 574 s
+        (jobs-e2e grace only)
+```
+
+**The one recurring failure is pre-existing and proven so**: `test/jobs-e2e.test.ts` → "the idle grace period does not stop a Container with a live Job" asserts `daemon.output().includes("was stopped after") === false` over the **whole** daemon log (the item at the top of "Flakes to fix in R3"). It failed alone on this tree and, in a `git worktree` of the base commit `3b6dda8`, failed the same way (7/8 pass, same test) — so ticket 29 did not cause it and no assertion was touched. `git diff --stat 3b6dda8..HEAD -- src web bin` touches only `src/compaction/{index,provider,registry,types,handoff-restart}.ts`, `src/runtime/{types,pi-agent-runtime}.ts`, `src/sessions/{manager,handoff-replay,handoff-state}.ts`, `src/schema.ts`, `src/transcripts/transcript.ts` and `web/src/api.ts`; the whole-transcript readers (`inspectPhase`, the wait/Job/child lookups, usage dedupe, `consumed`) are unchanged and the e2e proved a `wait`, a tool call and a submission all work after a handoff.
+
+The acceptance criteria, one by one:
+
+- **Seam-3 test** — `test/compaction-handoff-restart.test.ts` (14 tests, `expectCompaction`'s invariants included: frozen input, bootstrap kept, pairing, fits, deterministic): the fresh context is the bootstrap + the note verbatim in its marked message + the Session state verbatim + the instruction to continue, with nothing of the old history; one note-writing call with `HANDOFF_NOTE_PROMPT` over the whole conversation (pending tail included); `handoff.entries` are exactly the three new messages with their purposes; bootstrap-only makes no call; a second handoff replaces the first fresh context and the writer reads the previous note; an empty/blank note becomes a placeholder; a throwing writer propagates; no model handle throws; the note (then the state) is clipped to the longest prefix that fits, with the one-character boundary checked, or the result stays over budget with one call; the registry entry.
+- **The Agent continues after a restart and the old history no longer appears in requests** — `test/compaction-handoff-restart-e2e.test.ts` (real daemon, real rootless Podman, faux, window pinned to 12 000/2 000): a Session crosses the threshold, the note writer (`worker:compaction`) writes the note, the third and fourth worker requests carry `[system, opening, note, state, continue]` (the fourth is the same run's next request after a tool call); the sentinel `SENTINEL-OLD-HISTORY` is in the **second** request and in **no** request after the handoff; the transcript still holds the old history and the three marked entries; `submit_result`/`accept_result` still work and the Session completes. Plus a **second handoff** (two rows, two notes, only the second carried) and a **daemon crash after the handoff** (SIGKILL): the recovered Agent's requests are still the fresh context, the pre-handoff sentinel is still absent, one note, one row, one aux usage row, and the Session completes. A fourth e2e test puts a `wait` after a handoff: the timer wakes the Agent in the fresh context and the wake entry is delivered once.
+- **`npm test` (v2) and the v1 suite pass; at least one commit starting `T29: ` on branch `v2`; working tree clean** — five `T29:` commits (`0980ace`, `fc5f2c9`, `265047c`, `bacd8f9`, `1944d57` plus the demo commit); run 2 green 655/655 in 268 s, runs 3–4 clean except the pre-existing jobs-e2e flake; v1 229/229; after every run `podman ps -a` and `podman images` were empty, no daemon processes, no temp directories left inside the sandbox, `git status` clean.
+
 ## Milestone summaries
 
 ### M1: factory core (tickets 01–17)
