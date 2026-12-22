@@ -8,7 +8,7 @@
 - Update `PROGRESS.md`.
 
 **Acceptance criteria**
-- [ ] All tests pass.
-- [ ] The comparison harness runs offline and prints a table.
-- [ ] `PROGRESS.md` has an M4 summary.
+- [x] All tests pass.
+- [x] The comparison harness runs offline and prints a table.
+- [x] `PROGRESS.md` has an M4 summary.
 

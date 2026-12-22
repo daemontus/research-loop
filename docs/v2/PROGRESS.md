@@ -9,7 +9,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
 | [Tickets](#tickets) | the goal list and the ticket files, ticked |
 | [Notes for later tickets](#notes-for-later-tickets) | one entry per finished ticket: where the code is, the seams later tickets extend, gotchas, timings |
 | [Decisions for human review](#decisions-for-human-review) | every deviation from the spec, per ticket, oldest first; the acceptance demos of each ticket sit under it |
-| [Milestone summaries](#milestone-summaries) | what a milestone delivers, its known gaps and the revisit list (M1 and M2 are there) |
+| [Milestone summaries](#milestone-summaries) | what a milestone delivers, its known gaps and the revisit list (M1, M2 and M4 are there) |
 
 ## Tickets
 
@@ -49,7 +49,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
 - [ ] 34: `@mention` commands  (`34-mention-commands.md`)
 - [x] R1: Milestone 1 review and hardening  (`R1-milestone-1-review-and-hardening.md`)
 - [x] R2: Milestone 2 review and hardening  (`R2-milestone-2-review-and-hardening.md`)
-- [ ] R3: Milestone 4 review and hardening  (`R3-milestone-4-review-and-hardening.md`)
+- [x] R3: Milestone 4 review and hardening  (`R3-milestone-4-review-and-hardening.md`)
 - [ ] R4: Milestone 3 review and hardening  (`R4-milestone-3-review-and-hardening.md`)
 - [ ] R5: Final review  (`R5-final-review.md`)
 
@@ -2883,7 +2883,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
   - **Gotchas:** (1) `estimateMessagesTokens` is a **character** estimate (JSON length / 4): the worker's system prompt alone is ~3 900 tokens, so a `contextWindow` below ~5 000 compacts on the very first request and can only keep the bootstrap (the record says `overBudget: true` — that is the documented behaviour, not a bug). For a compaction that *fits*, pin a window like `{contextWindow: 12000, maxTokens: 2000}` (budget 10 000) and give the conversation a big **tool result** (it clips to 8000 characters ≈ 2 000 tokens) rather than a big assistant text. (2) The threshold is model metadata: `PUT /api/providers/faux/models/m1 {contextWindow, maxTokens}` is the deterministic knob, and `resolveModel` now applies those pins to the faux model (`ProviderService.modelMetadata`), which is new in ticket 26. (3) A compaction model on the faux Provider needs its **own** script key: `agents["worker:compaction"]` (`compactionModelSlotKey(slot)`); it is resolved at **launch** too, so a script without it fails the launch with `400 faux_script_invalid`. The compaction-model handle restarts its faux turn list when the Agent is reopened (a recovered Agent re-reads the script from the start for that key). (4) `CompactionRecord.request` is the ordinal of the request in the **conversation** (the runtime's own counter, never reset by `send`), not the per-run `requestIndex` of `beforeRequest`. (5) A test that registers a strategy with `requiresModel: true` must give the Slot a compaction model or the launch is refused. (6) In-process Factory tests: register `compactionStrategies` in `FactoryOptions`, call `providers.ensureBuiltinProviders()` before timing out on limits, and give `t.after` one hook (close the Factory, then remove the temp dir) — a separate dir hook hits `EBUSY`. (7) `truncationNotes` says "kept the bootstrap and the last turn: nothing else could be dropped" when the budget cannot be met, so a test asserting a compaction fits should pin a window that allows it.
   - **Environment/timings:** host Pop!_OS 24.04, Node 26.15.1, rootless Podman 4.9.3, `/dev/shm` 62 GiB, `TMPDIR=/dev/shm/tmp`; the host was shared and reached load 48 while this ticket ran (the same in-process test took 0.1 s at load 2 and 32 s at load 48). Test files alone: `compaction-truncation` 0.1 s, `compaction-provider` 0.1 s, `compaction-factory` 1–35 s (load-dependent), `compaction-e2e` 8–11 s (two daemons, one Container), `dashboard-compaction` ~10 s (Chromium + one Container). Suite **558** tests (525 + 33); the two green full runs were 331.3 s and 260.6 s at load 1.8–3.4 against ticket 25's 253–258 s, so the five new files add ~5–25 s of wall time (they overlap with other files under `--test-concurrency=2`) — the whole run-by-run history is in the acceptance demo below.
 
-- **27 (read before 28–29, R3, 11 and anything that adds a per-Slot Compaction option or a strategy that needs the compaction model; the API is `docs/v2/api.md` → "Context compaction (tickets 26–27)" and "The `threshold-summary` strategy (ticket 27)", the contract `docs/v2/compaction.md` → "The `threshold-summary` strategy"):**
+- **27 (read before 28–29, R3, 11 and anything that adds a per-Slot Compaction option or a strategy that needs the compaction model; the API is `docs/v2/api.md` → "Context compaction (tickets 26–29)" and "The `threshold-summary` strategy (ticket 27)", the contract `docs/v2/compaction.md` → "The `threshold-summary` strategy"):**
   - **Where the code is.** `src/compaction/threshold-summary.ts` (`thresholdSummaryStrategy`, `thresholdSummaryEntry`, `THRESHOLD_SUMMARY_OPTIONS` — `thresholdPercent` default 80 and `oldestPercent` default 50, both whole 1–99 — `THRESHOLD_SUMMARY_PROMPT`, `THRESHOLD_SUMMARY_NOTE_PREFIX` `"[compaction summary: "`, `isThresholdSummaryNote`, `thresholdSummaryNote`/`thresholdSummaryNoteText`, `interactionUnits`, `oldestUnitCount`); `src/compaction/registry.ts` (`defaultCompactionRegistry` = `truncation`, `threshold-summary`, then extras; `checkOptionSpecs`, `resolveCompactionOptions`, `COMPACTION_OPTION_NAME`); `src/compaction/types.ts` (`CompactionOptionSpec`, `CompactionOptions`; `CompactionStrategy` gained a 4th parameter `options?: CompactionOptions`; `CompactionStrategyEntry.options?`); `src/compaction/provider.ts` (`CompactionProviderOptions.options`, frozen and passed as the 4th argument; the record's `usageKey` is now null when the strategy made no model call). Factory (`src/sessions/manager.ts`): `#resolveCompaction` in the order strategy → options → required model → model resolution, `400 invalid_compaction_option`; `ResolvedCompactionBinding.options` is the **effective** record; `compactionStrategyList()` reports each strategy's `options`; `#compactionProviderFor` passes the binding's options; `#childBindings` and the pre-18 fallback use `{ strategy, model: null, options: {} }`. Schema/store (`src/schema.ts`, `src/daemon/store.ts`): `CompactionBinding.options?` (non-numbers fail the schema as `invalid_request`), `ResolvedCompactionBinding.options`, `CompactionOptionSpec`, `CompactionStrategyInfo.options`; `SCHEMA_VERSION` **21**, migration 21 has no SQL (the options live inside `sessions.bindings`; `parseBindings` reads a binding without `options` as `{}`). Web: `web/src/api.ts` (`CompactionOptionSpec`, `ResolvedSlotBinding.compaction`, `SlotBindingRequest.compaction.options`), `SessionsView.tsx` (per-option number inputs `launch-slot-<slot>-compaction-option-<name>` rendered from the specs, placeholder `<default> (default, <min>–<max>)`, `min`/`max`/`step=1`), `SessionView.tsx` (a **Slots** section: `session-slots` (`data-count`), `session-slot` (`data-slot`), `session-slot-name`, `session-slot-definition`, `session-slot-compaction` (`data-strategy`, `data-model`), `session-slot-compaction-options` (`"oldestPercent 25, thresholdPercent 70"`, absent for `truncation`)).
   - **Semantics for 28–29/R3.** X is a share of `contextWindow`: the strategy summarises iff `estimateMessagesTokens(messages) * 100 >= contextWindow * X` (integer math); below X% it returns the input unchanged and makes **no** model call (notes say so). The framework's trigger is still `promptBudget` (ticket 26): pick X at or under the budget's share (the default 80 is; `promptBudget` is at most 75 % of the window when `maxTokens` is a quarter of it and 87.2 % for 128 000 / 16 384) or a context over budget but under X% goes out unchanged with `overBudget: true` (tested at both the seam and Factory level). N cuts the **history** (messages after `bootstrapOf`) into **interaction units** — an assistant message plus the `toolResult` messages right after it, or any other single message — takes the smallest prefix of units whose estimate reaches `ceil(N% of the history's estimate)` (rounded **up** to a whole unit, which is what keeps pairing) and always keeps the newest unit when there are ≥ 2. `repairPairing` is still the final pass. One compaction-model call: `complete({ systemPrompt: THRESHOLD_SUMMARY_PROMPT, messages: <the selected messages> })`, no `maxOutputTokens`. The answer becomes one `user` note `[compaction summary: the oldest N% of the history (M messages)]\n<answer>` right after the bootstrap, `timestamp` = the first summarised message's (deterministic). If the result is still over `promptBudget`, `truncateMessages(result, promptBudget)` runs in-process (**no second model call**); the note's header does not start with `[context compaction `, so `shrinkCompactionNote` never cuts it. A missing or failing model throws → the framework's uncompacted path (no record, no usage row).
   - **For 28 (triage-walk):** declare `options` on the entry and read the 4th argument — `resolveCompactionOptions` and the frozen-options plumbing are generic. The summarisation plumbing (systemPrompt + selected messages in one call, a `user` text note, the `truncateMessages` fit fallback) is copyable but not shared code. Nothing is cached for a strategy: build the ~20-interaction windows from `messages` yourself.
@@ -2922,6 +2922,17 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
   - **For 14:** the transcript grows by three entries per handoff and the JSONL keeps the pre-handoff history (nothing new on disk: the history was there anyway). No new files, no new columns.
   - **Gotchas:** (1) The faux **trace** clips every message's text at 200 characters and never shows a system message's text nor a tool call's arguments — assert the Session state's later lines and the note on the **transcript** entries (`handoffId`), and assert "the old history is gone" with a sentinel that sits in the first 200 characters of a message before the handoff; a command string lives in the assistant's toolCall arguments, so look for the tool **output** in a request (`1\n2\n3…`) or for the command in the transcript. (2) A note-writing call is traced under the slot `worker:compaction` — filter the trace by slot when counting the Agent's own requests (a worker's own requests are `slot === "worker"`). (3) `expectCompaction` runs the strategy twice for determinism, so `FauxCompactionModel.calls` is 2 after it: script the same answer twice and assert both requests are identical. (4) `{ ...fauxCompactionModel, spec: "x" }` loses the class methods — wrap `complete` instead. (5) In an in-process recovery test the aborted turn of a graceful `close()` may or may not be recorded: script the same turn twice at the crash point (once with `delayMs`), as ticket 19's notes say; the recovered Agent lands on either index. (6) The handoff entries are `source: "factory"`; `inspectPhase` ignores purposes other than the phase's own and `nudge`, which is why they cannot nudge or advance a Workflow. (7) `docs/v2/compaction.md`'s bootstrap invariant now reads "minus the messages a handoff inserted", and the **glossary check** flags the two-word phrase the glossary reserves for a Control tool (it triggered on my own prose six times) — the Avoid list is a trap here; say "the messages a handoff inserts" / "the handoff's entries".
   - **Tests/timings:** **657 tests** (626 + 31: 14 seam-3 `test/compaction-handoff-restart.test.ts`, 5 in-process Factory `test/compaction-handoff-restart-factory.test.ts`, 4 real-daemon + Podman `test/compaction-handoff-restart-e2e.test.ts`, 5 `test/handoff-replay.test.ts`, 2 `test/handoff-state.test.ts`, 1 Playwright `test/dashboard-handoff-restart.test.ts`). Seam 0.1 s; factory 1.6 s (one 1.5 s `delayMs` turn for the crash point); e2e 31–84 s wall depending on load (3 Podman Sessions each); browser 21 s. The additive fixture edits are listed in `docs/v2/api.md` → "Tests (ticket 29, `handoff-restart`)": the four unknown-strategy pins now name `no-such-strategy`, and the registry / strategy-list pins in five files gained `handoff-restart`. Full-suite timings are in the acceptance demo below.
+
+- **R3 (read before R4, R5, 30–34 and anything that touches a test's wait budget, the generic tools' execs, the compaction harness or the docs):**
+  - **Where the R3 code is.** `scripts/v2/compare-compaction.ts` (the offline comparison harness; `--help` is its own doc) and its fixture `scripts/v2/fixtures/long-transcript.jsonl` (87 entries, 237 967 bytes; generated by `node scripts/v2/make-transcript-fixture.mjs`, deterministic, no Podman/network); `test/compare-compaction.test.ts` (2 tests, spawns the script with a clean environment and checks the table, the JSON, the numbers against the strategies and the options); `src/tools/generic.ts` (`execFile`, `isSilentFailure`: an **idempotent** Factory file exec that returns exit code 1 with empty stdout and stderr is run once more); `src/container/managed.ts` (`ManagedContainer.removing`: true while a removal is in flight) and `#stopIdleContainer` using it; `src/container/podman.ts` (`PodmanContainer.remove` retries a failed `podman rm` once and logs a persistent failure); `test/tool-exec-retry.test.ts` (5 tests), `test/podman-remove-retry.test.ts` (1 test, a fake `PAT_A_MAT_PODMAN` binary) and one new `ManagedContainer` test in `test/parallel-tools.test.ts`.
+  - **The harness reuses the real code, never a copy:** `defaultCompactionRegistry()`, `replayedEntries`, `contextBudgetFor`, `estimateMessagesTokens`, `resolveCompactionOptions`. The compaction model is `OfflineCompactionModel` (scripted deterministic answers for `THRESHOLD_SUMMARY_PROMPT`, `TRIAGE_WALK_PROMPT` and `HANDOFF_NOTE_PROMPT`); the `handoff-restart` Session state is rendered from the transcript. Defaults: context window 32768, max tokens 4096 (prompt budget 28672), strategy defaults 80/50 and windowSize 20. `--transcript <path>` or a positional path for the human's own transcript; `--context-window`, `--max-tokens`, `--threshold-percent`, `--oldest-percent`, `--window-size`, `--json`, `--help`. Documented in README ("Comparing compaction strategies") and `docs/v2/compaction.md` ("Comparing the strategies (R3)"); `scripts/**/*.ts` is in `tsconfig.json`, so the harness is typechecked.
+  - **The fixture is synthetic**, not captured from a real Podman Session: deterministic message shapes in the daemon's transcript format (system prompt, task, 30 tool turns, a nudge, submit_result + result, every call paired). A real transcript is the human's input (`<home>/sessions/<id>/agents/<slot>/transcript.jsonl`); a torn last line is ignored and reported (`ignoredTrailingLines`).
+  - **The waits and budgets the flake fixes raised (do not lower them again without a load measurement):** `waitFor` and `waitForStatus` default **240 s** (was 120), `startDaemonProcess` waits **120 s** for "listening on" (was 60); `provider-limits`' Session waits 120 s and `waitForQueued` 120 s; `waitForJob` 120 s; `jobs-e2e`/`wait-container-e2e`/`recovery`'s explicit 30–90 s waits 120–180 s; the Dashboard/setup browser locator waits are at least 60 s (`timeout: 10_000|15_000|20_000|30_000` → `60_000`, `timeoutMs: 10_000..30_000` → `60_000`). No assertion was weakened; the new positive controls (the stop IS logged after the Job ends; the mixed turn's bash sees a write_file of its own turn) make two of them stronger.
+  - **The flake root causes and fixes (details and evidence under R3's decision entry and the M4 summary):** the grace whole-log assertion (the idle stop was logged while a Checkpoint's own `podman rm` was in flight; fixed in the product with `removing`, and the test counts stops in the Job's window); the two grace tests' Jobs are now release-driven (`WAIT_FOR_RELEASE` waits for `/scratch/release`, which the test creates on the host) instead of fixed `sleep 6/8`, and the paused test has spare delayed turns for a late pause; a failed `podman rm` (a 60 s timeout at load 23) is retried once and logged; the read-only orchestrator's `write_file` (Podman under I/O load returned exit 1 with no output at all; `execFile` retries the idempotent file execs once; `bash`, `rg` and the Job signals are not retried); `parallel-tools-e2e` (a `synced` timestamp after all three calls saw each other; the parallel window is measured from it, `< 4500 ms`; the mixed turn's `mix-0` bash waits for `new.txt` written by `mix-3` → `saw-new.txt`; the turn wall is bounded by `6000 + the warm turn's single-exec wall`); `parallel-subagents-e2e` (both children live + both Containers polled as one condition, names captured in that iteration); `wait-container-e2e` (Container id and mounts captured while `AgentSummary.container === "running"` and inspected by that id; 30 s grace shortened to 1.5 s after the capture; a 2.5 s `delayMs` keeps the restarted Container up while its new id's mounts are read; `restarted !== runningId`); the provider-limits, recovery, session-e2e, environments-session, multi-task-tiers and skills-e2e budgets.
+  - **`execFile` (generic.ts) and later tools:** a new generic tool whose exec is **not** idempotent must not use it; a read, a `stat` or writing the same bytes should. `isSilentFailure` requires exit code 1, empty stdout, blank stderr, no timeout/abort/spawn error — the probe's deliberate exit 2 is not retried. A second silent failure still reads `exit code 1`.
+  - **Dead-code and glossary checks as R3 left them:** `npx tsc -p tsconfig.json --noEmit --noUnusedLocals` and the same for `web/tsconfig.json` clean; a reference scan of `src`, `web/src`, `bin`, `scripts` and `test` finds only `globalSetup`/`globalTeardown` (Node hooks, referenced by the runner by name) and `type WorkflowRunResult` (re-exported for Workflow authors and documented in `docs/v2/workflows.md`); `bash scripts/v2/check-glossary.sh` checks 294 files (it now also scans `docs/v2/compaction.md` and `*.mjs` scripts).
+  - **Gotchas:** (1) the harness's default fixture is 54 721 tokens before compaction; a `--context-window` below ~6 000 leaves the result over the prompt budget (`over budget? yes`) by design. (2) `--window-size 1` asks one triage question per interaction. (3) `ManagedContainer.hasContainer` stays true while a removal is in flight — read `.removing` when "did this call remove it" matters. (4) `idleStopsLogged` in `test/jobs-e2e.test.ts` counts `was stopped after` lines of the daemon log: scope such assertions to a window (the log is global). (5) keep new browser locator waits at `timeout: 60_000`. (6) temporary `test/zz-*.test.ts` copies match `test/*.test.ts` and debug `console.log` leaks into `daemon.output()`: remove both before a full run. (7) the R1/R2 sweep commands are `npx tsc -p tsconfig.json --noEmit --noUnusedLocals`, the same for `web/tsconfig.json`, the export scan, `bash scripts/v2/check-glossary.sh`, `node scripts/v2/smoke-run.mjs` and `cd v1 && npm test`.
+  - **What R4/R5 should look at:** the M4 summary's revisit list (handoff-restart's untested child-Slot path, triage-walk's advisory cached prefix, no parallelism cap, compaction after a handoff, the split of the compaction model's price from the Agent's, the harness's synthetic default fixture, the log line the `removing` fix silences).
 
 ## Decisions for human review
 
@@ -6589,6 +6600,169 @@ The acceptance criteria, one by one:
 - **The Agent continues after a restart and the old history no longer appears in requests** — `test/compaction-handoff-restart-e2e.test.ts` (real daemon, real rootless Podman, faux, window pinned to 12 000/2 000): a Session crosses the threshold, the note writer (`worker:compaction`) writes the note, the third and fourth worker requests carry `[system, opening, note, state, continue]` (the fourth is the same run's next request after a tool call); the sentinel `SENTINEL-OLD-HISTORY` is in the **second** request and in **no** request after the handoff; the transcript still holds the old history and the three marked entries; `submit_result`/`accept_result` still work and the Session completes. Plus a **second handoff** (two rows, two notes, only the second carried) and a **daemon crash after the handoff** (SIGKILL): the recovered Agent's requests are still the fresh context, the pre-handoff sentinel is still absent, one note, one row, one aux usage row, and the Session completes. A fourth e2e test puts a `wait` after a handoff: the timer wakes the Agent in the fresh context and the wake entry is delivered once.
 - **`npm test` (v2) and the v1 suite pass; at least one commit starting `T29: ` on branch `v2`; working tree clean** — five `T29:` commits (`0980ace`, `fc5f2c9`, `265047c`, `bacd8f9`, `1944d57` plus the demo commit); run 2 green 655/655 in 268 s, runs 3–4 clean except the pre-existing jobs-e2e flake; v1 229/229; after every run `podman ps -a` and `podman images` were empty, no daemon processes, no temp directories left inside the sandbox, `git status` clean.
 
+- **R3:** the Milestone 4 review and hardening. **No new feature** beyond the comparison
+  harness R3 was told to add; **no ADR** (no architecture decision changed). Three
+  product fixes are load-only behaviour (below: an idempotent file exec retried once, a
+  failed `podman rm` retried once and logged, a mislabelled idle-stop log no longer
+  written). Several assertions were replaced by equally strong or stronger
+  condition-based ones and none was weakened. Choices for review:
+  - **One silent exec failure was real, and the idempotent file tools now retry once**
+    (`src/tools/generic.ts`: `execFile`, `isSilentFailure`). Reproduced under an I/O-loaded
+    host (30 `yes` processes + `dd` churn, load 29–36): Podman returned **exit code 1 with
+    empty stdout and empty stderr** for `write_file`'s `bash -c 'mkdir -p … && cat > …'`
+    on a read-only mount, so the Agent read `could not write hack.txt: exit code 1` instead
+    of the shell's `Read-only file system` (twice in 8 focused runs; the fix's own
+    regression test is `test/tool-exec-retry.test.ts`). The retry runs the same argv once
+    more only for the Factory's **idempotent** operations (`probe`, `writeInContainer`,
+    `readInContainer`, `list_dir`, `read_image`), and only for exit code 1 with no
+    stdout and no stderr at all, no timeout, no abort and no spawn error. `bash` is never
+    retried (an Agent's command may have side effects); neither is the `rg` search (exit 1
+    with no output means "no match") nor the probe's own exit 2 ("not there") nor the
+    Job's signal execs. If the retry is silent too, the result is still `exit code 1`.
+    **The assertion in `test/multi-task-e2e.test.ts` is unchanged.**
+  - **A failed `podman rm` is retried once and logged** (`src/container/podman.ts`). A full run at load 23 exposed a second load-only failure: the paused grace test saw the Agent report its Container `stopped` while `podman ps -a` still listed it (95.9 s for that test). `PodmanContainer.remove()` ignored the result of `podman rm -f -t 0` (its 60 s timeout is killed like any other); the rm is now retried once and a failure that persists is logged ("could not remove it: …") so the Agent's state cannot silently disagree with Podman. `test/podman-remove-retry.test.ts` drives the real `PodmanRuntime` against a fake `PAT_A_MAT_PODMAN` binary: a first failure is retried, a clean removal runs once, a persistent failure is tried twice and logged.
+  - **The two grace tests' Jobs are release-driven, and the grace tests wait out `podman ps`'s listing lag.** A fixed `sleep 6`/`sleep 8` Job could end before the test's own pause/check on a stalled host, and a pause posted after the scripted turns ran out failed the Session ("No more faux responses queued"). The Job command is now `sh -c 'while [ ! -f /scratch/release ]; do sleep 0.1; done; echo done'`, and the test creates `/scratch/release` in the Agent's `/scratch` bind mount on the host (`releaseJob` in `test/jobs-e2e.test.ts`) when it wants the Job over — so the 0.5 s grace and the paused-Agent checks are not racing a clock. The paused test also carries spare delayed turns for a pause that arrives late (once parked they are never consumed). After the stop, "the Container is gone" is a condition wait (`containersWithLabel` empty, and the id null in `wait-container-e2e`), not a single snapshot (run 3's failure: rm had returned but `podman ps` still listed it at that instant). Both grace tests are now ~4–5 s instead of 8–10 s.
+  - **The grace flake's root cause was a log line, and it is fixed at the source**
+    (`ManagedContainer.removing`, `#stopIdleContainer`). The idle grace in the test is
+    0.5 s; a Checkpoint's freeze removes the worker's Container with `podman rm`, which
+    under load takes longer than 0.5 s. `ManagedContainer.hasContainer` stays true until
+    `podman rm` returns, so the idle timer fired during that removal, saw a Container,
+    awaited the in-flight removal (no second `podman` call) and logged "the worker
+    Container was stopped after 1 s of idleness". The old whole-log assertion
+    `daemon.output().includes("was stopped after") === false` therefore failed
+    **before** the Job in the test started: 5/5 focused runs at load 5.9–32.9 on the
+    pre-R3 tree, the log line right after `froze Overlay worker into Checkpoint L0002`.
+    With `removing` read by `#stopIdleContainer` (a stop that merely awaits another
+    removal does not log), the **old** assertion passes 3/3 at load 5.5–31.4. The test
+    still counts the stops around the Job's window (`idleStopsLogged` before and after
+    the 1.5 s wait) and now also asserts the positive control (the stop IS logged once
+    the Job is over) in both grace tests. The 0.5 s test grace is untouched.
+  - **The parallel-turn timing assertions are load-independent.** The three 2 s bash
+    calls now record `saw all <ms>` after they have all seen each other (the existing
+    proof of overlap), and the parallel window is `lastEnd − firstSynced < 4500 ms`
+    (in the Container's clock; previously `insideSpan < 4500` from the first start,
+    which included Podman's exec start-up, and a daemon wall `< 5000`). The daemon turn
+    wall is bounded by `6000 + warmWallMs` where `warmWallMs` is the same turn's
+    one-call warm turn: a sequential run would be ≥ 6 s plus 3× that overhead. The
+    mixed turn's `bash` (`mix-0`) now waits for `new.txt`, which `mix-3` (`write_file`)
+    creates **in the same turn**, and must print `saw-new.txt`: an overlap proof that
+    does not depend on the host's speed (sequentially it would print `missed-new.txt`).
+    The old `mixWallMs < 5000` is gone (it was the 7 196 ms flake); the six calls still
+    report in call order with the failing read as an error result and the bash after it
+    still runs.
+  - **`parallel-subagents-e2e`: both live and both Containers are one condition.** The
+    old snapshot could land between a child's worker and reviewer Containers; the poll
+    succeeds only on the iteration where both Subagent records are live **and**
+    `containersWithLabel` lists both `-sa-1.worker` and `-sa-2.worker`, and the names it
+    saw are the ones asserted.
+  - **`wait-container-e2e`: no by-name inspect race.** The 30 s grace (shortened to
+    1.5 s once the mount list is captured) keeps the Container up while `containerId`
+    and `containerMountsOf(<that id>)` read it; the worker's submit turn has
+    `delayMs: 2500`, so after the wake the restarted Container is up while its mounts
+    are read by the new id, and `restarted !== runningId` replaces a second by-name
+    check. The "one Container before the grace runs out" assertion stays.
+  - **Wait budgets** (`test/helpers/daemon.ts`, `test/helpers/session.ts` and the named
+    files): `waitFor`/`waitForStatus` default 240 s, daemon start 120 s, provider-limits
+    Session waits 120 s (`waitForQueued` 120 s), `waitForJob` 120 s, recovery's explicit
+    waits 120 s, browser locator waits ≥ 60 s. The `abort` latency assertions
+    (`< 5_000`, far below the 30 s backoff) are unchanged.
+  - **Docs corrected** (review findings, no decisions changed): `docs/v2/api.md`'s
+    compaction heading and registration sentence still said tickets 26–28 and three
+    strategies (now 26–29 and four), the Slot binding's options list omitted
+    `triage-walk`'s `windowSize`, three paragraphs still spoke of tickets 24/25/26 in
+    the future tense, and the bundled-skill note read as if ticket 18 had not landed;
+    `docs/v2/compaction.md` gained the comparison section; README gained "Comparing
+    compaction strategies"; `AGENTS.md`'s `scripts/v2/` line names the new tooling;
+    `scripts/v2/check-glossary.sh` now scans `docs/v2/compaction.md` and `*.mjs`
+    scripts (294 files, no avoided term). No ADR text changed.
+  - **Dead-code / TODO sweep:** no TODO/FIXME in `src`, `web/src`, `bin` or `scripts/v2`.
+    No dead exports (the two scan hits by convention are `globalSetup`/`globalTeardown`
+    and the documented `type WorkflowRunResult`). `--noUnusedLocals` clean for both
+    projects.
+  - **What R3 did not change:** any strategy, the framework, `wait`, the event bus,
+    Background Jobs, the Workflow engine, the Dashboard or the CLI. The M4 summary's
+    "known gaps" and "revisit" list are the review's honest output.
+
+### R3 acceptance demo
+
+The Milestone 4 review in one sitting: what R3 ran, what it found and what it
+fixed. (This host: Pop!_OS 24.04, Node 26.15.1, rootless Podman 4.9.3, Chromium
+161 from Playwright 1.66.1, `/dev/shm` 62 GiB; the host is shared and its load
+is recorded with every run; every full run used `TMPDIR=/dev/shm/tmp`.)
+
+```
+$ npm run typecheck                      # clean (daemon and Dashboard)
+$ npx tsc -p tsconfig.json --noEmit --noUnusedLocals      # clean
+$ npx tsc -p web/tsconfig.json --noEmit --noUnusedLocals  # clean
+$ bash scripts/v2/check-glossary.sh      # 294 files checked, no avoided term found
+
+$ node scripts/v2/compare-compaction.ts  # 50 ms, offline: no daemon, Provider or Podman
+  compaction strategy comparison (offline, deterministic) — R3
+  transcript: scripts/v2/fixtures/long-transcript.jsonl — 87 entries → 87 messages replayed
+  budget: context window 32768, max output 4096 → output reserve 4096, prompt budget 28672 tokens
+  options: truncation (no options) · threshold-summary thresholdPercent=80 oldestPercent=50 · triage-walk windowSize=20 · handoff-restart (no options)
+  compaction model: offline scripted answers (no network, no daemon, no Provider)
+  tokens: estimateMessagesTokens: sum of ceil(JSON.stringify(message).length / 4) per message
+
+  strategy           messages  tokens         reduction  over budget?  model calls
+  -----------------  --------  -------------  ---------  ------------  -----------
+  truncation         87 → 87   54721 → 7979   85.4%      no            0
+  threshold-summary  87 → 46   54721 → 27350  50.0%      no            1
+  triage-walk        87 → 53   54721 → 26848  50.9%      no            2
+  handoff-restart    87 → 5    54721 → 563    99.0%      no            1
+
+$ TMPDIR=/dev/shm/tmp npm test           # 666 tests in 118 files
+  664-test runs before the last fixes:
+  run 1 (working tree of 9291ed0): 664 pass, 0 fail — 272.7 s at load 1.1–4.4
+  run 2 (5d3864b):                 664 pass, 0 fail — 270.8 s at load 2.2–4.0
+  run 3 (6cf740c):                 664 pass, 1 fail — 906.6 s at load 4.8–23.1
+    the one failure was the paused grace test at the load peak (`podman rm`
+    had failed or timed out and its result was ignored); fixed in c1ebab5; re-run:
+  final code (`c1ebab5`), three consecutive full runs:
+  run A: 666 pass, 0 fail — 260.6 s at load 1.7–8.2
+  run B: 666 pass, 0 fail — 267.0 s at load 2.7–4.1
+  run C: 666 pass, 0 fail — 704.3 s at load 2.7–26.8 (a spike to 26.8 mid-run)
+
+$ cd v1 && npm test                      # 229 pass, 0 fail — 1.9 s
+$ node scripts/v2/smoke-run.mjs          # exit 0, 32 s at load ~2–4
+    (three Sessions: the M1 one-shot, the planned one-shot with its Plan and
+     amendment, the multi-task with a Conflict and the integration worker)
+
+after the runs: podman ps -a / podman images empty, no pat-a-mat-* directory
+under /dev/shm/tmp, no daemon process, git status clean
+```
+
+**Before/after evidence for the flake fixes:**
+
+| Flake (recorded by) | Before R3 | After R3 |
+| --- | --- | --- |
+| `jobs-e2e` grace whole-log assertion (26/27/28) | focused loops on the pre-R3 tree failed **5/5** at load 5.9–32.9 (the idle stop logged during the Checkpoint's own `podman rm`) | the product fix (`removing`): the **old** assertion passes **3/3** at load 5.5–31.4; the new tests count stops in the Job window and assert the stop after the Job ends; the Jobs are release-driven |
+| `multi-task-e2e` read-only orchestrator (26) | silent Podman exec (exit 1, no output) reproduced **2/8** focused runs at load 29–36 under I/O churn | the assertion is unchanged; the idempotent file exec is retried once (`test/tool-exec-retry.test.ts`, 5 tests) |
+| `parallel-tools-e2e` spans and mixed turn (27/28) | fixed wall thresholds (`turnWallMs < 5000`, `insideSpan < 4500`, `mixWallMs < 5000`; the mixed turn saw 7 196 ms) | a `synced` timestamp after all three calls saw each other; `parallelWindow < 4500 ms` from `firstSynced`; `turnWallMs < 6000 + warmWallMs`; the mixed turn's bash waits for a `write_file` of the same turn (`saw-new.txt`) — no fixed wall bound |
+| `parallel-subagents-e2e` both Containers (28) | a live check, then a separate container snapshot | one poll condition: both live **and** both Containers listed, the names captured in that iteration |
+| `wait-container-e2e` container-id race (28) | `podman inspect` by name after the wait began, 1.5 s grace | 30 s grace while id and mounts are captured, then 1.5 s; inspect by the captured id; a 2.5 s submit delay keeps the restarted Container up; `restarted !== runningId`; the empty list is a condition wait |
+| `provider-limits` 30 s / 20 s waits | fixed 30 s / 20 s status budgets | 120 s (and `waitForQueued` 120 s); the abort-latency assertions are unchanged |
+| `recovery`, `session-e2e`, `environments-session`, `multi-task-tiers`, `skills-e2e` 60–120 s waits | helper defaults 120 s, daemon start 60 s | `waitFor`/`waitForStatus` default 240 s, daemon start 120 s, explicit waits 120–180 s |
+| `dashboard-lifecycle`, `dashboard-sources`, `dashboard-providers` browser waits | 10–30 s locator waits | 60 s everywhere in the dashboard and setup browser tests |
+
+**What R3 changed** (review and hardening only):
+
+| Area | Before | After |
+| --- | --- | --- |
+| `src/tools/generic.ts` | a Podman exec that lost its output gave `exit code 1` | `execFile`/`isSilentFailure`: an idempotent file exec that returns exit 1 with no stdout and no stderr is retried once; `bash`, `rg` and the Job signals are never retried |
+| `src/container/managed.ts` + `#stopIdleContainer` | an idle stop could log during a Checkpoint's own `podman rm` | `ManagedContainer.removing`; a stop that only awaits another removal does not log it |
+| `src/container/podman.ts` | `podman rm`'s result (a 60 s timeout at load 23) was ignored | retried once; a persistent failure is logged |
+| `jobs-e2e` grace tests | fixed `sleep 6`/`sleep 8` Jobs, whole-log and single-snapshot assertions | release-file Jobs, stops counted in the Job window + a positive control, a condition wait for the empty container list, spare turns for a late pause |
+| `scripts/v2/` | no comparison tool | `compare-compaction.ts`, `fixtures/long-transcript.jsonl` (237 967 bytes), `make-transcript-fixture.mjs`; `scripts/**/*.ts` added to `tsconfig.json` |
+| tests | 657 | **666** (+5 `tool-exec-retry`, +2 `compare-compaction`, +1 `ManagedContainer` removal, +1 `podman-remove-retry`) |
+| glossary check | scanned 290 files (not `compaction.md`, not `.mjs`) | 294 files: `docs/v2/compaction.md` and `*.mjs` scripts added |
+| docs | api.md's compaction heading/registration/options stale, three future-tense paragraphs, a future-tense skills note; no comparison docs | fixed; README "Comparing compaction strategies", `docs/v2/compaction.md` "Comparing the strategies (R3)"; `AGENTS.md` scripts line |
+| dead code / TODOs | — | no TODO/FIXME in `src`, `web/src`, `bin`, `scripts/v2`; no dead exports (reference scan: only the Node hooks `globalSetup`/`globalTeardown` and the documented `type WorkflowRunResult`); `--noUnusedLocals` clean both projects |
+
+**What is still for the human:** the R3 decision bullet above (the retry's
+scope, the `removing`/`rm`-retry product fixes, the wait budgets, the synthetic
+fixture, the docs corrections) plus the M4 summary's revisit list below.
+
 ## Milestone summaries
 
 ### M1: factory core (tickets 01–17)
@@ -7067,3 +7241,295 @@ LLM, no GitHub.
     26–29; uploads/exports/images retention → 14 follow-ups; disk guard unit;
     usage overview vs `/api/usage`; the `inbox` view; the test-only env knobs;
     prose acceptance demos) stand unchanged.
+
+### M4: tools and context (tickets 23–29)
+
+The milestone's acceptance, in one paragraph: a Session's Agents now run the tool
+calls of **one turn in parallel**, start **Background Jobs** that report back at the
+next turn boundary and keep their Container alive while they run, **wait** on a
+**Factory event bus** (a Job, a human message, a timer, a child Subagent) without
+holding a Provider slot or a Container — the idle grace stops the Container and the
+wake starts it again with its files intact — and **compact** their context before a
+request that is over its **budget** with four **Compaction strategies** chosen
+**per Slot** at launch: `truncation` (v1's heuristics, the default),
+`threshold-summary`, `triage-walk` and `handoff-restart` (the Agent writes a handoff
+note and continues in a fresh context, ADR-0012). Every compaction is logged with
+its strategy, its token estimates before and after and its cost; the compaction model
+is any configured Provider's model and its usage counts towards the Session's token
+budget. R3 reviewed the lot together and added **no feature** beyond the requested
+**comparison harness** (offline, deterministic, one table row per strategy): it fixed
+the load-sensitive flakes the M4 tickets had recorded, fixed one real Podman silent
+exec failure and one misleading idle-stop log, and corrected the docs the review
+found stale. No real LLM, no GitHub, no SMTP; the faux Provider scripts every flow.
+
+#### What works
+
+- **Parallel tool calls (ticket 23).** pi-agent-core 1.10.0's own
+  `toolExecution: "parallel"` (its "sequential" kept for tests): all calls of one
+  assistant message start together (no Factory cap), their results are recorded,
+  delivered and shown in **call order** and paired by `toolCallId` whatever order they
+  finish in, a failing/throwing/unknown call is one error result beside the others and
+  cancels nothing, and the next model request happens in the same `send`/`continue`.
+  A **Control tool must be the only call in its turn** (the binder's
+  `toolCallsInCurrentTurn() > 1`): beside any other call, or twice, it is refused with
+  the same `Correction:` and changes nothing, while the generic calls of that turn
+  still run. `ManagedContainer` (and `PodmanContainer`) single-flight the lazy
+  Container start; `bash`'s remembered directory is read once when a call starts and
+  the last call in call order that names `cwd` is what later turns remember.
+- **Background Jobs (ticket 24).** `bash { background: true }` runs the command in a
+  detached `podman exec -d` of a small runner in the Agent's Container: output to
+  `/scratch/jobs/<id>.log`, pid and exit-status files in the same host bind mount
+  (read by the daemon without an exec). `job_status`, `job_output` (tail or numbered
+  range, capped reads) and `job_kill` (SIGTERM to the process group, then SIGKILL,
+  then a liveness check) manage it. A Job that ends (exit file, or its Container gone
+  → `interrupted`) has a **completion message** (`job-completed`, the Job id on the
+  entry) delivered **exactly once** at the Agent's next turn boundary the Factory
+  controls (after a turn ends without a control tool; in a human turn before the
+  Operator's message) — not a nudge, not counted against `MAX_NUDGES`, not at a phase
+  opening, not at `awaiting_final_approval`, not while paused. The idle rule
+  (`#hasLiveJobs`) never stops a Container with a live Job; graceful `close()` and
+  recovery **keep** such a Container and the resumed Agent **adopts** it; a **new**
+  Checkpoint freeze still removes it (and interrupts a Job running in it). Jobs are
+  redacted like every tool output, carry granted Secrets on their exec, and are
+  listed per Agent (`GET /api/sessions/{id}/agents/{slot}/jobs`) and live on the
+  agent page (`job.updated`).
+- **`wait` and the event bus (ticket 25).** `wait(for: [...], timeout?)` is a Control
+  tool legal in every state and Role (`sleep: true`, `alwaysLegal: true`, never
+  declared by a Workflow, alone in its turn for free); its tool result is recorded at
+  once and the turn ends. The Agent becomes `waiting` (not `working`, holds no
+  Provider slot, may lose its Container after the grace), the wait row and the timer
+  are durable (`agent_waits` with an absolute `deadline_at`, `wait_wakes` per owed
+  wake; a restart re-arms from the deadline). The bus carries `job_completed`,
+  `human_message`, `timer` and `child_finished`; the first event wakes the Agent with
+  a message that says what happened (`job_completed` with the Job's completion
+  message itself, `human_message` with the Operator's message, `wait-wake` otherwise),
+  anything already owed is delivered at the boundary before a wait is entered.
+  `propose_subagent { wait: false }` starts Subagents in the background and the
+  parent waits for `child_finished`; a woken Agent's throw-away view is re-opened.
+  Pause parks a wake until resume; abort and a finished Session clear waits and
+  wakes; a closing Factory keeps them for the resume and its timers never hold the
+  process open. The shared `## Waiting` prompt section tells every Agent to `wait`
+  instead of `sleep`.
+- **Compaction framework (ticket 26; ADR-0011).** One pure-transform seam,
+  `(messages, budget, compactionModel?, options?, context?) → { messages, notes?,
+  handoff? }`, run by the Factory **at most once per model request** after the pause
+  gate and before `streamSimple`, only when `estimateMessagesTokens` of the request is
+  over `promptBudget = contextWindow − min(maxTokens, contextWindow / 4)` (the one
+  counting rule, `ceil(JSON length / 4)` per message; the model's metadata, overrides
+  winning). A strategy that throws leaves the request uncompacted; a result still over
+  budget goes out with `overBudget: true` (no loop). Strategies, options and the
+  compaction model are chosen **per Slot** (`bindings.<slot>.compaction`), validated at
+  launch (`unknown_compaction_strategy`, `invalid_compaction_option`,
+  `compaction_model_required`, `unsupported_model`), persisted resolved, inherited by
+  a child Slot by Slot id / Role. Each compaction is a row (`cmp_<session>_<slot>_<seq>`,
+  `seq` per Agent) with strategy, request ordinal, tokens before/after, budget,
+  overBudget, compaction model, cost and usage key; every compaction-model call is a
+  usage record under `aux:compaction:<session>:<slot>:<seq>:<call>` (durable, so a
+  replay neither logs nor bills twice, and the token budget counts it).
+  `GET /api/compaction-strategies`, `GET /api/sessions/{id}/agents/{slot}/compactions`,
+  the `compaction` event kind, the agent page's Compaction panel and the launch form's
+  per-Slot strategy/model/option inputs.
+- **The four strategies.** `truncation` (v1's six heuristics ported: older tool
+  output omitted, the newest turn clipped, long argument strings cut, notes shrunk,
+  oldest messages dropped keeping the bootstrap and the last turn, pairing repaired).
+  `threshold-summary` (options `thresholdPercent` 1–99 default 80, `oldestPercent`
+  1–99 default 50): at ≥ X% of the context window it summarises the oldest whole
+  interaction units covering ≥ N% of the history (never the bootstrap, never the
+  newest unit) into one `[compaction summary: …]` `user` note with one model call,
+  then truncates in-process if still over. `triage-walk` (`windowSize` 1–200 default
+  20): the compaction model reads the whole session as one byte-identical cached
+  prefix plus a window question; it answers JSON decisions per interaction — `keep`,
+  `keep-output` (call skeleton + results), `summarize` (one `[triage note: …]` note)
+  or `drop` — malformed answers default to `keep` and are counted; one call per
+  window, truncation as a fallback. `handoff-restart` (no options; ADR-0012): the
+  Agent writes its own handoff note (the Slot's compaction model, or the Agent's own
+  model under the faux key `<slot>:compaction`), and the Factory **replaces the
+  Agent's conversation** with bootstrap + note + Session state (`renderHandoffState`)
+  + the instruction to continue, appends three transcript entries carrying
+  `handoffId`, and replays that fresh context after a restart from the transcript
+  alone (`replayedEntries`); nothing of the old history is sent again, while every
+  whole-transcript reader (phase inspection, wait/Job lookups, usage dedupe,
+  `consumed`) is unchanged. The note writer is resolved at launch (a script without
+  `<slot>:compaction` is `400 faux_script_invalid`), its call is not a turn, and its
+  usage counts like any compaction-model call.
+- **The comparison harness (R3, the goal's one addition).**
+  `node scripts/v2/compare-compaction.ts [transcript.jsonl] [--context-window n]
+  [--max-tokens n] [--threshold-percent n] [--oldest-percent n] [--window-size n]
+  [--json]` replays one recorded transcript through all four **registered** strategies
+  (`defaultCompactionRegistry()`, `replayedEntries`, `contextBudgetFor`,
+  `estimateMessagesTokens` — no copy), with a deterministic offline compaction model
+  (no network, no daemon, no Provider, no keys, no Podman), and prints a header with
+  the transcript, budget and resolved options plus one row per strategy (messages and
+  tokens before → after, reduction, over budget, model calls) and the strategy's own
+  notes. The checked-in fixture `scripts/v2/fixtures/long-transcript.jsonl` (87
+  entries, 237 967 bytes) is a deterministic synthetic long one-shot transcript in the
+  daemon's format, regenerated by `node scripts/v2/make-transcript-fixture.mjs`; the
+  human passes a real transcript path and `--context-window`/`--max-tokens` for their own
+  model. Documented in README and `docs/v2/compaction.md`; tested by
+  `test/compare-compaction.test.ts` (the table, the JSON, the strategies' own numbers
+  against an in-test run, determinism, a custom transcript with a torn tail and the
+  options, usage errors).
+- **R3's code fixes (three, all load-only failures).** `execFile`/`isSilentFailure`
+  in `src/tools/generic.ts`: an idempotent Factory file exec that Podman answered
+  with exit 1 and no output at all is retried once (the read-only `write_file` now
+  reports the shell's `Read-only file system`); `bash` and non-idempotent execs are
+  never retried. `ManagedContainer.removing` in `src/container/managed.ts` read by
+  `#stopIdleContainer`: an idle stop that only awaits a Checkpoint's in-flight
+  removal no longer logs a stop it did not do. `PodmanContainer.remove` retries a
+  failed/timed-out `podman rm` once and logs a persistent failure, so "stopped" is
+  not reported while the Container is still in Podman.
+
+#### Known gaps (deliberately deferred)
+
+- **`handoff-restart` paths with no test**: a **child Slot inheriting** the strategy
+  (its note writer is `<subagentId>.<slot>:compaction`; the Session's own Slot is the
+  tested path); a handoff inside a **planned one-shot** or **multi-task child**; an
+  extra `send()` after a handoff (a human message, a future GitHub comment) is an
+  ordinary send on the fresh conversation — the wait/wake path after a handoff is
+  tested, the human-message path is not. The `handoff-restart` Session state is
+  rendered when the compaction runs; its lines are pinned by `test/handoff-state.test.ts`.
+- **`triage-walk`'s cached prefix is advisory**: every window call carries a
+  byte-identical prefix (and the tests pin that), but nothing verifies that a
+  Provider's prompt cache hits, and the faux Provider has no cache — the cost table
+  beside a triage-walk compaction is the compaction model's own priced output.
+- **One compaction per request, never on its own output**: nothing compacts the fresh
+  context of a handoff again within the same request (a second handoff happens at the
+  next over-budget request, and replaces the first).
+- **Compaction is per Slot at launch only**: no Tier, Agent-definition or
+  Session-level compaction setting, no `PUT` to change it after launch, and no CLI
+  flags for it (`--json` prints the Session's resolved `bindings[].compaction`).
+- **No parallelism cap on a turn's tool calls**: a model that asks for eight calls
+  gets eight concurrent `podman exec`s; Provider limits cap model requests, not tool
+  calls.
+- **Jobs**: a worker's Checkpoint freeze still removes its Container and interrupts a
+  Job running in it (a Job that must outlive the submission has to be started in a
+  human turn or after the freeze); a Completion message is not delivered at a phase
+  opening, at `awaiting_final_approval` or while paused (it stays pending); Job logs
+  are not capped at capture (reads are) and `jobs` rows are never pruned (they go with
+  the Session); a Job's Container is adoptable across a restart only for a persistent
+  Overlay Slot.
+- **`wait`**: no GitHub kinds yet (ticket 31 adds them to `WAIT_EVENT_KINDS` and
+  `watch`), no UI or CLI control to issue one, and a `wait` is refused inside a human
+  turn (no state/legal tools there).
+- **Dashboard/CLI of M4**: the agent page shows Jobs and Compaction; the launch form
+  takes per-Slot compaction strategy/model/options; there is no Jobs panel on the
+  Session page, no compaction edit after launch, and the CLI has no flags for
+  compaction, limits, budget or Tiers (`--json` prints the records).
+- **Later tickets own**: GitHub identity, Projects, polling, `watch` and `pr_ready`
+  (30/31), the planner Workflow (32), running an epic (33), `@mention` commands (34),
+  the CLI flags for the M2/M4 launch fields (16), and the final review (R5).
+
+#### Deviations from the spec (short version; each ticket's own entry is in "Decisions for human review")
+
+- **Parallel tool calls** are pi-agent-core's `toolExecution: "parallel"` (no Factory
+  executor, no concurrency cap); a Control tool beside another call is refused while
+  the other calls run; results always come in call order after the whole turn settles.
+- **Background Jobs** are a detached `podman exec -d` of a runner script with the
+  log/pid/exit status in files in the Agent's own `/scratch` bind mount; exit detection
+  is a 200 ms host stat poll (plus a 5 s `container exists` liveness check); statuses
+  are `running`, `exited`, `failed`, `killed`, `interrupted`; a killed Job produces no
+  completion message; the completion message is delivered at the next turn boundary the
+  Factory controls (not at a phase opening, not at `awaiting_final_approval`, not while
+  paused); Job ids are per Agent (`job-1`), the Job tools are bound to every Agent and
+  not filtered by `allowedTools`; a Checkpoint freeze interrupts a running Job.
+- **`wait`** takes `for` (the four event kinds; ticket 31 adds GitHub's) and a
+  `timeout` in ms (1 … 604 800 000, always a wake itself); its tool result is recorded
+  at once; it is always legal, never declared by a Workflow, never nudged; a wake is
+  delivered at the boundary, before entering a new wait; a `job_completed` wake is the
+  Job's completion message; waits/wakes are two durable tables, a paused Session parks
+  a wake until resume, a closing Factory keeps them for the resume.
+- **Compaction**: a strategy is a pure transform run once per over-budget request
+  after the pause gate; the budget is the model's metadata (`contextWindow`,
+  `maxTokens`, override winning), `outputReserve = min(maxTokens, window/4)`; the
+  count is `ceil(JSON length / 4)` per message; strategies/options/model per Slot at
+  launch; compaction-model calls are recorded as usage under deterministic
+  `aux:compaction:…` keys and count towards the token budget; the log is the
+  `compactions` table with one row per compaction; `handoff-restart` is a **restart**
+  (ADR-0012) — the framework replaces the Agent's conversation and replays the fresh
+  context from the transcript's last handoff group; the three strategies' option
+  specs are whole numbers in declared ranges (`thresholdPercent`/`oldestPercent`
+  1–99, `windowSize` 1–200).
+- **R3** changed no decision: it fixed one real exec failure (idempotent retry), one
+  misleading idle-stop log (`removing`), the load-sensitive tests (see below) and the
+  stale docs; it added only the harness, its fixture and the test.
+
+#### Tests, timings and flakiness
+
+- **Suite**: `npm test` = `pretest` (Vite build of the Dashboard) + `node
+  --test --test-concurrency=2 --test-global-setup=test/global-setup.ts
+  test/*.test.ts`. **666 tests** (657 at the end of ticket 29; R3 added 9:
+  `test/tool-exec-retry.test.ts` 5, `test/compare-compaction.test.ts` 2, one
+  `ManagedContainer` removal test in `test/parallel-tools.test.ts`, and
+  `test/podman-remove-retry.test.ts` 1). `cd v1 && npm test` stays **229**.
+- **The flake fixes R3 made, with before/after evidence**:
+  - **Grace test** (`test/jobs-e2e.test.ts`): on the pre-R3 code the old whole-log
+    assertion failed **5/5** focused runs at load 5.9–32.9 (the daemon log showed the
+    idle stop right after `froze Overlay worker into Checkpoint L0002` and before the
+    Job); after `ManagedContainer.removing` the **old** assertion passes **3/3** at
+    load 5.5–31.4; the new test additionally counts the stops around the Job's window
+    and asserts the stop IS logged after the Job ends (both grace tests).
+  - **Read-only orchestrator** (`test/multi-task-e2e.test.ts`): the silent Podman exec
+    (exit 1, no stdout, no stderr) reproduced **2/8** focused runs under I/O churn
+    (load 29–36); the assertion is unchanged and passes with the retry; new unit
+    tests cover the retry and its limits (`test/tool-exec-retry.test.ts`, 5) and the
+    removal retry (`test/podman-remove-retry.test.ts`, 1, a fake `PAT_A_MAT_PODMAN`).
+  - **A new flake the review found**: the paused grace test failed once in a full run
+    at load 23 (664/665, 906.6 s): `podman rm` had failed or timed out and its result was ignored,
+    so the Agent said `stopped` while Podman still listed the Container. Fixed with
+    the `podman rm` retry + log, release-driven grace Jobs and a condition wait for
+    the empty container list; the focused files then passed 11/11 in ~50 s, and
+    both grace tests are faster (~4–5 s each).
+  - **The other listed flakes** (`parallel-tools-e2e` spans and mixed turn,
+    `parallel-subagents-e2e` both Containers, `wait-container-e2e` container-id race,
+    `provider-limits` 30 s waits, `recovery` waits, `dashboard-lifecycle`/
+    `dashboard-sources`/`dashboard-providers` browser timeouts, `session-e2e`,
+    `environments-session`, `multi-task-tiers`, `skills-e2e` 120 s waits): fixed with
+    the condition-based assertions and the budgets above; the full runs below are the
+    evidence (they include the heaviest browser and Podman files).
+- **Runs** (`--test-concurrency=2`, `TMPDIR=/dev/shm/tmp`, all on this host):
+  - run 1 (working tree of `9291ed0`, 664 tests): **664/664**, 272.7 s, load 1.1–4.4
+  - run 2 (`5d3864b`, 664 tests): **664/664**, 270.8 s, load 2.2–4.0
+  - run A (`c1ebab5`): **666/666**, 260.6 s, load 1.7–8.2
+  - run B (`c1ebab5`): **666/666**, 267.0 s, load 2.7–4.1
+  - run C (`c1ebab5`): **666/666**, 704.3 s, load 2.7–26.8 (a spike to 26.8 mid-run)
+  - (and the run that failed while the fix was being written: `6cf740c`, 664/665 in
+    906.6 s at load 4.8–23.1 — the paused grace test, fixed in `c1ebab5`)
+  `cd v1 && npm test`: 229/229 in 1.9 s. `node scripts/v2/smoke-run.mjs`: exit 0 in
+  32 s (three Sessions: one-shot, planned one-shot, multi-task with a Conflict;
+  cleanup verified: no Containers, images, temp directories or daemons left).
+  `npm run typecheck`, `--noUnusedLocals` (both projects), the export scan and
+  `bash scripts/v2/check-glossary.sh` (294 files) are clean.
+- **Flakiness**: the M4 tickets had recorded nine load-sensitive tests; R3 found and
+  fixed their causes (three product fixes, four timing/race assertions, the wait budgets).
+  No test was retried and no assertion was weakened. The host stays shared and
+  unpredictable: the same suite at load 8–13 takes ~8–10 minutes and at load 2–4 takes
+  4.5 minutes, so the recorded load belongs with every timing.
+
+#### Revisit list
+
+1. **`handoff-restart` on a child Slot and in the planned one-shot** has no test (see
+   Known gaps); a small Factory test would pin the `<subagentId>.<slot>:compaction`
+   note-writer key and the replayed fresh context.
+2. **`triage-walk`'s cached prefix** is advisory; if a real Provider is ever wired in,
+   check `usage.cacheRead` on the windows (the trace has it).
+3. **The harness's default fixture is synthetic**: the human gets real numbers by
+   passing a real transcript (`--transcript` + `--context-window`/`--max-tokens`); decide
+   whether a real recorded transcript should replace the checked-in fixture.
+4. **No concurrency cap on a turn's tool calls** — decide whether a cap belongs beside
+   Provider limits.
+5. **The compaction model's price** is added to the compaction row and the Session's
+   usage; decide whether the Dashboard should show the compaction cost separately from
+   the Agent's own requests (it shows both today).
+6. **A compaction after a handoff** (the fresh context re-compacted) is not done within
+   one request, by ADR-0011's rule; only the next over-budget request compacts again.
+7. **The idle-stop log fix (`removing`)** silences the only known mislabelled stop; a
+   human reading the daemon log can no longer tell that an idle timer fired during a
+   Checkpoint's removal — deliberate, the same removal was logged by the Checkpoint.
+8. **Wait budgets are generous now** (240 s condition waits, 120 s daemon start, 60 s
+   browser locator waits): a genuinely stuck test takes longer to fail; the budgets are
+   deadlines, every wait is still a condition poll.
+9. **M1's and M2's revisit items** (v1's truncation heuristics → done in 26;
+   uploads/exports/images retention; disk guard unit; usage overview vs `/api/usage`;
+   the `inbox` view; test-only env knobs; prose acceptance demos; a Plan per scope;
+   per-Slot Secrets/skills; `Session.source`; Tier/options UI and CLI; `savePlan`;
+   built-in message builders; token budget as a per-Session value) stand unchanged.
