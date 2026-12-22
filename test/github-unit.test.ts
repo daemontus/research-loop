@@ -299,6 +299,8 @@ test("the bundled github skill is a valid skill covering every recipe topic and 
   // `watching.md` is ticket 31's recipe: `watch`, the github_* wait kinds and
   // the untrusted-comment rule. `issue-sets.md` is ticket 32's: an epic's
   // labels, its issues in dependency order and the native blocked-by links.
+  // `running-an-epic.md` is ticket 33's: one issue, one branch cut from the
+  // updated origin/main, one pull request, bound until the human merges it.
   assert.deepEqual(files, [
     "SKILL.md",
     "branches.md",
@@ -307,6 +309,7 @@ test("the bundled github skill is a valid skill covering every recipe topic and 
     "issues.md",
     "pull-requests.md",
     "reviews.md",
+    "running-an-epic.md",
     "watching.md",
   ]);
   const text = Object.fromEntries(files.map((name) => [name, fs.readFileSync(path.join(dir, name), "utf8")]));
@@ -349,6 +352,16 @@ test("the bundled github skill is a valid skill covering every recipe topic and 
   assert.match(text["issue-sets.md"] ?? "", /blocker's \*\*issue id\*\*/);
   assert.match(text["SKILL.md"] ?? "", /watching\.md/);
   assert.match(text["SKILL.md"] ?? "", /issue-sets\.md/);
+  // Ticket 33's recipe: the branch cut from the updated main, one pull request
+  // per issue, the binding and the wait, and the never-merge rule.
+  assert.match(text["running-an-epic.md"] ?? "", /git fetch origin/);
+  assert.match(text["running-an-epic.md"] ?? "", /git checkout -B issue\/<n> origin\/main/);
+  assert.match(text["running-an-epic.md"] ?? "", /gh pr create --base main --head issue\/<n>/);
+  assert.match(text["running-an-epic.md"] ?? "", /watch \{ "github": "pr"/);
+  assert.match(text["running-an-epic.md"] ?? "", /wait  \{ "for": \["github_state"\] \}/);
+  assert.match(text["running-an-epic.md"] ?? "", /Agents never merge/);
+  assert.match(text["running-an-epic.md"] ?? "", /finish_issue/);
+  assert.match(text["SKILL.md"] ?? "", /running-an-epic\.md/);
 });
 
 test("the fake gh script records its argv and whether GH_TOKEN was set, and its Dockerfile embeds it", () => {

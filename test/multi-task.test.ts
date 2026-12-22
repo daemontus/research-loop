@@ -17,6 +17,7 @@ import {
   PROPOSE_SUBAGENT,
   type MultiTaskData,
 } from "../src/workflows/multi-task.ts";
+import { START_ISSUES } from "../src/workflows/epic-start.ts";
 import { BUILTIN_WORKFLOWS, WorkflowRegistry } from "../src/workflows/registry.ts";
 import type {
   SkillInstallOutcome,
@@ -104,6 +105,7 @@ function fakeHost(options: {
       effects.push({ effect: "savePlan", args: [plan] });
     },
     saveIssueSet: async () => {},
+    epic: { graph: () => null, validateStart: () => null, bindingOf: () => null },
     skillLookup: (name): SkillProposalContext => {
       effects.push({ effect: "skillLookup", args: [name] });
       return { library: null, inSession: false };
@@ -302,6 +304,7 @@ test("an orchestrator's illegal and refused control tool calls change nothing an
           installSkill: async () => ({ ok: true, name: "", description: "" }),
           savePlan: async () => {},
           saveIssueSet: async () => {},
+          epic: { graph: () => null, validateStart: () => null, bindingOf: () => null },
           skillLookup: () => ({ library: null, inSession: false }),
           validateSkillProposal: () => null,
           validateSubagentProposal: (params) =>
@@ -384,7 +387,9 @@ test("the multi-task Workflow is registered with its read-only orchestrator Slot
     .filter((state) => state.kind === "agent")
     .map((state) => `${state.slot}:${state.legal.join(",")}`);
   assert.deepEqual(legal, [
-    `orchestrator:${PROPOSE_SUBAGENT},${MT_SUBMIT_RESULT}`,
+    // Ticket 33: the epic run's `start_issues` is a control tool of the
+    // orchestrator's state beside `propose_subagent` and `submit_result`.
+    `orchestrator:${PROPOSE_SUBAGENT},${START_ISSUES},${MT_SUBMIT_RESULT}`,
     `reviewer:${MT_ACCEPT_RESULT},${MT_REQUEST_RESULT_CHANGES}`,
   ]);
 });

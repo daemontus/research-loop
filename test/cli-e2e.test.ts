@@ -539,6 +539,12 @@ test("launch takes a prompt file, all four Sandbox sources, skills, Secret grant
   assert.equal(unknownEnvironment.code, 1);
   assert.match(unknownEnvironment.stderr, /^pat-a-mat: unknown_environment: /m);
 
+  // Ticket 33: `--epic` reaches the daemon, which refuses it on any Workflow but multi-task.
+  const epicOnOneShot = await cli.run(["launch", "--prompt", "x", "--model", "faux/m1", "--epic", "m3-github"]);
+  assert.equal(epicOnOneShot.code, 1);
+  assert.equal((JSON.parse(epicOnOneShot.stdout) as { error: { code: string } }).error.code, "invalid_request");
+  assert.match(epicOnOneShot.stderr, /^pat-a-mat: invalid_request: .*`epic` runs an epic with the multi-task Workflow/m);
+
   // A prompt file that is not there: exit 1, and nothing was sent.
   const missingFile = await cli.run(["launch", "--prompt-file", path.join(dir, "no-such-prompt.txt"), "--model", "faux/m1"]);
   assert.equal(missingFile.code, 1);

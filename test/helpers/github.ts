@@ -64,6 +64,15 @@ export const GH_RECORDING_NAME = ".gh-invocations";
  * and `gh api …/issues/<n>/dependencies/blocked_by -F issue_id=<id>` succeeds.
  * The recording's `OUT` line is what the invocation printed, so a test can read
  * which number a create call returned without guessing.
+ *
+ * Ticket 33's `pr create`: the pull request's number is the digits the `--head`
+ * branch ends in (`--head issue/7` answers `…/pull/7`, `--head feature/t30`
+ * answers `…/pull/1`), in `example/repo`. An epic's three issue workers sit in
+ * three Containers with three separate recordings (each Agent records into its
+ * own scratch), so the number cannot come from a counter beside the recording:
+ * it comes from the branch, which is `issue/<issue number>` for every issue
+ * worker. Nothing ever contacts GitHub: the URL only names the pull request the
+ * fake API's canned `pulls` answers for.
  */
 export const FAKE_GH_SCRIPT = `#!/bin/sh
 # pat-a-mat test fake gh (tickets 30 and 32): records every invocation, answers plausibly.
@@ -76,7 +85,20 @@ case "$1 $2" in
     out="gh version 2.0.0 (pat-a-mat fake gh)"
     ;;
   "pr create")
-    out="https://github.com/example/repo/pull/1"
+    # Ticket 33: the pull request's number is the number the head branch ends
+    # in (--head issue/7 -> pull request 7), else 1. Deterministic the same way
+    # in every Container, so three issue workers of one epic -- three
+    # Containers with three separate recordings -- get three different pull
+    # requests without ever sharing a counter.
+    head=""
+    prev=""
+    for a in "$@"; do
+      if [ "$prev" = "--head" ]; then head="$a"; fi
+      prev="$a"
+    done
+    n="\${head##*/}"
+    case "$n" in ''|*[!0-9]*) n=1 ;; esac
+    out="https://github.com/example/repo/pull/$n"
     ;;
   "pr list")
     out="[]"
@@ -466,6 +488,12 @@ export interface FakeIssue {
   /** The repository it lives in; `example/project` when absent. */
   owner?: string;
   repo?: string;
+  /**
+   * The numbers of the issues that block this one (ticket 33): what
+   * `GET /repos/<o>/<r>/issues/<n>/dependencies/blocked_by` answers with — the
+   * issues themselves, as GitHub does.
+   */
+  blockedBy?: number[];
 }
 
 /** A canned pull request the fake GitHub API serves (ticket 31). */
@@ -500,6 +528,19 @@ export interface FakeGitHub {
   /** The bearer token every request must carry; anything else is answered `401`. */
   token: string;
   close(): Promise<void>;
+}
+
+/** One canned issue as the GitHub API answers it. */
+function issueJson(issue: FakeIssue, owner: string, repo: string): Record<string, unknown> {
+  return {
+    number: issue.number,
+    title: issue.title,
+    body: issue.body ?? "",
+    state: issue.state ?? "open",
+    labels: (issue.labels ?? []).map((name) => ({ name })),
+    user: { login: issue.author ?? "octocat" },
+    html_url: `https://github.com/${owner}/${repo}/issues/${issue.number}`,
+  };
 }
 
 /** Start the fake GitHub REST API on the loopback interface. */
@@ -563,6 +604,71 @@ export async function startFakeGitHub(options: {
       );
       return;
     }
+    // GET /repos/<o>/<r>/issues/<n>/dependencies/blocked_by: the issues that
+    // block one issue (ticket 33).
+    const blockedBy = /^\/repos\/([^/]+)\/([^/]+)\/issues\/(\d+)\/dependencies\/blocked_by$/.exec(url.pathname);
+    if (blockedBy !== null) {
+      const key = `${blockedBy[1]}/${blockedBy[2]}#${Number(blockedBy[3])}`;
+      const issue = issues.get(key);
+      if (issue === undefined) {
+        notFound(res);
+        return;
+      }
+      const blockers = (issue.blockedBy ?? [])
+        .map((number) => issues.get(`${blockedBy[1]}/${blockedBy[2]}#${number}`))
+        .filter((entry): entry is FakeIssue => entry !== undefined);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(blockers.map((entry) => issueJson(entry, blockedBy[1] as string, blockedBy[2] as string))));
+      return;
+    }
+    // GET /repos/<o>/<r>/issues?labels=…&state=…: the repository's issues, by
+    // label and state (ticket 33). Pull requests are issues on GitHub; the
+    // fake adds the pulls of this repository that the label filter selects, so
+    // the client's own "a pull request is not an issue" rule is exercised.
+    const list = /^\/repos\/([^/]+)\/([^/]+)\/issues$/.exec(url.pathname);
+    if (list !== null) {
+      const owner = list[1] as string;
+      const repo = list[2] as string;
+      const wantedLabels = (url.searchParams.get("labels") ?? "")
+        .split(",")
+        .map((label) => label.trim())
+        .filter((label) => label !== "");
+      const wantedState = url.searchParams.get("state") ?? "open";
+      const listed: Array<{ number: number; json: Record<string, unknown> }> = [];
+      for (const issue of issues.values()) {
+        if ((issue.owner ?? "example") !== owner || (issue.repo ?? "project") !== repo) continue;
+        const state = issue.state ?? "open";
+        if (wantedState !== "all" && state !== wantedState) continue;
+        const labels = issue.labels ?? [];
+        if (wantedLabels.some((label) => !labels.includes(label))) continue;
+        listed.push({ number: issue.number, json: issueJson(issue, owner, repo) });
+      }
+      // GitHub's issues endpoint answers pull requests too (they are issues with
+      // a `pull_request` field, and no labels here): the client leaves them out.
+      for (const pull of pulls.values()) {
+        if ((pull.owner ?? "example") !== owner || (pull.repo ?? "project") !== repo) continue;
+        if (wantedLabels.length > 0) continue;
+        const state = pull.state ?? "open";
+        if (wantedState !== "all" && state !== wantedState) continue;
+        listed.push({
+          number: pull.number,
+          json: {
+            number: pull.number,
+            title: pull.title,
+            body: "",
+            state,
+            labels: [],
+            user: { login: pull.author ?? "pat-a-mat-bot" },
+            html_url: `https://github.com/${owner}/${repo}/pull/${pull.number}`,
+            pull_request: { url: `https://api.github.com/repos/${owner}/${repo}/pulls/${pull.number}` },
+          },
+        });
+      }
+      listed.sort((a, b) => a.number - b.number);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(listed.map((entry) => entry.json)));
+      return;
+    }
     const match = /^\/repos\/([^/]+)\/([^/]+)\/issues\/(\d+)$/.exec(url.pathname);
     if (match === null) {
       notFound(res);
@@ -575,17 +681,7 @@ export async function startFakeGitHub(options: {
       return;
     }
     res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(
-      JSON.stringify({
-        number: issue.number,
-        title: issue.title,
-        body: issue.body ?? "",
-        state: issue.state ?? "open",
-        labels: (issue.labels ?? []).map((name) => ({ name })),
-        user: { login: issue.author ?? "octocat" },
-        html_url: `https://github.com/${match[1]}/${match[2]}/issues/${issue.number}`,
-      }),
-    );
+    res.end(JSON.stringify(issueJson(issue, match[1] as string, match[2] as string)));
   });
   const port = await new Promise<number>((resolve, reject) => {
     server.once("error", reject);

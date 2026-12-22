@@ -218,6 +218,7 @@ test("a wrong command line is a usage error: exit code 2 and a message on stderr
     [["launch", "--prompt", "", "--model", "faux/m1"], /--prompt must not be empty/],
     [["launch", "--prompt", "a"], /launch needs --model <provider\/model>/],
     [["launch", "--prompt", "a", "--model", "faux/m1", "--workflow", "best-of-n"], /unknown Workflow: best-of-n/],
+    [["launch", "--prompt", "a", "--model", "faux/m1", "--epic"], /--epic needs a value: --epic <slug>/],
     [["launch", "--prompt", "a", "--model", "faux/m1", "--source", "carrier-pigeon"], /unknown --source kind/],
     [["launch", "--prompt", "a", "--model", "faux/m1", "--source", "clone"], /--source clone needs --clone-url/],
     [["launch", "--prompt", "a", "--model", "faux/m1", "--source", "host-path"], /--source host-path needs --host-path/],
@@ -246,7 +247,7 @@ test("a wrong command line is a usage error: exit code 2 and a message on stderr
 });
 
 test("every Workflow name the CLI accepts is one the API schema knows", () => {
-  assert.deepEqual([...WORKFLOW_NAMES], ["one-shot", "planned-one-shot", "multi-task", "planner"]);
+  assert.deepEqual([...WORKFLOW_NAMES], ["one-shot", "planned-one-shot", "multi-task", "planner", "epic-issue"]);
   for (const name of WORKFLOW_NAMES) assert.equal(typeof name, "string");
 });
 

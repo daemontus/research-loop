@@ -48,6 +48,7 @@ const PR_URL = "https://github.com/example/project/pull/7";
 const PR_DRAFT_URL = "https://github.com/example/project/pull/8";
 const PR_OTHER_URL = "https://github.com/example/project/pull/9";
 const ISSUE_URL = "https://github.com/example/project/issues/12";
+const ISSUE_OTHER_URL = "https://github.com/example/project/issues/13";
 
 /** A Container runtime that never starts a Container: every turn calls control tools only. */
 const fakeRuntime: ContainerRuntime = {
@@ -129,7 +130,12 @@ async function harness(
       { number: 8, title: "Draft the widget", state: "open", merged: false, draft: true },
       { number: 9, title: "Another pull request", state: "open", merged: false, draft: false },
     ],
-    issues: [{ number: 12, title: "Crash on empty input" }],
+    // Ticket 33: an Agent may hold one issue Binding beside its pull request
+    // Binding, so a second issue is what a second issue Binding is refused as.
+    issues: [
+      { number: 12, title: "Crash on empty input" },
+      { number: 13, title: "Crash on a huge input" },
+    ],
   });
   const events = new FakeEventSource();
   const logs: string[] = [];
@@ -588,13 +594,19 @@ test("watch refuses cleanly without a Git identity, with a malformed reference a
   assert.deepEqual(h.factory.bindings(), [], "no refused watch stored a Binding");
 });
 
-test("an Agent holds one Binding: watching another pull request is refused, watching the same one changes nothing", async (t) => {
+test("an Agent holds one Binding per kind: a second pull request is refused, its issue Binding sits beside it, and watching the same resource changes nothing", async (t) => {
   const h = await harness(t);
   const sessionId = await h.launch("one-binding", [
     { text: "Binding.", toolCalls: [{ name: "watch", arguments: { github: "pr", ref: PR_URL } }] },
     { text: "Watching the same one again.", toolCalls: [{ name: "watch", arguments: { github: "pr", ref: PR_URL } }] },
-    { text: "Trying another one.", toolCalls: [{ name: "watch", arguments: { github: "pr", ref: PR_OTHER_URL } }] },
-    { text: "Trying an issue instead.", toolCalls: [{ name: "watch", arguments: { github: "issue", ref: ISSUE_URL } }] },
+    { text: "Trying another pull request.", toolCalls: [{ name: "watch", arguments: { github: "pr", ref: PR_OTHER_URL } }] },
+    // Ticket 33: an Agent may hold one issue Binding beside its pull request
+    // Binding (an epic's issue worker is bound to its issue and its own pull
+    // request), so watching an issue is accepted here — and a second issue is
+    // refused, as a second pull request is.
+    { text: "Binding an issue too.", toolCalls: [{ name: "watch", arguments: { github: "issue", ref: ISSUE_URL } }] },
+    { text: "Binding the same issue again.", toolCalls: [{ name: "watch", arguments: { github: "issue", ref: ISSUE_URL } }] },
+    { text: "Trying another issue.", toolCalls: [{ name: "watch", arguments: { github: "issue", ref: ISSUE_OTHER_URL } }] },
     {
       text: "Waiting.",
       toolCalls: [{ name: "wait", arguments: { for: ["github_state"] } }],
@@ -604,21 +616,38 @@ test("an Agent holds one Binding: watching another pull request is refused, watc
   const results = h
     .transcript(sessionId)
     .filter((entry) => entry.role === "toolResult" && (entry.message as { toolName?: string }).toolName === "watch");
-  assert.equal(results.length, 4, `four watch results: ${results.map((entry) => textOf(entry)).join(" | ")}`);
+  assert.equal(results.length, 6, `six watch results: ${results.map((entry) => textOf(entry)).join(" | ")}`);
   assert.equal(isError(results[0] as TranscriptEntry), false, "the first watch is accepted");
   assert.equal(isError(results[1] as TranscriptEntry), false, "watching the same pull request again is accepted");
   assert.match(textOf(results[1] as TranscriptEntry), /^Watching pull request https:\/\/github\.com\/example\/project\/pull\/7/);
   assert.equal(isError(results[2] as TranscriptEntry), true, "a second pull request is refused");
   assert.match(textOf(results[2] as TranscriptEntry), /this Agent is already bound to https:\/\/github\.com\/example\/project\/pull\/7/);
-  assert.equal(isError(results[3] as TranscriptEntry), true, "an issue instead is refused too");
-  assert.match(textOf(results[3] as TranscriptEntry), /already bound to https:\/\/github\.com\/example\/project\/pull\/7/);
-  // One Binding, one "PR ready for review" (the repeat observed the same pull
-  // request and the dedupe key held).
-  assert.equal(h.factory.bindings().length, 1);
-  assert.equal(bindingOf(h, sessionId).number, 7);
+  assert.equal(isError(results[3] as TranscriptEntry), false, "an issue Binding sits beside the pull request Binding");
+  assert.match(textOf(results[3] as TranscriptEntry), /^Watching issue https:\/\/github\.com\/example\/project\/issues\/12/);
+  assert.equal(isError(results[4] as TranscriptEntry), false, "watching the same issue again is accepted");
+  assert.equal(isError(results[5] as TranscriptEntry), true, "a second issue is refused");
+  assert.match(textOf(results[5] as TranscriptEntry), /this Agent is already bound to https:\/\/github\.com\/example\/project\/issues\/12/);
+  assert.match(textOf(results[5] as TranscriptEntry), /it may hold one pull request Binding and one issue Binding/);
+  // One Binding per kind, and one "PR ready for review" (the repeat observed
+  // the same pull request and the dedupe key held).
+  assert.deepEqual(
+    h.factory.bindings(sessionId).map((binding) => `${binding.kind}#${binding.number}:${binding.agent}`).sort(),
+    ["issue#12:worker", "pr#7:worker"],
+    "the Agent holds one pull request Binding and one issue Binding",
+  );
+  assert.equal(
+    h.factory.bindings(sessionId).find((binding) => binding.kind === "pr")?.number,
+    7,
+  );
   assert.equal(h.notifications(sessionId).filter((notification) => notification.kind === "pr_ready").length, 1);
   const pulls = h.api.requests.filter((request) => request.path.startsWith("/repos/example/project/pulls/"));
   assert.equal(pulls.length, 3, "the same pull request was read twice and the other one once; the issue was never read");
+  const issueReads = h.api.requests.filter((request) => /\/issues\/\d+$/.test(request.path));
+  assert.equal(
+    issueReads.length,
+    3,
+    "each accepted watch reads its resource first: issue #12 twice (bound, then watched again) and #13 once (refused)",
+  );
 });
 
 test("a draft pull request is bound without a ready-for-review notification, and an issue Binding is not a pull request", async (t) => {

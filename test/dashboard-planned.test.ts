@@ -113,8 +113,10 @@ test("the Dashboard shows a planned one-shot Session's Plan with a status per ta
     .locator("option")
     .evaluateAll((options: Array<{ value: string }>) => options.map((option) => option.value));
   assert.deepEqual(
+    // Ticket 33 adds the `epic-issue` Workflow (one issue of an epic, one pull
+    // request) to the built-ins the select lists.
     workflows,
-    ["one-shot", "planned-one-shot", "multi-task", "planner"],
+    ["one-shot", "planned-one-shot", "multi-task", "planner", "epic-issue"],
     "the select lists the built-in Workflows",
   );
   assert.equal(await page.getByTestId("launch-workflow").inputValue(), "one-shot", "the one-shot stays the default");

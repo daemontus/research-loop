@@ -167,6 +167,7 @@ function fakeHost(options: {
         plans.push(plan === null ? null : (JSON.parse(JSON.stringify(plan)) as Plan));
       },
       saveIssueSet: async () => {},
+      epic: { graph: () => null, validateStart: () => null, bindingOf: () => null },
     },
   };
   return { host, phases, statuses, logs, effects, finalApprovals, plans };

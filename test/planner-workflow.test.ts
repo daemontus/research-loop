@@ -179,6 +179,7 @@ function fakeHost(options: {
         // A snapshot: the Workflow mutates its own data as it goes.
         issueSets.push(issueSet === null ? null : (JSON.parse(JSON.stringify(issueSet)) as IssueSet));
       },
+      epic: { graph: () => null, validateStart: () => null, bindingOf: () => null },
     },
   };
   return { host, phases, statuses, logs, effects, finalApprovals, issueSets };

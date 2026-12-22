@@ -189,6 +189,7 @@ function fakeHost(options: {
         effects.push({ effect: "savePlan", args: [plan] });
       },
       saveIssueSet: async () => {},
+      epic: { graph: () => null, validateStart: () => null, bindingOf: () => null },
       skillLookup: (name) => {
         effects.push({ effect: "skillLookup", args: [name] });
         return { library: null, inSession: false };

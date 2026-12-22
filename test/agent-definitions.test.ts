@@ -474,6 +474,21 @@ test("the API lists, edits, resets and deletes definitions, and serves the Workf
         defaultBindings: { planner: "planner", reviewer: "reviewer" },
         options: [],
       },
+      // Ticket 33: the epic-issue Workflow — one issue of an epic, one pull
+      // request, bound until the human merges it.
+      {
+        name: "epic-issue",
+        title:
+          "Epic issue: a worker implements one GitHub issue on a branch, its reviewer accepts the work, then the " +
+          "worker opens one pull request, stays bound to it and finishes when the human merges or closes it. " +
+          "Nothing merges automatically.",
+        slots: [
+          { id: "worker", role: "worker", name: "Issue worker" },
+          { id: "reviewer", role: "reviewer", name: "Reviewer" },
+        ],
+        defaultBindings: { worker: "worker", reviewer: "reviewer" },
+        options: [],
+      },
     ],
   });
   await expectError(await postJson(`${daemon.url}/api/workflows`, daemon.token, {}), 405, "method_not_allowed");

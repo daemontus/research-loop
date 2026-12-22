@@ -104,6 +104,7 @@ function sessionOf(id: string, status = "worker_working"): Session {
     bindings: [],
     plan: null,
     issueSet: null,
+    epic: null,
     // The Tiers and the Subagent tree are ticket 20's fields, and the Workflow
     // options are ticket 21's; the hub only carries them along.
     tiers: [],
