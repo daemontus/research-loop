@@ -10,5 +10,5 @@
 - The reviewer approves the issue set before anything is created.
 
 **Acceptance criteria**
-- [ ] End-to-end test with the fake `gh`: the approved plan creates the expected issues, labels and dependency edges in dependency order.
+- [x] End-to-end test with the fake `gh`: the approved plan creates the expected issues, labels and dependency edges in dependency order.
 
