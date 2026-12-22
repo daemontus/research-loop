@@ -158,6 +158,7 @@ function fakeHost(handoffs: Record<string, Handoff>): Recorded {
       return { ok: true, name: proposal.name, description: "a skill" };
     },
     savePlan: async () => {},
+    saveIssueSet: async () => {},
     skillLookup: () => ({ library: null, inSession: false }),
     validateSkillProposal: () => null,
     validateSubagentProposal: () => null,
@@ -318,6 +319,7 @@ function probeHostMembers(): Record<string, unknown> {
     deleteNotes: async () => {},
     installSkill: async (proposal: SkillProposal): Promise<SkillInstallOutcome> => ({ ok: false, error: proposal.name }),
     savePlan: async () => {},
+    saveIssueSet: async () => {},
     skillLookup: () => ({ library: null, inSession: false }),
     validateSkillProposal: () => null,
     validateSubagentProposal: () => null,

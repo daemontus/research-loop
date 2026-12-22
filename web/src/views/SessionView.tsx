@@ -12,6 +12,7 @@ import {
 import { costLabel, formatTokens, requestsLabel, tokenBreakdown, tokensLabel } from "../cost.ts";
 import { useEventView, type EventClient, type ResyncInfo } from "../events.ts";
 import { formatBytes, isTerminalStatus, reviewSummary, skipsSessionPage, timeLabel } from "../format.ts";
+import { IssueSetView } from "./IssueSetView.tsx";
 import { PlanView } from "./PlanView.tsx";
 import { SessionControls } from "./SessionControls.tsx";
 import { SessionRetention } from "./SessionRetention.tsx";
@@ -466,6 +467,18 @@ export function SessionView({ token, sessionId, events, onOpenTranscript, onBack
                 </p>
               ) : (
                 <PlanView plan={session.plan} />
+              )}
+            </section>
+
+            <h3>Issue set</h3>
+            <section className="plans" data-testid="issue-sets">
+              {session.issueSet === null ? (
+                <p className="muted" data-testid="issue-sets-empty">
+                  No issue set for this Session. A planner Session turns its goal into GitHub issues here, for the
+                  reviewer to approve before anything is created.
+                </p>
+              ) : (
+                <IssueSetView issueSet={session.issueSet} />
               )}
             </section>
 

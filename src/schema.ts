@@ -185,7 +185,12 @@ export type UsageReport = Static<typeof UsageReport>;
  * `--workflow` check (`WORKFLOW_NAMES`, below) — reads it from here.
  */
 export const WorkflowName = Type.Union(
-  [Type.Literal("one-shot"), Type.Literal("planned-one-shot"), Type.Literal("multi-task")],
+  [
+    Type.Literal("one-shot"),
+    Type.Literal("planned-one-shot"),
+    Type.Literal("multi-task"),
+    Type.Literal("planner"),
+  ],
   { $id: "WorkflowName" },
 );
 export type WorkflowName = Static<typeof WorkflowName>;
@@ -222,6 +227,12 @@ export const WORKFLOW_NAMES: readonly WorkflowName[] = WorkflowName.anyOf.map(
  * run (its own `worker_working`, `reviewer_reviewing`, ... and `completed`,
  * `failed` or `aborted`), not the Session's status.
  *
+ * The planner Workflow (ticket 32) adds `planner_planning` (the planner is
+ * collecting its issue set), `reviewer_issue_review` (the reviewer approves
+ * the issue set or asks for changes) and `planner_creating` (the planner
+ * creates the approved issues on GitHub). It shares `awaiting_final_approval`
+ * and the terminal states with the others.
+ *
  * `completed`, `failed` and `aborted` are terminal: a Session in one of them
  * never runs again. Pausing is not a status but the `paused` flag of a
  * Session, so a paused Session still says which phase it is paused in.
@@ -237,6 +248,9 @@ export const SessionStatus = Type.Union(
     Type.Literal("reviewer_task_review"),
     Type.Literal("reviewer_amendment_review"),
     Type.Literal("orchestrator_working"),
+    Type.Literal("planner_planning"),
+    Type.Literal("reviewer_issue_review"),
+    Type.Literal("planner_creating"),
     Type.Literal("awaiting_final_approval"),
     Type.Literal("completed"),
     Type.Literal("failed"),
@@ -796,6 +810,112 @@ export const Plan = Type.Object(
 );
 export type Plan = Static<typeof Plan>;
 
+// ---------------------------------------------------------------------------
+// Issue sets (ticket 32): what the planner Workflow turns a goal into
+// ---------------------------------------------------------------------------
+
+/**
+ * The status of an issue set as a whole (ticket 32): `draft` while the planner
+ * collects the issues, `in_review` while the reviewer decides the set,
+ * `changes_requested` when the reviewer sent it back, `approved` once the
+ * reviewer approved it (the planner may now create the issues on GitHub), and
+ * `created` once every issue of the set exists on GitHub with its number.
+ *
+ * **Nothing is created on GitHub before `approved`**: an approval names the
+ * version of the set it approves, and a set that went back for changes is a
+ * new version the reviewer has not seen.
+ */
+export const IssueSetStatus = Type.Union(
+  [
+    Type.Literal("draft"),
+    Type.Literal("in_review"),
+    Type.Literal("changes_requested"),
+    Type.Literal("approved"),
+    Type.Literal("created"),
+  ],
+  { $id: "IssueSetStatus" },
+);
+export type IssueSetStatus = Static<typeof IssueSetStatus>;
+
+/** An issue's id inside its issue set: one short, safe token (`i1`, `store-store`), unique in the set. */
+export const IssueId = Type.String({
+  pattern: "^[A-Za-z0-9][A-Za-z0-9_-]{0,31}$",
+  maxLength: 32,
+  description: "the issue's id inside the set: letters, digits, dashes and underscores, at most 32 characters",
+  $id: "IssueId",
+});
+
+/** The epic's short name: a lowercase slug the epic's GitHub label is built from (`epic/<slug>`). */
+export const IssueSetEpicSlug = Type.String({
+  pattern: "^[a-z0-9][a-z0-9-]{0,31}$",
+  maxLength: 32,
+  description: "the epic's short name, lowercase letters, digits and dashes (e.g. `m3-github`)",
+  $id: "IssueSetEpicSlug",
+});
+
+/** Where an issue of the set ended up on GitHub, once the planner created it (ticket 32). */
+export const IssueCreated = Type.Object(
+  {
+    number: Type.Integer({ minimum: 1, description: "the issue's number in the repository (`#<number>`)" }),
+  },
+  { $id: "IssueCreated", additionalProperties: false },
+);
+export type IssueCreated = Static<typeof IssueCreated>;
+
+/**
+ * One issue of an issue set (ticket 32): a tracer-bullet slice of the goal —
+ * a title, what done looks like, concrete acceptance criteria, its own labels
+ * and the issues of the same set that block it. `created` is null until the
+ * planner created the issue on GitHub (after the reviewer approved the set).
+ */
+export const IssueSetIssue = Type.Object(
+  {
+    id: IssueId,
+    title: Type.String({ minLength: 1, maxLength: 200, description: "one line: the issue's title on GitHub" }),
+    description: Type.String({ minLength: 1, maxLength: 4000, description: "what the issue asks for" }),
+    acceptanceCriteria: Type.Array(Type.String(), {
+      description: "what must be true when the issue is done, one line each (at least one)",
+    }),
+    labels: Type.Array(Type.String(), {
+      description: "the issue's own labels; the epic's labels are added to every issue of the set",
+    }),
+    dependsOn: Type.Array(IssueId, {
+      description: "the ids of the issues of this set that block it (native blocked-by links on GitHub)",
+    }),
+    created: Type.Union([IssueCreated, Type.Null()], {
+      description: "the issue this became on GitHub; null until the planner created it",
+    }),
+  },
+  { $id: "IssueSetIssue", additionalProperties: false },
+);
+export type IssueSetIssue = Static<typeof IssueSetIssue>;
+
+/**
+ * An **issue set** (ticket 32): the planner Workflow's plan — the GitHub
+ * issues a goal becomes, grouped under an epic label (`epic` and
+ * `epic/<epic>`), with the dependency edges between them. It is the Session's
+ * issue set (`Session.issueSet`). `version` is 1 from the first
+ * `begin_issue_set` and goes up by one each time the planner starts the set
+ * over (after a changes round).
+ */
+export const IssueSet = Type.Object(
+  {
+    version: Type.Integer({
+      minimum: 1,
+      description: "1 from the first begin_issue_set; one more each time the planner starts the set over",
+    }),
+    status: IssueSetStatus,
+    epic: IssueSetEpicSlug,
+    title: Type.String({ maxLength: 200, description: "the epic's title, from `begin_issue_set`" }),
+    summary: Type.String({ maxLength: 2000, description: "what the epic is for, from `begin_issue_set`" }),
+    issues: Type.Array(IssueSetIssue, {
+      description: "the issues of the set, in the order the planner added them",
+    }),
+  },
+  { $id: "IssueSet", additionalProperties: false },
+);
+export type IssueSet = Static<typeof IssueSet>;
+
 /**
  * The result a Subagent handed back to its parent: the accepted result of the
  * child Workflow (`workflow.result`, e.g. the worker's `submit_result`).
@@ -971,6 +1091,12 @@ export const Session = Type.Object(
       description:
         "the Plan of a planned one-shot Session (ticket 19), with a status per task; null for a Workflow that has " +
         "no Plan (one-shot) and until the worker's first `begin_plan`",
+    }),
+    issueSet: Type.Union([IssueSet, Type.Null()], {
+      description:
+        "the issue set of a planner Session (ticket 32): the GitHub issues a goal becomes, with their epic label, " +
+        "their dependency edges and — once they exist — their numbers; null for a Workflow that has no issue set " +
+        "and until the planner's first `begin_issue_set`",
     }),
     tiers: Type.Array(Tier, {
       description:
@@ -2441,6 +2567,10 @@ export type TranscriptSource = Static<typeof TranscriptSource>;
  * continue in the fresh context). They are the only entries that carry a
  * `handoffId`, they are inserted by the Factory in that order, and they are
  * what a recovered Agent replays in place of the history the handoff dropped.
+ *
+ * Ticket 32's planner Workflow adds `issues` (the planner's issue-set phase),
+ * `issue-review` (the reviewer approves the issue set or asks for changes) and
+ * `issue-creation` (the planner creates the approved issues on GitHub).
  */
 export const TranscriptPurpose = Type.Union(
   [
@@ -2463,6 +2593,9 @@ export const TranscriptPurpose = Type.Union(
     Type.Literal("handoff-note"),
     Type.Literal("handoff-state"),
     Type.Literal("handoff-continue"),
+    Type.Literal("issues"),
+    Type.Literal("issue-review"),
+    Type.Literal("issue-creation"),
   ],
   { $id: "TranscriptPurpose" },
 );

@@ -21,9 +21,10 @@
  *   `TransitionContext`, `ValidateContext`, `FinalApprovalContext`,
  *   `TerminalLogContext`, `OpeningMessage`, `OpeningPurpose`);
  * - **the Factory's effects**: `WorkflowHost` (`checkpoint`, `integrate`,
- *   `deleteNotes`, `installSkill`, `skillLookup`, `savePlan`,
+ *   `deleteNotes`, `installSkill`, `skillLookup`, `savePlan`, `saveIssueSet`,
  *   `validateSkillProposal`, `validateSubagentProposal`, `runSubagent`,
- *   `runSubagents`, `options`, `limits`, `log`) and their payloads
+ *   `runSubagents`, `startSubagents`, `subagentOutcomes`, `options`, `limits`,
+ *   `log`) and their payloads
  *   (`SkillProposal`, `SkillInstallOutcome`, `SkillProposalContext`,
  *   `SubagentRequest`, `SubagentOutcome`, `SubagentProposalContext`);
  * - **the engine**: `runWorkflow`, `WorkflowEngineHost` (the Factory's side of
@@ -36,7 +37,8 @@
  * The built-in Workflows are not re-exported here (this module imports
  * nothing from them, so a Workflow module can import it without a cycle):
  * `BUILTIN_WORKFLOWS`, `WorkflowRegistry` and `workflowInfoOf` are in
- * `registry.ts`, and the Plan model is in `plan.ts`.
+ * `registry.ts`, the Plan model is in `plan.ts` and the planner Workflow's
+ * issue-set model is in `issue-set.ts`.
  *
  * `docs/v2/workflows.md` is the guide; its example is compiled by
  * `test/workflow-author-api.test.ts`, which also checks that every name

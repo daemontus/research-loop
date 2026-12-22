@@ -68,3 +68,7 @@ it names. A merge or a close ends your Binding: hand your result back and stop.
   failing run and reading its log.
 - [Linking issues](issues.md) — closing keywords in a PR body, reading an
   issue, commenting on one.
+- [Creating an epic's issue set](issue-sets.md) — an epic's labels, creating
+  its issues in dependency order and linking each one to the issues that block
+  it with a native blocked-by dependency (the blocker's issue id, not its
+  number).

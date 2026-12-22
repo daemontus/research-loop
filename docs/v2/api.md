@@ -5564,6 +5564,223 @@ draft raises nothing: `watch`'s accepted text says so.
   folder grew `watching.md`), `test/jobs-unit.test.ts` + `test/usage-cost.test.ts`
   (`SCHEMA_VERSION` 23).
 
+## The planner Workflow (ticket 32)
+
+`planner` is the fourth built-in Workflow. A **planner** and a **reviewer**
+turn the Session's goal into a set of **GitHub issues** — the epic label on
+every issue, native blocked-by dependency edges between them, and the
+tracer-bullet slices of the `to-tickets` style with concrete acceptance
+criteria. **Nothing is created on GitHub before the reviewer approves the issue
+set.**
+
+| Slot | Role | Overlay | Default binding |
+| --- | --- | --- | --- |
+| `planner` | `planner` | **`read-only`** | the bundled `planner` definition |
+| `reviewer` | `reviewer` | `scratch` | the bundled `reviewer` definition |
+
+A launch must have a **Git identity** (`identity`, or a Project that has one):
+the issues are created with `gh` as that identity, and without one the launch
+is `400 identity_required` before anything exists. An identity also gives the
+Session the bundled `github` skill, the identity's token Secret (`GH_TOKEN`, on
+every tool exec and redacted everywhere) and the Project's repository as the
+Sandbox — the repository the planner reads in its read-only view. A planner
+Session therefore always looks like this:
+
+```json
+{
+  "workflow": "planner",
+  "bindings": {
+    "planner": { "definition": "planner" },
+    "reviewer": { "definition": "reviewer" }
+  },
+  "project": "planner-project",
+  "identity": "pat-a-mat-bot"
+}
+```
+
+The bundled `planner` definition allows `bash` beside its read tools: `gh` is
+how the issues are created. Its Slot is `read-only` by construction
+(`SlotSpec.overlay`), so every phase mounts a throw-away view of the Sandbox
+read-only and nothing the planner runs can change the repository it reads.
+(An Operator whose data directory was seeded before ticket 32 still has the old
+`planner.md` without `bash`; `POST /api/agent-definitions/planner/reset` puts
+the bundled one back.)
+
+### States, control tools and arguments
+
+| State | Slot | Legal tools | Opening (`purpose`) |
+| --- | --- | --- | --- |
+| `planner_planning` | `planner` | `begin_issue_set`, `add_issues`, `submit_issue_set` | `issues` |
+| `reviewer_issue_review` | `reviewer` | `approve_issue_set`, `request_issue_changes` | `issue-review` |
+| `planner_creating` | `planner` | `issues_created` | `issue-creation` |
+| `awaiting_final_approval` | — | — | — |
+| `completed` / `failed` / `aborted` | — | — | — |
+
+| Tool | Role | Arguments |
+| --- | --- | --- |
+| `begin_issue_set` | planner | `{ epic, title, summary }` — starts (or restarts) the set: a new version, `draft`, no issues. `epic` is a lowercase slug (`m3-github`) the epic's label is built from |
+| `add_issues` | planner | `{ issues: [{ id, title, description, acceptanceCriteria: [string], labels?, dependsOn? }] }` — appends issues, in order |
+| `submit_issue_set` | planner | `{ note? }` — hands the set to the reviewer (`in_review`) |
+| `approve_issue_set` | reviewer | `{ version, feedback }` — approves **that version** of the set; the planner then creates the issues |
+| `request_issue_changes` | reviewer | `{ feedback, required: [string] }` — sends the set back (`changes_requested`); a review rejection (ticket 22) |
+| `issues_created` | planner | `{ issues: [{ id, number }], note? }` — one entry per issue of the approved set, with the number GitHub gave it |
+
+A legal call ends the Agent's turn. Every illegal call is a `Correction:` that
+changes nothing, exactly as in the other Workflows; a turn without a control
+tool is nudged (three times at most).
+
+**The issue set's own rules** (each refusal is a `Correction:`):
+
+- an issue is `{ id, title, description, acceptanceCriteria: [string], labels:
+  [string], dependsOn: [string], created }`. `id` is letters, digits, dashes and
+  underscores, at most 32 characters, and unique in the set; `title` (≤ 200),
+  `description` (≤ 4000) and at least one acceptance criterion (each ≤ 300,
+  at most 20) must not be empty; a label is one line of letters, digits, spaces
+  and `._/-` (≤ 50), at most 10 of its own per issue;
+- a set holds at most **20 issues**; `add_issues` that would exceed it is
+  refused;
+- every `dependsOn` names an issue **of this set** — one already added or one
+  of the same chunk. A self-dependency, an unknown id, and a cycle (direct or
+  indirect, inside the chunk or across the chunk and the set) are refused: a
+  set must always be creatable in dependency order;
+- `begin_issue_set` needs `epic` (a slug), `title` (≤ 200) and `summary` (≤
+  2000); `submit_issue_set` needs at least one issue; `add_issues` and
+  `submit_issue_set` are refused before `begin_issue_set`, while the set is with
+  the reviewer, and once it is approved;
+- `approve_issue_set` must name the **version that stands**: an approval of any
+  other version is refused, so an approval can never land on a set the reviewer
+  did not read. A set that went back for changes is `changes_requested`; the
+  planner's next `begin_issue_set` starts a new version;
+- `issues_created` must name every issue of the approved set exactly once, each
+  with a positive whole number, and only when the set is `approved` at the
+  version the reviewer approved.
+
+**The label scheme.** Every issue of a set carries two labels — `epic` (it is
+part of an epic) and `epic/<epic>` (which epic, e.g. `epic/m3-github`) — plus
+the labels the planner gave that issue. The epic's labels are the Workflow's:
+an issue's own `labels` never replace them.
+
+**The dependency edges** are GitHub's **native issue dependencies**. A dependent
+issue is linked to each of its blockers with
+
+```sh
+gh api "repos/$repo/issues/<dependent number>/dependencies/blocked_by" -X POST -F issue_id=<blocker id>
+```
+
+where `<blocker id>` is the blocker's global **issue id**, which is read from
+the issue the blocker's create call made —
+`gh api "repos/$repo/issues/<blocker number>" --jq .id` — and **not** its
+number. That is why the issues are created in dependency order: a blocker
+exists, with a number, before anything it blocks is created.
+
+**How the issues are created.** The reviewer's approval moves the Session into
+`planner_creating`, whose opening message carries the approved set in
+**dependency order** and the exact commands:
+
+```sh
+repo=$(gh repo view --json nameWithOwner --jq .nameWithOwner)
+gh label create 'epic' --force --repo "$repo"
+gh label create 'epic/<epic>' --force --repo "$repo"
+# for each issue, in dependency order:
+url=$(gh issue create --repo "$repo" --title '<title>' --label 'epic' --label 'epic/<epic>' \
+  --body-file - <<'PAT_A_MAT_ISSUE_BODY'
+<the body: the description, the acceptance criteria as a checklist, the epic>
+PAT_A_MAT_ISSUE_BODY
+)
+number=${url##*/}
+# then, for each issue that blocks it:
+blocker=$(gh api "repos/$repo/issues/<blocker number>" --jq .id)
+gh api "repos/$repo/issues/$number/dependencies/blocked_by" -X POST -F issue_id="$blocker"
+```
+
+The planner runs them in its Container with `gh` — the Factory never calls the
+GitHub REST API for this. `issues_created` reports the number each issue got;
+the set becomes `created` with a `created: { number }` per issue, and the
+Session enters `awaiting_final_approval` (or `completed` with the launch's
+`autoApproveFinal`). A Session fails after 25 rounds of issue-set changes.
+
+### `Session.issueSet`
+
+Every Session record has an `issueSet` field: the planner Session's issue set,
+or `null` (every other Workflow, and until the planner's first
+`begin_issue_set`). Schema version **24** adds the column (`sessions.issue_set`).
+
+```json
+{
+  "version": 2,
+  "status": "created",
+  "epic": "m3-github",
+  "title": "M3: GitHub",
+  "summary": "The layering: store, Checkpoints, Integration.",
+  "issues": [
+    {
+      "id": "i1",
+      "title": "Add the layered store",
+      "description": "Build the Layer store the rest of the epic stands on.",
+      "acceptanceCriteria": ["a Layer is written once and never changed"],
+      "labels": ["store"],
+      "dependsOn": [],
+      "created": { "number": 1 }
+    },
+    {
+      "id": "i2",
+      "title": "Freeze a Checkpoint from an Overlay",
+      "description": "…",
+      "acceptanceCriteria": ["a Checkpoint is a delta Layer"],
+      "labels": ["store"],
+      "dependsOn": ["i1"],
+      "created": { "number": 2 }
+    }
+  ]
+}
+```
+
+- `version` is 1 from the first `begin_issue_set` and goes up by one each time
+  the planner starts the set over (after a changes round);
+- `status` is `draft` (collecting), `in_review` (with the reviewer),
+  `changes_requested`, `approved` (the reviewer approved the version that
+  stands — the planner may create the issues) or `created` (every issue exists
+  and has its number);
+- `issues` is in the order the planner added them; the **creation** order is
+  the dependency order (`dependencyOrder` in `src/workflows/issue-set.ts`:
+  every blocker first, independent issues in the order they were added);
+- `created` is `null` until the issue exists on GitHub, with the number the
+  create call printed.
+
+The issue set is the Workflow's data **and** the Session's record: the
+Workflow's transitions call `host.saveIssueSet` on every change (the store's
+`setSessionIssueSet`), so it moves live in the `session` events of the WebSocket
+and survives a restart. An issue set is stored on the Session (the root
+Workflow run); a Subagent running the planner Workflow keeps its set in its
+own data only.
+
+### What the tests prove (ticket 32)
+
+- `test/planner-workflow.test.ts` — the state machine on the generic engine
+  with a fake host: the chunks, the changes round, the approval of version 2,
+  the creation, the Final approval and the auto-approved path; a **changes
+  round creates nothing** (only `saveIssueSet` is ever called, and
+  `planner_creating` is never entered); every refusal above; the round guard
+  and its deference to `maxReviewRejections`; `dependencyOrder`; the epic label
+  scheme, the issue body and the creation commands, pinned; a recovery replay.
+- `test/planner-factory.test.ts` — a real Factory with a fake Container
+  runtime: `400 identity_required` for a planner Session with no identity; a
+  Project whose Workflow is `planner` accepted and launched; `Session.issueSet`
+  moving `draft → in_review → changes_requested → draft → in_review → approved →
+  created` with **no issue number before the approval**; an unknown `dependsOn`
+  as a `Correction:`; the creation opening in the planner's transcript.
+- `test/planner-e2e.test.ts` — seam 1 end to end (real daemon, real rootless
+  Podman, the fake-`gh` Environment, the git HTTP remote and the loopback fake
+  GitHub REST API, which must stay silent): while the creation phase blocks in
+  `bash` — after the changes round and after the approval — the fake `gh`'s
+  recording does not exist and the REST API has had no request; then the three
+  `gh issue create` calls happen **in dependency order** with the epic labels,
+  each issue's own labels and the body the recipe rendered, and the two
+  `dependencies/blocked_by` calls name the blocker's **issue id** read from
+  `--jq .id` of the issue its create call made; `Session.issueSet` records
+  `#1`, `#2`, `#3`; the planner read the Project's repository in its read-only
+  Container; the token is in no transcript, log, response or recording.
+
 ## Deliberately not here yet
 
 - **Compaction of a handoff's fresh context**: the four SPEC strategies are all

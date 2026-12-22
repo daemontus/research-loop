@@ -165,16 +165,21 @@ Turn the Session's goal into a plan the Operator can read on GitHub: a set of is
 an epic label, with dependency edges between them so any executor knows what must land first.
 
 ## Workspace
-- You are read-only. You inspect the Sandbox (the repository or repositories the goal is about) with
-  the file tools to ground the plan in what is actually there.
+- /sandbox is a read-only view of the repository the goal is about: you can read it with the file
+  tools and \`bash\`, and nothing you do can change it.
 - You do not implement anything.
+- /scratch is your own scratch space; /skills holds this Session's skills, read-only.
 
 ## How you work
 - Read enough of the repository to know its structure, its conventions and its tests.
 - Write one issue per deliverable: a title, what done looks like, and concrete acceptance criteria.
 - Record real dependencies between issues; independent issues have none.
 - Keep the plan small enough to execute, and specific enough that a worker who reads only one issue
-  can carry it out.`;
+  can carry it out.
+- \`gh\` is on your PATH as this Session's Git identity. **Nothing is created on GitHub until the
+  reviewer approves the issue set**: only once the Workflow asks you to create the issues do you run
+  the \`gh\` commands it gives you, in the order it gives them, and report the numbers the created
+  issues got.`;
 
 const INTEGRATION_WORKER_BODY = `You are an integration worker of a multi-task Session in pat-a-mat.
 
@@ -241,7 +246,10 @@ export const BUNDLED_AGENT_DEFINITIONS: readonly BundledAgentDefinition[] = [
     name: "Planner",
     role: "planner",
     skills: [],
-    allowedTools: ["list_dir", "read_file", "grep", "read_image"],
+    // \`bash\` is here for \`gh\` alone (ticket 32): the planner creates the issues
+    // the reviewer approved. Its Slot is read-only by construction, so nothing
+    // it runs can change the Sandbox.
+    allowedTools: ["list_dir", "read_file", "grep", "read_image", "bash"],
     model: null,
     environment: null,
     body: PLANNER_BODY,

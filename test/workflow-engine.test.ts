@@ -188,6 +188,7 @@ function fakeHost(options: {
       savePlan: async (plan) => {
         effects.push({ effect: "savePlan", args: [plan] });
       },
+      saveIssueSet: async () => {},
       skillLookup: (name) => {
         effects.push({ effect: "skillLookup", args: [name] });
         return { library: null, inSession: false };

@@ -114,7 +114,7 @@ test("the Dashboard shows a planned one-shot Session's Plan with a status per ta
     .evaluateAll((options: Array<{ value: string }>) => options.map((option) => option.value));
   assert.deepEqual(
     workflows,
-    ["one-shot", "planned-one-shot", "multi-task"],
+    ["one-shot", "planned-one-shot", "multi-task", "planner"],
     "the select lists the built-in Workflows",
   );
   assert.equal(await page.getByTestId("launch-workflow").inputValue(), "one-shot", "the one-shot stays the default");

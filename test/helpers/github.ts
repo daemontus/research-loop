@@ -51,14 +51,79 @@ RUN apt-get update && apt-get install -y --no-install-recommends git ca-certific
 export const GH_RECORDING_NAME = ".gh-invocations";
 
 /**
- * The scripted fake `gh` (ticket 30): it records the argv it was called with,
- * whether `GH_TOKEN` was set for the call (never its value) and the working
- * directory, then answers plausibly for the handful of commands the bundled
- * `github` skill's recipes run.
+ * The scripted fake `gh` (ticket 30, extended in ticket 32): it records the
+ * argv it was called with, whether `GH_TOKEN` was set for the call (never its
+ * value), the working directory and the first line it answered with, then
+ * answers plausibly for the commands the bundled `github` skill's recipes run.
+ *
+ * Ticket 32's issue-set recipe is answered **deterministically**: `gh repo view`
+ * names `example/project`, `gh label create` succeeds, `gh issue create`
+ * numbers the issues 1, 2, 3 … (a counter beside the recording, so the numbering
+ * survives across invocations) and prints the new issue's URL, `gh api
+ * repos/<o>/<r>/issues/<n> --jq .id` answers the issue's global id `100000 + n`,
+ * and `gh api …/issues/<n>/dependencies/blocked_by -F issue_id=<id>` succeeds.
+ * The recording's `OUT` line is what the invocation printed, so a test can read
+ * which number a create call returned without guessing.
  */
 export const FAKE_GH_SCRIPT = `#!/bin/sh
-# pat-a-mat test fake gh (ticket 30): records every invocation, answers plausibly.
+# pat-a-mat test fake gh (tickets 30 and 32): records every invocation, answers plausibly.
 rec="\${GH_FAKE_RECORD:-/scratch/${GH_RECORDING_NAME}}"
+issued="\${rec}.issues"
+out="fake gh: recorded: $*"
+stdin_body=""
+case "$1 $2" in
+  "--version "* | "version "*)
+    out="gh version 2.0.0 (pat-a-mat fake gh)"
+    ;;
+  "pr create")
+    out="https://github.com/example/repo/pull/1"
+    ;;
+  "pr list")
+    out="[]"
+    ;;
+  "repo view")
+    out="\${GH_FAKE_REPO:-example/project}"
+    ;;
+  "label create")
+    out="label created: \${3:-}"
+    ;;
+  "issue create")
+    # A create that reads its body from stdin (--body-file -) is recorded
+    # with it, so a test can read the issue body the recipe wrote.
+    case " $* " in
+      *" --body-file - "*) stdin_body=$(cat) ;;
+    esac
+    n=0
+    if [ -f "$issued" ]; then n=$(cat "$issued" 2>/dev/null || printf '0'); fi
+    case "$n" in ''|*[!0-9]*) n=0 ;; esac
+    n=$((n + 1))
+    printf '%s\\n' "$n" > "$issued" 2>/dev/null || true
+    repo="\${GH_FAKE_REPO:-example/project}"
+    out="https://github.com/\${repo}/issues/\${n}"
+    ;;
+  "api "*)
+    case "$2" in
+      */dependencies/blocked_by)
+        blocker=""
+        for a in "$@"; do
+          case "$a" in issue_id=*) blocker="\${a#issue_id=}" ;; esac
+        done
+        out="{\\"id\\": \${blocker:-0}}"
+        ;;
+      */issues/*)
+        num="\${2##*/}"
+        case "$num" in
+          ''|*[!0-9]*) id=0 ;;
+          *) id=$((100000 + num)) ;;
+        esac
+        case "$*" in
+          *".id"*) out="$id" ;;
+          *) out="{\\"number\\": \${num:-0}, \\"id\\": $id}" ;;
+        esac
+        ;;
+    esac
+    ;;
+esac
 n=0
 {
   for a in "$@"; do
@@ -68,23 +133,13 @@ n=0
   printf 'ARGC %s\\n' "$n"
   if [ -n "\${GH_TOKEN:-}" ]; then printf 'GH_TOKEN set\\n'; else printf 'GH_TOKEN unset\\n'; fi
   printf 'CWD %s\\n' "$(pwd)"
+  printf 'OUT %s\\n' "$(printf '%s' "$out" | head -n 1)"
+  if [ -n "$stdin_body" ]; then
+    printf 'IN %s\\n' "$(printf '%s' "$stdin_body" | base64 | tr -d '\\n')"
+  fi
   printf -- '---\\n'
 } >> "$rec" 2>/dev/null || true
-case "$1 $2" in
-  "--version "* | "version "*)
-    echo "gh version 2.0.0 (pat-a-mat fake gh)"
-    exit 0
-    ;;
-  "pr create")
-    echo "https://github.com/example/repo/pull/1"
-    exit 0
-    ;;
-  "pr list")
-    echo "[]"
-    exit 0
-    ;;
-esac
-echo "fake gh: recorded: $*"
+printf '%s\\n' "$out"
 exit 0
 `;
 
@@ -93,12 +148,20 @@ export interface GhInvocation {
   argv: string[];
   ghTokenSet: boolean;
   cwd: string;
+  /** The first line the invocation printed (ticket 32: the URL of a created issue, or an issue id). */
+  out: string;
+  /** What the invocation read from stdin, when it read a body from it (`--body-file -`), else null. */
+  stdinBody: string | null;
 }
 
-/** Parse the fake `gh` recording file into its invocations. */
+/** Parse the fake `gh` recording file into its invocations, in the order they ran. */
 export function parseGhRecording(text: string): GhInvocation[] {
   const out: GhInvocation[] = [];
   let current: GhInvocation | null = null;
+  const open = (): GhInvocation => {
+    if (current === null) current = { argv: [], ghTokenSet: false, cwd: "", out: "", stdinBody: null };
+    return current;
+  };
   for (const line of text.split("\n")) {
     if (line === "---") {
       if (current !== null) out.push(current);
@@ -106,20 +169,25 @@ export function parseGhRecording(text: string): GhInvocation[] {
       continue;
     }
     if (line.startsWith("ARG ")) {
-      if (current === null) current = { argv: [], ghTokenSet: false, cwd: "" };
       const rest = line.slice("ARG ".length);
       const space = rest.indexOf(" ");
-      current.argv.push(space < 0 ? "" : rest.slice(space + 1));
+      open().argv.push(space < 0 ? "" : rest.slice(space + 1));
       continue;
     }
     if (line.startsWith("GH_TOKEN ")) {
-      if (current === null) current = { argv: [], ghTokenSet: false, cwd: "" };
-      current.ghTokenSet = line.slice("GH_TOKEN ".length).trim() === "set";
+      open().ghTokenSet = line.slice("GH_TOKEN ".length).trim() === "set";
       continue;
     }
     if (line.startsWith("CWD ")) {
-      if (current === null) current = { argv: [], ghTokenSet: false, cwd: "" };
-      current.cwd = line.slice("CWD ".length);
+      open().cwd = line.slice("CWD ".length);
+      continue;
+    }
+    if (line.startsWith("OUT ")) {
+      open().out = line.slice("OUT ".length);
+      continue;
+    }
+    if (line.startsWith("IN ")) {
+      open().stdinBody = Buffer.from(line.slice("IN ".length), "base64").toString("utf8");
       continue;
     }
   }

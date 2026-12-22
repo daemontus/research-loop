@@ -166,6 +166,7 @@ function fakeHost(options: {
         // A snapshot: the Workflow mutates its own data as it goes.
         plans.push(plan === null ? null : (JSON.parse(JSON.stringify(plan)) as Plan));
       },
+      saveIssueSet: async () => {},
     },
   };
   return { host, phases, statuses, logs, effects, finalApprovals, plans };

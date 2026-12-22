@@ -269,6 +269,7 @@ import {
 } from "../workflows/engine.ts";
 import { WorkflowRegistry, type RegisteredWorkflow } from "../workflows/registry.ts";
 import { ONE_SHOT_WORKFLOW } from "../workflows/one-shot.ts";
+import { PLANNER_WORKFLOW } from "../workflows/planner.ts";
 import { INTEGRATION_TIER } from "../workflows/multi-task.ts";
 import { conflictEntries, renderConflictReport } from "../sandbox/conflicts.ts";
 import { ignoreRulesOfLayers } from "../sandbox/gitignore.ts";
@@ -986,6 +987,7 @@ function toSession(
     limits: { ...row.limits },
     tokenBudget: row.tokenBudget,
     plan: row.plan,
+    issueSet: row.issueSet,
     tiers: row.tiers,
     options: { ...row.options },
     subagents,
@@ -3542,6 +3544,17 @@ export class Factory {
           this.#workflows.names().map((name) => JSON.stringify(name)).join(", "),
       );
     }
+    // The planner Workflow (ticket 32) creates GitHub issues with `gh` as the
+    // Session's Git identity: without one `gh` gets no token and nothing could
+    // ever be created, so the launch is refused here, before anything exists.
+    if (workflow.name === PLANNER_WORKFLOW && resolvedIdentity === null) {
+      throw new FactoryError(
+        400,
+        "identity_required",
+        "the planner Workflow creates GitHub issues as the Session's Git identity, and this launch has none: name " +
+          "one with `identity`, or launch in a Project that has one",
+      );
+    }
 
     // The Secrets the Operator grants to this Session, checked before anything
     // is created: a name with no stored Secret is a 400 and leaves no Session
@@ -4991,6 +5004,13 @@ export class Factory {
       savePlan: async (plan) => {
         if (scope.id === null) this.#store.setSessionPlan(sessionId, plan);
         else this.#updateSubagent(running, scope.id, (record) => { record.plan = plan; });
+      },
+      // The issue set of a planner Session (ticket 32): saved on the Session
+      // whenever the planner Workflow changes it. A Subagent's own run has no
+      // Session row of its own, so its issue set lives in the run's data only.
+      saveIssueSet: async (issueSet) => {
+        if (scope.id === null) this.#store.setSessionIssueSet(sessionId, issueSet);
+        else this.#log(`session ${sessionId}: ${scope.id}: a Subagent's issue set is kept in its run only`);
       },
       skillLookup: (name) => {
         const current = this.#store.getSession(sessionId);

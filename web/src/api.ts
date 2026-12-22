@@ -60,6 +60,11 @@ export type SessionStatus =
   // The multi-task Workflow's own state (ticket 20): its read-only
   // orchestrator delegating to Subagents; it shares `reviewer_reviewing`.
   | "orchestrator_working"
+  // The planner Workflow's own states (ticket 32): the planner collects the
+  // issue set, the reviewer decides it, the planner creates the approved issues.
+  | "planner_planning"
+  | "reviewer_issue_review"
+  | "planner_creating"
   | "awaiting_final_approval"
   | "completed"
   | "failed"
@@ -87,6 +92,38 @@ export interface Plan {
   title: string;
   summary: string;
   tasks: PlanTask[];
+}
+
+/**
+ * The status of an issue set as a whole (ticket 32): `draft` while the planner
+ * collects it, `in_review` with the reviewer, `changes_requested`, `approved`
+ * (the planner may create the issues) or `created` (every issue exists).
+ */
+export type IssueSetStatus = "draft" | "in_review" | "changes_requested" | "approved" | "created";
+
+/** One issue of an issue set (ticket 32): a tracer-bullet slice with its edges. */
+export interface IssueSetIssue {
+  id: string;
+  title: string;
+  description: string;
+  acceptanceCriteria: string[];
+  labels: string[];
+  dependsOn: string[];
+  /** The issue it became on GitHub, once the planner created it. */
+  created: { number: number } | null;
+}
+
+/**
+ * A planner Session's issue set (ticket 32): the GitHub issues a goal becomes,
+ * grouped under an epic label, with the dependency edges between them.
+ */
+export interface IssueSet {
+  version: number;
+  status: IssueSetStatus;
+  epic: string;
+  title: string;
+  summary: string;
+  issues: IssueSetIssue[];
 }
 
 /** A skill installed into a Session's read-only /skills view (ticket 10). */
@@ -264,6 +301,11 @@ export interface Session {
    * first `begin_plan`.
    */
   plan: Plan | null;
+  /**
+   * The issue set of a planner Session (ticket 32); null for a Workflow that
+   * has none and until the planner's first `begin_issue_set`.
+   */
+  issueSet: IssueSet | null;
   /** The Tiers defined at launch (ticket 20). */
   tiers: Tier[];
   /**
@@ -442,7 +484,10 @@ export interface TranscriptEntry {
     | "subagent-spawned"
     | "handoff-note"
     | "handoff-state"
-    | "handoff-continue";
+    | "handoff-continue"
+    | "issues"
+    | "issue-review"
+    | "issue-creation";
   /** For an `operator` message: the id of the human message it carries. */
   humanMessageId?: string;
   /** For the three messages a `handoff-restart` Compaction inserts (ticket 29): the handoff they belong to. */

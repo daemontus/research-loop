@@ -278,6 +278,7 @@ function oneShotHost(options: {
       },
       installSkill: async () => ({ ok: true, name: "s", description: "d" }),
       savePlan: async () => {},
+      saveIssueSet: async () => {},
       skillLookup: () => ({ library: null, inSession: false }),
       validateSkillProposal: () => null,
       validateSubagentProposal: () => null,

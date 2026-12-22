@@ -208,6 +208,10 @@ test("the bundled definitions say what the ticket asks them to say", () => {
   assert.equal(orchestrator.allowedTools.includes("bash"), false, "the orchestrator is read-only by default");
   assert.equal(planner.role, "planner");
   assert.match(planner.body, /issues/);
+  // Ticket 32: the planner runs `gh` to create the issues the reviewer
+  // approved; its Slot is read-only by construction, so nothing it runs can
+  // change the Sandbox.
+  assert.equal(planner.allowedTools.includes("bash"), true, "the bundled planner allows bash for gh (ticket 32)");
   assert.equal(integration.role, "worker");
   assert.match(integration.body, /Integration Conflict/);
   assert.equal(integration.allowedTools.includes("edit_file"), true);
@@ -456,6 +460,19 @@ test("the API lists, edits, resets and deletes definitions, and serves the Workf
             slots: ["orchestrator"],
           },
         ],
+      },
+      // Ticket 32: the planner Workflow, its planner Slot (read-only) and its reviewer.
+      {
+        name: "planner",
+        title:
+          "Planner: the planner turns a goal into a set of GitHub issues (an epic label, native blocked-by edges, " +
+          "tracer-bullet slices with acceptance criteria); the reviewer approves the set before anything is created.",
+        slots: [
+          { id: "planner", role: "planner", name: "Planner" },
+          { id: "reviewer", role: "reviewer", name: "Reviewer" },
+        ],
+        defaultBindings: { planner: "planner", reviewer: "reviewer" },
+        options: [],
       },
     ],
   });

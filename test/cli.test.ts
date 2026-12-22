@@ -246,7 +246,7 @@ test("a wrong command line is a usage error: exit code 2 and a message on stderr
 });
 
 test("every Workflow name the CLI accepts is one the API schema knows", () => {
-  assert.deepEqual([...WORKFLOW_NAMES], ["one-shot", "planned-one-shot", "multi-task"]);
+  assert.deepEqual([...WORKFLOW_NAMES], ["one-shot", "planned-one-shot", "multi-task", "planner"]);
   for (const name of WORKFLOW_NAMES) assert.equal(typeof name, "string");
 });
 

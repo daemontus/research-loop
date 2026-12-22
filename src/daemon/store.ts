@@ -34,6 +34,8 @@ import {
   type UsageTotals,
   Subagent as SubagentSchema,
   Tier as TierSchema,
+  IssueSet as IssueSetSchema,
+  type IssueSet,
   type Plan,
   type ResolvedSlotBinding,
   type SessionLimits,
@@ -47,7 +49,7 @@ import { normalizeSessionLimits } from "../sessions/limits.ts";
 import { utcDayOf } from "../usage/cost.ts";
 
 /** Schema version written by this build. */
-export const SCHEMA_VERSION = 23;
+export const SCHEMA_VERSION = 24;
 
 const MIGRATIONS: string[] = [
   // 1: the configuration records and the Factory's own metadata.
@@ -510,6 +512,15 @@ const MIGRATIONS: string[] = [
   CREATE UNIQUE INDEX bindings_agent ON bindings(session_id, agent);
   CREATE INDEX bindings_session ON bindings(session_id);
   `,
+  // 24: a Session's issue set (ticket 32) — the GitHub issues a planner
+  // Session's goal becomes: the epic, every issue with its acceptance
+  // criteria, labels and dependency edges, the set's status and version, and
+  // the issue number each became once the reviewer approved the set and the
+  // planner created them, as JSON (`IssueSet`). NULL for a Workflow that has
+  // no issue set and until the planner's first `begin_issue_set`.
+  `
+  ALTER TABLE sessions ADD COLUMN issue_set TEXT;
+  `,
 ];
 
 /** One Slot's resolved binding as stored on a Session (ticket 18). */
@@ -547,6 +558,8 @@ export interface SessionRow {
   bindings: ResolvedSlotBindingRow[];
   /** The Session's Plan (ticket 19), or null for a Workflow that has no Plan. */
   plan: Plan | null;
+  /** The Session's issue set (ticket 32), or null for a Workflow that has none (and until the plan exists). */
+  issueSet: IssueSet | null;
   /** The Tiers defined at launch (ticket 20), by name. */
   tiers: Tier[];
   /** The Session's Subagents (ticket 20), in proposal order; their Agents are read from the agents table. */
@@ -1156,6 +1169,7 @@ interface RawSession {
   skills: string;
   bindings: string;
   plan: string | null;
+  issue_set: string | null;
   tiers: string;
   subagents: string;
   options: string;
@@ -1456,7 +1470,7 @@ function toProviderModelRow(row: RawProviderModel): ProviderModelRow {
 }
 
 const SESSION_COLUMNS =
-  "SELECT id, workflow, prompt, model, project, identity, auto_approve_final, status, paused, pause_reason, recipients, environment, image, secrets, skills, bindings, plan, tiers, subagents, options, limits, token_budget, error, archived, archived_at, finished_at, created_at, updated_at";
+  "SELECT id, workflow, prompt, model, project, identity, auto_approve_final, status, paused, pause_reason, recipients, environment, image, secrets, skills, bindings, plan, issue_set, tiers, subagents, options, limits, token_budget, error, archived, archived_at, finished_at, created_at, updated_at";
 const GIT_IDENTITY_COLUMNS = "SELECT id, login, name, email, host, token_secret, created_at, updated_at";
 const PROJECT_COLUMNS =
   "SELECT id, name, repo_url, repo_branch, environment, workflow, model, bindings, skills, secrets, identity, recipients, allowlist, options, limits, token_budget, created_at, updated_at";
@@ -1595,6 +1609,22 @@ function parsePlan(raw: string | null | undefined): Plan | null {
   }
 }
 
+/**
+ * Parse a stored issue set (ticket 32); anything unreadable is dropped rather
+ * than crashing the daemon. The issue set is written by the planner Workflow,
+ * so a malformed one means the store was edited by hand.
+ */
+function parseIssueSet(raw: string | null | undefined): IssueSet | null {
+  if (raw === null || raw === undefined || raw.trim() === "") return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Value.Check(IssueSetSchema, parsed)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 /** Parse stored Tiers (ticket 20); anything unreadable is dropped rather than crashing the daemon. */
 function parseTiers(raw: string | null | undefined): Tier[] {
   if (raw === null || raw === undefined || raw.trim() === "") return [];
@@ -1697,6 +1727,7 @@ function toSessionRow(row: RawSession): SessionRow {
     skills: parseSessionSkills(row.skills),
     bindings: parseBindings(row.bindings),
     plan: parsePlan(row.plan),
+    issueSet: parseIssueSet(row.issue_set),
     tiers: parseTiers(row.tiers),
     subagents: parseSubagents(row.subagents),
     options: parseOptions(row.options),
@@ -2641,6 +2672,19 @@ export class FactoryStore {
     this.#db
       .prepare("UPDATE sessions SET plan = ?, updated_at = ? WHERE id = ?")
       .run(plan === null ? null : JSON.stringify(plan), new Date().toISOString(), id);
+    this.#changed(id);
+  }
+
+  /**
+   * Save a Session's issue set (ticket 32). Writing the same issue set twice
+   * changes nothing, and every write publishes the Session (the change
+   * listener), so the Dashboard's Session page shows the issue set move with
+   * the Session.
+   */
+  setSessionIssueSet(id: string, issueSet: IssueSet | null): void {
+    this.#db
+      .prepare("UPDATE sessions SET issue_set = ?, updated_at = ? WHERE id = ?")
+      .run(issueSet === null ? null : JSON.stringify(issueSet), new Date().toISOString(), id);
     this.#changed(id);
   }
 

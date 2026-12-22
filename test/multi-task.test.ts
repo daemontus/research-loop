@@ -103,6 +103,7 @@ function fakeHost(options: {
     savePlan: async (plan) => {
       effects.push({ effect: "savePlan", args: [plan] });
     },
+    saveIssueSet: async () => {},
     skillLookup: (name): SkillProposalContext => {
       effects.push({ effect: "skillLookup", args: [name] });
       return { library: null, inSession: false };
@@ -300,6 +301,7 @@ test("an orchestrator's illegal and refused control tool calls change nothing an
           deleteNotes: async () => {},
           installSkill: async () => ({ ok: true, name: "", description: "" }),
           savePlan: async () => {},
+          saveIssueSet: async () => {},
           skillLookup: () => ({ library: null, inSession: false }),
           validateSkillProposal: () => null,
           validateSubagentProposal: (params) =>

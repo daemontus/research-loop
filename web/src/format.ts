@@ -1,7 +1,15 @@
 /**
  * Turning what the API returns into what the Dashboard shows.
  */
-import type { Plan, PlanStatus, PlanTaskStatus, Session, TranscriptEntry } from "./api.ts";
+import type {
+  IssueSet,
+  IssueSetStatus,
+  Plan,
+  PlanStatus,
+  PlanTaskStatus,
+  Session,
+  TranscriptEntry,
+} from "./api.ts";
 
 /** `awaiting_final_approval` reads as "awaiting final approval". */
 export function statusLabel(status: string): string {
@@ -116,6 +124,12 @@ export function progressLabel(session: Session): string {
       return "reviewer deciding a Plan amendment";
     case "orchestrator_working":
       return "orchestrator splitting the work into Subagents";
+    case "planner_planning":
+      return "planner writing the issue set";
+    case "reviewer_issue_review":
+      return "reviewer reviewing the issue set";
+    case "planner_creating":
+      return "planner creating the approved issues on GitHub";
     case "awaiting_final_approval":
       return "waiting for your Final approval";
     case "completed":
@@ -163,6 +177,12 @@ export function reviewSummary(session: Session): string {
       return "The reviewer is deciding a Plan amendment the worker proposed.";
     case "orchestrator_working":
       return "Each Subagent has its own reviewer; the Session's reviewer decides the orchestrator's overall result.";
+    case "planner_planning":
+      return "The reviewer reviews the issue set once the planner submits it; nothing is created on GitHub before that.";
+    case "reviewer_issue_review":
+      return "The reviewer is approving the issue set or asking for changes.";
+    case "planner_creating":
+      return "The reviewer approved the issue set; the planner creates the issues on GitHub.";
     case "awaiting_final_approval":
       return "The reviewer accepted the result; the Session waits for your Final approval.";
     case "completed":
@@ -219,6 +239,30 @@ export function planStatusLabel(status: PlanStatus): string {
 }
 
 /** "2 of 3 tasks done" for a Plan, with removed tasks left out of the count. */
+/** A one-word label for an issue set's status (ticket 32). */
+export function issueSetStatusLabel(status: IssueSetStatus): string {
+  switch (status) {
+    case "draft":
+      return "draft";
+    case "in_review":
+      return "in review";
+    case "changes_requested":
+      return "changes requested";
+    case "approved":
+      return "approved";
+    default:
+      return "created";
+  }
+}
+
+/** How far an issue set is: "3 issues, 2 created" (ticket 32). */
+export function issueSetProgressLabel(issueSet: IssueSet): string {
+  const total = issueSet.issues.length;
+  const created = issueSet.issues.filter((issue) => issue.created !== null).length;
+  const noun = total === 1 ? "issue" : "issues";
+  return created === 0 ? `${total} ${noun}` : `${total} ${noun}, ${created} created`;
+}
+
 export function planProgressLabel(plan: Plan): string {
   const counted = plan.tasks.filter((task) => task.status !== "removed");
   const done = counted.filter((task) => task.status === "done").length;

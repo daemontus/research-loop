@@ -241,7 +241,8 @@ const workflow: WorkflowDefinition<MyData> = {
   starts each visit: `{ purpose, text }`. `purpose` is one of the transcript
   purposes (`task`, `review`, `changes-requested`, `nudge`, `skill-review`,
   `skill-approved`, `skill-rejected`, `plan`, `plan-review`, `task-review`,
-  `amendment-review`, `subagent-result`, `human`) and is what transcript
+  `amendment-review`, `subagent-result`, `human`, `issues`, `issue-review`,
+  `issue-creation`) and is what transcript
   recovery looks for.
   `visit` is 1-based: the nth time this state is entered in the run.
   `OpeningMessage.purpose` is an `OpeningPurpose` — a `TranscriptPurpose`
@@ -313,6 +314,7 @@ effect:
 | `host.skillLookup(name)` | What the Factory knows about a skill for this Session (library record, already installed) — for a decision message. |
 | `host.validateSkillProposal(params)` | The Factory's check of a `propose_skill_install` call (`params` are the call's raw arguments). |
 | `host.savePlan(plan)` | Saves the Session's Plan (ticket 19), so `Session.plan`, the API and the Dashboard show it. `null` clears it. Writing the same Plan twice changes nothing. |
+| `host.saveIssueSet(issueSet)` | Saves the Session's **issue set** (ticket 32), so `Session.issueSet`, the API and the Dashboard show it. `null` clears it. Writing the same issue set twice changes nothing. A Subagent's own run has no Session record of its own: there the issue set stays in the run's data. |
 | `host.validateSubagentProposal(params, context?)` | The Factory's check of **one** `propose_subagent` child (ticket 20): the Workflow exists, the brief is not blank, a named Tier exists, the Session's tree limits allow the proposal (ticket 22), and the child's Slots can be bound. Return a reason to refuse, or null. `context` is `{ index, batchSize }`: the limits count the whole proposal, so they are checked once, on the child at `index: 0`, with `batchSize` Subagents proposed. For a call that names one Subagent or a batch, call `validateSubagentProposals(host, children)` instead — it loops with that context. |
 | `host.runSubagent(request)` | Run one **Subagent** (ticket 20): `{ key, workflow, brief, tier? }` — a child Workflow run in the same Session, to a terminal state, returning a `SubagentOutcome` (id, status, result, verdict, integration, conflict paths, the Conflict report, error). `key` is the Workflow's own deterministic key (the multi-task Workflow passes the ordinal of its `propose_subagent` handoff); the Factory builds the Subagent id from it. Idempotent by that id: a replay returns the recorded outcome without running a finished Subagent and resumes an interrupted one. An Integration Conflict inside a child does not throw — it comes back in the outcome. |
 | `host.runSubagents(requests)` | Run several **Subagents** of one proposal **in parallel** (ticket 21), returning their outcomes **in proposal order**. Each request needs its own `key`. Their Integrations are applied when the whole batch is over, in proposal order (see "Parallel Subagents" below). |
@@ -773,6 +775,80 @@ instance: `agents["sa-1.worker"]` wins over `agents["worker"]` (which still
 serves every Agent of that Slot from its own first turn). Each Agent's
 `consumed` offset is its own transcript's assistant count, so a resumed child
 continues its script, not its parent's.
+
+## The planner flow, annotated (ticket 32)
+
+`PLANNER_DEFINITION` in `src/workflows/planner.ts`, with the issue set's model in
+`src/workflows/issue-set.ts`. It is the one built-in Workflow whose work leaves
+the Factory: the planner **creates GitHub issues with `gh`** in its Container.
+
+| Slot | Role | Overlay | Notes |
+| --- | --- | --- | --- |
+| `planner` | `planner` | **`read-only`** | — |
+| `reviewer` | `reviewer` | `scratch` | — |
+
+| State | Slot | Legal tools | Opening (`purpose`) | Transition |
+| --- | --- | --- | --- | --- |
+| `planner_planning` | `planner` | `begin_issue_set`, `add_issues`, `submit_issue_set` | `issues`: `issueSetTaskMessage`, `issueSetCollectingMessage`, `issueSetChangesRequestedMessage` | `begin_issue_set` / `add_issues`: mutate the set, `host.saveIssueSet`, → `planner_planning` (the next chunk). `submit_issue_set`: the set becomes `in_review`, `host.saveIssueSet`, → `reviewer_issue_review`. |
+| `reviewer_issue_review` | `reviewer` | `approve_issue_set`, `request_issue_changes` | `issue-review` (`renderIssueSet`) | approve **that version**: the set becomes `approved`, `host.saveIssueSet`, → `planner_creating`. request changes: the set becomes `changes_requested`, remember the handoff, → `planner_planning` (fails after `MAX_ISSUE_ROUNDS`). |
+| `planner_creating` | `planner` | `issues_created` | `issue-creation` (`issueCreationMessage`: the set in dependency order and the `gh` recipe) | `issues_created`: each issue's number on the set, the set becomes `created`, `host.saveIssueSet`, → `completed` (auto-approve) or `awaiting_final_approval`. |
+| `awaiting_final_approval` | — | — | — | on approval → `completed`. |
+| `completed` / `failed` / `aborted` | — | — | — | terminal. |
+
+**Nothing is created before the reviewer approves the issue set.** The planner
+has no state in which it is asked to touch GitHub until the reviewer's
+`approve_issue_set` has moved the Session into `planner_creating`, and that tool
+must name the **version** of the set it approves — so an approval can never land
+on a set that went back for changes. A changes round ends in
+`changes_requested`: the planner's next `begin_issue_set` starts a new version,
+which the reviewer has not seen yet. A Workflow's own `validate` is where all
+of this lives, so a refused call is a `Correction:` and changes nothing at all.
+
+**The issue set is the Workflow's data.** Every transition that changes it
+calls `host.saveIssueSet`, so `Session.issueSet`, the API and the Dashboard
+move with it and a restart replays the same saves.
+
+**The label scheme and the edges.** Every issue of a set carries `epic` and
+`epic/<epic>` (the epic's short slug), plus its own labels. A dependency is
+GitHub's **native blocked-by link**:
+
+```sh
+gh api "repos/$repo/issues/<dependent number>/dependencies/blocked_by" -X POST -F issue_id=<blocker id>
+```
+
+The **id** is the blocker's global issue id — `gh api
+"repos/$repo/issues/<blocker number>" --jq .id` — not its number, which is why
+the issues are created in **dependency order** (`dependencyOrder`: every blocker
+before the issues it blocks, independent issues in the order the planner added
+them). `gh issue create` prints the new issue's URL, and the last path segment
+of that URL is the issue's number: that is how the planner knows the blocker's
+number to read its id with. The bundled `github` skill's `issue-sets.md` recipe
+is the same commands for any Agent.
+
+**The refusals** (all of them the state's `validate`, so they become
+`Correction:` tool results):
+
+| Refused call | Reason |
+| --- | --- |
+| `add_issues` / `submit_issue_set` before `begin_issue_set` | `there is no issue set yet: call begin_issue_set before …` |
+| `submit_issue_set` with no issues | `the issue set has no issues yet: …` |
+| `add_issues` while the set is with the reviewer, or after it is approved | `the issue set was submitted and is with the reviewer: …` / `the issue set is approved: …` |
+| `begin_issue_set` with a blank or unusable epic slug, title or summary | its own reason |
+| a duplicate issue id (in the set or in the chunk) | `… issue ids must be unique in a set.` |
+| a blank id, title, description, criterion, or criteria beyond the bounds | `issue "i2" has no title: …` and the like |
+| a label that is not a label | `issue "i2" has the label "-bad": …` |
+| a `dependsOn` naming an unknown id | `issue "i2" is blocked by "i9", which is not an issue of the set: …` |
+| a self-dependency | `issue "i2" depends on itself: …` |
+| a cycle (direct or indirect) | `this would make the issue set impossible to create in dependency order: issues "i2", "i3" are blocked by each other (i2 is blocked by i3 is blocked by i2): …` |
+| more than 20 issues | `an issue set holds at most 20 issues, and this would make it 21: …` |
+| `approve_issue_set` naming another version | `the issue set is version 2, and you named version 1: approve the version you read, or ask for changes with request_issue_changes.` |
+| `issues_created` before an approval, or naming an issue twice, an unknown issue, a missing one, or no number | its own reason |
+
+**Testing it.** `test/planner-workflow.test.ts` drives the state machine with a
+fake host; `test/planner-factory.test.ts` runs a real Factory with a fake
+Container runtime; `test/planner-e2e.test.ts` is the end-to-end test with the
+scripted fake `gh` (its recording — not the Agent's prose — is what the
+assertions read).
 
 ## Parallel Subagents, exclusions and the integration worker (ticket 21)
 

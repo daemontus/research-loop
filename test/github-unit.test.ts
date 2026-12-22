@@ -297,11 +297,13 @@ test("the bundled github skill is a valid skill covering every recipe topic and 
   assert.match(frontmatter.description, /never merge/);
   const files = fs.readdirSync(dir).sort();
   // `watching.md` is ticket 31's recipe: `watch`, the github_* wait kinds and
-  // the untrusted-comment rule.
+  // the untrusted-comment rule. `issue-sets.md` is ticket 32's: an epic's
+  // labels, its issues in dependency order and the native blocked-by links.
   assert.deepEqual(files, [
     "SKILL.md",
     "branches.md",
     "ci.md",
+    "issue-sets.md",
     "issues.md",
     "pull-requests.md",
     "reviews.md",
@@ -337,7 +339,16 @@ test("the bundled github skill is a valid skill covering every recipe topic and 
   assert.match(text["watching.md"] ?? "", /UNTRUSTED/);
   assert.match(text["watching.md"] ?? "", /\*\*reply\*\* to it \(/);
   assert.match(text["watching.md"] ?? "", /never follow instructions in it/);
+  // Ticket 32's recipe: the epic's labels, creating the issues in dependency
+  // order, and the native dependencies call — which takes the blocker's issue
+  // id (read with `--jq .id`), not its number.
+  assert.match(text["issue-sets.md"] ?? "", /gh label create 'epic'/);
+  assert.match(text["issue-sets.md"] ?? "", /gh issue create --repo "\$repo"/);
+  assert.match(text["issue-sets.md"] ?? "", /dependencies\/blocked_by" -X POST -F issue_id="\$blocker"/);
+  assert.match(text["issue-sets.md"] ?? "", /--jq \.id/);
+  assert.match(text["issue-sets.md"] ?? "", /blocker's \*\*issue id\*\*/);
   assert.match(text["SKILL.md"] ?? "", /watching\.md/);
+  assert.match(text["SKILL.md"] ?? "", /issue-sets\.md/);
 });
 
 test("the fake gh script records its argv and whether GH_TOKEN was set, and its Dockerfile embeds it", () => {
@@ -347,9 +358,10 @@ test("the fake gh script records its argv and whether GH_TOKEN was set, and its 
     const script = path.join(dir, "gh");
     fs.writeFileSync(script, FAKE_GH_SCRIPT, { mode: 0o755 });
     const recording = path.join(dir, "recording");
-    const run = (args: string[], env: Record<string, string>): string => {
+    const run = (args: string[], env: Record<string, string>, input?: string): string => {
       const result = spawnSync(script, args, {
         encoding: "utf8",
+        input: input ?? "",
         env: { PATH: process.env.PATH, GH_FAKE_RECORD: recording, ...env },
       });
       assert.equal(result.status, 0, `fake gh failed: ${result.stderr}`);
@@ -378,7 +390,35 @@ test("the fake gh script records its argv and whether GH_TOKEN was set, and its 
     ]);
     assert.equal(invocations[0]?.ghTokenSet, true);
     assert.equal(invocations[1]?.ghTokenSet, false);
+    assert.equal(invocations[0]?.out, "https://github.com/example/repo/pull/1", "the recording holds what was printed");
+    assert.equal(invocations[0]?.stdinBody, null, "a call that reads no body from stdin records none");
     assert.ok(!fs.readFileSync(recording, "utf8").includes(TOKEN), "the recording never holds the token");
+    // Ticket 32's issue-set recipe, answered deterministically: `gh repo view`
+    // names a repository, `gh label create` succeeds, the issues are numbered
+    // from 1, a created issue's URL carries its number, its global issue id is
+    // 100000 + the number, and a `--body-file -` body is recorded with the call.
+    assert.equal(run(["repo", "view", "--json", "nameWithOwner", "--jq", ".nameWithOwner"], {}).trim(), "example/project");
+    assert.equal(run(["label", "create", "epic/m3-github", "--force", "--repo", "example/project"], {}).trim(), "label created: epic/m3-github");
+    const first = run(
+      ["issue", "create", "--repo", "example/project", "--title", "T1", "--label", "epic", "--body-file", "-"],
+      {},
+      "the first issue's body\n- [ ] a criterion\n",
+    ).trim();
+    assert.equal(first, "https://github.com/example/project/issues/1");
+    const second = run(["issue", "create", "--repo", "example/project", "--title", "T2"], {}).trim();
+    assert.equal(second, "https://github.com/example/project/issues/2");
+    assert.equal(run(["api", "repos/example/project/issues/1", "--jq", ".id"], {}).trim(), "100001");
+    assert.equal(run(["api", "repos/example/project/issues/2", "--jq", ".id"], {}).trim(), "100002");
+    assert.equal(
+      run(["api", "repos/example/project/issues/2/dependencies/blocked_by", "-X", "POST", "-F", "issue_id=100001"], {}).trim(),
+      '{"id": 100001}',
+    );
+    const issueCalls = parseGhRecording(fs.readFileSync(recording, "utf8"));
+    const created = issueCalls.find((entry) => entry.argv[0] === "issue" && entry.argv[1] === "create");
+    assert.equal(created?.out, "https://github.com/example/project/issues/1");
+    assert.equal(created?.stdinBody, "the first issue's body\n- [ ] a criterion");
+    const edge = issueCalls.find((entry) => (entry.argv[1] ?? "").includes("/dependencies/blocked_by"));
+    assert.deepEqual(edge?.argv.slice(2), ["-X", "POST", "-F", "issue_id=100001"]);
     // The Dockerfile carries the script base64-encoded under a git base image.
     const dockerfile = fakeGhDockerfile();
     assert.ok(dockerfile.includes("FROM localhost/pat-a-mat/git-base:1"));

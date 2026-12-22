@@ -20,6 +20,7 @@ import { validateWorkflowDefinition } from "./engine.ts";
 import { MULTI_TASK_DEFINITION } from "./multi-task.ts";
 import { ONE_SHOT_DEFINITION } from "./one-shot.ts";
 import { PLANNED_ONE_SHOT_DEFINITION } from "./planned-one-shot.ts";
+import { PLANNER_DEFINITION } from "./planner.ts";
 import type { WorkflowDefinition } from "./types.ts";
 
 /**
@@ -34,6 +35,7 @@ export const BUILTIN_WORKFLOWS: readonly RegisteredWorkflow[] = [
   ONE_SHOT_DEFINITION,
   PLANNED_ONE_SHOT_DEFINITION,
   MULTI_TASK_DEFINITION,
+  PLANNER_DEFINITION,
 ];
 
 /** What `GET /api/workflows` reports about one Workflow. */

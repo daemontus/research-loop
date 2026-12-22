@@ -30,7 +30,7 @@
  *   defers to a Session's `maxReviewRejections` when one is set.
  */
 import type { AcceptedResult } from "../notifications/content.ts";
-import type { AgentRole, Plan, SessionLimits, Skill, TranscriptPurpose } from "../schema.ts";
+import type { AgentRole, IssueSet, Plan, SessionLimits, Skill, TranscriptPurpose } from "../schema.ts";
 import type { Handoff } from "../sessions/control-tools.ts";
 import type { ControlToolSpec } from "../sessions/control-tools.ts";
 
@@ -251,6 +251,16 @@ export interface WorkflowHost {
    * had. `null` clears it. Writing the same Plan twice changes nothing.
    */
   savePlan(plan: Plan | null): Promise<void>;
+  /**
+   * Save the Session's **issue set** (ticket 32): the planner Workflow calls
+   * this whenever the set changes — every chunk, the submission, the
+   * reviewer's verdict and the numbers the created issues got — so
+   * `Session.issueSet`, the API and the Dashboard show it live and a restart
+   * replays the same saves. `null` clears it. Writing the same issue set twice
+   * changes nothing. A Subagent's own run has no Session record to write to:
+   * there the issue set lives in the run's own data only.
+   */
+  saveIssueSet(issueSet: IssueSet | null): Promise<void>;
   /** What the Factory knows about a skill for this Session (for a reviewer's decision message). */
   skillLookup(name: string): SkillProposalContext;
   /**
