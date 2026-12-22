@@ -78,6 +78,7 @@ SCAN_PATHS=(
   "docs/v2/api.md"
   "docs/v2/workflows.md"
   "docs/v2/smoke-test.md"
+  "docs/v2/compaction.md"
   "docs/v2/sandbox-store.md"
   "docs/v2/prototypes/01-overlay.md"
   "docs/adr"
@@ -97,7 +98,7 @@ for path in "${SCAN_PATHS[@]}"; do
     while IFS= read -r file; do
       files+=("$file")
     done < <(find "$path" -type f \
-      \( -name '*.ts' -o -name '*.tsx' -o -name '*.md' -o -name '*.sh' -o -name '*.css' -o -name '*.html' -o -name '*.json' \) \
+      \( -name '*.ts' -o -name '*.tsx' -o -name '*.mjs' -o -name '*.md' -o -name '*.sh' -o -name '*.css' -o -name '*.html' -o -name '*.json' \) \
       -not -path '*/node_modules/*' -not -path '*/dist/*' -not -path '*/.git/*' \
       -not -path 'scripts/v2/check-glossary.sh' | sort)
   else

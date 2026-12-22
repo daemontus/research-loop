@@ -926,8 +926,8 @@ ends. **An idle Agent's Container is stopped after a grace period**, and
 
 An Agent is **idle** when it is doing nothing: no model request is in flight,
 no tool is executing, it is not waiting for a Provider slot (`queued` counts as
-busy) and it has no live background Jobs (ticket 24 will add those; nothing in
-this build has Jobs). In the one-shot Workflow that is:
+busy) and it has no live background Jobs (ticket 24). In the one-shot Workflow
+that is:
 
 - both Agents while the Session waits at `awaiting_final_approval`;
 - an Agent parked at the **pause gate** of a paused Session (its next request
@@ -3564,9 +3564,9 @@ main session) and `--max-handoffs` are **not** ported, and neither is
   from a transcript.
 - **When it is checked:** after every new usage record, inside
   `Factory.recordUsage` — the one hook all usage goes through, so an Agent's
-  transcript entries and any auxiliary model call a later ticket adds (compaction,
-  tickets 26–29) count the same way. A request whose usage record was already
-  recorded (a replayed transcript) is not checked again.
+  transcript entries and compaction's auxiliary model calls (tickets 26–29)
+  count the same way. A request whose usage record was already recorded (a
+  replayed transcript) is not checked again.
 - **What happens at the cap:** when the Session has a budget and its usage total
   is **`>=` the budget** — the comparison is "has come to it", not "has passed
   it" — and the Session is not finished, it is **blocked**: paused with
@@ -3697,7 +3697,7 @@ pi-agent-core's own mechanism does it (`Agent` option `toolExecution`, set to
 ### A Control tool must be the only call in its turn
 
 A **Control tool** is the call that hands control to the Workflow (a
-`one-shot` / `multi-task` / planned one-shot control tool, or `wait` later). It
+`one-shot` / `multi-task` / planned one-shot control tool, or `wait`). It
 must be the only tool call of the assistant message that makes it:
 
 - If a Control tool is called beside **any other call** — a generic tool
@@ -3988,9 +3988,10 @@ Rules:
   `awaiting_final_approval`, when the Operator's message wakes it; for a paused
   Session, after `POST /api/sessions/{id}/resume` and its next turn boundary.
   Waking a sleeping Agent on a Job's completion is ticket 25's `wait` and event
-  bus: the seam is the finished Job row with `notice_at IS NULL`
-  (`FactoryStore.pendingJobNotices`), and the event the Factory publishes when
-  a Job ends.
+  bus: finishing a Job publishes `job_completed` on the bus (a wait for it
+  wakes with this same completion message), and a Job whose Agent never waits
+  stays pending as a finished row with `notice_at IS NULL`
+  (`FactoryStore.pendingJobNotices`).
 - **A notice that is never delivered stays pending.** An Agent that never has
   another turn boundary never gets its completion message; the row keeps
   `notice_at NULL` and the API reports `completionDelivered: false`.
