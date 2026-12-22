@@ -6565,6 +6565,8 @@ $ TMPDIR=/dev/shm/tmp npm test                               # 655 tests, --test
          ticket 26/27/28 flake list, none in compaction code)
   run 4 (commit 1944d57, load 3.1→7.0):             654 pass, 1 fail — 574 s
         (jobs-e2e grace only)
+  run 5 (commit 060209c, the submitted tree, load 3.0→8.8): 653 pass, 2 fail — 820 s
+        (jobs-e2e grace; parallel-tools-e2e span)
 ```
 
 **The one recurring failure is pre-existing and proven so**: `test/jobs-e2e.test.ts` → "the idle grace period does not stop a Container with a live Job" asserts `daemon.output().includes("was stopped after") === false` over the **whole** daemon log (the item at the top of "Flakes to fix in R3"). It failed alone on this tree and, in a `git worktree` of the base commit `3b6dda8`, failed the same way (7/8 pass, same test) — so ticket 29 did not cause it and no assertion was touched. `git diff --stat 3b6dda8..HEAD -- src web bin` touches only `src/compaction/{index,provider,registry,types,handoff-restart}.ts`, `src/runtime/{types,pi-agent-runtime}.ts`, `src/sessions/{manager,handoff-replay,handoff-state}.ts`, `src/schema.ts`, `src/transcripts/transcript.ts` and `web/src/api.ts`; the whole-transcript readers (`inspectPhase`, the wait/Job/child lookups, usage dedupe, `consumed`) are unchanged and the e2e proved a `wait`, a tool call and a submission all work after a handoff.
