@@ -382,6 +382,34 @@ proposal order, and the multi-task Workflow assigns it to `data.outcomes` when
 the orchestrator submits. A Workflow that spawns in the background should do the
 same, or its reviewer will not see those children.
 
+## `watch`: binding to a GitHub pull request or issue (ticket 31)
+
+Every Agent also has the **`watch` control tool**
+(`watch { "github": "pr"|"issue", "ref": "<url|owner/repo#n|#n>" }`), and like
+`wait` a Workflow neither declares it nor sees it:
+
+- **It is legal in every state, for every Role**, and it is the only tool call
+  in its turn — the same alone-in-turn rule as any control tool.
+- **It hands nothing over and it does not end the turn.** The Factory reads the
+  reference, stores the **Binding** (one per Agent, at most one Agent per pull
+  request or issue) and returns the tool result; the Agent goes on in the same
+  turn, normally with `wait { "for": ["github_comment", "github_review",
+  "github_ci", "github_state"] }`. A Workflow's `validate` and `transition` are
+  never called for it.
+- **Its refusals are `Correction:`s** — no Git identity, a malformed reference,
+  a pull request that already has an Agent — so a Workflow author needs no
+  special state for "the watch failed".
+- **What follows is a `wait` wake**: the four `github_*` event kinds are wake
+  kinds like `job_completed`, so an Agent that watched a pull request and waits
+  for them is woken by a comment, a review, a CI result or the merge, and its
+  phase continues where it was. A merged or closed event finishes the Binding and
+  tells the Agent to submit its result; the Workflow's own submit tool and gates
+  do the rest.
+
+A Workflow author does not have to do anything for this — but do not put
+`watch` in a state's `legal` list (or in `controlTools`): handoff counting would
+then count its calls as handoffs.
+
 ## Recovery: how a restart lands in the same state
 
 The daemon persists the Session's **workflow name**, its **resolved per-Slot

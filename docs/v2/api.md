@@ -2432,7 +2432,7 @@ migration 12 — ticket 14's `owner_notices` table renamed and widened):
 
 | Field | Notes |
 | --- | --- |
-| `kind` | `final_approval_needed`, `session_blocked`, `session_finished`, `session_failed`, `disk_guard`, `crash`; `pr_ready` is reserved for ticket 31 |
+| `kind` | `final_approval_needed`, `session_blocked`, `session_finished`, `session_failed`, `disk_guard`, `crash`, `pr_ready` (ticket 31: the Watch/Binding observed its pull request open and not a draft) |
 | `sessionId` | the Session it is about; `null` for an owner-only notice |
 | `title` | one line, at most 200 characters, control characters removed |
 | `message` | one paragraph: what happened and what to do |
@@ -2506,8 +2506,11 @@ Plain text, one email per notification, sent through the `MailTransport` seam
     An email is a notification, never a copy of the transcript.
   - Every Secret's stored value is redacted out of the subject and the body
     (`[REDACTED:<NAME>]`), exactly as it is out of tool output and the log.
-  - **PR links** are not part of the body yet: they arrive with ticket 31,
-    which extends the same builder.
+  - **PR links** (ticket 31): a **Pull requests** section lists the Session's
+    pull request Bindings (at most 20, from `NotificationSubject.prLinks`,
+    which `NotificationService.raise` reads from the store), so a recipient who
+    cannot reach the Dashboard can open the pull request the email is about.
+    `pr_ready`'s message names the pull request and its title.
 
 ### The mail transport
 
@@ -4125,7 +4128,7 @@ it has a live Job.
 
 | Argument | Meaning |
 | --- | --- |
-| `for` | the event kinds to wait for: `job_completed`, `human_message`, `timer`, `child_finished` (a non-empty list; duplicates collapse) |
+| `for` | the event kinds to wait for: `job_completed`, `human_message`, `timer`, `child_finished`, `github_comment`, `github_review`, `github_ci`, `github_state` (ticket 31's four are the watched pull request or issue; a non-empty list; duplicates collapse) |
 | `timeout` | optional: how many milliseconds to wait at most (a whole number, 1 to `604800000` — seven days) |
 
 ```json
@@ -4168,7 +4171,8 @@ it has a live Job.
 ### The event bus
 
 `EventBus` in `src/sessions/bus.ts`: `publish(event)` / `subscribe(listener)`
-over four kinds, and the cancellable timers a wait's timeout needs.
+over eight kinds — ticket 25's four and ticket 31's four — and the cancellable
+timers a wait's timeout needs.
 
 | Kind | Published when | By whom |
 | --- | --- | --- |
@@ -4176,14 +4180,19 @@ over four kinds, and the cancellable timers a wait's timeout needs.
 | `human_message` | the Operator sent the Agent a message | `Factory.sendHumanMessage` |
 | `timer` | a wait's deadline passed | the bus's own timer, armed for the wait |
 | `child_finished` | a Subagent the Agent's Workflow started **in the background** finished | `Factory.#childFinished` |
+| `github_comment` | a comment or inline review comment on the watched pull request or issue (ticket 31) | `Factory.#onGitHubEvent`, from an `EventSource` event |
+| `github_review` | a review was submitted on the watched pull request | same |
+| `github_ci` | the head commit's check runs finished | same |
+| `github_state` | the watched pull request was merged, or the resource closed | same |
 
 An event carries `{ kind, sessionId, agent, ref, at }`, where `agent` is the
 Agent id whose wait it may wake (`worker`, `sa-1.orchestrator`) and `ref` is the
 durable record it is about (a Job id, a human message id, a wait id, a Subagent
 id). The Factory subscribes once; an event wakes an Agent only when that Agent
-has a durable wait whose kinds include the event's kind. **Ticket 31 adds the
-GitHub kinds** (a watched pull request or issue changed) here, published by its
-`EventSource` poller, and a `wait` whose `for` names them.
+has a durable wait whose kinds include the event's kind. The four `github_*`
+kinds are ticket 31's: their wake row is created when the GitHub event arrives
+(so a comment that comes mid-turn is still delivered), and the kind is what the
+Agent's `wait` names. See "Watching GitHub and the Binding (ticket 31)".
 
 A timer is **unref'd** and cancellable: a wait pending for days never keeps the
 daemon from exiting, and `Factory.close()` cancels every one of them. A wait's

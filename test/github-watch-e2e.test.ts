@@ -394,10 +394,15 @@ git rev-parse HEAD`,
   assert.equal(wake.text.includes("trusted message"), false);
 
   // ---- the Agent pushed a fix and waits again ------------------------------
+  // The branch holds the base's `Initial commit`, the Agent's first commit and
+  // then the fix: wait for the fix's own subject, not for a commit count (the
+  // count is already 2 after the first push).
   const pushed = await waitFor(
     "the fix commit on the branch",
     async () =>
-      gitBare(repo.dir, ["log", "--format=%s", "feature/t31"]).trim().split("\n").length >= 2 ? true : null,
+      gitBare(repo.dir, ["log", "--format=%s", "feature/t31"]).includes("fix: address the review comment")
+        ? true
+        : null,
     { timeoutMs: 240_000 },
   );
   assert.equal(pushed, true);

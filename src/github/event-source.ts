@@ -388,6 +388,10 @@ export class PollingEventSource implements EventSource {
         });
         this.#track();
       } catch (error) {
+        // A stop() aborts the request in flight: that is not a failure to log.
+        if (this.#controller?.signal.aborted === true) {
+          return { delayMs: this.#intervalMs, events, rateLimited };
+        }
         const backoff = this.#backoffFor(error);
         if (backoff !== null) {
           rateLimited = true;
@@ -409,6 +413,9 @@ export class PollingEventSource implements EventSource {
         try {
           events += await this.#pollTarget(target, token, listener);
         } catch (error) {
+          if (this.#controller?.signal.aborted === true) {
+            return { delayMs: this.#intervalMs, events, rateLimited };
+          }
           const backoff = this.#backoffFor(error);
           if (backoff !== null) {
             rateLimited = true;
