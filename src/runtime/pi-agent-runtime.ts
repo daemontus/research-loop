@@ -114,8 +114,8 @@ class PiAgentConversation implements AgentConversation {
         if (options.compaction !== undefined) {
           try {
             const outcome = await options.compaction.compact(context.messages, {
-          requestIndex: this.#conversationRequests,
-        });
+              requestIndex: this.#conversationRequests,
+            });
             if (outcome !== null && outcome !== undefined) messages = outcome.messages;
           } catch {
             // A compaction must never fail a Session: send the context as it is.
