@@ -110,7 +110,7 @@ interface Harness {
 
 function harness(
   dir: string,
-  options: { env?: NodeJS.ProcessEnv; script?: unknown; workflows?: readonly WorkflowDefinition<never>[]; strategies?: never[] } = {},
+  options: { env?: NodeJS.ProcessEnv; script?: unknown; workflows?: readonly WorkflowDefinition<never>[] } = {},
 ): Harness {
   const home = path.join(dir, "home");
   const store = new FactoryStore(path.join(home, "factory.db"));
