@@ -2,8 +2,8 @@
  * The first-run setup flow in a real browser (ticket 17).
  *
  * A fresh data directory leads to the setup flow: the Podman check, the first
- * Provider, the first Environment, the Git identity step (not built yet) and a finish
- * button. Finishing it opens the overview; a reload and a second daemon on the
+ * Provider, the first Environment, the optional Git identity step (ticket 30: it links to
+ * the Identities page) and a finish button. Finishing it opens the overview; a reload and a second daemon on the
  * same data directory go straight to the overview. A data directory whose
  * Podman check fails shows the remediation and still lets the Operator finish
  * or skip.

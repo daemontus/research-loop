@@ -8,8 +8,8 @@ to issue-to-PR work on GitHub.
   It is started with `pat-a-mat serve` and is reachable only from localhost by default.
 - **One Dashboard** covers everything running on the machine: the **Sessions** and their
   transcripts, a needs-you inbox, usage and cost, **Providers**, **Secrets**,
-  **Environments**, skills, disk and retention, and the **Factory**'s settings. (Git
-  identities and **Projects** arrive with the GitHub integration, ticket 30.)
+  **Environments**, skills, **Git identities**, **Projects**, disk and retention, and the
+  **Factory**'s settings.
 - **Layered Sandboxes.** Each **Session** has one **Sandbox**, a stack of immutable
   **Layers**. An **Agent** works in its own **Overlay**; a submitted result becomes a
   **Checkpoint** that reviewers inspect and that is integrated fast-forward-only.
@@ -128,9 +128,10 @@ A fresh data directory has nothing configured, so the Dashboard opens the **setu
    goes to the owner-only secrets file and the page only ever shows it masked.
 3. **The first Environment** — the built-in `default` Environment is built here, with its
    build log streamed into the page.
-4. **A Git identity** — not built yet: the GitHub integration and **Projects** (ticket 30)
-   bring the bot account and its token (a **Secret**). The step is optional and there is
-   nothing to fill in yet.
+4. **A Git identity** (optional) — a GitHub bot account and its fine-grained token (a
+   **Secret**). The step is **done** as soon as one exists; the panel links to the **Git
+   identities** page (`#/identities`), where the first one is made. A Factory runs
+   Sessions fine without one, so the step never holds the flow back.
 
 **Finish setup** records the completion (`POST /api/setup/complete`) and opens the overview.
 A data directory that already has a Provider with a key and a built Environment skips the
