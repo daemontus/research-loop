@@ -5979,7 +5979,11 @@ export class Factory {
    */
   async #stopIdleContainer(running: RunningSession, agent: AgentRun): Promise<void> {
     if (running.closed || running.aborted || !agent.idle || this.#hasLiveJobs(running.id, agent.slot)) return;
-    const had = agent.container.hasContainer;
+    // `hasContainer` is still true while another removal is in flight (the
+    // idle grace can run out during a Checkpoint freeze's own `podman rm`):
+    // that removal is the same one, so this stop did not remove the Container
+    // and must not log that it did.
+    const had = agent.container.hasContainer && !agent.container.removing;
     await agent.container.remove();
     if (had) {
       this.#log(

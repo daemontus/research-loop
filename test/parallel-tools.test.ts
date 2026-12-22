@@ -180,6 +180,59 @@ test("three concurrent execs on a not-yet-started Container start it once and ru
   assert.equal(fake.startAttempts(), 1);
 });
 
+test("a removal in flight is visible (`removing`) and a second remove awaits the same one", async () => {
+  let removes = 0;
+  let release: () => void = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const runtime: ContainerRuntime = {
+    name: "fake",
+    ensureEnvironment: async () => ({ tag: "fake/image:1", hash: "h", built: false }),
+    buildImage: async () => {
+      throw new Error("not used");
+    },
+    imageExists: async () => true,
+    removeSessionContainers: async () => [],
+    create(spec: ContainerSpec): Container {
+      return {
+        name: `fake-${spec.slot}`,
+        mounts: [],
+        view: { sandbox: spec.sandbox.host, scratch: spec.scratch.host },
+        ensureStarted: async (): Promise<void> => {},
+        exec: async (): Promise<ExecResult> => ({
+          exitCode: 0,
+          stdout: Buffer.alloc(0),
+          stderr: "",
+          timedOut: false,
+          truncated: false,
+          aborted: false,
+          spawnError: null,
+        }),
+        remove: async (): Promise<void> => {
+          removes += 1;
+          await gate;
+        },
+      };
+    },
+  };
+  const container = new ManagedContainer({ runtime, spec: spec() });
+  await container.ensureStarted();
+  assert.equal(container.hasContainer, true);
+  assert.equal(container.removing, false);
+  const first = container.remove();
+  assert.equal(container.removing, true, "a removal in flight is visible to the idle monitor");
+  assert.equal(container.hasContainer, true, "the Container is up until the runtime says it is gone");
+  // The idle monitor's stop arrives while the removal is in flight: it awaits
+  // the same removal and does not call the runtime a second time.
+  const second = container.remove();
+  release();
+  await Promise.all([first, second]);
+  assert.equal(removes, 1);
+  assert.equal(container.hasContainer, false);
+  assert.equal(container.removing, false);
+});
+
 test("a failed Container start rejects the calls that shared it and does not wedge later ones", async () => {
   const fake = fakeRuntime({ startMs: 10 });
   fake.setStartFailure(true);

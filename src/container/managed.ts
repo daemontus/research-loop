@@ -213,6 +213,16 @@ export class ManagedContainer implements Container {
     return await inner.execDetached(argv, options);
   }
 
+  /**
+   * True while a removal is in flight (R3): `hasContainer` stays true until
+   * the runtime says the Container is gone, so the idle monitor reads this to
+   * avoid logging an idle stop for a Container that a Checkpoint's freeze (or
+   * a view change) is already removing.
+   */
+  get removing(): boolean {
+    return this.#removing !== null;
+  }
+
   /** Remove the running Container; a later call starts a new one with the current spec. */
   async remove(): Promise<void> {
     const inner = this.#inner;
