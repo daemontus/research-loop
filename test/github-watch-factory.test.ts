@@ -150,7 +150,10 @@ async function harness(
     await factory.close();
     await api.close();
     store.close();
+    // The worker's Overlay view is a FUSE mount even with the fake
+    // ContainerRuntime: unmount it before the directory goes.
     removeTestHome(home);
+    fs.rmSync(dir, { recursive: true, force: true });
   });
   // A Git identity (its token is a Secret) and a Project with an Allowlist.
   factory.gitIdentities.create({ id: "bot", login: LOGIN, token: TOKEN });
