@@ -164,13 +164,14 @@ A Slot binding is `{ definition, model?, environment?, skills?, compaction? }`:
 - The definition's **`allowedTools`** filters the generic tools the Slot's
   Agent is offered; the Workflow's control tools are always added by the
   engine.
-- **`compaction`** (ticket 26; options by ticket 27) is
+- **`compaction`** (ticket 26; options by tickets 27–28) is
   `{ strategy?, model?, options? }`: how this Slot compacts its context before
   a model request — the Compaction strategy, the compaction model (a model of
-  any configured Provider) and the strategy's options (`threshold-summary`'s
-  `thresholdPercent` and `oldestPercent`). Omitted fields mean `truncation`,
-  no compaction model and the strategy's default options. See "Context
-  compaction (tickets 26–27)" below.
+  any configured Provider) and the strategy's options (the specs from
+  `GET /api/compaction-strategies`: `threshold-summary`'s `thresholdPercent`
+  and `oldestPercent`, `triage-walk`'s `windowSize`). Omitted fields mean
+  `truncation`, no compaction model and the strategy's default options. See
+  "Context compaction (tickets 26–29)" below.
 
 The Agent's system prompt is `definition.body` + the `## Environment` section
 of the Slot's Environment + the `## Skills` section of the Slot's skills, and
@@ -4344,7 +4345,7 @@ Both tables cascade with their Session (`ON DELETE CASCADE`).
   `waiting` with `.status-waiting`, the overview's Active Agents line says
   `worker (waiting)`, and both follow the wake live over the WebSocket.
 
-## Context compaction (tickets 26–28)
+## Context compaction (tickets 26–29)
 
 Every Agent compacts its context before a model request whose context is over
 its **budget**. A **Compaction strategy** is a pure transform from messages, a
@@ -4352,10 +4353,13 @@ budget, an optional compaction model and its own resolved options to messages;
 the strategy, its options and the compaction model are chosen **per Slot**;
 every compaction is logged with its strategy, the token estimates before and
 after and its cost. The full contract for a strategy author is
-`docs/v2/compaction.md`; the decision is
-[ADR-0011](../adr/0011-compaction-is-a-pure-transform-before-each-request.md).
-This build registers **`truncation`** (the default),
-**`threshold-summary`** (ticket 27) and **`triage-walk`** (ticket 28).
+`docs/v2/compaction.md`; the decisions are
+[ADR-0011](../adr/0011-compaction-is-a-pure-transform-before-each-request.md)
+and, for the one strategy that restarts the Agent in a fresh context,
+[ADR-0012](../adr/0012-a-handoff-replaces-the-agent-conversation.md).
+This build registers all four: **`truncation`** (the default),
+**`threshold-summary`** (ticket 27), **`triage-walk`** (ticket 28) and
+**`handoff-restart`** (ticket 29).
 
 ### Per Slot at launch
 
@@ -4971,8 +4975,8 @@ sorted by option name; absent for `truncation`).
   change once a Workflow needs it.
 - **Bundled skills** (`source.kind: "bundled"`, ticket 30's `github` skill):
   the library holds a `bundled` source kind already, but nothing installs or
-  attaches one yet. (Agent definitions' default skills arrive with ticket 18;
-  a bundled skill joins that path with ticket 30.)
+  attaches one yet. (Agent definitions have their default skills since ticket
+  18; a bundled skill would join that path with ticket 30.)
 - **Projects, GitHub** and the rest of the Dashboard (tickets 16, 17, 30–34).
   Ticket 11's three levels (`#/`, `#/sessions/{id}`, `#/sessions/{id}/agents/{slot}`)
   and the configuration pages of Environments, Secrets (ticket 09), Skills
