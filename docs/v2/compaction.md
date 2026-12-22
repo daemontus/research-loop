@@ -1,4 +1,4 @@
-# Compaction (ticket 26)
+# Compaction (tickets 26–28)
 
 Every Agent compacts its context before a model request whose context is over
 its **budget**. A **Compaction strategy** is a pure transform from messages, a
@@ -6,7 +6,8 @@ budget, an optional compaction model and its own resolved options to messages;
 the strategy, its options and the compaction model are chosen **per Slot** at
 launch; every compaction is logged with its strategy, the token estimates
 before and after and its cost, and the log is on the agent page. This build
-ships `truncation` (the default) and `threshold-summary` (ticket 27).
+ships `truncation` (the default), `threshold-summary` (ticket 27) and
+`triage-walk` (ticket 28).
 
 The architecture is fixed by
 [ADR-0011](../adr/0011-compaction-is-a-pure-transform-before-each-request.md).
@@ -224,11 +225,11 @@ out-of-range values, and returns the effective record (`#resolveCompaction`
 turns its error into `400 invalid_compaction_option`).
 
 `defaultCompactionRegistry(extra)` — what the Factory builds — registers
-`truncation` first, `threshold-summary` second and then whatever a test or a
-later ticket hands in. The daemon passes nothing extra: the two built-ins are
-the production registry, so a Slot may name either; `triage-walk` and
-`handoff-restart` (tickets 28–29) are `400 unknown_compaction_strategy` until
-they are registered where the Factory is constructed (and added to
+`truncation` first, `threshold-summary` second, `triage-walk` third and then
+whatever a test or a later ticket hands in. The daemon passes nothing extra:
+the three built-ins are the production registry, so a Slot may name any of
+them; `handoff-restart` (ticket 29) is `400 unknown_compaction_strategy` until
+it is registered where the Factory is constructed (and added to
 `PLANNED_COMPACTION_STRATEGIES` where it is documented). `GET
 /api/compaction-strategies` reports what is registered, with each strategy's
 option specs and `default`.
@@ -354,6 +355,158 @@ marker `[context compaction `: `isCompactionMarker` is false for it, so the
 truncation heuristics never shrink it to its first line (whether the fallback
 of this strategy or a later request's compaction runs truncation over a
 context with the note in it). `isThresholdSummaryNote(message)` recognises it.
+
+## The `triage-walk` strategy (ticket 28)
+
+SPEC feature 87: "the compaction model gets the whole session as a cached
+prefix and returns a structured keep / keep-output / summarize (with
+replacement text) / drop decision per interaction, for windows of about 20
+interactions per call". The strategy is registered by
+`defaultCompactionRegistry` (the production registry), declares
+`requiresModel: true` and one option, and is implemented in
+`src/compaction/triage-walk.ts`. `src/compaction/units.ts` is the shared
+interaction grouping both model-driven strategies use.
+
+| option | default | bounds | meaning |
+| --- | --- | --- | --- |
+| `windowSize` | 20 | 1–200 | how many consecutive interactions one compaction-model call is asked about |
+
+### Interactions, ids and windows
+
+- **Interactions** are the history's **interaction units**: an assistant turn
+  with every `toolResult` that follows it (however many calls it made), or any
+  other single message (a nudge, an operator message, a wake, a note). The
+  **bootstrap** is never an interaction: it is kept first and unchanged and is
+  never named in a question. Interaction ids are `i0`, `i1`, … in history order
+  (0-based over the whole history, not per window).
+- **Windows** are consecutive slices of `windowSize` interactions in order:
+  `[0, windowSize)`, `[windowSize, 2·windowSize)`, … The **last window may be
+  smaller**. The windows **partition the history exactly once**: every
+  interaction is in exactly one window question, in order, with no overlap and
+  no gap.
+- **Boundaries.** A history shorter than one window is **one** window covering
+  all its interactions; exactly `windowSize` interactions is also one window (no
+  empty trailing one). A history with **no** interaction (bootstrap only — no
+  assistant message yet) makes **no** compaction-model call and is returned
+  unchanged with the note "only the bootstrap is in the context: nothing to
+  triage". Every non-empty window is one compaction-model call, so a
+  compaction with `n` interactions and window size `w` makes `ceil(n / w)`
+  calls.
+
+### The request: one cacheable prefix, one differing question
+
+Every compaction-model call of a compaction is
+`complete({ systemPrompt, messages })` with **exactly two messages**:
+
+1. **The cacheable prefix** — `systemPrompt` is the fixed instruction
+   `TRIAGE_WALK_PROMPT`, and `messages[0]` is one `user` message whose text is
+   the deterministic rendering of the **whole session**
+   (`renderTriageSession`): the header `TRIAGE_SESSION_HEADER`, then every
+   bootstrap message tagged `[bootstrap]` and every interaction's messages
+   tagged `[iN]`, in order. Each message is rendered by
+   `renderTriageMessage`: its role (`assistant:`, `user:`, `toolResult <call
+   id> (ok|error):`, …) and its blocks — `text:`, `thinking:`, `toolCall <id>
+   <name> <arguments JSON>` — so the model reads the full session with the
+   interaction ids beside it. Nothing volatile goes in: no clock, no counter, no
+   window number; the same messages always render to the same bytes.
+2. **The window question** — `messages[1]` is one `user` message
+   (`triageWindowQuestion`) and is the **only** part that differs between the
+   calls of a compaction: `Triage window W of N. It covers interactions:
+   i0, i1, …`, the JSON answer format, the same ids repeated in order, and what
+   each decision kind does.
+
+So across all window calls the system prompt and `messages[0]` are
+**byte-identical** (the strategy renders the prefix once, before the loop, from
+the untouched input) and only `messages[1]` differs; a compaction model's
+provider prompt cache can reuse the prefix for every window of this compaction
+and the next compaction of the same session. This is the request shape the
+seam-3 tests assert from the recorded payloads
+(`test/compaction-triage-walk.test.ts`). No `maxOutputTokens` is imposed: the
+compaction model's own output cap applies. The seam itself is unchanged — no
+new field on `CompactionModel` (ADR-0011 still holds; no new ADR).
+
+### The structured answer
+
+The question asks for JSON only:
+
+```json
+{"decisions":[{"id":"i12","decision":"keep"},
+              {"id":"i13","decision":"keep-output"},
+              {"id":"i14","decision":"summarize","summary":"the replacement text"},
+              {"id":"i15","decision":"drop"}]}
+```
+
+- an `id` is an interaction id (`i12`) or the same interaction's **0-based
+  history index** (`12`, or `"12"`);
+- every interaction of the window needs exactly one decision; extra fields on
+  the object or an entry are ignored, and an entry naming an id outside the
+  window is ignored;
+- `decision` is one of `keep`, `keep-output`, `summarize`, `drop`; `summarize`
+  carries a non-empty string `summary`.
+
+**Malformed output is never fatal and never loses a message** (`parseTriageWindowAnswer`):
+
+| the model output | what happens | counted malformed |
+| --- | --- | --- |
+| plain JSON, a fenced ```` ```json ```` block, or JSON wrapped in prose | read and applied (the plain text, the fenced body, or the first `{`…last `}` is parsed) | 0 |
+| not JSON at all, empty/whitespace, not an object, no `decisions` array | one unusable answer: **every** interaction of that window is kept unchanged | every interaction of the window |
+| an unknown `decision` value, or `summarize` with missing/non-string/blank `summary` | that interaction is kept unchanged; the other decisions apply | 1 for that interaction |
+| an entry with no usable `id` | ignored; the interaction it left without a decision is kept | 1 for that interaction |
+| an interaction named twice in one answer | ambiguous: that interaction is kept whatever it said; a third mention is ignored | 1 for that interaction |
+| an interaction of the window with no decision | kept unchanged | 1 for that interaction |
+| extra fields / entries for ids outside the window | ignored | 0 |
+
+`malformed` is the number of interactions kept by default because the output
+was not usable for them (never one whose decision was applied). When it is
+greater than zero the notes end with `; malformed: K interaction(s) kept by
+default for malformed model output` — the one place the count is logged (and
+the compaction row's `notes` is what the agent page shows). A compaction model
+that **throws** is the one failure that propagates: the framework logs "the
+<slot> compaction with strategy triage-walk failed, so the request goes out
+uncompacted", sends the full context, and writes no compaction record; the
+calls made before the throw keep their usage rows (the ordinary provider rule,
+ticket 26).
+
+### What each decision does
+
+Decisions are applied in history order, one whole interaction at a time, so
+pairing is kept by construction:
+
+| decision | the interaction's messages become |
+| --- | --- |
+| `keep` | unchanged, in place |
+| `keep-output` | the assistant message kept as a **call skeleton** — its text and thinking blocks dropped and each `toolCall` reduced to `{type, id, name, arguments: {}}` (other fields, e.g. a provider signature, and the message's metadata kept) — followed by its `toolResult` messages unchanged. An interaction with **no tool result**, or with no tool call to skeletonise, is kept unchanged (documented boundary: nothing is lost silently) |
+| `summarize` | **one** `user` message, a single `text` block `[triage note: interaction i3, 2 messages]\n<the replacement text verbatim>` (`TRIAGE_NOTE_PREFIX`, `triageNoteText`). It has no tool call/result block and no `toolCallId`, so it can neither orphan nor pair with anything; its `timestamp` is the replaced interaction's first message timestamp (deterministic, never the clock) |
+| `drop` | nothing — the whole interaction (a call and its results together) is removed |
+
+The bootstrap is prepended unchanged; the kept interactions keep their order;
+the result's tool calls and results pair up (`pairingProblems` empty for every
+decision kind and mixed histories). A note's header `[triage note: ` is not the
+truncation marker `[context compaction `, so truncation never shrinks it.
+
+### The budget, the notes and the fallback
+
+After every window's decisions are applied, the result is measured by the one
+counting rule:
+
+- at or under `budget.promptBudget` it is the result. The notes read
+  `triaged N interactions in W windows with C compaction-model call(s): kept a,
+  kept-output b, summarised c, dropped d` (and the `; malformed: K …` suffix
+  when K > 0; the kept count includes interactions kept by default);
+- **still over**: the `truncation` heuristics run on the applied result
+  **in-process** (`truncateMessages`), with **no further compaction-model
+  call**, and the notes append `, but still over the budget (tokensAfter >
+  promptBudget): <what the truncation did>`. Whenever fitting is possible the
+  result fits `promptBudget`; a budget too small for the bootstrap and the last
+  kept turn cannot be met, the result stays over and the framework records
+  `overBudget: true`, exactly like the other strategies.
+
+Multi-call cost: each window call is a `CompactionModel.complete` call, so the
+Factory records it as its own usage row `aux:compaction:<session>:<slot>:<seq>:<call>`
+(`call` = 1, 2, … in window order), sums their prices into the compaction
+record's `costMicros` (null when any call was unpriced), and sets `usageKey`
+when at least one call was made. A replayed compaction re-uses the same ordinal
+and the same per-window keys, so nothing is billed twice.
 
 ## The `truncation` strategy (the default)
 

@@ -4332,7 +4332,7 @@ Both tables cascade with their Session (`ON DELETE CASCADE`).
   `waiting` with `.status-waiting`, the overview's Active Agents line says
   `worker (waiting)`, and both follow the wake live over the WebSocket.
 
-## Context compaction (tickets 26–27)
+## Context compaction (tickets 26–28)
 
 Every Agent compacts its context before a model request whose context is over
 its **budget**. A **Compaction strategy** is a pure transform from messages, a
@@ -4342,8 +4342,8 @@ every compaction is logged with its strategy, the token estimates before and
 after and its cost. The full contract for a strategy author is
 `docs/v2/compaction.md`; the decision is
 [ADR-0011](../adr/0011-compaction-is-a-pure-transform-before-each-request.md).
-This build registers **`truncation`** (the default) and
-**`threshold-summary`** (ticket 27).
+This build registers **`truncation`** (the default),
+**`threshold-summary`** (ticket 27) and **`triage-walk`** (ticket 28).
 
 ### Per Slot at launch
 
@@ -4364,7 +4364,7 @@ This build registers **`truncation`** (the default) and
 | --- | --- |
 | `strategy` | a name `GET /api/compaction-strategies` lists; omitted = `truncation`, the default |
 | `model` | the **compaction model**, `<provider>/<model>` — a model of **any** configured Provider; omitted = none |
-| `options` | the strategy's options by name, whole numbers (ticket 27): each option's default, bounds and description come from the strategy's specs in `GET /api/compaction-strategies`. `threshold-summary` declares `thresholdPercent` (1–99, default 80) and `oldestPercent` (1–99, default 50); `truncation` declares none. Omitted options get the defaults; a value that is not a number at all is `400 invalid_request` |
+| `options` | the strategy's options by name, whole numbers (ticket 27): each option's default, bounds and description come from the strategy's specs in `GET /api/compaction-strategies`. `threshold-summary` declares `thresholdPercent` (1–99, default 80) and `oldestPercent` (1–99, default 50); `triage-walk` declares `windowSize` (1–200, default 20); `truncation` declares none. Omitted options get the defaults; a value that is not a number at all is `400 invalid_request` |
 
 The resolved binding is persisted on the Session (`Session.bindings[].compaction
 = { strategy, model|null, options }`), where `options` is the **effective**
@@ -4381,7 +4381,7 @@ Errors, all `400` before anything exists, checked in this order: strategy name
 | --- | --- |
 | `unknown_compaction_strategy` | the name is not registered; the message lists what is |
 | `invalid_compaction_option` | an option the strategy does not declare, a non-whole value, or a value outside the option's `min`–`max` (`Slot "worker": the threshold-summary Compaction strategy's option thresholdPercent must be a whole number between 1 and 99, got 0`) |
-| `compaction_model_required` | the strategy compacts with a model of its own (`threshold-summary`) and the Slot named none |
+| `compaction_model_required` | the strategy compacts with a model of its own (`threshold-summary`, `triage-walk`) and the Slot named none |
 | `unsupported_model` / `provider_not_configured` | the compaction model string does not resolve (the same errors an Agent's model gives) |
 | `faux_script_invalid` | a compaction model on the faux Provider with no turns under its key (`agents["<slot>:compaction"]`) |
 
@@ -4405,14 +4405,22 @@ Agent's own turns (a child Agent's key uses its Agent key, e.g.
         { "name": "thresholdPercent", "description": "X: the share of the model's context window at which summarising starts, in percent; below it the context is left unchanged", "default": 80, "min": 1, "max": 99 },
         { "name": "oldestPercent", "description": "N: the share of the history, counted in tokens from the oldest message, that is summarised into one note; the newest interaction always stays", "default": 50, "min": 1, "max": 99 }
       ]
+    },
+    {
+      "name": "triage-walk",
+      "description": "the compaction model reads the whole session as a cached prefix and triages windows of about 20 interactions: keep, keep-output, summarize (with replacement text) or drop each; truncates the result if it is still over budget",
+      "requiresModel": true,
+      "options": [
+        { "name": "windowSize", "description": "how many consecutive interactions each compaction-model call is asked about, in history order; the last window may be smaller", "default": 20, "min": 1, "max": 200 }
+      ]
     }
   ],
   "default": "truncation"
 }
 ```
 
-What this build registers, in registration order: `truncation` and
-`threshold-summary` (ticket 27); tickets 28–29 add `triage-walk` and
+What this build registers, in registration order: `truncation`,
+`threshold-summary` (ticket 27) and `triage-walk` (ticket 28); ticket 29 adds
 `handoff-restart`. Each strategy reports the option specs a Slot may set
 (`options`; `[]` for `truncation`). The launch form offers this list per Slot:
 the strategy select (`launch-slot-<slot>-compaction-strategy`), the compaction
@@ -4498,6 +4506,63 @@ The full contract is in `docs/v2/compaction.md`; in brief:
   the strategy throw: the framework logs it and sends the request uncompacted,
   with no record and no usage row.
 
+### The `triage-walk` strategy (ticket 28)
+
+The compaction model gets the whole session as a **cached prefix** and is
+asked about **windows of `windowSize` consecutive interactions** (default 20,
+1–200; the last window may be smaller) — each interaction decided `keep`,
+`keep-output`, `summarize` (with replacement text) or `drop`, and the result
+fitted to the budget with the truncation heuristics if it is still over it.
+The full contract is in `docs/v2/compaction.md`; in brief:
+
+- **Interactions** are the history's interaction units (an assistant turn with
+  the tool results that follow it, or any other single message), ids `i0`,
+  `i1`, … in history order. The windows **partition the history exactly
+  once**, in order, with no overlap or gap; a history shorter than one window
+  is one window, and a bootstrap-only history makes no call at all.
+- **Every window call carries the same cacheable prefix byte for byte**:
+  `systemPrompt` is the fixed instruction `TRIAGE_WALK_PROMPT` and
+  `messages[0]` is one `user` message rendering the whole session (bootstrap
+  tagged `[bootstrap]`, each interaction tagged `[iN]`); `messages[1]` is the
+  window question (`Triage window W of N. It covers interactions: …`) and is
+  the **only** part that differs from call to call.
+- **The answer** is JSON: `{"decisions":[{"id":"i12","decision":"keep"},
+  …]}`, one decision per interaction of the window (an `id` is the interaction
+  id `i12` or its 0-based history index `12`). `summarize` needs a non-empty
+  `summary` string.
+- **Malformed output never throws and never loses a message**: non-JSON, an
+  empty answer or the wrong shape keeps every interaction of its window; an
+  unknown decision, a missing or duplicated id, or `summarize` without text
+  keeps that interaction and counts it; extra fields and entries for ids
+  outside the window are ignored. The notes end with `; malformed: K
+  interaction(s) kept by default for malformed model output`. Only a
+  compaction model that **throws** propagates (the request goes out
+  uncompacted, no record, no new usage row).
+- **What each decision does**: `keep` unchanged; `keep-output` keeps the
+  interaction's tool results and reduces the assistant message to a call
+  skeleton (`{type, id, name, arguments: {}}` — text, thinking and arguments
+  dropped), keeping the pairing, and is `keep` for an interaction with no tool
+  output; `summarize` replaces the whole interaction with one `user` text
+  message `[triage note: interaction i3, 2 messages]\n<replacement text>`
+  (never a tool call or result); `drop` removes the whole interaction.
+- **Budget and fallback**: the applied result is measured; at or under
+  `promptBudget` it is the result, otherwise `truncateMessages` fits it
+  **in-process with no further compaction-model call** (the impossible case
+  stays over, `overBudget: true`). The notes read `triaged N interactions in W
+  windows with C compaction-model calls: kept a, kept-output b, summarised c,
+  dropped d` (plus `; malformed: K …` and the fallback clause).
+- **Cost**: one usage row per window call
+  (`aux:compaction:<session>:<slot>:<seq>:<call>`, `call` = 1, 2, … in window
+  order); the compaction's `costMicros` is their sum and `usageKey` is set
+  when at least one call was made. A replay re-uses the same keys and bills
+  nothing twice.
+
+The resolved binding looks like the example above with
+`strategy: "triage-walk"` and
+`options: {"windowSize": 2}`; its effective options are persisted on the
+Session like any other strategy's. No schema change was needed (the options
+live in `sessions.bindings`; `SCHEMA_VERSION` stays **21**).
+
 ### `GET /api/sessions/{id}/agents/{slot}/compactions`
 
 `{ "compactions": [Compaction] }`, oldest first (`seq` 1, 2, 3 …). `slot` is
@@ -4518,7 +4583,7 @@ One `Compaction`:
 | `budget` | the `promptBudget` that was exceeded |
 | `overBudget` | true when the result was still over it and the request went out anyway |
 | `compactionModel` | the compaction model string the Slot named, or null |
-| `costMicros` | the estimated cost of the compaction model's calls in micro-USD; null when no model was called (truncation calls none, and threshold-summary below X% calls none) or a call's model was unpriced |
+| `costMicros` | the estimated cost of the compaction model's calls in micro-USD, summed across the calls (triage-walk makes one per window); null when no model was called (truncation calls none, and threshold-summary below X% calls none) or a call's model was unpriced |
 | `usageKey` | the base of the usage records those calls were made under (`aux:compaction:<session>:<slot>:<seq>`), or null when no call was made |
 | `notes` | the strategy's own line: what it dropped, summarised or kept (or that it was below its threshold) |
 
@@ -4642,13 +4707,63 @@ sorted by option name; absent for `truncation`).
   `test/compaction-provider.test.ts` (two new tests: the frozen options
   argument; a strategy that made no call records no usage key).
 
+### Tests (ticket 28, `triage-walk`)
+
+- `test/compaction-triage-walk.test.ts` — seam 3, with a recording faux
+  compaction model: every decision kind pinned by an exact result (`keep`,
+  `keep-output` with its call skeleton and its no-tool-output boundary,
+  `summarize` with the marked note and replacement text, `drop`) plus a mixed
+  history, with `pairingProblems` empty throughout and the input unmutated;
+  windows partition the history exactly once, **derived from the interaction
+  ids named in the recorded window questions** (7 interactions with
+  `windowSize` 3 → 3/3/1; 45 at the default 20 → 20/20/5; shorter than one
+  window → one window; bootstrap-only → no call); the actual payloads passed
+  to the model (system prompt + `messages[0]`) are **byte-identical** across
+  every window call while each `messages[1]` question differs and names only
+  its window; every malformed-output case (non-JSON, empty, prose-wrapped and
+  fenced JSON, wrong schema, unknown decision, missing id, duplicate id,
+  `summarize` without text, extra fields, a bare-index id, one bad window of
+  several, a model that throws) with its own result and malformed count; the
+  truncation fallback with the call count unchanged (one call per window, none
+  for the fallback) and the impossible case; the `windowSize` option and the
+  production registry entry.
+- `test/compaction-triage-walk-factory.test.ts` — an in-process Factory: the
+  production registry and `GET /api/compaction-strategies`-equivalent list,
+  launch validation (`invalid_compaction_option`,
+  `compaction_model_required`, `unsupported_model`), the effective options
+  persisted on the Session and surviving a reopen; a Session crossing its
+  budget compacts with `triage-walk` in two windows (the trace shows the
+  identical prefix and the differing questions; the applied note is what the
+  next request carries; the transcript keeps everything), the compaction row
+  sums both calls' cost and two usage rows land under
+  `aux:compaction:<session>:worker:1:1` / `:2`; the compaction usage crosses a
+  token budget; re-running the same compaction lands on the same keys and
+  bills nothing twice; a compaction model that answers an error leaves the
+  request uncompacted.
+- `test/dashboard-triage-walk.test.ts` (Chromium) — the launch form offers
+  `triage-walk`, renders its `windowSize` input from the spec (placeholder
+  `20 (default, 1–200)`, `min`/`max`), sends the typed value, the Session page
+  lists `windowSize 2`, the agent page's Compaction panel shows the
+  `triage-walk` row (model, tokens, summed cost, notes); empty options resolve
+  to the default 20 and the browser refuses an out-of-range value.
+- Additive fixture edits in existing tests: `test/compaction-e2e.test.ts` (the
+  strategy list now includes `triage-walk`; the unknown-strategy launch names
+  `handoff-restart`), `test/compaction-truncation.test.ts` (the default
+  registry's names; `handoff-restart` is the unregistered one),
+  `test/compaction-threshold-summary.test.ts` (registry names; a one-
+  interaction history summarises that interaction), and
+  `test/compaction-factory.test.ts` /
+  `test/compaction-threshold-summary-factory.test.ts` (the unknown-strategy
+  error message lists `triage-walk`). No schema change: `SCHEMA_VERSION`
+  stays 21.
+
 ## Deliberately not here yet
 
-- **The two other Compaction strategies**: `triage-walk` (ticket 28) and
-  `handoff-restart` (ticket 29) are not registered, so a Slot naming one is
-  `400 unknown_compaction_strategy` until then. The framework, the
-  compaction-model handle, the per-Slot option specs, the usage and cost
-  accounting, the log and the agent page are in place for them.
+- **The last Compaction strategy**: `handoff-restart` (ticket 29) is not
+  registered, so a Slot naming it is `400 unknown_compaction_strategy` until
+  then. The framework, the compaction-model handle, the per-Slot option specs,
+  the usage and cost accounting, the log and the agent page are in place for
+  it.
 - **A compaction setting per Tier, per Agent definition or on the Session**:
   compaction is per Slot at launch only (a child Workflow's Slot inherits the
   Session's binding for its Slot id or Role) — there is no `compaction` field

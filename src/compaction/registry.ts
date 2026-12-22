@@ -3,12 +3,13 @@
  *
  * A strategy is looked up by name: at launch, to validate the `strategy` and
  * `options` a Slot's binding names, and at request time, to run it. The
- * registry is the one injection seam: the built-ins `truncation` and
- * `threshold-summary` are registered by `defaultCompactionRegistry()`, and
- * `FactoryOptions.compactionStrategies` registers more — which is how tickets
- * 28–29 add `triage-walk` and `handoff-restart` and how a test registers a
- * strategy of its own (for instance one that calls a compaction model, to prove
- * the framework's usage and cost accounting without a real Provider).
+ * registry is the one injection seam: the built-ins `truncation`,
+ * `threshold-summary` (ticket 27) and `triage-walk` (ticket 28) are registered
+ * by `defaultCompactionRegistry()`, and `FactoryOptions.compactionStrategies`
+ * registers more — which is how ticket 29 adds `handoff-restart` and how a
+ * test registers a strategy of its own (for instance one that calls a
+ * compaction model, to prove the framework's usage and cost accounting without
+ * a real Provider).
  *
  * Names of strategies that are planned but not registered yet are refused like
  * any unknown name: `400 unknown_compaction_strategy`, listing what is
@@ -25,12 +26,13 @@
  */
 import type { CompactionOptionSpec, CompactionStrategyEntry } from "./types.ts";
 import { thresholdSummaryEntry } from "./threshold-summary.ts";
+import { triageWalkEntry } from "./triage-walk.ts";
 import { truncationStrategy } from "./truncate.ts";
 
 /** The strategy every Slot gets when its binding names none. */
 export const DEFAULT_COMPACTION_STRATEGY = "truncation";
 
-/** The four strategies of the SPEC; this build registers `truncation` and `threshold-summary`. */
+/** The four strategies of the SPEC; this build registers the first three (`handoff-restart`, ticket 29, is still to come). */
 export const PLANNED_COMPACTION_STRATEGIES = [
   "truncation",
   "threshold-summary",
@@ -202,9 +204,9 @@ export class CompactionRegistry {
   }
 }
 
-/** The registry a daemon starts with: `truncation` and `threshold-summary`, plus whatever a test registers. */
+/** The registry a daemon starts with: `truncation`, `threshold-summary` and `triage-walk`, plus whatever a test registers. */
 export function defaultCompactionRegistry(
   extra: readonly CompactionStrategyEntry[] = [],
 ): CompactionRegistry {
-  return new CompactionRegistry([truncationEntry(), thresholdSummaryEntry(), ...extra]);
+  return new CompactionRegistry([truncationEntry(), thresholdSummaryEntry(), triageWalkEntry(), ...extra]);
 }

@@ -75,6 +75,9 @@ import type {
 } from "./types.ts";
 import { estimateMessagesTokens } from "./tokens.ts";
 import { repairPairing, truncateMessages, truncationNotes, userMessageText } from "./truncate.ts";
+import { interactionUnits } from "./units.ts";
+
+export { interactionUnits } from "./units.ts";
 
 /** The strategy's name, as a Slot binding and `GET /api/compaction-strategies` spell it. */
 export const THRESHOLD_SUMMARY_STRATEGY = "threshold-summary";
@@ -158,29 +161,6 @@ export function thresholdSummaryNote(input: {
     content: [{ type: "text", text: thresholdSummaryNoteText(input) }],
     timestamp: input.timestamp,
   } as Message;
-}
-
-/**
- * Split the history into interaction units: an assistant message with the
- * tool-result messages that follow it, or any other single message. A cut
- * between units never splits a tool call from its results.
- */
-export function interactionUnits(history: readonly Message[]): Message[][] {
-  const units: Message[][] = [];
-  for (let index = 0; index < history.length; index += 1) {
-    const message = history[index];
-    if (message?.role === "assistant") {
-      const unit: Message[] = [message];
-      while (index + 1 < history.length && history[index + 1]?.role === "toolResult") {
-        index += 1;
-        unit.push(history[index]!);
-      }
-      units.push(unit);
-    } else if (message !== undefined) {
-      units.push([message]);
-    }
-  }
-  return units;
 }
 
 /**

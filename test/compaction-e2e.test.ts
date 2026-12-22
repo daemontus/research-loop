@@ -266,6 +266,24 @@ test("a Slot's compaction binding is validated at launch, and the strategies are
           },
         ],
       },
+      {
+        name: "triage-walk",
+        description:
+          "the compaction model reads the whole session as a cached prefix and triages windows of about 20 " +
+          "interactions: keep, keep-output, summarize (with replacement text) or drop each; truncates the result if " +
+          "it is still over budget",
+        requiresModel: true,
+        options: [
+          {
+            name: "windowSize",
+            description:
+              "how many consecutive interactions each compaction-model call is asked about, in history order; the last window may be smaller",
+            default: 20,
+            min: 1,
+            max: 200,
+          },
+        ],
+      },
     ],
     default: "truncation",
   });
@@ -282,7 +300,7 @@ test("a Slot's compaction binding is validated at launch, and the strategies are
     });
 
   // A strategy nothing registered: refused before anything exists.
-  const unknown = await launch({ strategy: "triage-walk" });
+  const unknown = await launch({ strategy: "handoff-restart" });
   assert.equal(unknown.status, 400);
   assert.equal(errorOf(unknown.body).code, "unknown_compaction_strategy");
   assert.match(errorOf(unknown.body).message, /it registers "truncation"/);

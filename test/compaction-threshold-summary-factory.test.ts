@@ -241,7 +241,11 @@ test("threshold-summary is in the production registry, its options validate at l
   };
 
   // An unknown strategy is refused with the list of what is registered.
-  await refuse({ strategy: "triage-walk" }, "unknown_compaction_strategy", /it registers "truncation", "threshold-summary"$/);
+  await refuse(
+    { strategy: "handoff-restart" },
+    "unknown_compaction_strategy",
+    /it registers "truncation", "threshold-summary", "triage-walk"$/,
+  );
   // A strategy that needs a model and has none.
   await refuse({ strategy: "threshold-summary" }, "compaction_model_required", /give bindings\.worker\.compaction\.model/);
   // A strategy that needs a model and has none, even with valid options: the option check runs first.

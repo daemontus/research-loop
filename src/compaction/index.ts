@@ -1,7 +1,8 @@
 /**
- * Compaction (tickets 26–27): the strategies (`truncation`,
- * `threshold-summary`), the budget, the option specs and the registry, in one
- * import for a strategy author (tickets 28–29) and for the Factory itself.
+ * Compaction (tickets 26–28): the strategies (`truncation`,
+ * `threshold-summary`, `triage-walk`), the budget, the option specs and the
+ * registry, in one import for a strategy author (tickets 28–29) and for the
+ * Factory itself.
  *
  * See `docs/v2/compaction.md` for the contract a strategy keeps, the budget and
  * counting rules, and the invariant helper the tests share.
@@ -78,7 +79,6 @@ export {
   THRESHOLD_SUMMARY_OPTIONS,
   THRESHOLD_SUMMARY_PROMPT,
   THRESHOLD_SUMMARY_STRATEGY,
-  interactionUnits,
   isThresholdSummaryNote,
   oldestUnitCount,
   thresholdSummaryEntry,
@@ -86,5 +86,28 @@ export {
   thresholdSummaryNoteText,
   thresholdSummaryStrategy,
 } from "./threshold-summary.ts";
+export { historyStartOf, interactionUnits } from "./units.ts";
+export {
+  DEFAULT_WINDOW_SIZE,
+  MAX_WINDOW_SIZE,
+  MIN_WINDOW_SIZE,
+  TRIAGE_NOTE_PREFIX,
+  TRIAGE_SESSION_HEADER,
+  TRIAGE_WALK_OPTIONS,
+  TRIAGE_WALK_PROMPT,
+  TRIAGE_WALK_STRATEGY,
+  WINDOW_SIZE_OPTION,
+  interactionId,
+  isTriageNote,
+  parseTriageWindowAnswer,
+  renderTriageMessage,
+  renderTriageSession,
+  triageNote,
+  triageNoteText,
+  triageWalkEntry,
+  triageWalkStrategy,
+  triageWindowQuestion,
+} from "./triage-walk.ts";
+export type { TriageDecision, TriageDecisionKind, TriageWindowAnswer } from "./triage-walk.ts";
 export type { CompactionCompletion, CompactionHost, CompactionModelSpec, CompactionProviderOptions } from "./provider.ts";
 export { compactionRecordId, compactionUsageKey, createCompactionProvider } from "./provider.ts";

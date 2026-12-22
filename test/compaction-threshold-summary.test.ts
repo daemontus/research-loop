@@ -391,6 +391,37 @@ test("N at its extremes: a small N summarises one interaction, a large N keeps t
   assert.match(userMessageText(max.messages[bootstrap.length]), /the oldest 99% of the history \(14 messages\)/);
 });
 
+test("a history with one interaction summarises that interaction: there is no newest unit to keep", async () => {
+  // The "the newest unit always stays" rule spares a newest unit only when
+  // there is another unit before it. With exactly one interaction in the
+  // history, that interaction is the one summarised, whatever N is.
+  const base = conversation(1);
+  const bootstrap = bootstrapOf(base);
+  const history = base.slice(bootstrap.length);
+  assert.equal(history.length, 2, "one assistant turn and its tool result");
+  const budget = contextBudgetFor({ contextWindow: 20_000, maxTokens: 4000 });
+  const model = new FauxCompactionModel(["the only interaction"]);
+  const result = await expectCompaction(thresholdSummaryStrategy, {
+    messages: base,
+    budget,
+    model,
+    options: options(1, MAX_PERCENT),
+  });
+  assert.equal(model.calls, 2, "one call per run (expectCompaction runs the determinism check)");
+  for (const request of model.requests) {
+    assert.deepEqual(json(request.messages), json(history), "the model is handed the whole history and never the bootstrap");
+  }
+  assert.deepEqual(json(result.messages.slice(0, bootstrap.length)), json(bootstrap), "the bootstrap is kept");
+  assert.equal(result.messages.length, bootstrap.length + 1, "the interaction is replaced by one note");
+  const note = result.messages[bootstrap.length]!;
+  assert.equal(isThresholdSummaryNote(note), true);
+  assert.equal(
+    userMessageText(note),
+    "[compaction summary: the oldest 99% of the history (2 messages)]\nthe only interaction",
+  );
+  assert.match(result.notes ?? "", /^summarised the oldest 99% of the history \(2 messages\) into one note$/);
+});
+
 test("interaction units: an assistant turn and all its tool results are one unit; any other message is its own", () => {
   const multiCall: Message = assistantMessage("two calls", [
     { id: "m1", name: "bash" },
@@ -744,7 +775,7 @@ test("options are checked in the strategy too: out-of-range or non-whole values,
 
 test("the registered threshold-summary entry declares its two option specs and needs a compaction model", () => {
   const registry = defaultCompactionRegistry();
-  assert.deepEqual(registry.names(), ["truncation", THRESHOLD_SUMMARY_STRATEGY]);
+  assert.deepEqual(registry.names(), ["truncation", THRESHOLD_SUMMARY_STRATEGY, "triage-walk"]);
   assert.equal(THRESHOLD_SUMMARY_STRATEGY, "threshold-summary");
   const entry = registry.get(THRESHOLD_SUMMARY_STRATEGY);
   assert.ok(entry !== null);

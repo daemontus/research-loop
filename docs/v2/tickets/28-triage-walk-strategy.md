@@ -8,6 +8,6 @@
 - The decisions are applied, and the result is checked against the budget, falling back to truncation if it is still too large.
 
 **Acceptance criteria**
-- [ ] Seam-3 tests: the decisions are applied correctly, windows cover the whole history exactly once, malformed model output is handled, and the fallback works.
-- [ ] The request shape keeps the cacheable prefix identical across window calls (tested).
+- [x] Seam-3 tests: the decisions are applied correctly, windows cover the whole history exactly once, malformed model output is handled, and the fallback works.
+- [x] The request shape keeps the cacheable prefix identical across window calls (tested).
 
