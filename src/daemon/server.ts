@@ -16,6 +16,7 @@ import type { AddressInfo } from "node:net";
 import { WebSocketServer, type WebSocket } from "ws";
 
 import { errorMessage, FactoryError } from "../errors.ts";
+import type { EventSource } from "../github/event-source.ts";
 import { ARCHIVE_LIMITS } from "../sandbox/tar.ts";
 import type { Factory } from "../sessions/manager.ts";
 import { Factory as SessionFactory } from "../sessions/manager.ts";
@@ -24,6 +25,7 @@ import { SecretsService } from "../secrets/service.ts";
 import {
   CompleteSetupRequest,
   CreateAgentDefinitionRequest,
+  CreateBindingRequest,
   CreateEnvironmentRequest,
   CreateProviderRequest,
   CreateGitIdentityRequest,
@@ -108,6 +110,15 @@ export interface DaemonOptions {
    * `PAT_A_MAT_GITHUB_API_URL` and, failing that, the real API.
    */
   githubApiUrl?: string;
+  /**
+   * Where GitHub events come from (ticket 31): the **fake** `EventSource` an
+   * end-to-end test drives itself, injected into a real daemon in-process. The
+   * daemon passes nothing in production: the Factory then polls GitHub with
+   * its `PollingEventSource`, through the same GitHub API client (so the same
+   * `githubApiUrl`, or `PAT_A_MAT_GITHUB_API_URL`). There is no environment
+   * variable and no API route for this: it is a constructor seam only.
+   */
+  eventSource?: EventSource;
 }
 
 /** A running daemon. */
@@ -920,6 +931,31 @@ async function handleApi(
     return await handleProjects(req, res, url, parts, factory);
   }
 
+  // /api/bindings: the Bindings of every Agent to the pull request or issue it
+  // is responsible for (ticket 31). `?sessionId=` narrows it to one Session's;
+  // a POST binds an Agent exactly as its `watch` control tool would.
+  if (parts[1] === "bindings") {
+    if (parts.length !== 2) {
+      sendApiError(res, 404, "not_found", `no API route ${method} ${pathname}`);
+      return;
+    }
+    if (READ_METHODS.has(method)) {
+      const sessionId = url.searchParams.get("sessionId");
+      sendJson(res, 200, { bindings: factory.bindings(sessionId === null ? undefined : sessionId) });
+      return;
+    }
+    if (method === "POST") {
+      const request = validateBody(CreateBindingRequest, await readJsonBody(req));
+      const result = await factory.createBinding(request.sessionId, request.agent, {
+        github: request.github,
+        ref: request.ref,
+      });
+      sendJson(res, result.created ? 201 : 200, result.binding, { Location: `/api/bindings` });
+      return;
+    }
+    return methodNotAllowed(res, req, pathname);
+  }
+
   if (parts[1] === "sessions") {
     // /api/sessions
     if (parts.length === 2) {
@@ -1146,6 +1182,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
     ...(options.diskGuardIntervalMs === undefined ? {} : { diskGuardIntervalMs: options.diskGuardIntervalMs }),
     ...(options.mailTransport === undefined ? {} : { mailTransport: options.mailTransport }),
     ...(options.githubApiUrl === undefined ? {} : { githubApiUrl: options.githubApiUrl }),
+    ...(options.eventSource === undefined ? {} : { eventSource: options.eventSource }),
   });
   factoryRef = factory;
   redact = (text: string): string => factory.redactAll(text);

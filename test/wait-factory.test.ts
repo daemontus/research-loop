@@ -182,8 +182,18 @@ test("the event bus delivers an event to every subscriber, and stops when one un
   seen.length = 0;
   bus.publish({ kind: "timer", sessionId: "ses_1", agent: "worker", ref: null });
   assert.deepEqual(seen, ["second:timer"]);
-  // The four wake sources of ticket 25 are the bus's kinds.
-  assert.deepEqual([...WAIT_EVENT_KINDS], ["job_completed", "human_message", "timer", "child_finished"]);
+  // The four wake sources of ticket 25 and the four GitHub kinds of ticket 31
+  // are the bus's kinds.
+  assert.deepEqual([...WAIT_EVENT_KINDS], [
+    "job_completed",
+    "human_message",
+    "timer",
+    "child_finished",
+    "github_comment",
+    "github_review",
+    "github_ci",
+    "github_state",
+  ]);
 });
 
 test("a subscriber that throws does not stop the others, and the bus logs it", () => {

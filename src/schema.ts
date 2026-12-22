@@ -1371,7 +1371,8 @@ export const Project = Type.Object(
     }),
     allowlist: Type.Array(Type.String(), {
       description:
-        "the GitHub users whose comments this Project accepts as commands and trusted messages (ticket 31/34 read it; ticket 30 stores it)",
+        "the GitHub users whose comments this Project accepts as commands and trusted messages: ticket 31's watch " +
+        "reads it to tell a trusted comment from an untrusted one, and ticket 34's `@mention` commands will",
     }),
     options: Type.Record(Type.String({ minLength: 1, maxLength: 64 }), Type.Boolean(), {
       description: "default Workflow options for the Project's Sessions, by name",
@@ -1466,6 +1467,100 @@ export const UpdateProjectRequest = Type.Object(
   { $id: "UpdateProjectRequest", additionalProperties: false },
 );
 export type UpdateProjectRequest = Static<typeof UpdateProjectRequest>;
+
+// ---------------------------------------------------------------------------
+// Bindings and watches (ticket 31)
+// ---------------------------------------------------------------------------
+
+/** What a Binding is to: a pull request or an issue. */
+export const BindingKind = Type.Union([Type.Literal("pr"), Type.Literal("issue")], { $id: "BindingKind" });
+export type BindingKind = Static<typeof BindingKind>;
+
+/**
+ * Where a Binding stands: `open` while its pull request or issue is open,
+ * `merged` once a pull request was merged and `closed` once it was closed (a
+ * merged pull request is closed too, and says `merged`). A Binding that is
+ * `merged` or `closed` is **finished**: the Factory wakes its Agent for
+ * nothing else on it.
+ */
+export const BindingState = Type.Union(
+  [Type.Literal("open"), Type.Literal("merged"), Type.Literal("closed")],
+  { $id: "BindingState" },
+);
+export type BindingState = Static<typeof BindingState>;
+
+/**
+ * A **Binding** (ticket 31): the link between an **Agent** and the single pull
+ * request or issue it is responsible for. An Agent creates one with its
+ * `watch` control tool.
+ *
+ * **At most one Agent per pull request** (and per issue): the store carries a
+ * unique key on `(host, owner, repo, kind, number)`, so a second Binding to a
+ * pull request that already has one is refused with `409 already_bound` — by
+ * any Agent, of any Session. An Agent holds one Binding at a time
+ * (`(sessionId, agent)` is unique too) and can be bound again when its Session
+ * is deleted (the rows cascade with the Session).
+ */
+export const Binding = Type.Object(
+  {
+    id: Type.String({ description: "`bnd_` and twelve hex characters" }),
+    sessionId: Type.String({ description: "the Session whose Agent is bound" }),
+    agent: Type.String({
+      description: "the bound Agent's key: its Slot id, or `<subagentId>.<slot>` for a Subagent's Agent",
+    }),
+    host: Type.String({ description: "the code host the resource lives on (`github.com` for a GitHub identity)" }),
+    owner: Type.String(),
+    repo: Type.String(),
+    kind: BindingKind,
+    number: Type.Integer({ minimum: 1, description: "the pull request or issue number" }),
+    url: Type.String({ description: "the resource's web URL (what a notification's PR links report)" }),
+    title: Type.Union([Type.String(), Type.Null()], {
+      description: "the pull request's or issue's title when the Binding was made; null when unknown",
+    }),
+    state: BindingState,
+    createdAt: Type.String({ format: "date-time" }),
+    updatedAt: Type.String({ format: "date-time" }),
+    finishedAt: Type.Union([Type.String({ format: "date-time" }), Type.Null()], {
+      description: "when the pull request was merged or the resource closed; null while the Binding is open",
+    }),
+  },
+  { $id: "Binding", additionalProperties: false },
+);
+export type Binding = Static<typeof Binding>;
+
+/**
+ * `POST /api/bindings` (ticket 31): bind one Agent of a Session to a GitHub
+ * pull request or issue, exactly as that Agent's `watch` control tool would.
+ * A second Binding to the same pull request is `409 already_bound`; an Agent
+ * that already holds a Binding is `409 agent_already_bound`.
+ */
+export const CreateBindingRequest = Type.Object(
+  {
+    sessionId: Type.String({ minLength: 1, maxLength: 100 }),
+    agent: Type.String({
+      minLength: 1,
+      maxLength: 200,
+      description: "the Agent to bind: a Slot id (`worker`), or `<subagentId>.<slot>` for a Subagent's Agent",
+    }),
+    github: Type.Union([Type.Literal("pr"), Type.Literal("issue")], {
+      description: "the kind of resource: `pr` for a pull request, `issue` for an issue",
+    }),
+    ref: Type.String({
+      minLength: 1,
+      maxLength: 500,
+      description: "the resource: its URL, `<owner>/<repo>#<n>`, or `#<n>` inside a Project",
+    }),
+  },
+  { $id: "CreateBindingRequest", additionalProperties: false },
+);
+export type CreateBindingRequest = Static<typeof CreateBindingRequest>;
+
+/** `GET /api/bindings`: every Binding, oldest first; `?sessionId=` narrows to one Session's. */
+export const BindingListResponse = Type.Object(
+  { bindings: Type.Array(Binding) },
+  { $id: "BindingListResponse", additionalProperties: false },
+);
+export type BindingListResponse = Static<typeof BindingListResponse>;
 
 // ---------------------------------------------------------------------------
 // Skills (ticket 10)
@@ -3381,8 +3476,10 @@ export type GitHazardReport = Static<typeof GitHazardReport>;
  * The Session's transcripts and Plans are gone; its usage records stay, so
  * `GET /api/usage` still counts them.
  *
- * `project` and `prLinks` are placeholders until Projects and GitHub land
- * (tickets 30 and 31): `project` is null and `prLinks` is empty today.
+ * `project` is the Project the Session was launched in (ticket 30) and is null
+ * outside any Project; `prLinks` are the pull request URLs the Session's
+ * Agents were bound to (ticket 31) and is empty when the Session never watched
+ * one.
  */
 export const Tombstone = Type.Object(
   {
@@ -3393,7 +3490,7 @@ export const Tombstone = Type.Object(
       description: "the Session's title: the first line of its prompt, at most 120 characters",
     }),
     project: Type.Union([Type.String(), Type.Null()], {
-      description: "the Project the Session belonged to; null today (tickets 30 and 31)",
+      description: "the Project the Session belonged to (ticket 30); null when it was launched outside any Project",
     }),
     createdAt: Type.String({ format: "date-time", description: "when the Session was launched" }),
     finishedAt: Type.Union([Type.String({ format: "date-time" }), Type.Null()], {
@@ -3414,7 +3511,9 @@ export const Tombstone = Type.Object(
     ),
     usage: UsageTotals,
     prLinks: Type.Array(Type.String(), {
-      description: "pull request URLs the Session opened; empty today (tickets 30 and 31)",
+      description:
+        "the pull request URLs the Session's Agents were bound to, merged or not (ticket 31); empty when the " +
+        "Session never watched one",
     }),
   },
   { $id: "Tombstone", additionalProperties: false },

@@ -236,6 +236,16 @@ export class NotificationService {
       detail: input.detail ?? null,
       freeBytes: input.freeBytes ?? null,
       thresholdBytes: input.thresholdBytes ?? null,
+      // The pull request links the Session's Agents are bound to (ticket 31):
+      // the SPEC's PR links travel inline in the email, and `pr_ready` names
+      // the pull request in its message.
+      prLinks:
+        sessionId === null
+          ? []
+          : this.#store
+              .listBindings({ sessionId })
+              .filter((binding) => binding.kind === "pr")
+              .map((binding) => binding.url),
     };
     const title = this.#redact(oneLine(notificationTitle(subject), 200));
     const message = this.#redact(input.message ?? notificationMessage(subject));

@@ -36,6 +36,7 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 
+import { REPO_ROOT } from "./daemon.ts";
 import { podman } from "./podman.ts";
 
 /** The image the test Environment builds on: Debian with git in it. */
@@ -394,6 +395,25 @@ export interface FakeIssue {
   state?: string;
   labels?: string[];
   author?: string;
+  /** The repository it lives in; `example/project` when absent. */
+  owner?: string;
+  repo?: string;
+}
+
+/** A canned pull request the fake GitHub API serves (ticket 31). */
+export interface FakePull {
+  number: number;
+  title: string;
+  state?: string;
+  merged?: boolean;
+  mergedAt?: string | null;
+  draft?: boolean;
+  headSha?: string;
+  headRef?: string;
+  baseRef?: string;
+  author?: string;
+  owner?: string;
+  repo?: string;
 }
 
 /** A running loopback fake GitHub REST API. */
@@ -405,19 +425,35 @@ export interface FakeGitHub {
   requests: FakeGitHubRequest[];
   /** Issues to serve, keyed by `<owner>/<repo>#<number>`. */
   issues: Map<string, FakeIssue>;
+  /** Pull requests to serve, keyed by `<owner>/<repo>#<number>` (ticket 31). */
+  pulls: Map<string, FakePull>;
+  /** Every request's query string as well, for the endpoints that take one. */
+  queries: string[];
   /** The bearer token every request must carry; anything else is answered `401`. */
   token: string;
   close(): Promise<void>;
 }
 
 /** Start the fake GitHub REST API on the loopback interface. */
-export async function startFakeGitHub(options: { token: string; issues?: FakeIssue[] }): Promise<FakeGitHub> {
+export async function startFakeGitHub(options: {
+  token: string;
+  issues?: FakeIssue[];
+  pulls?: FakePull[];
+}): Promise<FakeGitHub> {
   const requests: FakeGitHubRequest[] = [];
+  const queries: string[] = [];
   const issues = new Map<string, FakeIssue>();
-  const addIssue = (key: string, issue: FakeIssue): void => {
-    issues.set(key, issue);
+  const pulls = new Map<string, FakePull>();
+  for (const issue of options.issues ?? []) {
+    issues.set(`${issue.owner ?? "example"}/${issue.repo ?? "project"}#${issue.number}`, issue);
+  }
+  for (const pull of options.pulls ?? []) {
+    pulls.set(`${pull.owner ?? "example"}/${pull.repo ?? "project"}#${pull.number}`, pull);
+  }
+  const notFound = (res: http.ServerResponse): void => {
+    res.writeHead(404, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({ message: "Not Found" }));
   };
-  for (const issue of options.issues ?? []) addIssue(`example/project#${issue.number}`, issue);
   const server = http.createServer((req, res) => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     const authorization = req.headers.authorization ?? null;
@@ -427,22 +463,47 @@ export async function startFakeGitHub(options: { token: string; issues?: FakeIss
       authorization,
       accept: (req.headers.accept as string | undefined) ?? null,
     });
+    queries.push(url.search);
     if (authorization !== `Bearer ${options.token}`) {
       res.writeHead(401, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ message: "Bad credentials" }));
       return;
     }
+    // GET /repos/<o>/<r>/pulls/<n>: a pull request (ticket 31).
+    const pullMatch = /^\/repos\/([^/]+)\/([^/]+)\/pulls\/(\d+)$/.exec(url.pathname);
+    if (pullMatch !== null) {
+      const key = `${pullMatch[1]}/${pullMatch[2]}#${Number(pullMatch[3])}`;
+      const pull = pulls.get(key);
+      if (pull === undefined) {
+        notFound(res);
+        return;
+      }
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          number: pull.number,
+          title: pull.title,
+          state: pull.state ?? "open",
+          merged: pull.merged === true,
+          merged_at: pull.mergedAt ?? null,
+          draft: pull.draft === true,
+          head: { sha: pull.headSha ?? "0".repeat(40), ref: pull.headRef ?? "feature" },
+          base: { ref: pull.baseRef ?? "main" },
+          user: { login: pull.author ?? "pat-a-mat-bot" },
+          html_url: `https://github.com/${pullMatch[1]}/${pullMatch[2]}/pull/${pull.number}`,
+        }),
+      );
+      return;
+    }
     const match = /^\/repos\/([^/]+)\/([^/]+)\/issues\/(\d+)$/.exec(url.pathname);
     if (match === null) {
-      res.writeHead(404, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ message: "Not Found" }));
+      notFound(res);
       return;
     }
     const key = `${match[1]}/${match[2]}#${Number(match[3])}`;
     const issue = issues.get(key);
     if (issue === undefined) {
-      res.writeHead(404, { "Content-Type": "application/json" });
-      res.end(JSON.stringify({ message: "Not Found" }));
+      notFound(res);
       return;
     }
     res.writeHead(200, { "Content-Type": "application/json" });
@@ -469,7 +530,9 @@ export async function startFakeGitHub(options: { token: string; issues?: FakeIss
     baseUrl: `http://127.0.0.1:${port}`,
     port,
     requests,
+    queries,
     issues,
+    pulls,
     token: options.token,
     close: async () => {
       await new Promise<void>((resolve) => {
@@ -478,4 +541,72 @@ export async function startFakeGitHub(options: { token: string; issues?: FakeIss
       });
     },
   };
+}
+
+// ---------------------------------------------------------------------------
+// Recorded GitHub API responses (ticket 31's polling tests)
+// ---------------------------------------------------------------------------
+
+/** Where the recorded GitHub API responses live: one JSON file per endpoint answer. */
+export const GITHUB_FIXTURES_DIR = path.join(REPO_ROOT, "test", "fixtures", "github");
+
+/** One recorded API response. */
+export interface RecordedResponse {
+  status?: number;
+  headers?: Record<string, string>;
+  body: unknown;
+}
+
+/** One request the recorded API served. */
+export interface RecordedRequest {
+  method: string;
+  path: string;
+  query: URLSearchParams;
+  url: string;
+  authorization: string | null;
+}
+
+/** Load one recorded GitHub API answer (`test/fixtures/github/<name>.json`). */
+export function githubFixture(name: string): unknown {
+  const file = path.join(GITHUB_FIXTURES_DIR, `${name}.json`);
+  return JSON.parse(fs.readFileSync(file, "utf8")) as unknown;
+}
+
+/** A recorded response for one path, with the fixtures' JSON as its body. */
+export function recorded(body: unknown, extra: Omit<RecordedResponse, "body"> = {}): RecordedResponse {
+  return { ...extra, body };
+}
+
+/**
+ * A scripted `fetch` that answers from recorded GitHub API responses and never
+ * opens a socket: the polling `EventSource` is driven against **recorded API
+ * responses** (ticket 31) by handing it a `GitHubApiClient` built with this
+ * fetch. Anything the script does not answer is a `404`.
+ */
+export function recordedGitHub(handler: (request: RecordedRequest) => RecordedResponse | null): {
+  fetch: typeof fetch;
+  requests: RecordedRequest[];
+} {
+  const requests: RecordedRequest[] = [];
+  const fakeFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
+    const raw = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+    const url = new URL(raw);
+    const headers = new Headers(init?.headers);
+    const request: RecordedRequest = {
+      method: init?.method ?? "GET",
+      path: url.pathname,
+      query: url.searchParams,
+      url: raw,
+      authorization: headers.get("authorization"),
+    };
+    requests.push(request);
+    const answer = handler(request);
+    const status = answer?.status ?? (answer === null ? 404 : 200);
+    const body = answer === null ? { message: "Not Found" } : answer.body;
+    return new Response(JSON.stringify(body), {
+      status,
+      headers: { "Content-Type": "application/json", ...(answer?.headers ?? {}) },
+    });
+  };
+  return { fetch: fakeFetch as typeof fetch, requests };
 }

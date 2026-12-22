@@ -22,6 +22,8 @@ import {
   Plan as PlanSchema,
   TERMINAL_SESSION_STATUSES,
   UsageReport as UsageReportSchema,
+  type BindingKind,
+  type BindingState,
   type JobStatus,
   type ModelPricing,
   type UsageAgentTotal,
@@ -45,7 +47,7 @@ import { normalizeSessionLimits } from "../sessions/limits.ts";
 import { utcDayOf } from "../usage/cost.ts";
 
 /** Schema version written by this build. */
-export const SCHEMA_VERSION = 22;
+export const SCHEMA_VERSION = 23;
 
 const MIGRATIONS: string[] = [
   // 1: the configuration records and the Factory's own metadata.
@@ -477,6 +479,37 @@ const MIGRATIONS: string[] = [
   ALTER TABLE sessions ADD COLUMN project TEXT;
   ALTER TABLE sessions ADD COLUMN identity TEXT;
   `,
+  // 23: Bindings (ticket 31). One row per Agent-to-resource link: the Agent
+  // (`agent` is its key — a Slot id, or `<subagentId>.<slot>`), the GitHub
+  // resource it is responsible for (host, owner, repo, kind `pr` or `issue`,
+  // number, url, title), and where it stands (`state`: `open`, `merged` or
+  // `closed`, with `finished_at` when it stopped being open). Two unique keys
+  // are the ticket's rules in the database itself: `bindings_resource` makes
+  // **at most one Agent per pull request** (and per issue) true across every
+  // Session, and `bindings_agent` gives each Agent the single resource it is
+  // responsible for. The rows go with their Session (ON DELETE CASCADE), so a
+  // deleted Session frees its pull request again; an archive keeps them.
+  `
+  CREATE TABLE bindings (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    agent TEXT NOT NULL,
+    host TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    url TEXT NOT NULL,
+    title TEXT,
+    state TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    finished_at TEXT
+  );
+  CREATE UNIQUE INDEX bindings_resource ON bindings(host, owner, repo, kind, number);
+  CREATE UNIQUE INDEX bindings_agent ON bindings(session_id, agent);
+  CREATE INDEX bindings_session ON bindings(session_id);
+  `,
 ];
 
 /** One Slot's resolved binding as stored on a Session (ticket 18). */
@@ -632,6 +665,79 @@ function toProjectRow(row: RawProject): ProjectRow {
     tokenBudget: row.token_budget === null || row.token_budget === undefined ? null : row.token_budget,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+  };
+}
+
+/** A Binding as stored (ticket 31): the Agent, the GitHub resource and where it stands. */
+export interface BindingRow {
+  id: string;
+  sessionId: string;
+  /** The bound Agent's key: a Slot id, or `<subagentId>.<slot>`. */
+  agent: string;
+  host: string;
+  owner: string;
+  repo: string;
+  kind: BindingKind;
+  number: number;
+  url: string;
+  title: string | null;
+  state: BindingState;
+  createdAt: string;
+  updatedAt: string;
+  finishedAt: string | null;
+}
+
+/** What is needed to record a Binding (its id, times and state are filled in). */
+export interface NewBinding {
+  id: string;
+  sessionId: string;
+  agent: string;
+  host: string;
+  owner: string;
+  repo: string;
+  kind: BindingKind;
+  number: number;
+  url: string;
+  title: string | null;
+}
+
+/** One Binding as SQLite returns it. */
+interface RawBinding {
+  id: string;
+  session_id: string;
+  agent: string;
+  host: string;
+  owner: string;
+  repo: string;
+  kind: string;
+  number: number;
+  url: string;
+  title: string | null;
+  state: string;
+  created_at: string;
+  updated_at: string;
+  finished_at: string | null;
+}
+
+const BINDING_COLUMNS =
+  "SELECT id, session_id, agent, host, owner, repo, kind, number, url, title, state, created_at, updated_at, finished_at";
+
+function toBindingRow(row: RawBinding): BindingRow {
+  return {
+    id: row.id,
+    sessionId: row.session_id,
+    agent: row.agent,
+    host: row.host,
+    owner: row.owner,
+    repo: row.repo,
+    kind: row.kind === "issue" ? "issue" : "pr",
+    number: Number(row.number),
+    url: row.url,
+    title: row.title ?? null,
+    state: row.state === "merged" ? "merged" : row.state === "closed" ? "closed" : "open",
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    finishedAt: row.finished_at ?? null,
   };
 }
 
@@ -2115,6 +2221,117 @@ export class FactoryStore {
   /** Delete a Project. */
   deleteProject(id: string): void {
     this.#db.prepare("DELETE FROM projects WHERE id = ?").run(id);
+  }
+
+  // -- Bindings (ticket 31) -----------------------------------------------
+
+  /**
+   * Record a Binding. The store's own two unique keys are the rules: one
+   * Binding per `(host, owner, repo, kind, number)` — **at most one Agent per
+   * pull request** — and one Binding per Agent of a Session. An insert that
+   * would break either throws (the Factory checks first and turns the same
+   * conflict into `409 already_bound`); a Binding is never rewritten by this
+   * call.
+   */
+  createBinding(binding: NewBinding): BindingRow {
+    const now = new Date().toISOString();
+    this.#db
+      .prepare(
+        `INSERT INTO bindings (id, session_id, agent, host, owner, repo, kind, number, url, title, state,
+           created_at, updated_at, finished_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?, NULL)`,
+      )
+      .run(
+        binding.id,
+        binding.sessionId,
+        binding.agent,
+        binding.host,
+        binding.owner,
+        binding.repo,
+        binding.kind,
+        binding.number,
+        binding.url,
+        binding.title,
+        now,
+        now,
+      );
+    const row = this.getBinding(binding.id);
+    if (row === null) throw new Error(`the Binding ${binding.id} was not stored`);
+    return row;
+  }
+
+  /** One Binding by its id, or null. */
+  getBinding(id: string): BindingRow | null {
+    const row = this.#db.prepare(`${BINDING_COLUMNS} FROM bindings WHERE id = ?`).get(id) as unknown as
+      | RawBinding
+      | undefined;
+    return row === undefined ? null : toBindingRow(row);
+  }
+
+  /**
+   * The Binding that already holds this resource, whichever Session or Agent
+   * made it — what a second Binding to the same pull request or issue
+   * collides with.
+   */
+  getBindingByResource(host: string, owner: string, repo: string, kind: BindingKind, number: number): BindingRow | null {
+    const row = this.#db
+      .prepare(`${BINDING_COLUMNS} FROM bindings WHERE host = ? AND owner = ? AND repo = ? AND kind = ? AND number = ?`)
+      .get(host, owner, repo, kind, number) as unknown as RawBinding | undefined;
+    return row === undefined ? null : toBindingRow(row);
+  }
+
+  /** The single Binding one Agent of one Session holds, or null. */
+  getBindingForAgent(sessionId: string, agent: string): BindingRow | null {
+    const row = this.#db
+      .prepare(`${BINDING_COLUMNS} FROM bindings WHERE session_id = ? AND agent = ?`)
+      .get(sessionId, agent) as unknown as RawBinding | undefined;
+    return row === undefined ? null : toBindingRow(row);
+  }
+
+  /** Every Binding, oldest first; `sessionId` narrows it to one Session's. */
+  listBindings(options: { sessionId?: string } = {}): BindingRow[] {
+    if (options.sessionId !== undefined) {
+      const rows = this.#db
+        .prepare(`${BINDING_COLUMNS} FROM bindings WHERE session_id = ? ORDER BY created_at, rowid`)
+        .all(options.sessionId) as unknown as RawBinding[];
+      return rows.map(toBindingRow);
+    }
+    const rows = this.#db.prepare(`${BINDING_COLUMNS} FROM bindings ORDER BY created_at, rowid`).all() as unknown as
+      | RawBinding[]
+      | undefined;
+    return (rows ?? []).map(toBindingRow);
+  }
+
+  /** The Bindings whose resource is still open: what the poller still watches (ticket 31). */
+  listOpenBindings(): BindingRow[] {
+    const rows = this.#db
+      .prepare(`${BINDING_COLUMNS} FROM bindings WHERE state = 'open' ORDER BY created_at, rowid`)
+      .all() as unknown as RawBinding[];
+    return rows.map(toBindingRow);
+  }
+
+  /**
+   * Move a Binding on: its state (`open`, `merged`, `closed`), the title or URL
+   * a later read learned, and when it finished. Returns the row as it is now,
+   * or null when there is no such Binding.
+   */
+  updateBinding(
+    id: string,
+    changes: { state?: BindingState; title?: string | null; url?: string },
+  ): BindingRow | null {
+    const existing = this.getBinding(id);
+    if (existing === null) return null;
+    const now = new Date().toISOString();
+    const state = changes.state ?? existing.state;
+    const title = changes.title === undefined ? existing.title : changes.title;
+    const url = changes.url ?? existing.url;
+    const finishedAt = state === "open" ? null : (existing.finishedAt ?? now);
+    this.#db
+      .prepare(
+        "UPDATE bindings SET state = ?, title = ?, url = ?, finished_at = ?, updated_at = ? WHERE id = ?",
+      )
+      .run(state, title, url, finishedAt, now, id);
+    return this.getBinding(id);
   }
 
   // -- Sessions -----------------------------------------------------------

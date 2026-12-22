@@ -1,0 +1,15 @@
+[
+  {
+    "id": "1700000003",
+    "unread": true,
+    "reason": "ci_activity",
+    "updated_at": "2026-02-01T11:30:00Z",
+    "last_read_at": "2026-01-01T00:00:00Z",
+    "subject": {
+      "title": "tests failed",
+      "url": "https://api.github.com/repos/example/project/check-suites/4001",
+      "type": "CheckSuite"
+    },
+    "repository": { "id": 1, "name": "project", "full_name": "example/project" }
+  }
+]

@@ -10,8 +10,8 @@
 - The "PR ready for review" notification.
 
 **Acceptance criteria**
-- [ ] End-to-end test with the fake EventSource: an Agent opens a PR, waits, is woken by a review comment, pushes a fix, waits again, and finishes on `merged`.
-- [ ] Test: a second Binding to the same PR is rejected.
-- [ ] Test: non-allowlisted comments arrive marked untrusted.
-- [ ] Test of the polling implementation against recorded API responses, including rate-limit backoff.
+- [x] End-to-end test with the fake EventSource: an Agent opens a PR, waits, is woken by a review comment, pushes a fix, waits again, and finishes on `merged`.
+- [x] Test: a second Binding to the same PR is rejected.
+- [x] Test: non-allowlisted comments arrive marked untrusted.
+- [x] Test of the polling implementation against recorded API responses, including rate-limit backoff.
 

@@ -521,11 +521,14 @@ test("a context over the budget but below X% is left unchanged with no compactio
   const dir = tempDir("pat-a-mat-threshold-below-");
   // Window 6 000, output cap 1 000 -> prompt budget 5 000. X = 99% -> 5 940.
   // The worker's second request is ~5 500 tokens: over the budget, under X%.
+  // (The padding was 5 700 characters until ticket 31: the system prompt grew
+  // by the `watch` control tool and the GitHub wait kinds, ~300 tokens, which
+  // put this fixture over the 99% mark. The bounds are unchanged.)
   const h = harness(dir, {
     script: {
       agents: {
         worker: [
-          { text: "Draft. " + "x".repeat(5700), usage: { input: 100, output: 20 } },
+          { text: "Draft. " + "x".repeat(4300), usage: { input: 100, output: 20 } },
           {
             toolCalls: [{ name: "submit_result", arguments: { summary: "done", report: "The work is done." } }],
             usage: { input: 120, output: 30 },

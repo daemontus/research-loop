@@ -1,0 +1,668 @@
+/**
+ * GitHub events (ticket 31): where the Factory hears about a watched pull
+ * request or issue changing, and the **polling** implementation of that seam.
+ *
+ * The interface is one method pair — `start(listener)` / `stop()` — so that a
+ * later GitHub App with webhooks can be a second implementation of the same
+ * seam (ADR-0004). v2 implements **polling**: every 60 s by default the poller
+ * asks the notifications API what is new, and for a watched resource with
+ * activity it reads the resource itself and the events, comments, reviews and
+ * check runs APIs through the one `GitHubApiClient` (ticket 30's seam), and
+ * turns what is new since the last cycle into `GitHubEvent`s.
+ *
+ * **What a wake is about.** The poller says only *what happened*: the kind, the
+ * id that makes it unique, who wrote it and the text. Whether that text is
+ * **trusted** (the author is on the Session's Project's Allowlist) is the
+ * Factory's decision, not the poller's, and so is the wording the Agent reads.
+ *
+ * **Rate limits.** Every response's rate-limit headers are read (ticket 31's
+ * `GitHubRateLimit`): a 403/429 that is a rate limit backs the poller off
+ * until the window resets (or `retry-after`), and a window that is running low
+ * stretches the interval so what is left lasts until the reset. Nothing is
+ * lost by a backoff: the next cycle polls from the same cursors.
+ *
+ * **The seam a test drives.** The clock and the sleep are injected, and
+ * `pollOnce(listener)` runs one cycle on its own, so the polling tests replay
+ * recorded API responses with no real time and no network.
+ */
+import type { BindingKind, BindingState } from "../schema.ts";
+import {
+  GitHubApiError,
+  type GitHubApiClient,
+  type GitHubComment,
+  type GitHubNotification,
+  type GitHubRateLimit,
+} from "./api.ts";
+
+/** The default poll interval: one cycle a minute (SPEC, GitHub: Events). */
+export const POLL_INTERVAL_MS = 60_000;
+
+/** The shortest delay a cycle may ask for (a rate-limit reset that is due now). */
+export const MIN_POLL_INTERVAL_MS = 1_000;
+
+/** The longest delay a rate-limit backoff may ask for. */
+export const MAX_BACKOFF_MS = 60 * 60 * 1000;
+
+/** A little air after a rate-limit reset, so the first request is not early. */
+export const RATE_LIMIT_MARGIN_MS = 1_000;
+
+/** What happened on a watched resource. */
+export type GitHubEventKind = "comment" | "review_comment" | "review" | "ci" | "merged" | "closed";
+
+/** One thing that happened on a watched pull request or issue (ticket 31). */
+export interface GitHubEvent {
+  kind: GitHubEventKind;
+  /**
+   * The event's own identity, unique per thing that happened (`comment:123`,
+   * `review:9`, `ci:<sha>:failure`, `merged`): a wake is deduplicated by it, so
+   * the same event can never wake an Agent twice.
+   */
+  id: string;
+  /** The Binding the event is about. */
+  bindingId: string;
+  sessionId: string;
+  /** The Agent key of the Binding (`worker`, `sa-1.worker`). */
+  agent: string;
+  owner: string;
+  repo: string;
+  number: number;
+  /** The pull request's or issue's web URL. */
+  url: string;
+  /** The GitHub login who wrote the comment or review; null for CI and state changes. */
+  actor: string | null;
+  /** The comment's or review's text; null when there is none. */
+  body: string | null;
+  /** A review's state (`APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`); null otherwise. */
+  reviewState: string | null;
+  /** A check run's overall status and conclusion for a `ci` event. */
+  ciStatus: string | null;
+  ciConclusion: string | null;
+  /** When GitHub says it happened (ISO), when it says. */
+  at: string | null;
+}
+
+/** A listener the events are delivered to; it must not throw. */
+export type GitHubEventListener = (event: GitHubEvent) => void;
+
+/**
+ * Where the Factory's GitHub events come from (ticket 31): the notifications
+ * and events APIs polled today; a GitHub App with webhooks would be a second
+ * implementation of this same interface.
+ */
+export interface EventSource {
+  /** A short name for the daemon log: `polling` or `fake`. */
+  readonly name: string;
+  /** Start delivering events to `listener`. */
+  start(listener: GitHubEventListener): void | Promise<void>;
+  /** Stop delivering events; resolves once a cycle in flight is over. */
+  stop(): Promise<void> | void;
+}
+
+/** One Binding, as the poller needs it (a `Binding` row, minus what it does not read). */
+export interface WatchTarget {
+  bindingId: string;
+  sessionId: string;
+  agent: string;
+  owner: string;
+  repo: string;
+  kind: BindingKind;
+  number: number;
+  url: string;
+}
+
+/** What one poll of a watched resource found. */
+export interface WatchObservation {
+  /** `open`, `merged` or `closed`. */
+  state: BindingState;
+  /** True while a pull request is a draft (always false for an issue). */
+  draft: boolean;
+  title: string;
+}
+
+/** What one poll cycle came to. */
+export interface PollResult {
+  /** How long the poller should wait before the next cycle. */
+  delayMs: number;
+  /** How many events the cycle delivered. */
+  events: number;
+  /** True when the cycle backed off because GitHub rate-limited it. */
+  rateLimited: boolean;
+}
+
+/** Options for the polling `EventSource`. */
+export interface PollingEventSourceOptions {
+  /** The Bindings that exist now: read at the start of every cycle. */
+  targets: () => readonly WatchTarget[];
+  /** The GitHub REST client (its base URL is injected, like every GitHub call). */
+  github: GitHubApiClient;
+  /** The identity token for one target's Session, or null when it has none (the target is skipped). */
+  tokenFor: (target: WatchTarget) => string | null;
+  /**
+   * Called with what a poll of a watched resource observed (its state, whether
+   * a pull request is a draft, its title), whether or not anything woke an
+   * Agent: the Factory raises the "pull request ready for review" notification
+   * from it (ticket 31) and refreshes the Binding's title.
+   */
+  observe?: (target: WatchTarget, observation: WatchObservation) => void;
+  /** How often a cycle runs when nothing is rate-limited (default `POLL_INTERVAL_MS`). */
+  intervalMs?: number;
+  minIntervalMs?: number;
+  maxBackoffMs?: number;
+  /** The clock in milliseconds (default `Date.now`); a test injects a fake one. */
+  clock?: () => number;
+  /** Where the poller waits between cycles (default a real, `unref`'d timer). */
+  sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
+  log?: (line: string) => void;
+}
+
+/** What the poller remembers about one Binding between cycles. */
+interface TargetState {
+  seeded: boolean;
+  /** The highest comment id seen (issue comments and review comments share GitHub's id space). */
+  lastCommentId: number;
+  lastReviewId: number;
+  lastEventId: number;
+  /** `open`, `merged` or `closed`, as last observed. */
+  state: string;
+  headSha: string;
+  /** The last CI state delivered: `<sha>:<status>:<conclusion>`. */
+  ciKey: string | null;
+}
+
+function newTargetState(): TargetState {
+  return { seeded: false, lastCommentId: 0, lastReviewId: 0, lastEventId: 0, state: "open", headSha: "", ciKey: null };
+}
+
+/** The default sleep: a real timer that never keeps the process alive and gives up when aborted. */
+function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal?.aborted === true) {
+      resolve();
+      return;
+    }
+    const timer = setTimeout(resolve, ms);
+    timer.unref?.();
+    signal?.addEventListener(
+      "abort",
+      () => {
+        clearTimeout(timer);
+        resolve();
+      },
+      { once: true },
+    );
+  });
+}
+
+/**
+ * How long to wait after a failed request that GitHub rate-limited, or null
+ * when the failure was not a rate limit.
+ *
+ * - `retry-after` (seconds or an HTTP date) wins when the response carried it;
+ * - otherwise a `x-ratelimit-remaining: 0` waits until `x-ratelimit-reset`
+ *   (epoch seconds) plus a small margin;
+ * - a 429 or a 403 that says it is a rate limit with no headers waits a minute.
+ *
+ * Everything else — a 401, a 404, a 403 that is a permission problem — is not a
+ * backoff: the poller logs it and retries at its ordinary interval.
+ */
+export function rateLimitBackoffMs(error: GitHubApiError, now: number = Date.now()): number | null {
+  if (error.status !== 403 && error.status !== 429) return null;
+  const limit = error.rateLimit;
+  if (limit !== null) {
+    if (limit.retryAfterMs !== null) return Math.max(0, limit.retryAfterMs);
+    if (limit.remaining === 0) {
+      if (limit.resetAt !== null) {
+        const untilReset = Date.parse(limit.resetAt) - now;
+        return Math.max(0, untilReset) + RATE_LIMIT_MARGIN_MS;
+      }
+      return POLL_INTERVAL_MS;
+    }
+  }
+  // No headers: a 429 is a rate limit, a 403 is one only when GitHub says so.
+  if (error.status === 429) return POLL_INTERVAL_MS;
+  return /rate limit/i.test(`${error.message} ${error.body}`) ? POLL_INTERVAL_MS : null;
+}
+
+/** The share of the remaining rate-limit budget under which the poller slows down. */
+const LOW_REMAINING_FRACTION = 0.1;
+
+/**
+ * The delay the rate-limit headers ask for: `intervalMs` while the budget is
+ * comfortable, and — when a tenth of it or less is left — the time it would
+ * take to spend what remains, one request per cycle, until the window resets.
+ */
+export function adaptiveDelayMs(
+  limit: GitHubRateLimit | null,
+  now: number,
+  intervalMs: number,
+): number {
+  if (limit === null) return intervalMs;
+  if (limit.limit === null || limit.remaining === null || limit.resetAt === null) return intervalMs;
+  if (limit.limit <= 0 || limit.remaining <= 0) return intervalMs;
+  const untilReset = Date.parse(limit.resetAt) - now;
+  if (!Number.isFinite(untilReset) || untilReset <= 0) return intervalMs;
+  const floor = Math.max(1, Math.floor(limit.limit * LOW_REMAINING_FRACTION));
+  if (limit.remaining > floor) return intervalMs;
+  return Math.max(intervalMs, Math.ceil(untilReset / limit.remaining));
+}
+
+/** The `(owner, repo, number)` a notification's subject names, or null when it names none. */
+function notificationResource(
+  notification: GitHubNotification,
+): { owner: string; repo: string; number: number } | null {
+  const url = notification.subjectUrl;
+  const match = /(?:api\.github\.com)?\/repos\/([^/]+)\/([^/]+)\/(?:pulls|issues)\/(\d+)/.exec(url);
+  if (match === null) return null;
+  return {
+    owner: decodeURIComponent(match[1] as string),
+    repo: decodeURIComponent(match[2] as string),
+    number: Number.parseInt(match[3] as string, 10),
+  };
+}
+
+/** The comment event of one GitHub comment. */
+function commentEvent(target: WatchTarget, kind: "comment" | "review_comment", comment: GitHubComment): GitHubEvent {
+  return {
+    kind,
+    id: `${kind}:${comment.id}`,
+    bindingId: target.bindingId,
+    sessionId: target.sessionId,
+    agent: target.agent,
+    owner: target.owner,
+    repo: target.repo,
+    number: target.number,
+    url: target.url,
+    actor: comment.author === "" ? null : comment.author,
+    body: comment.body,
+    reviewState: null,
+    ciStatus: null,
+    ciConclusion: null,
+    at: comment.createdAt ?? comment.updatedAt,
+  };
+}
+
+/** The poller: the v2 implementation of `EventSource` (ticket 31). */
+export class PollingEventSource implements EventSource {
+  readonly name = "polling";
+  #targets: () => readonly WatchTarget[];
+  #github: GitHubApiClient;
+  #tokenFor: (target: WatchTarget) => string | null;
+  #observe: ((target: WatchTarget, observation: WatchObservation) => void) | null;
+  #intervalMs: number;
+  #minIntervalMs: number;
+  #maxBackoffMs: number;
+  #clock: () => number;
+  #sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
+  #log: (line: string) => void;
+  #states = new Map<string, TargetState>();
+  /** The newest notification `updated_at` seen: the `since` of the next cycle. */
+  #since: string | null = null;
+  /** The most restrictive rate-limit budget the current cycle has seen. */
+  #lowest: GitHubRateLimit | null = null;
+  #stopped = true;
+  #controller: AbortController | null = null;
+  #loop: Promise<void> | null = null;
+
+  constructor(options: PollingEventSourceOptions) {
+    this.#targets = options.targets;
+    this.#github = options.github;
+    this.#tokenFor = options.tokenFor;
+    this.#observe = options.observe ?? null;
+    this.#intervalMs = options.intervalMs ?? POLL_INTERVAL_MS;
+    this.#minIntervalMs = options.minIntervalMs ?? MIN_POLL_INTERVAL_MS;
+    this.#maxBackoffMs = options.maxBackoffMs ?? MAX_BACKOFF_MS;
+    this.#clock = options.clock ?? ((): number => Date.now());
+    this.#sleep = options.sleep ?? defaultSleep;
+    this.#log = options.log ?? (() => {});
+  }
+
+  /** The poll interval the poller was built with. */
+  get intervalMs(): number {
+    return this.#intervalMs;
+  }
+
+  /** Start polling every `intervalMs` (sooner after a rate limit); resolves at once. */
+  start(listener: GitHubEventListener): void {
+    if (this.#loop !== null) return;
+    this.#stopped = false;
+    this.#controller = new AbortController();
+    this.#loop = this.#run(listener);
+  }
+
+  /** Stop polling and wait for a cycle in flight to finish. */
+  async stop(): Promise<void> {
+    this.#stopped = true;
+    this.#controller?.abort();
+    const loop = this.#loop;
+    this.#loop = null;
+    if (loop !== null) await loop;
+    this.#controller = null;
+  }
+
+  async #run(listener: GitHubEventListener): Promise<void> {
+    while (!this.#stopped) {
+      let delayMs = this.#intervalMs;
+      try {
+        const result = await this.pollOnce(listener);
+        delayMs = result.delayMs;
+      } catch (error) {
+        this.#log(`github events: the poll cycle failed: ${error instanceof Error ? error.message : String(error)}`);
+      }
+      if (this.#stopped) break;
+      await this.#sleep(delayMs, this.#controller?.signal);
+    }
+  }
+
+  /**
+   * One poll cycle — the unit a test drives: read the targets, ask the
+   * notifications API what is new, read the watched resources that have
+   * activity, deliver what is new since the last cycle, and say how long to
+   * wait before the next one.
+   */
+  async pollOnce(listener: GitHubEventListener): Promise<PollResult> {
+    const targets = this.#targets();
+    if (targets.length === 0) return { delayMs: this.#intervalMs, events: 0, rateLimited: false };
+    // One notifications call per identity token: notifications are the
+    // authenticated user's own.
+    const groups = new Map<string, WatchTarget[]>();
+    for (const target of targets) {
+      const token = this.#tokenFor(target);
+      if (token === null || token === "") continue;
+      const group = groups.get(token) ?? [];
+      group.push(target);
+      groups.set(token, group);
+    }
+    if (groups.size === 0) return { delayMs: this.#intervalMs, events: 0, rateLimited: false };
+
+    let events = 0;
+    let delayMs = this.#intervalMs;
+    let rateLimited = false;
+    this.#lowest = null;
+    for (const [token, group] of groups) {
+      let notifications: GitHubNotification[];
+      try {
+        notifications = await this.#github.listNotifications({ since: this.#since, token });
+        this.#track();
+      } catch (error) {
+        const backoff = this.#backoffFor(error);
+        if (backoff !== null) {
+          rateLimited = true;
+          delayMs = Math.max(backoff, this.#lowest === null ? 0 : adaptiveDelayMs(this.#lowest, this.#clock(), 0));
+          this.#log(`github events: rate limited; waiting ${String(delayMs)} ms before the next poll`);
+          break;
+        }
+        this.#log(
+          `github events: the notifications poll failed: ${error instanceof Error ? error.message : String(error)}`,
+        );
+        continue;
+      }
+      for (const notification of notifications) {
+        if (notification.updatedAt !== null && (this.#since === null || notification.updatedAt > this.#since)) {
+          this.#since = notification.updatedAt;
+        }
+      }
+      for (const target of activeTargets(group, notifications, this.#states)) {
+        try {
+          events += await this.#pollTarget(target, token, listener);
+        } catch (error) {
+          const backoff = this.#backoffFor(error);
+          if (backoff !== null) {
+            rateLimited = true;
+            delayMs = Math.max(backoff, this.#lowest === null ? 0 : adaptiveDelayMs(this.#lowest, this.#clock(), 0));
+            this.#log(`github events: rate limited; waiting ${String(delayMs)} ms before the next poll`);
+            break;
+          }
+          this.#log(
+            `github events: polling ${target.url} failed: ${error instanceof Error ? error.message : String(error)}`,
+          );
+          continue;
+        }
+      }
+    }
+    if (!rateLimited) {
+      // The most restrictive rate-limit budget the cycle saw decides whether
+      // the next cycle waits longer than the plain interval.
+      const adaptive = adaptiveDelayMs(this.#lowest, this.#clock(), this.#intervalMs);
+      if (adaptive > delayMs) {
+        delayMs = adaptive;
+        this.#log(`github events: the rate-limit budget is low; waiting ${String(delayMs)} ms before the next poll`);
+      }
+    }
+    const bounded = Math.min(this.#maxBackoffMs, Math.max(this.#minIntervalMs, delayMs));
+    return { delayMs: bounded, events, rateLimited };
+  }
+
+  /**
+   * Remember the most restrictive rate-limit budget the current cycle has seen
+   * (the fewest requests left, whatever call it came from).
+   */
+  #track(): void {
+    const limit = this.#github.rateLimit();
+    if (limit === null || limit.remaining === null) return;
+    const lowest = this.#lowest;
+    if (lowest === null || lowest.remaining === null || limit.remaining < lowest.remaining) this.#lowest = limit;
+  }
+
+  /** The backoff a failed request asks for, or null when the failure is not a rate limit. */
+  #backoffFor(error: unknown): number | null {
+    if (!(error instanceof GitHubApiError)) return null;
+    return rateLimitBackoffMs(error, this.#clock());
+  }
+
+  /**
+   * Read one watched resource and deliver what is new. The first cycle for a
+   * Binding only records where things stand (the comments, reviews, checks and
+   * state it already has): a Binding never wakes its Agent for what was there
+   * before it.
+   */
+  async #pollTarget(target: WatchTarget, token: string, listener: GitHubEventListener): Promise<number> {
+    const state = this.#states.get(target.bindingId) ?? newTargetState();
+    this.#states.set(target.bindingId, state);
+    const opts = { token };
+    const pending: GitHubEvent[] = [];
+
+    if (target.kind === "pr") {
+      const pull = await this.#github.getPull(target.owner, target.repo, target.number, opts);
+      this.#track();
+      const next = pull.merged ? "merged" : pull.state === "closed" ? "closed" : "open";
+      this.#observe?.(target, { state: next, draft: pull.draft, title: pull.title });
+      state.headSha = pull.headSha;
+
+      // The events API first: its `merged` and `closed` events carry the time
+      // and are the authorization's own record. A merged pull request's
+      // timeline holds both `merged` and `closed`: one event, not two.
+      const issueEvents = await this.#github.listIssueEvents(target.owner, target.repo, target.number, opts);
+      this.#track();
+      for (const event of [...issueEvents].sort((a, b) => a.id - b.id)) {
+        if (event.id <= state.lastEventId) continue;
+        state.lastEventId = event.id;
+        if (!state.seeded) continue;
+        if (event.event === "merged") {
+          if (!pending.some((entry) => entry.kind === "merged")) {
+            pending.push(this.#stateEvent(target, "merged", state, event.createdAt));
+          }
+        } else if (event.event === "closed") {
+          if (!pending.some((entry) => entry.kind === "merged" || entry.kind === "closed") && state.state === "open") {
+            pending.push(this.#stateEvent(target, "closed", state, event.createdAt));
+          }
+        }
+      }
+      // The resource's own state is the backstop for a state change the
+      // timeline events do not name (an API that has not written the event
+      // yet).
+      if (next === "open") state.state = "open";
+      else if (state.seeded && next !== state.state) {
+        pending.push(this.#stateEvent(target, next, state, pull.mergedAt ?? null));
+      }
+
+      const issueComments = await this.#github.listIssueComments(target.owner, target.repo, target.number, opts);
+      this.#track();
+      const reviewComments = await this.#github.listReviewComments(target.owner, target.repo, target.number, opts);
+      this.#track();
+      const commentEvents: Array<{ kind: "comment" | "review_comment"; comment: GitHubComment }> = [
+        ...issueComments.map((comment) => ({ kind: "comment" as const, comment })),
+        ...reviewComments.map((comment) => ({ kind: "review_comment" as const, comment })),
+      ];
+      for (const entry of commentEvents.sort((a, b) => a.comment.id - b.comment.id)) {
+        if (entry.comment.id <= state.lastCommentId) continue;
+        state.lastCommentId = entry.comment.id;
+        if (!state.seeded) continue;
+        pending.push(commentEvent(target, entry.kind, entry.comment));
+      }
+
+      const reviews = await this.#github.listReviews(target.owner, target.repo, target.number, opts);
+      this.#track();
+      for (const review of [...reviews].sort((a, b) => a.id - b.id)) {
+        if (review.id <= state.lastReviewId) continue;
+        state.lastReviewId = review.id;
+        if (!state.seeded || review.state === "PENDING") continue;
+        pending.push({
+          kind: "review",
+          id: `review:${review.id}`,
+          bindingId: target.bindingId,
+          sessionId: target.sessionId,
+          agent: target.agent,
+          owner: target.owner,
+          repo: target.repo,
+          number: target.number,
+          url: target.url,
+          actor: review.author === "" ? null : review.author,
+          body: review.body,
+          reviewState: review.state,
+          ciStatus: null,
+          ciConclusion: null,
+          at: review.submittedAt,
+        });
+      }
+
+      if (pull.headSha !== "") {
+        const checks = await this.#github.listCheckRuns(target.owner, target.repo, pull.headSha, opts);
+        this.#track();
+        const key = `${pull.headSha}:${checks.status}:${checks.conclusion ?? ""}`;
+        if (checks.total > 0 && checks.status === "completed") {
+          if (state.seeded && state.ciKey !== key) {
+            pending.push({
+              kind: "ci",
+              id: `ci:${key}`,
+              bindingId: target.bindingId,
+              sessionId: target.sessionId,
+              agent: target.agent,
+              owner: target.owner,
+              repo: target.repo,
+              number: target.number,
+              url: target.url,
+              actor: null,
+              body: null,
+              reviewState: null,
+              ciStatus: checks.status,
+              ciConclusion: checks.conclusion,
+              at: null,
+            });
+          }
+          state.ciKey = key;
+        }
+      }
+    } else {
+      const issue = await this.#github.getIssue(target.owner, target.repo, target.number, opts);
+      this.#track();
+      const next = issue.state === "closed" ? "closed" : "open";
+      this.#observe?.(target, { state: next, draft: false, title: issue.title });
+      const issueEvents = await this.#github.listIssueEvents(target.owner, target.repo, target.number, opts);
+      this.#track();
+      for (const event of [...issueEvents].sort((a, b) => a.id - b.id)) {
+        if (event.id <= state.lastEventId) continue;
+        state.lastEventId = event.id;
+        if (!state.seeded) continue;
+        if (event.event === "closed" && state.state === "open" && !pending.some((entry) => entry.kind === "closed")) {
+          pending.push(this.#stateEvent(target, "closed", state, event.createdAt));
+        }
+      }
+      // The resource's own state is the backstop for a close the timeline does
+      // not name.
+      if (next === "open") state.state = "open";
+      else if (state.seeded && next !== state.state) {
+        pending.push(this.#stateEvent(target, "closed", state, null));
+      }
+      const issueComments = await this.#github.listIssueComments(target.owner, target.repo, target.number, opts);
+      this.#track();
+      for (const comment of [...issueComments].sort((a, b) => a.id - b.id)) {
+        if (comment.id <= state.lastCommentId) continue;
+        state.lastCommentId = comment.id;
+        if (!state.seeded) continue;
+        pending.push(commentEvent(target, "comment", comment));
+      }
+    }
+
+    state.seeded = true;
+    for (const event of pending) {
+      try {
+        listener(event);
+      } catch (error) {
+        this.#log(
+          `github events: the listener for ${event.kind} ${event.id} failed: ` +
+            `${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+    return pending.length;
+  }
+
+  /** One merged/closed event, keyed by the Binding and the new state (so it fires once). */
+  #stateEvent(target: WatchTarget, kind: "merged" | "closed", state: TargetState, at: string | null): GitHubEvent {
+    state.state = kind;
+    return {
+      kind,
+      id: `${kind}`,
+      bindingId: target.bindingId,
+      sessionId: target.sessionId,
+      agent: target.agent,
+      owner: target.owner,
+      repo: target.repo,
+      number: target.number,
+      url: target.url,
+      actor: null,
+      body: null,
+      reviewState: null,
+      ciStatus: null,
+      ciConclusion: null,
+      at,
+    };
+  }
+}
+
+/**
+ * Which of a group's targets to read this cycle: a Binding that has never
+ * been polled (its cursors have to be seeded), or one whose resource shows
+ * activity in the notifications API — its own thread, or for a pull request
+ * any notification from its repository (CI results arrive under the check
+ * suite's own URL, not the pull request's).
+ */
+function activeTargets(
+  group: readonly WatchTarget[],
+  notifications: readonly GitHubNotification[],
+  states: ReadonlyMap<string, TargetState>,
+): WatchTarget[] {
+  const threads = new Set<string>();
+  const repos = new Set<string>();
+  for (const notification of notifications) {
+    const resource = notificationResource(notification);
+    if (resource !== null) threads.add(`${resource.owner}/${resource.repo}#${resource.number}`);
+    // Any notification from the repository counts — a check suite's own URL
+    // names no pull request, and its CI result is the pull request's.
+    if (notification.owner !== "" && notification.repo !== "") {
+      repos.add(`${notification.owner}/${notification.repo}`);
+    }
+  }
+  const active: WatchTarget[] = [];
+  for (const target of group) {
+    const state = states.get(target.bindingId);
+    const repo = `${target.owner}/${target.repo}`;
+    if (state === undefined || !state.seeded) {
+      active.push(target);
+      continue;
+    }
+    if (state.state === "merged" || state.state === "closed") continue;
+    if (threads.has(`${repo}#${target.number}`) || (target.kind === "pr" && repos.has(repo))) active.push(target);
+  }
+  return active;
+}

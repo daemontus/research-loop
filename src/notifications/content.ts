@@ -45,6 +45,10 @@ export const MAX_RESULT_SUMMARY_LENGTH = 400;
 export const MAX_RESULT_REPORT_LENGTH = 4000;
 /** How many artifact paths are listed inline. */
 export const MAX_ARTIFACTS = 20;
+/** How many pull request links an email lists inline (ticket 31). */
+export const MAX_PR_LINKS = 20;
+/** Longest pull request link kept, in characters. */
+export const MAX_PR_LINK_LENGTH = 300;
 /** Longest artifact path kept, in characters. */
 export const MAX_ARTIFACT_LENGTH = 200;
 
@@ -203,6 +207,12 @@ export interface NotificationSubject {
   /** The disk guard's numbers (owner-only notices). */
   freeBytes?: number | null;
   thresholdBytes?: number | null;
+  /**
+   * The pull request URLs the Session's Agents were bound to (ticket 31): the
+   * SPEC's "PR links" in a notification email, so a recipient who cannot reach
+   * the Dashboard can open the pull request the email is about.
+   */
+  prLinks?: readonly string[];
 }
 
 /** "12.3 GB", "512 MB", "0 B" — a byte count for a notification's text. */
@@ -311,8 +321,13 @@ export function notificationMessage(subject: NotificationSubject): string {
         "The previous run of the Factory daemon did not shut down cleanly. Every Session that was still going " +
         "was recovered from its transcripts at startup; check the daemon log for what happened."
       );
-    case "pr_ready":
-      return `A pull request for the Session "${title}" is ready for review.`;
+    case "pr_ready": {
+      const links = (subject.prLinks ?? []).filter((link) => link !== "");
+      return (
+        `A pull request for the Session "${title}" is ready for review.` +
+        (links.length === 0 ? "" : ` ${links.join(" ")}`)
+      );
+    }
     default:
       return kindLabel(subject.kind);
   }
@@ -383,6 +398,14 @@ export function emailText(subject: NotificationSubject): string {
       lines.push(detail === "" || reason === "" ? "" : `(${reason})`);
       if (detail !== "" && reason !== "") lines.push("");
     }
+  }
+
+  const prLinks = (subject.prLinks ?? []).filter((link) => link !== "").slice(0, MAX_PR_LINKS);
+  if (!owner && prLinks.length > 0) {
+    lines.push("Pull requests");
+    lines.push("------------");
+    for (const link of prLinks) lines.push(`  - ${clipText(link, MAX_PR_LINK_LENGTH)}`);
+    lines.push("");
   }
 
   const result = subject.result ?? null;

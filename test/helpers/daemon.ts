@@ -94,6 +94,10 @@ function baseEnv(): NodeJS.ProcessEnv {
   // 30): a value in the runner's environment must never make a test daemon
   // reach the real API.
   delete env.PAT_A_MAT_GITHUB_API_URL;
+  // The fake GitHub `EventSource` is chosen per test (ticket 31), the same way
+  // the mail transport is: a value in the runner's environment must not make a
+  // test daemon read events from a file nobody wrote.
+  delete env.PAT_A_MAT_EVENT_SOURCE;
   return env;
 }
 

@@ -77,6 +77,15 @@ export interface ControlToolSpec {
    * in its turn" rules still do.
    */
   alwaysLegal?: boolean;
+  /**
+   * True for a control tool that only records a subscription (ticket 31:
+   * `watch`). It is legal everywhere like `wait`, but it hands nothing over,
+   * changes nothing of the Workflow's state and does **not** end the turn: the
+   * Agent gets the result back and goes on (normally with `wait`). Its
+   * arguments are read by the Factory's own `prepareSubscribe`, exactly as
+   * `wait`'s are read by `prepareSleep`.
+   */
+  subscribe?: boolean;
 }
 
 /** What `prepareSleep` came to: the refusal to hand back, or the accepted text. */
@@ -110,6 +119,14 @@ export interface BindControlToolsOptions {
    * about a sleep call: a wait is never a Workflow state's business.
    */
   prepareSleep?: (params: Record<string, unknown>) => SleepPreparation;
+  /**
+   * Called for a subscribe control tool (`watch`, ticket 31) once the call is
+   * otherwise legal: a refusal is a reason (the same `Correction:`), on success
+   * the text the Agent is told. The tool hands nothing over and does not end
+   * the turn; the Factory's own handler records the Binding. A Workflow's
+   * `validateTool` is not asked about it either.
+   */
+  prepareSubscribe?: (params: Record<string, unknown>) => SleepPreparation | Promise<SleepPreparation>;
 }
 
 /** A fresh control state, before any phase has begun. */
@@ -164,13 +181,19 @@ export function bindControlTools(specs: readonly ControlToolSpec[], options: Bin
       description: spec.description,
       parameters: spec.parameters,
       execute: async (params): Promise<ToolResultBody> => {
-        // A sleep control tool (`wait`, ticket 25) is read by the Factory
-        // itself; every other control tool is validated by the Workflow.
+        // A sleep control tool (`wait`, ticket 25) and a subscribe control tool
+        // (`watch`, ticket 31) are read by the Factory itself; every other
+        // control tool is validated by the Workflow.
         let prepared: SleepPreparation | null = null;
         let reason = invalidReason(spec, options);
         if (reason === null) {
           if (spec.sleep === true) {
             prepared = options.prepareSleep?.(params) ?? { reason: `${spec.name} is not available in this Session.` };
+            if ("reason" in prepared) reason = prepared.reason;
+          } else if (spec.subscribe === true) {
+            prepared = (await options.prepareSubscribe?.(params)) ?? {
+              reason: `${spec.name} is not available in this Session.`,
+            };
             if ("reason" in prepared) reason = prepared.reason;
           } else {
             reason = options.validateTool?.(spec.name, params) ?? null;
@@ -199,6 +222,14 @@ export function bindControlTools(specs: readonly ControlToolSpec[], options: Bin
             content: [{ type: "text", text: (prepared as { accepted: string }).accepted }],
             details: {},
             terminate: true,
+          };
+        }
+        if (spec.subscribe === true) {
+          // A subscription is recorded and nothing more: the turn goes on, so
+          // the Agent gets the result back and usually calls `wait` next.
+          return {
+            content: [{ type: "text", text: (prepared as { accepted: string }).accepted }],
+            details: {},
           };
         }
         options.state.handoff = {

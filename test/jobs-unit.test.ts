@@ -53,9 +53,9 @@ test("the store records Jobs, numbers them per Agent, finishes them once and kee
   t.after(() => store.close());
   assert.equal(
     SCHEMA_VERSION,
-    22,
+    23,
     "the Jobs migration is schema version 18; waits and wakes are 19; the compaction log is 20; the compaction options " +
-      "are 21; Git identities and Projects are 22",
+      "are 21; Git identities and Projects are 22; Bindings are 23",
   );
   const session = store.createSession({
     id: "s1",

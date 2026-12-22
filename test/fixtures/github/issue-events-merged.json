@@ -1,0 +1,21 @@
+[
+  {
+    "id": 9001,
+    "event": "labeled",
+    "actor": { "login": "octocat" },
+    "created_at": "2026-02-01T09:00:00Z"
+  },
+  {
+    "id": 9002,
+    "event": "merged",
+    "actor": { "login": "octocat" },
+    "created_at": "2026-02-01T12:00:00Z",
+    "commit_id": "abc123def4567890abc123def4567890abc123de"
+  },
+  {
+    "id": 9003,
+    "event": "closed",
+    "actor": { "login": "octocat" },
+    "created_at": "2026-02-01T12:00:00Z"
+  }
+]

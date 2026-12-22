@@ -9,14 +9,20 @@
  * JSON. The default base URL is the real API (`https://api.github.com`) and no
  * test code path may fall back to it.
  *
- * Today the client fetches one **issue** — what an issue-URL prompt needs
- * (ticket 30). Ticket 31 adds the notifications/events polling on the same
- * client (and its `EventSource`), ticket 32 creating issues and labels, ticket
- * 33 the dependency graph.
+ * Ticket 30 fetched one **issue** — what an issue-URL prompt needs. Ticket 31
+ * adds the reads its polling `EventSource` needs on the same client: the
+ * notifications API, a pull request, an issue's timeline events, issue
+ * comments, review comments, reviews and a commit's check runs. Ticket 32 adds
+ * creating issues and labels, ticket 33 the dependency graph.
  *
  * **Authentication.** Every request carries the Session's Git identity token
  * as `Authorization: Bearer <token>`; the token is never put in a URL, a log
  * line or an error message.
+ *
+ * **Rate limits.** Every response's `x-ratelimit-limit`, `x-ratelimit-remaining`
+ * and `x-ratelimit-reset` headers (and `retry-after`) are read into a
+ * `GitHubRateLimit`: `rateLimit()` is the last response's, and a `GitHubApiError`
+ * carries the one its failure came with, which is what the poller backs off on.
  */
 import { errorMessage } from "../errors.ts";
 
@@ -42,16 +48,131 @@ export interface GitHubIssue {
   url: string;
 }
 
+/** One pull request, as the Factory and its poller need it (ticket 31). */
+export interface GitHubPull {
+  owner: string;
+  repo: string;
+  number: number;
+  title: string;
+  /** `open` or `closed`. */
+  state: string;
+  /** True when the pull request was merged (a merged pull request is also `closed`). */
+  merged: boolean;
+  /** When it was merged (ISO), or null. */
+  mergedAt: string | null;
+  /** True while it is a draft: a draft pull request is not ready for review. */
+  draft: boolean;
+  /** The head commit's SHA (what the CI checks ran on). */
+  headSha: string;
+  /** The head branch's name. */
+  headRef: string;
+  /** The base branch's name. */
+  baseRef: string;
+  author: string;
+  url: string;
+}
+
+/** One notification of the notifications API (ticket 31). */
+export interface GitHubNotification {
+  id: string;
+  unread: boolean;
+  reason: string;
+  updatedAt: string | null;
+  lastReadAt: string | null;
+  subjectTitle: string;
+  /** `PullRequest`, `Issue`, `CheckSuite`, … */
+  subjectType: string;
+  /** The API URL of the subject, e.g. `https://api.github.com/repos/o/r/pulls/1`. */
+  subjectUrl: string;
+  owner: string;
+  repo: string;
+}
+
+/** One comment: an issue comment or an inline review comment (ticket 31). */
+export interface GitHubComment {
+  id: number;
+  author: string;
+  body: string;
+  createdAt: string | null;
+  updatedAt: string | null;
+  url: string;
+  /** The file and line of an inline review comment (null for an issue comment). */
+  path: string | null;
+  line: number | null;
+  /** The review an inline comment belongs to (null for an issue comment). */
+  reviewId: number | null;
+  /** The comment this one replies to in its thread (null for a thread's first comment). */
+  inReplyToId: number | null;
+}
+
+/** One review of a pull request (ticket 31). */
+export interface GitHubReview {
+  id: number;
+  author: string;
+  /** `APPROVED`, `CHANGES_REQUESTED`, `COMMENTED`, `DISMISSED` or `PENDING`. */
+  state: string;
+  body: string;
+  submittedAt: string | null;
+  url: string;
+}
+
+/** One event of an issue's or pull request's timeline (ticket 31). */
+export interface GitHubIssueEvent {
+  id: number;
+  /** `closed`, `reopened`, `merged`, `labeled`, `commented`, … */
+  event: string;
+  actor: string;
+  createdAt: string | null;
+  commitId: string | null;
+}
+
+/** One check run of a commit (ticket 31). */
+export interface GitHubCheckRun {
+  id: number;
+  name: string;
+  status: string;
+  conclusion: string | null;
+  url: string;
+}
+
+/** The CI state of one commit, as one summary (ticket 31). */
+export interface GitHubCheckSummary {
+  ref: string;
+  total: number;
+  /** `completed` when every check run has finished, else `queued` or `in_progress`. */
+  status: string;
+  /** The overall conclusion once completed (`success`, `failure`, …), else null. */
+  conclusion: string | null;
+  runs: GitHubCheckRun[];
+}
+
+/**
+ * The rate-limit side of one GitHub API response (`x-ratelimit-limit`,
+ * `x-ratelimit-remaining`, `x-ratelimit-reset`, `retry-after`). Each field is
+ * null when the response did not carry the header.
+ */
+export interface GitHubRateLimit {
+  limit: number | null;
+  remaining: number | null;
+  /** When the rate-limit window resets, as an ISO timestamp. */
+  resetAt: string | null;
+  /** `retry-after`, in milliseconds. */
+  retryAfterMs: number | null;
+}
+
 /** A GitHub API request that did not succeed: the HTTP status and what the server said. */
 export class GitHubApiError extends Error {
   readonly status: number;
   readonly body: string;
+  /** The rate-limit headers the failing response carried (null when there was no response). */
+  readonly rateLimit: GitHubRateLimit | null;
 
-  constructor(status: number, message: string, body = "") {
+  constructor(status: number, message: string, body = "", rateLimit: GitHubRateLimit | null = null) {
     super(message);
     this.name = "GitHubApiError";
     this.status = status;
     this.body = body;
+    this.rateLimit = rateLimit;
   }
 }
 
@@ -67,6 +188,49 @@ interface GitHubApiOptions {
   timeoutMs?: number;
 }
 
+/** What one request may carry besides its path. */
+export interface GitHubRequestOptions {
+  /** The token for this call (the Factory passes the Session's identity token). */
+  token?: string | null;
+  signal?: AbortSignal;
+  /** Query parameters, appended in order (an undefined value is left out). */
+  query?: Record<string, string | number | boolean | undefined>;
+}
+
+/** One answer, with the rate-limit headers that came with it. */
+interface GitHubAnswer {
+  data: unknown;
+  rateLimit: GitHubRateLimit | null;
+}
+
+function headerNumber(headers: Headers, name: string): number | null {
+  const raw = headers.get(name);
+  if (raw === null || raw.trim() === "") return null;
+  const value = Number(raw);
+  return Number.isFinite(value) ? value : null;
+}
+
+/** Read a response's rate-limit headers (ticket 31). */
+function rateLimitOf(headers: Headers): GitHubRateLimit {
+  const resetSeconds = headerNumber(headers, "x-ratelimit-reset");
+  const retryAfter = headers.get("retry-after");
+  let retryAfterMs: number | null = null;
+  if (retryAfter !== null && retryAfter.trim() !== "") {
+    const seconds = Number(retryAfter);
+    if (Number.isFinite(seconds)) retryAfterMs = Math.max(0, Math.round(seconds * 1000));
+    else {
+      const at = Date.parse(retryAfter);
+      if (Number.isFinite(at)) retryAfterMs = Math.max(0, at - Date.now());
+    }
+  }
+  return {
+    limit: headerNumber(headers, "x-ratelimit-limit"),
+    remaining: headerNumber(headers, "x-ratelimit-remaining"),
+    resetAt: resetSeconds === null ? null : new Date(resetSeconds * 1000).toISOString(),
+    retryAfterMs,
+  };
+}
+
 /** The GitHub REST client: one place where a request is built and an answer is read. */
 export class GitHubApiClient {
   readonly baseUrl: string;
@@ -74,6 +238,7 @@ export class GitHubApiClient {
   #fetch: typeof fetch;
   #log: (line: string) => void;
   #timeoutMs: number;
+  #lastRateLimit: GitHubRateLimit | null = null;
 
   constructor(options: GitHubApiOptions = {}) {
     const raw = (options.baseUrl ?? DEFAULT_GITHUB_API_URL).trim();
@@ -82,6 +247,11 @@ export class GitHubApiClient {
     this.#fetch = options.fetch ?? globalThis.fetch;
     this.#log = options.log ?? (() => {});
     this.#timeoutMs = options.timeoutMs ?? GITHUB_API_TIMEOUT_MS;
+  }
+
+  /** The rate-limit headers of the last response this client read, or null before the first. */
+  rateLimit(): GitHubRateLimit | null {
+    return this.#lastRateLimit;
   }
 
   /**
@@ -93,26 +263,14 @@ export class GitHubApiClient {
     owner: string,
     repo: string,
     number: number,
-    options: { token?: string | null; signal?: AbortSignal } = {},
+    options: GitHubRequestOptions = {},
   ): Promise<GitHubIssue> {
     const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${number}`;
-    const raw = await this.#request("GET", path, options.token ?? this.#token, options.signal);
-    const body = asRecord(raw, path);
+    const body = asRecord(await this.#get(path, options), path);
     const title = typeof body.title === "string" ? body.title : "";
     if (title === "" || typeof body.number !== "number") {
-      throw new GitHubApiError(200, `the GitHub API answer for ${path} is not an issue`, JSON.stringify(raw).slice(0, 500));
+      throw new GitHubApiError(200, `the GitHub API answer for ${path} is not an issue`, JSON.stringify(body).slice(0, 500));
     }
-    const labels = Array.isArray(body.labels)
-      ? body.labels
-          .map((label) =>
-            typeof label === "string" ? label : (label as { name?: unknown }).name,
-          )
-          .filter((name): name is string => typeof name === "string" && name !== "")
-      : [];
-    const login =
-      typeof body.user === "object" && body.user !== null && typeof (body.user as { login?: unknown }).login === "string"
-        ? ((body.user as { login: string }).login)
-        : "";
     return {
       owner,
       repo,
@@ -120,20 +278,214 @@ export class GitHubApiClient {
       title,
       body: typeof body.body === "string" ? body.body : "",
       state: typeof body.state === "string" ? body.state : "open",
-      author: login,
-      labels,
-      url: typeof body.html_url === "string" && body.html_url !== ""
-        ? body.html_url
-        : issueUrlOf(owner, repo, number),
+      author: loginOf(body.user),
+      labels: labelsOf(body.labels),
+      url: stringOr(body.html_url, issueUrlOf(owner, repo, number)),
+    };
+  }
+
+  /** One pull request (ticket 31). A 404 or an unusable answer is a `GitHubApiError`. */
+  async getPull(
+    owner: string,
+    repo: string,
+    number: number,
+    options: GitHubRequestOptions = {},
+  ): Promise<GitHubPull> {
+    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${number}`;
+    const body = asRecord(await this.#get(path, options), path);
+    const title = typeof body.title === "string" ? body.title : "";
+    if (title === "" || typeof body.number !== "number") {
+      throw new GitHubApiError(200, `the GitHub API answer for ${path} is not a pull request`, JSON.stringify(body).slice(0, 500));
+    }
+    const head = recordOf(body.head);
+    const base = recordOf(body.base);
+    return {
+      owner,
+      repo,
+      number,
+      title,
+      state: stringOr(body.state, "open"),
+      merged: body.merged === true,
+      mergedAt: typeof body.merged_at === "string" && body.merged_at !== "" ? body.merged_at : null,
+      draft: body.draft === true,
+      headSha: stringOr(head.sha, ""),
+      headRef: stringOr(head.ref, ""),
+      baseRef: stringOr(base.ref, ""),
+      author: loginOf(body.user),
+      url: stringOr(body.html_url, pullUrlOf(owner, repo, number)),
     };
   }
 
   /**
-   * One request. A non-2xx answer is a `GitHubApiError` carrying the status;
-   * the token is never part of a message or a log line.
+   * The authenticated user's notifications (ticket 31): the cheap "did
+   * anything happen?" call the poller makes once per cycle. `since` limits it
+   * to notifications updated after that ISO time.
    */
-  async #request(method: string, path: string, token: string | null, signal?: AbortSignal): Promise<unknown> {
-    const url = `${this.baseUrl}${path}`;
+  async listNotifications(
+    options: GitHubRequestOptions & { since?: string | null } = {},
+  ): Promise<GitHubNotification[]> {
+    const query: Record<string, string | number | boolean | undefined> = {
+      all: "true",
+      per_page: 100,
+      ...(options.since === undefined || options.since === null ? {} : { since: options.since }),
+    };
+    const data = await this.#get("/notifications", { ...options, query });
+    if (!Array.isArray(data)) {
+      throw new GitHubApiError(200, "the GitHub API answer for /notifications is not a list", JSON.stringify(data).slice(0, 500));
+    }
+    const out: GitHubNotification[] = [];
+    for (const raw of data) {
+      if (typeof raw !== "object" || raw === null) continue;
+      const entry = raw as Record<string, unknown>;
+      const subject = recordOf(entry.subject);
+      const repository = recordOf(entry.repository);
+      const fullName = stringOr(repository.full_name, "");
+      const slash = fullName.indexOf("/");
+      out.push({
+        id: String(entry.id ?? ""),
+        unread: entry.unread === true,
+        reason: stringOr(entry.reason, ""),
+        updatedAt: typeof entry.updated_at === "string" ? entry.updated_at : null,
+        lastReadAt: typeof entry.last_read_at === "string" ? entry.last_read_at : null,
+        subjectTitle: stringOr(subject.title, ""),
+        subjectType: stringOr(subject.type, ""),
+        subjectUrl: stringOr(subject.url, ""),
+        owner: slash < 0 ? "" : fullName.slice(0, slash),
+        repo: slash < 0 ? "" : fullName.slice(slash + 1),
+      });
+    }
+    return out;
+  }
+
+  /** The issue comments of an issue or pull request (the PR's conversation, ticket 31). */
+  async listIssueComments(
+    owner: string,
+    repo: string,
+    number: number,
+    options: GitHubRequestOptions = {},
+  ): Promise<GitHubComment[]> {
+    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${number}/comments`;
+    return commentsOf(await this.#get(path, { ...options, query: { per_page: 100 } }), path);
+  }
+
+  /** The inline review comments of a pull request (ticket 31). */
+  async listReviewComments(
+    owner: string,
+    repo: string,
+    number: number,
+    options: GitHubRequestOptions = {},
+  ): Promise<GitHubComment[]> {
+    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${number}/comments`;
+    return commentsOf(await this.#get(path, { ...options, query: { per_page: 100 } }), path);
+  }
+
+  /** The reviews of a pull request (ticket 31). */
+  async listReviews(
+    owner: string,
+    repo: string,
+    number: number,
+    options: GitHubRequestOptions = {},
+  ): Promise<GitHubReview[]> {
+    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${number}/reviews`;
+    const data = await this.#get(path, { ...options, query: { per_page: 100 } });
+    if (!Array.isArray(data)) {
+      throw new GitHubApiError(200, `the GitHub API answer for ${path} is not a list`, JSON.stringify(data).slice(0, 500));
+    }
+    const out: GitHubReview[] = [];
+    for (const raw of data) {
+      if (typeof raw !== "object" || raw === null) continue;
+      const entry = raw as Record<string, unknown>;
+      out.push({
+        id: Number(entry.id ?? 0),
+        author: loginOf(entry.user),
+        state: stringOr(entry.state, "COMMENTED").toUpperCase(),
+        body: typeof entry.body === "string" ? entry.body : "",
+        submittedAt: typeof entry.submitted_at === "string" ? entry.submitted_at : null,
+        url: stringOr(entry.html_url, ""),
+      });
+    }
+    return out;
+  }
+
+  /** The timeline events of an issue or pull request (`closed`, `merged`, …; ticket 31). */
+  async listIssueEvents(
+    owner: string,
+    repo: string,
+    number: number,
+    options: GitHubRequestOptions = {},
+  ): Promise<GitHubIssueEvent[]> {
+    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${number}/events`;
+    const data = await this.#get(path, { ...options, query: { per_page: 100 } });
+    if (!Array.isArray(data)) {
+      throw new GitHubApiError(200, `the GitHub API answer for ${path} is not a list`, JSON.stringify(data).slice(0, 500));
+    }
+    const out: GitHubIssueEvent[] = [];
+    for (const raw of data) {
+      if (typeof raw !== "object" || raw === null) continue;
+      const entry = raw as Record<string, unknown>;
+      out.push({
+        id: Number(entry.id ?? 0),
+        event: stringOr(entry.event, ""),
+        actor: loginOf(entry.actor ?? entry.user),
+        createdAt: typeof entry.created_at === "string" ? entry.created_at : null,
+        commitId: typeof entry.commit_id === "string" && entry.commit_id !== "" ? entry.commit_id : null,
+      });
+    }
+    return out;
+  }
+
+  /**
+   * The check runs of one commit, summarised (ticket 31). The overall status
+   * is `completed` only when every check run finished, and the conclusion is
+   * `success` only when none of them failed.
+   */
+  async listCheckRuns(
+    owner: string,
+    repo: string,
+    ref: string,
+    options: GitHubRequestOptions = {},
+  ): Promise<GitHubCheckSummary> {
+    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits/${encodeURIComponent(ref)}/check-runs`;
+    const data = asRecord(await this.#get(path, { ...options, query: { per_page: 100 } }), path);
+    const rawRuns = Array.isArray(data.check_runs) ? data.check_runs : [];
+    const runs: GitHubCheckRun[] = [];
+    for (const raw of rawRuns) {
+      if (typeof raw !== "object" || raw === null) continue;
+      const entry = raw as Record<string, unknown>;
+      runs.push({
+        id: Number(entry.id ?? 0),
+        name: stringOr(entry.name, ""),
+        status: stringOr(entry.status, "queued"),
+        conclusion: typeof entry.conclusion === "string" && entry.conclusion !== "" ? entry.conclusion : null,
+        url: stringOr(entry.html_url, stringOr(entry.details_url, "")),
+      });
+    }
+    return { ref, runs, ...summariseChecks(runs) };
+  }
+
+  /** One GET request to a path, returning the parsed JSON (`GitHubApiError` for any failure). */
+  async #get(path: string, options: GitHubRequestOptions = {}): Promise<unknown> {
+    return (await this.#request("GET", path, options)).data;
+  }
+
+  /**
+   * One request. A non-2xx answer is a `GitHubApiError` carrying the status
+   * and the rate-limit headers; the token is never part of a message or a log
+   * line.
+   */
+  async #request(method: string, path: string, options: GitHubRequestOptions = {}): Promise<GitHubAnswer> {
+    const token = options.token === undefined ? this.#token : options.token;
+    let query = "";
+    if (options.query !== undefined) {
+      const search = new URLSearchParams();
+      for (const [key, value] of Object.entries(options.query)) {
+        if (value === undefined) continue;
+        search.set(key, String(value));
+      }
+      const encoded = search.toString();
+      if (encoded !== "") query = `?${encoded}`;
+    }
+    const url = `${this.baseUrl}${path}${query}`;
     const headers: Record<string, string> = {
       Accept: "application/vnd.github+json",
       "User-Agent": "pat-a-mat",
@@ -141,7 +493,7 @@ export class GitHubApiClient {
     };
     if (token !== null && token !== "") headers.Authorization = `Bearer ${token}`;
     const timeout = AbortSignal.timeout(this.#timeoutMs);
-    const combined = signal === undefined ? timeout : AbortSignal.any([signal, timeout]);
+    const combined = options.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout]);
     this.#log(`github: ${method} ${url}${token === null ? " (no token)" : ""}`);
     let response: Response;
     try {
@@ -149,20 +501,93 @@ export class GitHubApiClient {
     } catch (error) {
       throw new GitHubApiError(0, `the GitHub API request ${method} ${url} failed: ${errorMessage(error)}`);
     }
+    const rateLimit = rateLimitOf(response.headers);
+    this.#lastRateLimit = rateLimit;
     const text = await response.text();
     if (!response.ok) {
       throw new GitHubApiError(
         response.status,
         `the GitHub API answered ${response.status} for ${method} ${path}`,
         text.slice(0, 500),
+        rateLimit,
       );
     }
     try {
-      return JSON.parse(text) as unknown;
+      return { data: JSON.parse(text) as unknown, rateLimit };
     } catch (error) {
-      throw new GitHubApiError(response.status, `the GitHub API answer for ${path} is not JSON: ${errorMessage(error)}`);
+      throw new GitHubApiError(
+        response.status,
+        `the GitHub API answer for ${path} is not JSON: ${errorMessage(error)}`,
+        "",
+        rateLimit,
+      );
     }
   }
+}
+
+/** The overall CI state of a list of check runs. */
+function summariseChecks(runs: readonly GitHubCheckRun[]): { total: number; status: string; conclusion: string | null } {
+  const total = runs.length;
+  if (total === 0) return { total, status: "completed", conclusion: null };
+  if (runs.some((run) => run.status !== "completed")) {
+    const queued = runs.every((run) => run.status === "queued");
+    return { total, status: queued ? "queued" : "in_progress", conclusion: null };
+  }
+  const failing = new Set(["failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale"]);
+  if (runs.some((run) => run.conclusion !== null && failing.has(run.conclusion))) {
+    return { total, status: "completed", conclusion: "failure" };
+  }
+  if (runs.some((run) => run.conclusion === null)) return { total, status: "completed", conclusion: "neutral" };
+  return { total, status: "completed", conclusion: "success" };
+}
+
+function recordOf(raw: unknown): Record<string, unknown> {
+  return typeof raw === "object" && raw !== null && !Array.isArray(raw) ? (raw as Record<string, unknown>) : {};
+}
+
+function stringOr(value: unknown, fallback: string): string {
+  return typeof value === "string" && value !== "" ? value : fallback;
+}
+
+function loginOf(raw: unknown): string {
+  const record = recordOf(raw);
+  return typeof record.login === "string" ? record.login : "";
+}
+
+function labelsOf(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  return raw
+    .map((label) => (typeof label === "string" ? label : recordOf(label).name))
+    .filter((name): name is string => typeof name === "string" && name !== "");
+}
+
+function commentsOf(raw: unknown, path: string): GitHubComment[] {
+  if (!Array.isArray(raw)) {
+    throw new GitHubApiError(200, `the GitHub API answer for ${path} is not a list`, JSON.stringify(raw).slice(0, 500));
+  }
+  const out: GitHubComment[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== "object" || entry === null) continue;
+    const record = entry as Record<string, unknown>;
+    out.push({
+      id: Number(record.id ?? 0),
+      author: loginOf(record.user),
+      body: typeof record.body === "string" ? record.body : "",
+      createdAt: typeof record.created_at === "string" ? record.created_at : null,
+      updatedAt: typeof record.updated_at === "string" ? record.updated_at : null,
+      url: stringOr(record.html_url, ""),
+      path: typeof record.path === "string" && record.path !== "" ? record.path : null,
+      line:
+        typeof record.line === "number"
+          ? record.line
+          : typeof record.original_line === "number"
+            ? record.original_line
+            : null,
+      reviewId: typeof record.pull_request_review_id === "number" ? record.pull_request_review_id : null,
+      inReplyToId: typeof record.in_reply_to_id === "number" ? record.in_reply_to_id : null,
+    });
+  }
+  return out;
 }
 
 function asRecord(raw: unknown, path: string): Record<string, unknown> {
@@ -177,6 +602,11 @@ function issueUrlOf(owner: string, repo: string, number: number): string {
   return `https://github.com/${owner}/${repo}/issues/${number}`;
 }
 
+/** The web URL of a pull request on github.com. */
+export function pullUrlOf(owner: string, repo: string, number: number): string {
+  return `https://github.com/${owner}/${repo}/pull/${number}`;
+}
+
 /** A GitHub issue reference parsed out of a prompt. */
 export interface IssueReference {
   owner: string;
@@ -186,11 +616,25 @@ export interface IssueReference {
   url: string;
 }
 
+/** A GitHub pull request or issue a `watch` call names (ticket 31). */
+export interface WatchReference {
+  /** `pr` for a pull request, `issue` for an issue. */
+  kind: "pr" | "issue";
+  owner: string;
+  repo: string;
+  number: number;
+  /** The canonical web URL of the resource. */
+  url: string;
+}
+
 /** `owner/repo`: letters, digits, `.`, `_`, `-`. */
 const REPO_PATTERN = "[A-Za-z0-9_.-]{1,100}";
 
 /** `https://github.com/<owner>/<repo>/issues/<n>` (an optional trailing slash or fragment is ignored). */
 const ISSUE_URL_PATTERN = new RegExp(`^(?:https://)?github\\.com/(${REPO_PATTERN})/(${REPO_PATTERN})/issues/([0-9]{1,10})/?$`);
+
+/** `https://github.com/<owner>/<repo>/pull/<n>`. */
+const PULL_URL_PATTERN = new RegExp(`^(?:https://)?github\\.com/(${REPO_PATTERN})/(${REPO_PATTERN})/pull/([0-9]{1,10})/?$`);
 
 /** `<owner>/<repo>#<n>`. */
 const SHORTHAND_PATTERN = new RegExp(`^(${REPO_PATTERN})/(${REPO_PATTERN})#([0-9]{1,10})$`);
@@ -244,6 +688,116 @@ export function parseIssueReference(
     return { owner: parsed.owner, repo: parsed.repo, number, url: issueUrlOf(parsed.owner, parsed.repo, number) };
   }
   return null;
+}
+
+/** What a `watch` call's `ref` came to: the resource, or why it cannot be read. */
+export type WatchReferenceParse = { ok: true; reference: WatchReference } | { ok: false; reason: string };
+
+/**
+ * Read the reference of a `watch` call (ticket 31): the resource a call names,
+ * as `kind` says it (`pr` or `issue`). The whole `ref` (trimmed) must be one of
+ *
+ * - `https://github.com/<owner>/<repo>/pull/<n>` for a pull request, or
+ *   `…/issues/<n>` for an issue;
+ * - `<owner>/<repo>#<n>`;
+ * - `#<n>`, which needs the Session's Project to name the owner and repo.
+ *
+ * A URL of the other kind is refused by name, so "watch the pull request
+ * `…/issues/7`" is a correction and not a silent issue watch.
+ */
+export function parseWatchReference(
+  kind: "pr" | "issue",
+  ref: string,
+  options: { repo?: { url: string } | null } = {},
+): WatchReferenceParse {
+  const text = ref.trim();
+  if (text === "") return { ok: false, reason: "`ref` must name the pull request or issue to watch." };
+  if (text.length > 500) return { ok: false, reason: "`ref` is too long to be a pull request or issue reference." };
+  if (text.includes("\n")) {
+    return { ok: false, reason: "`ref` must be the reference alone, with no other text around it." };
+  }
+  const pull = PULL_URL_PATTERN.exec(text);
+  const issue = ISSUE_URL_PATTERN.exec(text);
+  if (pull !== null || issue !== null) {
+    const match = (pull ?? issue) as RegExpExecArray;
+    const foundKind: "pr" | "issue" = pull !== null ? "pr" : "issue";
+    if (foundKind !== kind) {
+      return {
+        ok: false,
+        reason:
+          `\`${text}\` is ${foundKind === "pr" ? "a pull request" : "an issue"}, but \`github\` says \`${kind}\`. ` +
+          `Name \`github: "${foundKind}"\` to watch it.`,
+      };
+    }
+    const owner = match[1] as string;
+    const repo = match[2] as string;
+    const number = Number.parseInt(match[3] as string, 10);
+    if (!Number.isFinite(number) || number <= 0) {
+      return { ok: false, reason: `\`${text}\` does not name a number a pull request or issue can have.` };
+    }
+    return {
+      ok: true,
+      reference: {
+        kind,
+        owner,
+        repo,
+        number,
+        url: kind === "pr" ? pullUrlOf(owner, repo, number) : issueUrlOf(owner, repo, number),
+      },
+    };
+  }
+  const shorthand = SHORTHAND_PATTERN.exec(text);
+  if (shorthand !== null) {
+    const owner = shorthand[1] as string;
+    const repo = shorthand[2] as string;
+    const number = Number.parseInt(shorthand[3] as string, 10);
+    if (!Number.isFinite(number) || number <= 0) {
+      return { ok: false, reason: `\`${text}\` does not name a number a pull request or issue can have.` };
+    }
+    return {
+      ok: true,
+      reference: {
+        kind,
+        owner,
+        repo,
+        number,
+        url: kind === "pr" ? pullUrlOf(owner, repo, number) : issueUrlOf(owner, repo, number),
+      },
+    };
+  }
+  const bare = BARE_PATTERN.exec(text);
+  if (bare !== null) {
+    const parsed = parseGitHubRepoUrl(options.repo?.url ?? "");
+    if (parsed === null) {
+      return {
+        ok: false,
+        reason:
+          `\`${text}\` names no repository, and this Session has no Project with a GitHub repository to read it ` +
+          "from: give the whole URL (`https://github.com/<owner>/<repo>/pull/<n>`), or `<owner>/<repo>#<n>`.",
+      };
+    }
+    const number = Number.parseInt(bare[1] as string, 10);
+    if (!Number.isFinite(number) || number <= 0) {
+      return { ok: false, reason: `\`${text}\` does not name a number a pull request or issue can have.` };
+    }
+    return {
+      ok: true,
+      reference: {
+        kind,
+        owner: parsed.owner,
+        repo: parsed.repo,
+        number,
+        url: kind === "pr" ? pullUrlOf(parsed.owner, parsed.repo, number) : issueUrlOf(parsed.owner, parsed.repo, number),
+      },
+    };
+  }
+  return {
+    ok: false,
+    reason:
+      `\`${text}\` is not a ${kind === "pr" ? "pull request" : "issue"} reference: give the whole URL ` +
+      `(https://github.com/<owner>/<repo>/${kind === "pr" ? "pull" : "issues"}/<number>), <owner>/<repo>#<number> or, ` +
+      "inside a Project, #<number>.",
+  };
 }
 
 /** Most of an issue body a composed prompt carries (the rest is clipped with a note). */

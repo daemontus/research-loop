@@ -1,0 +1,12 @@
+{
+  "number": 7,
+  "title": "Fix the widget",
+  "state": "closed",
+  "merged": false,
+  "merged_at": null,
+  "draft": false,
+  "head": { "sha": "abc123def4567890abc123def4567890abc123de", "ref": "fix/widget" },
+  "base": { "ref": "main" },
+  "user": { "login": "pat-a-mat-bot" },
+  "html_url": "https://github.com/example/project/pull/7"
+}

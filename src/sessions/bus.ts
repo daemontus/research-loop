@@ -10,21 +10,34 @@
  * wait arms is cancellable and never keeps the daemon alive (a daemon with a
  * wait pending for days still exits at once).
  *
- * The kinds today are the four wake sources of ticket 25:
+ * The kinds are the four wake sources of ticket 25 —
  *
  * - `job_completed`: a background Job of the Agent ended (ticket 24);
  * - `human_message`: the Operator sent the Agent a message (ticket 12);
  * - `timer`: a wait's timeout passed;
- * - `child_finished`: a Subagent the Agent's Workflow proposed finished.
+ * - `child_finished`: a Subagent the Agent's Workflow proposed finished —
  *
- * Ticket 31 adds the GitHub kinds (a watched pull request or issue changed)
- * here, published by its `EventSource` poller, and a `wait` whose `for` names
- * them.
+ * and the four of ticket 31, published by the GitHub `EventSource` for the
+ * resource an Agent is bound to (its `watch`):
+ *
+ * - `github_comment`: a new comment (or inline review comment) on it;
+ * - `github_review`: a review was submitted on the pull request;
+ * - `github_ci`: the check runs of the pull request's head commit finished;
+ * - `github_state`: the pull request was merged, or the resource closed.
  */
 import { randomBytes } from "node:crypto";
 
-/** The kinds of event a `wait` can subscribe to (ticket 25). */
-export const WAIT_EVENT_KINDS = ["job_completed", "human_message", "timer", "child_finished"] as const;
+/** The kinds of event a `wait` can subscribe to (tickets 25 and 31). */
+export const WAIT_EVENT_KINDS = [
+  "job_completed",
+  "human_message",
+  "timer",
+  "child_finished",
+  "github_comment",
+  "github_review",
+  "github_ci",
+  "github_state",
+] as const;
 export type WaitEventKind = (typeof WAIT_EVENT_KINDS)[number];
 
 /** One event on the bus: something happened that a waiting Agent may care about. */
@@ -34,7 +47,11 @@ export interface WaitEvent {
   sessionId: string;
   /** The Agent whose wait it may wake: its Agent id (`worker`, `sa-1.orchestrator`). */
   agent: string;
-  /** The durable record the event is about (a Job id, a human message id, a Subagent id), or null. */
+  /**
+   * The durable record the event is about: a Job id, a human message id, a
+   * Subagent id, a wait's id, or the GitHub event's own id (`comment:123`,
+   * `review:9`, `ci:<sha>:failure`, `merged`), or null.
+   */
   ref: string | null;
   /** When the event was published. */
   at: string;

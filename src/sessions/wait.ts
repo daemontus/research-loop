@@ -69,6 +69,14 @@ function kindWords(kind: WaitEventKind): string {
       return "the timeout to pass";
     case "child_finished":
       return "a Subagent to finish";
+    case "github_comment":
+      return "a comment on the pull request or issue you watch";
+    case "github_review":
+      return "a review of the pull request you watch";
+    case "github_ci":
+      return "CI results for the pull request you watch";
+    case "github_state":
+      return "the pull request or issue you watch to be merged or closed";
   }
 }
 
@@ -203,18 +211,22 @@ export function waitControlTool(): ControlToolSpec {
     label: "Wait",
     description:
       "End your turn and wait until something happens: a background Job finishes (`job_completed`), the Operator " +
-      "sends you a message (`human_message`), a Subagent finishes (`child_finished`), or a timeout passes " +
-      "(`timer`, given as `timeout` in milliseconds). Waiting uses no tokens and no Provider slot, and your " +
-      "Container may be stopped while you wait (your files stay in their mounts). A message wakes you and says " +
-      "what happened. Waiting changes nothing of the Session's state: you carry on in the state you are in. " +
-      "A wait must be the only tool call in its turn. A `timeout` is always a wake, whatever `for` names; " +
-      "`timer` in `for` needs one. Never wait by running `sleep` in bash.",
+      "sends you a message (`human_message`), a Subagent finishes (`child_finished`), something happens on the " +
+      "GitHub pull request or issue you are bound to with `watch` (`github_comment`, `github_review`, `github_ci`, " +
+      "`github_state`), or a timeout passes (`timer`, given as `timeout` in milliseconds). Waiting uses no tokens " +
+      "and no Provider slot, and your Container may be stopped while you wait (your files stay in their mounts). " +
+      "A message wakes you and says what happened. Waiting changes nothing of the Session's state: you carry on " +
+      "in the state you are in. A wait must be the only tool call in its turn. A `timeout` is always a wake, " +
+      "whatever `for` names; `timer` in `for` needs one. Never wait by running `sleep` in bash.",
     roles: ["worker", "reviewer", "orchestrator", "planner"],
     parameters: Type.Object({
       for: Type.Array(Type.String(), {
         description:
           "the event kinds to wait for: `job_completed` (a background Job finishes), `human_message` (the " +
-          "Operator sends you a message), `child_finished` (a Subagent finishes), `timer` (the timeout passes)",
+          "Operator sends you a message), `child_finished` (a Subagent finishes), `github_comment` (a comment on " +
+          "the pull request or issue you watch), `github_review` (a review of the pull request you watch), " +
+          "`github_ci` (its CI results finished), `github_state` (it was merged or closed), `timer` (the timeout " +
+          "passes)",
       }),
       timeout: Type.Optional(
         Type.Number({

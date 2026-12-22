@@ -73,6 +73,7 @@ import { systemPromptFor } from "./environment-prompt.ts";
 import type {
   AgentRow,
   AgentWaitRow,
+  BindingRow,
   CompactionRow,
   FactoryStore,
   HumanMessageRow,
@@ -119,12 +120,15 @@ import { isValidSkillName, type SkillListing } from "../skills/skill-files.ts";
 import { UploadStore } from "../uploads.ts";
 import {
   AGENT_GENERIC_TOOLS,
+  DEFAULT_GITHUB_HOST,
   SMTP_PASSWORD_SECRET,
   TERMINAL_SESSION_STATUSES,
   UsageTotals as UsageTotalsSchema,
   type AgentRole,
   type AgentStatus,
   type AgentSummary,
+  type Binding,
+  type BindingState,
   type Compaction,
   type CompactionBinding,
   type CompactionStrategyListResponse,
@@ -198,7 +202,13 @@ import {
   type JobLogQuery,
 } from "../jobs/jobs.ts";
 import { JobWatcher, type WatchedJob } from "../jobs/watcher.ts";
-import { bindControlTools, newControlState, type ControlState, type Handoff } from "./control-tools.ts";
+import {
+  bindControlTools,
+  newControlState,
+  type ControlState,
+  type Handoff,
+  type SleepPreparation,
+} from "./control-tools.ts";
 import { EventBus, WAIT_EVENT_KINDS, newWakeId, type WaitEvent, type WaitEventKind } from "./bus.ts";
 import {
   WAIT_TOOL_NAME,
@@ -235,9 +245,20 @@ import {
   GitHubApiError,
   composeIssuePrompt,
   parseIssueReference,
+  parseWatchReference,
   type GitHubIssue,
   type IssueReference,
 } from "../github/api.ts";
+import {
+  PollingEventSource,
+  type EventSource,
+  type GitHubEvent,
+  type WatchObservation,
+  type WatchTarget,
+} from "../github/event-source.ts";
+import { eventSourceFromEnv } from "../github/fake-event-source.ts";
+import { githubWakeText, waitKindOfEvent, watchAcceptedText } from "../github/watch.ts";
+import { watchControlTool } from "./watch.ts";
 import {
   MAX_NUDGES,
   effectiveSlot,
@@ -684,11 +705,45 @@ export interface FactoryOptions {
    * `PAT_A_MAT_GITHUB_API_URL` and then to the real API.
    */
   githubApiUrl?: string;
+  /**
+   * Where GitHub events come from (ticket 31). The Factory's own is the
+   * **polling** `EventSource` over `github` (its base URL is the injected
+   * one); an in-process test hands in a **fake** one and pushes events itself,
+   * which is how an end-to-end test drives a real daemon with no network and
+   * no clock. This is a constructor seam only: it is not a setting, not an
+   * environment variable and not an API field.
+   */
+  eventSource?: EventSource;
   log?: (line: string) => void;
 }
 
 function newSessionId(): string {
   return `ses_${crypto.randomBytes(6).toString("hex")}`;
+}
+
+/** A fresh Binding id: `bnd_ab12cd34ef56` (ticket 31). */
+function newBindingId(): string {
+  return `bnd_${crypto.randomBytes(6).toString("hex")}`;
+}
+
+/** One Binding as the API reports it: the store's row is the schema's shape. */
+function toBinding(row: BindingRow): Binding {
+  return {
+    id: row.id,
+    sessionId: row.sessionId,
+    agent: row.agent,
+    host: row.host,
+    owner: row.owner,
+    repo: row.repo,
+    kind: row.kind,
+    number: row.number,
+    url: row.url,
+    title: row.title,
+    state: row.state,
+    createdAt: row.createdAt,
+    updatedAt: row.updatedAt,
+    finishedAt: row.finishedAt,
+  };
 }
 
 function newAgentId(): string {
@@ -1298,6 +1353,8 @@ export class Factory {
   #projects: ProjectsService;
   /** The GitHub REST client (ticket 30): the seam tickets 31–34 build on. */
   #github: GitHubApiClient;
+  /** Where GitHub events come from (ticket 31): the polling source, or a test's fake one. */
+  #eventSource: EventSource;
   #workflows: WorkflowRegistry;
   /** The Compaction strategies a Slot may name (ticket 26): `truncation`, plus any a test registered. */
   #compactionStrategies: CompactionRegistry;
@@ -1493,6 +1550,26 @@ export class Factory {
     // and unref'd so a wait pending for days never keeps the daemon alive).
     this.#bus = new EventBus({ log: this.#log });
     this.#bus.subscribe((event) => this.#onWaitEvent(event));
+    // GitHub events (ticket 31): the polling `EventSource`, unless a test
+    // handed in the fake one. It polls nothing until a Session's Agent has
+    // `watch`ed a pull request or issue, and it is stopped in `close()`.
+    this.#eventSource =
+      options.eventSource ??
+      eventSourceFromEnv(this.#env, this.#log) ??
+      new PollingEventSource({
+        targets: () => this.#watchTargets(),
+        github: this.#github,
+        tokenFor: (target) => this.#tokenForTarget(target),
+        observe: (target, observation) => {
+          this.#observeBinding(target, observation);
+        },
+        log: this.#log,
+      });
+    try {
+      void this.#eventSource.start((event) => this.#onGitHubEvent(event));
+    } catch (error) {
+      this.#log(`github events: the ${this.#eventSource.name} EventSource could not start: ${errorMessage(error)}`);
+    }
   }
 
   /** The Agent definitions: editable Markdown files with frontmatter (ticket 18). */
@@ -2061,8 +2138,8 @@ export class Factory {
   /**
    * `POST /api/sessions/{id}/delete`: like an archive, but the transcripts and
    * Plans go too, and a **Tombstone** keeps the Session's identity and its
-   * numbers — title, Project (null until ticket 30), dates, usage and cost,
-   * outcome and PR links (empty until tickets 30 and 31).
+   * numbers — title, Project (ticket 30), dates, usage and cost, outcome and
+   * the pull request links its Agents were bound to (tickets 30 and 31).
    *
    * Deletes the Session's whole directory, removes its Session row (its Agents
    * and human messages go with it) and stores the Tombstone. **Usage records
@@ -2101,8 +2178,13 @@ export class Factory {
       outcomeStatus: row.status,
       outcomeError: row.error,
       usage: this.#store.usageTotalsForSession(row.id),
-      // Pull request links are tickets 30 and 31's; there are none today.
-      prLinks: [],
+      // The pull requests the Session's Agents were bound to (ticket 31): the
+      // Tombstone keeps them after the Bindings themselves cascade away with
+      // the Session row.
+      prLinks: this.#store
+        .listBindings({ sessionId: row.id })
+        .filter((binding) => binding.kind === "pr")
+        .map((binding) => binding.url),
     });
     this.#store.deleteSession(row.id);
     // A delete takes the Session's notifications with it (ticket 15): no
@@ -2806,8 +2888,10 @@ export class Factory {
    * `job_completed` wake — the same text ticket 24's implicit subscription
    * delivers, recorded here so it reaches the Agent once; a `timer` wake is
    * recorded with the timeout it came from. A human message is its own durable
-   * record (`human_messages`, ticket 12) and a Subagent's outcome was recorded
-   * when the child finished, so neither is recorded twice.
+   * record (`human_messages`, ticket 12), a Subagent's outcome was recorded
+   * when the child finished, and a GitHub event's wake was recorded by
+   * `#onGitHubEvent` when the event arrived (ticket 31), so none of those is
+   * recorded twice: this returns null for them.
    */
   #recordWake(sessionId: string, wait: AgentWaitRow, event: WaitEvent): WaitWakeRow | null {
     const now = new Date().toISOString();
@@ -3027,6 +3111,356 @@ export class Factory {
       createdAt: new Date().toISOString(),
     });
     this.#bus.publish({ kind: "child_finished", sessionId: running.id, agent: parentAgent, ref: outcome.id });
+  }
+
+  // -- Watching GitHub and Bindings (ticket 31) -----------------------------
+
+  /** `GET /api/bindings`: every Binding, oldest first; one Session's when it names one. */
+  bindings(sessionId?: string): Binding[] {
+    return this.#store
+      .listBindings(sessionId === undefined ? {} : { sessionId })
+      .map((row) => toBinding(row));
+  }
+
+  /**
+   * The Bindings the `EventSource` polls: the ones whose pull request or issue
+   * is still open. A Binding the GitHub events marked `merged` or `closed` is
+   * finished and is not polled again.
+   */
+  #watchTargets(): WatchTarget[] {
+    return this.#store.listOpenBindings().map((row) => ({
+      bindingId: row.id,
+      sessionId: row.sessionId,
+      agent: row.agent,
+      owner: row.owner,
+      repo: row.repo,
+      kind: row.kind,
+      number: row.number,
+      url: row.url,
+    }));
+  }
+
+  /** The token the poller sends for one Binding's Session: its Git identity's, read fresh from the secrets file. */
+  #tokenForTarget(target: WatchTarget): string | null {
+    const row = this.#store.getSession(target.sessionId);
+    if (row === null || row.identity === null) return null;
+    const identity = this.#identities.resolve(row.identity);
+    return identity?.token ?? null;
+  }
+
+  /**
+   * What a poll observed about a watched resource (ticket 31): its title (kept
+   * on the Binding) and, for a pull request that is open and not a draft, the
+   * **"PR ready for review"** notification. The notification's dedupe key is
+   * `pr_ready:<sessionId>:<pull request number>`, so the same Session and pull
+   * request never notify twice — whether the Binding or a later poll observed
+   * it.
+   */
+  #observeBinding(target: WatchTarget, observation: WatchObservation): void {
+    const binding = this.#store.getBinding(target.bindingId);
+    if (binding === null) return;
+    if (observation.title !== "" && observation.title !== binding.title) {
+      this.#store.updateBinding(binding.id, { title: observation.title });
+    }
+    if (binding.kind !== "pr" || observation.state !== "open" || observation.draft) return;
+    this.#raisePrReady(binding.sessionId, binding.url, binding.number, observation.title || binding.title);
+  }
+
+  /**
+   * Raise the "pull request ready for review" notification (ticket 31): a pull
+   * request bound to a Session's Agent is **open and not a draft**. One per
+   * Session and pull request however often it is observed.
+   */
+  #raisePrReady(sessionId: string, url: string, number: number, title: string | null): void {
+    this.#notify({
+      kind: "pr_ready",
+      sessionId,
+      dedupeKey: `pr_ready:${sessionId}:${number}`,
+      lookUpResult: true,
+      message:
+        `Pull request ${url}${title === null || title === "" ? "" : ` (${title})`} is open and not a draft, so it ` +
+        "is ready for review. Review it on GitHub and merge it when it is right: the Agent never merges. It is " +
+        "woken by comments, reviews and CI results, and its Binding ends when the pull request is merged or closed.",
+    });
+  }
+
+  /**
+   * `watch`'s handler (ticket 31): the Factory's part of the control tool. A
+   * refusal comes back as a reason — the same `Correction:` an illegal control
+   * tool call gets — and nothing is stored.
+   */
+  async #bindWatch(running: RunningSession, slot: string, params: Record<string, unknown>): Promise<SleepPreparation> {
+    const outcome = await this.#bindResource(running.id, slot, params);
+    if (!outcome.ok) return { reason: outcome.message };
+    return { accepted: outcome.text };
+  }
+
+  /**
+   * Make the **Binding** of one Agent to one GitHub pull request or issue
+   * (ticket 31): what both the `watch` control tool and `POST /api/bindings`
+   * call, so the two can never disagree.
+   *
+   * It reads the reference (against the Session's Project's repository for the
+   * shorthand forms), fetches the resource through the GitHub API client with
+   * the Session's Git identity token, and stores the Binding. Two rules are the
+   * store's own keys: **at most one Agent per pull request or issue**
+   * (`already_bound`, `409`) and one Binding per Agent (`agent_already_bound`).
+   * Watching what this Agent already watches changes nothing and answers the
+   * same again. The result carries the text an Agent is told.
+   */
+  async #bindResource(
+    sessionId: string,
+    agent: string,
+    params: Record<string, unknown>,
+  ): Promise<
+    | { ok: true; binding: Binding; text: string; created: boolean }
+    | { ok: false; status: number; code: string; message: string }
+  > {
+    const rawKind = params.github;
+    if (rawKind !== "pr" && rawKind !== "issue") {
+      return {
+        ok: false,
+        status: 400,
+        code: "invalid_request",
+        message:
+          "`github` must be `pr` (a pull request) or `issue` (an issue); it was " + `${JSON.stringify(rawKind)}.`,
+      };
+    }
+    const rawRef = params.ref;
+    if (typeof rawRef !== "string") {
+      return {
+        ok: false,
+        status: 400,
+        code: "invalid_request",
+        message: "`ref` must be the pull request or issue to watch: its URL, `<owner>/<repo>#<n>` or `#<n>`.",
+      };
+    }
+    const sessionRow = this.#store.getSession(sessionId);
+    if (sessionRow === null) {
+      return { ok: false, status: 404, code: "not_found", message: `there is no Session ${sessionId}.` };
+    }
+    const project = sessionRow.project === null ? null : this.#projects.find(sessionRow.project);
+    const parsed = parseWatchReference(rawKind, rawRef, { repo: project?.repo ?? null });
+    if (!parsed.ok) return { ok: false, status: 400, code: "invalid_reference", message: parsed.reason };
+    const reference = parsed.reference;
+    const resolved = sessionRow.identity === null ? null : this.#identities.resolve(sessionRow.identity);
+    if (resolved === null || resolved.token === null) {
+      return {
+        ok: false,
+        status: 400,
+        code: "identity_required",
+        message:
+          "this Session has no Git identity with a token, so it cannot watch GitHub: launch it in a Project with a " +
+          "Git identity (or name one at launch).",
+      };
+    }
+    // The resource itself, through the one GitHub API client: a reference that
+    // names nothing is refused, not bound.
+    let title: string | null = null;
+    let state: BindingState = "open";
+    let draft = false;
+    const what = reference.kind === "pr" ? "pull request" : "issue";
+    try {
+      if (reference.kind === "pr") {
+        const pull = await this.#github.getPull(reference.owner, reference.repo, reference.number, {
+          token: resolved.token,
+        });
+        title = pull.title;
+        state = pull.merged ? "merged" : pull.state === "closed" ? "closed" : "open";
+        draft = pull.draft;
+      } else {
+        const issue = await this.#github.getIssue(reference.owner, reference.repo, reference.number, {
+          token: resolved.token,
+        });
+        title = issue.title;
+        state = issue.state === "closed" ? "closed" : "open";
+      }
+    } catch (error) {
+      if (error instanceof GitHubApiError) {
+        if (error.status === 404) {
+          return {
+            ok: false,
+            status: 400,
+            code: "binding_not_found",
+            message:
+              `the GitHub API answered 404 for the ${what} ${reference.url}: check the repository and the number, ` +
+              `and that the Git identity ${JSON.stringify(resolved.identity.id)} can read it.`,
+          };
+        }
+        return {
+          ok: false,
+          status: 502,
+          code: "github_api_error",
+          message: `the GitHub API answered ${error.status} for the ${what} ${reference.url}.`,
+        };
+      }
+      this.#log(`session ${sessionId}: the watch of ${reference.url} failed: ${errorMessage(error)}`);
+      return {
+        ok: false,
+        status: 502,
+        code: "github_api_error",
+        message: `the ${what} ${reference.url} could not be read.`,
+      };
+    }
+    const textFor = (binding: BindingRow, current: BindingState, isDraft: boolean): string =>
+      watchAcceptedText({
+        kind: reference.kind,
+        url: reference.url,
+        owner: reference.owner,
+        repo: reference.repo,
+        number: reference.number,
+        title: binding.title ?? title,
+        draft: isDraft,
+        state: current,
+      });
+    const mine = this.#store.getBindingForAgent(sessionId, agent);
+    if (
+      mine !== null &&
+      mine.host === DEFAULT_GITHUB_HOST &&
+      mine.owner === reference.owner &&
+      mine.repo === reference.repo &&
+      mine.kind === reference.kind &&
+      mine.number === reference.number
+    ) {
+      // Already bound to exactly this: nothing is stored, the same answer.
+      const current: BindingState = mine.state === "open" ? state : mine.state;
+      return { ok: true, binding: toBinding(mine), text: textFor(mine, current, draft), created: false };
+    }
+    const existing = this.#store.getBindingByResource(
+      DEFAULT_GITHUB_HOST,
+      reference.owner,
+      reference.repo,
+      reference.kind,
+      reference.number,
+    );
+    if (existing !== null) {
+      return {
+        ok: false,
+        status: 409,
+        code: "already_bound",
+        message:
+          `the ${what} ${reference.url} already has a Binding: at most one Agent is bound to a pull request or issue ` +
+          `(Session ${existing.sessionId}, Agent ${existing.agent}).`,
+      };
+    }
+    if (mine !== null) {
+      return {
+        ok: false,
+        status: 409,
+        code: "agent_already_bound",
+        message:
+          `this Agent is already bound to ${mine.url}: an Agent is responsible for one pull request or issue at a ` +
+          "time.",
+      };
+    }
+    let binding: BindingRow;
+    try {
+      binding = this.#store.createBinding({
+        id: newBindingId(),
+        sessionId,
+        agent,
+        host: DEFAULT_GITHUB_HOST,
+        owner: reference.owner,
+        repo: reference.repo,
+        kind: reference.kind,
+        number: reference.number,
+        url: reference.url,
+        title,
+      });
+    } catch (error) {
+      // The store's unique key is the rule's last word: a race between two
+      // Sessions that watched the same pull request at once lands here.
+      this.#log(`session ${sessionId}: the Binding to ${reference.url} was not stored: ${errorMessage(error)}`);
+      return {
+        ok: false,
+        status: 409,
+        code: "already_bound",
+        message: `the ${what} ${reference.url} could not be bound: another Agent bound it first.`,
+      };
+    }
+    if (state !== "open") binding = this.#store.updateBinding(binding.id, { state }) ?? binding;
+    this.#log(
+      `session ${sessionId}: the ${agent} is bound to ${what} ${reference.url} ` +
+        `(Binding ${binding.id}, ${state}${draft ? ", a draft" : ""})`,
+    );
+    // "PR ready for review": the Binding observed it open and not a draft.
+    if (reference.kind === "pr" && state === "open" && !draft) {
+      this.#raisePrReady(sessionId, reference.url, reference.number, title);
+    }
+    return { ok: true, binding: toBinding(binding), text: textFor(binding, state, draft), created: true };
+  }
+
+  /**
+   * `POST /api/bindings` (ticket 31): bind one Agent of a Session to a GitHub
+   * pull request or issue, exactly as its `watch` control tool would.
+   */
+  async createBinding(
+    sessionId: string,
+    agent: string,
+    params: Record<string, unknown>,
+  ): Promise<{ binding: Binding; created: boolean }> {
+    const outcome = await this.#bindResource(sessionId, agent, params);
+    if (!outcome.ok) throw new FactoryError(outcome.status, outcome.code, outcome.message);
+    return { binding: outcome.binding, created: outcome.created };
+  }
+
+  /**
+   * One GitHub event from the `EventSource` (ticket 31): a comment, a review,
+   * a CI result, or the watched pull request being merged or closed.
+   *
+   * The event becomes a **wake owed to the bound Agent**: a durable
+   * `wait_wakes` row (keyed by the Binding's Agent and the event's own id, so
+   * an event can never be delivered twice) and a bus event of the kind a
+   * `wait` names, which wakes the Agent if it is waiting for it and otherwise
+   * delivers the message at the Agent's next turn boundary — nothing is lost
+   * when a comment arrives while the Agent is in the middle of a turn.
+   *
+   * The message is built here, because the **trust** rule is the Factory's:
+   * an author on the Session's Project Allowlist is a trusted message, anyone
+   * else is untrusted input the Agent may only reply to or report.
+   *
+   * A `merged` or `closed` event **finishes the Binding** (state, finishedAt)
+   * before the wake is recorded, so no further event is polled or delivered
+   * for it; the wake message says the Binding is over and tells the Agent to
+   * hand its result back.
+   */
+  #onGitHubEvent(event: GitHubEvent): void {
+    const binding = this.#store.getBinding(event.bindingId);
+    if (binding === null) return;
+    const row = this.#store.getSession(binding.sessionId);
+    if (row === null) return;
+    const project = row.project === null ? null : this.#projects.find(row.project);
+    const allowlist = project?.allowlist ?? [];
+    const resolved = row.identity === null ? null : this.#identities.resolve(row.identity);
+    const login = resolved?.login ?? null;
+    // The bot's own comments and reviews are not news for it.
+    if (event.actor !== null && login !== null && event.actor.toLowerCase() === login.toLowerCase()) return;
+    if (event.kind === "merged" || event.kind === "closed") {
+      const next: BindingState = event.kind === "merged" ? "merged" : "closed";
+      if (binding.state === next) return;
+      this.#store.updateBinding(binding.id, { state: next });
+      this.#log(`session ${binding.sessionId}: the Binding ${binding.id} to ${binding.url} is finished (${next})`);
+    }
+    if (row.archived || isTerminalStatus(row.status)) return;
+    const kind = waitKindOfEvent(event.kind);
+    const text = this.#secrets.redactAll(githubWakeText(event, { allowlist, login }));
+    const trusted = event.actor !== null && allowlist.some((entry) => entry.toLowerCase() === event.actor?.toLowerCase());
+    this.#store.createWaitWake({
+      id: newWakeId(),
+      sessionId: binding.sessionId,
+      slot: binding.agent,
+      kind,
+      ref: event.id,
+      waitId: null,
+      text,
+      createdAt: new Date().toISOString(),
+    });
+    this.#log(
+      `session ${binding.sessionId}: github ${event.kind} ${event.id} on ${binding.url} for the ${binding.agent}` +
+        `${event.actor === null ? "" : ` (by @${event.actor}${trusted ? ", allowlisted" : ", untrusted"})`}` +
+        ` -> ${kind}`,
+    );
+    this.#bus.publish({ kind, sessionId: binding.sessionId, agent: binding.agent, ref: event.id });
   }
 
   /** Throw when a `send` of an Agent failed or was aborted (the Agent's phase fails with it). */
@@ -4049,6 +4483,15 @@ export class Factory {
     // and the waits themselves stay in the store, so the next start puts the
     // Agent back on the bus (ticket 25).
     this.#bus.close();
+    // Nor may the GitHub poller: its loop is stopped (a cycle in flight is
+    // waited for) so a shutting-down daemon makes no request after it stops
+    // (ticket 31). The Bindings stay in the store and the next start polls
+    // them again.
+    try {
+      await this.#eventSource.stop();
+    } catch (error) {
+      this.#log(`github events: the ${this.#eventSource.name} EventSource did not stop cleanly: ${errorMessage(error)}`);
+    }
     const running = [...this.#running.values()];
     for (const session of running) {
       session.closed = true;
@@ -5906,7 +6349,7 @@ export class Factory {
       // of every Role may wait in every state, and a wait never hands anything
       // over. It is bound through the same binder, so the alone-in-turn rule is
       // the control tools' own.
-      ...bindControlTools([...workflow.controlTools, waitControlTool()], {
+      ...bindControlTools([...workflow.controlTools, waitControlTool(), watchControlTool()], {
         slot,
         role,
         state: control,
@@ -5928,6 +6371,10 @@ export class Factory {
           control.wait = planWait(parsed.request);
           return { accepted: waitAcceptedText(parsed.request) };
         },
+        // `watch` (ticket 31): the Binding is the Factory's own business too —
+        // it reads the resource, stores the Binding and raises "PR ready for
+        // review". The tool hands nothing over and does not end the turn.
+        prepareSubscribe: (params) => this.#bindWatch(running, slot, params),
       }),
     ];
     // The system prompt: the definition's body plus the Environment and the

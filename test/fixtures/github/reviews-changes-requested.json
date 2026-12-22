@@ -1,0 +1,10 @@
+[
+  {
+    "id": 3001,
+    "user": { "login": "bob" },
+    "state": "CHANGES_REQUESTED",
+    "body": "One change, then it is good.",
+    "submitted_at": "2026-02-01T11:00:00Z",
+    "html_url": "https://github.com/example/project/pull/7#pullrequestreview-3001"
+  }
+]

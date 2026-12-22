@@ -32,6 +32,7 @@ export const BROWSER_NOTIFIED_KINDS: readonly NotificationKind[] = [
   "session_failed",
   "disk_guard",
   "crash",
+  "pr_ready",
 ];
 
 /** True when this browser has the Notification API at all. */
