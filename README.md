@@ -355,11 +355,15 @@ exported /home/me/sandbox.tar: 20480 bytes, sha256 9f2c...
 
 - **`launch`** stores the Session and returns at once: it prints the new Session's id and
   status and exits. `--prompt <text>` or `--prompt-file <file>` (exactly one), `--model
-  <provider/model>` (required), `--workflow <name>` (default `one-shot`; the other built-in
-  Workflow is `planned-one-shot`, where the worker submits a Plan for the reviewer to approve
-  and then carries its tasks out in order), `--environment <id>` (default the built-in `default`), `--source
+  <provider/model>` (required), `--workflow <name>` (default `one-shot`; the built-ins are
+  `one-shot`, `planned-one-shot` — the worker submits a Plan for the reviewer to approve and
+  then carries its tasks out in order — `multi-task`, `planner` and `epic-issue`),
+  `--environment <id>` (default the built-in `default`), `--source
   empty|clone|host-path|archive` with `--clone-url`/`--clone-branch`, `--host-path` or
-  `--archive`, repeatable `--skill`, `--secret` and `--recipient`, and `--auto-approve`.
+  `--archive`, repeatable `--skill`, `--secret` and `--recipient`, `--epic <slug>` (run the
+  open issues of the GitHub label `epic/<slug>`: the `multi-task` Workflow reads the issues
+  and their `blocked_by` graph from GitHub, runs one Subagent per issue, one pull request
+  each, and never merges one itself) and `--auto-approve`.
   The archive of an `--archive` launch is uploaded through `POST /api/uploads` first, and
   the CLI reports the upload id on stderr.
 - **`ls`** prints a table; a cost reads `-` for no requests, `unpriced` when the model has

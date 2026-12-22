@@ -916,6 +916,18 @@ Session's Containers.
   `GET /api/tombstones`); **Purge** removes everything, usage records included.
 - **Nested rootless Podman** — an Environment with the nested-Podman flag set,
   exercised by `test/nested-podman.test.ts` (it needs the nested base image).
+- **An epic run** — an epic needs a **Git identity** and a Project whose
+  repository is a GitHub URL, and `POST /api/sessions { "workflow":
+  "multi-task", "epic": "<slug>" }` (or `pat-a-mat launch --epic <slug>`) reads
+  the epic's issues and their `blocked_by` edges from GitHub. It is not part of
+  the scripted run because nothing in it may contact GitHub: the whole path is
+  exercised against the loopback fake GitHub API and the fake `EventSource` by
+  `test/epic-factory.test.ts` and `test/epic-e2e.test.ts` (see `docs/v2/api.md`
+  → "Running an epic (ticket 33)"). By hand, against a real repository, it
+  looks like: configure a Git identity and a Project, run a `planner` Session to
+  create the epic's issues, then launch the `multi-task` Session on that epic;
+  the Dashboard has no epic launch field yet (listed under "Deliberately not
+  here yet").
 
 ## The run recorded for ticket 26
 

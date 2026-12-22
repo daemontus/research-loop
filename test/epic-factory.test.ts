@@ -756,6 +756,83 @@ test("a blocker whose pull request is still open is refused by name; an epic who
   );
 });
 
+test("an issue another Session's Agent is bound to is refused by name: at most one Agent per issue", async (t) => {
+  const h = await harness(t, {
+    issues: [
+      { number: 1, title: "Store the commits", labels: ["epic/m3-github"] },
+      { number: 2, title: "Show the commits", labels: ["epic/m3-github"] },
+    ],
+  });
+  // Another Session (a one-shot one) whose worker took issue #2 first.
+  const other = writeScript(h.dir, "faux-other.json", {
+    agents: {
+      worker: [{ toolCalls: [{ name: "submit_result", arguments: { summary: "done", report: "done" } }] }],
+      reviewer: [{ toolCalls: [{ name: "accept_result", arguments: { feedback: "ok", verification: [] } }] }],
+    },
+  });
+  h.env[FAUX_SCRIPT_ENV] = other;
+  const otherSession = await h.factory.launch({
+    project: "widget",
+    prompt: "Work on issue 2.",
+    model: "faux/m1",
+    workflow: "one-shot",
+    autoApproveFinal: true,
+    source: { kind: "empty" },
+  });
+  await waitFor(
+    "the other Session to finish",
+    async () => {
+      const current = h.factory.getSession(otherSession.id);
+      return current.status === "completed" ? current : null;
+    },
+    { timeoutMs: 60_000 },
+  );
+  const bound = await h.factory.createBinding(otherSession.id, "worker", {
+    github: "issue",
+    ref: "https://github.com/example/project/issues/2",
+  });
+  assert.equal(bound.binding.kind, "issue");
+
+  // The epic run may not start issue #2: its Binding belongs to the other Session.
+  const session = await h.launchEpic({
+    epic: "m3-github",
+    script: {
+      orchestrator: [
+        { toolCalls: [{ name: "start_issues", arguments: { issues: [2] } }] },
+        {
+          toolCalls: [
+            {
+              name: "submit_result",
+              arguments: { summary: "Issue #2 is another Session's", report: "Reported #2 as bound elsewhere." },
+            },
+          ],
+        },
+      ],
+      reviewer: [reviewerAccepts()],
+    },
+  });
+  const done = await waitFor(
+    "the epic Session to complete",
+    async () => {
+      const current = h.factory.getSession(session.id);
+      return ["completed", "failed", "aborted"].includes(current.status) ? current : null;
+    },
+    { timeoutMs: 60_000 },
+  );
+  assert.equal(done.status, "completed", `the Session failed: ${String(done.error)}\n${h.logs.join("\n")}`);
+  assert.deepEqual(done.subagents, [], "no issue worker was started: issue #2 is bound elsewhere");
+  const refusals = (h.transcripts(session.id)["orchestrator"] ?? [])
+    .filter((entry) => entry.role === "toolResult" && isError(entry))
+    .map(textOf);
+  assert.ok(
+    refusals.some(
+      (text) =>
+        /^Correction: issue #2 already has a Binding: Session ses_[0-9a-f]+, Agent worker is responsible for it/.test(text),
+    ),
+    `the other Session's Binding was named: ${JSON.stringify(refusals)}`,
+  );
+});
+
 test("an epic launch is refused before anything exists: a bad epic, another Workflow, no GitHub repository, no identity, an empty label, a failing API", async (t) => {
   const h = await harness(t, { issues: [], pulls: [] });
   // No issue carries the label.

@@ -3497,6 +3497,23 @@ export class Factory {
           `with \`wait { "for": ["child_finished"] }\` instead of starting it again.`
         );
       }
+      // An issue one Agent of **another** Session is bound to (a mention-started
+      // work Session, ticket 34, or another epic run): the resource key is
+      // global, so this run may not take it.
+      const elsewhere = this.#store.getBindingByResource(
+        DEFAULT_GITHUB_HOST,
+        epic.owner,
+        epic.repo,
+        "issue",
+        number,
+      );
+      if (elsewhere !== null) {
+        return (
+          `issue #${number} already has a Binding: Session ${elsewhere.sessionId}, Agent ${elsewhere.agent} is ` +
+          `responsible for it, and at most one Agent is bound to an issue. Report it in your result instead of ` +
+          `starting it.`
+        );
+      }
       if (issue.inCycle) {
         return (
           `issue #${number} waits on itself through a dependency cycle (blocked by ` +

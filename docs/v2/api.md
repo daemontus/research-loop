@@ -6043,6 +6043,15 @@ are still open. Two consequences, both intended:
   C's unmerged commit is not; every pull request is left open for the human
   (A's merged by the test, B's and C's open), `main` moved exactly once, and
   the fake API saw nothing but reads.
+  The epic's three issues are **seeded into the loopback fake GitHub API**
+  (`startFakeGitHub({ issues: […] })`, B with `blockedBy: [1]` — the fake's
+  answer to `…/dependencies/blocked_by`), not created by a planner Session, and
+  the orchestrator's graph reading is proven from the fake's **request log**:
+  its first four requests are the label's open issues and then one
+  `dependencies/blocked_by` per issue, each with `Bearer <the identity token>`,
+  and `Session.epic` is the graph those answered. The `merged` event names the
+  Binding id the test read from `GET /api/bindings` (the pull request Binding
+  whose `agent` is `sa-1.worker`), so it reaches A's own worker.
 
 ### Schema, store, CLI and the Dashboard
 
