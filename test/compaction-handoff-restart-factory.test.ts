@@ -613,6 +613,19 @@ test("a recovered Factory replays the fresh context from the transcript alone, a
     "only the recovered Agents' own requests were added; the note was counted once",
   );
   assert.equal(aux[0]!.tokensInput, 500, "the note's row is still the one 500-token row");
+  // The key is what makes a replayed note-writing call free: recording it
+  // again lands on the same row and is refused, so nothing is billed twice.
+  const again = second.recordUsage({
+    requestKey: `aux:compaction:${launched.id}:worker:1:1`,
+    sessionId: launched.id,
+    agentId: null,
+    slot: "worker",
+    providerId: "faux",
+    modelId: "m1",
+    tokens: { input: 500, output: 100, cacheRead: 0, cacheWrite: 0 },
+  });
+  assert.equal(again?.recorded, false, "the same key is never counted twice");
+  assert.deepEqual(store.usageTotalsForSession(launched.id), usedAfter, "and the totals do not move");
 });
 
 test("a handoff note's usage counts towards the Session's token budget", async (t) => {
