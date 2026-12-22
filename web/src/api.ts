@@ -95,6 +95,14 @@ export interface SessionSkill {
   contentHash: string;
 }
 
+/** One Slot's compaction as resolved at launch and persisted on the Session (tickets 26–27). */
+export interface ResolvedCompactionBinding {
+  strategy: string;
+  model: string | null;
+  /** The effective options of the strategy, defaults filled in (e.g. `thresholdPercent`, `oldestPercent`). */
+  options: Record<string, number>;
+}
+
 /** One Slot binding as resolved at launch (ticket 18): what the Slot's Agent runs with. */
 export interface ResolvedSlotBinding {
   slot: string;
@@ -105,6 +113,7 @@ export interface ResolvedSlotBinding {
   image: string | null;
   skills: string[];
   allowedTools: string[];
+  compaction: ResolvedCompactionBinding;
 }
 
 /** One Slot's binding in a launch request (ticket 18). Omitted fields fall back to the definition and the launch. */
@@ -113,8 +122,8 @@ export interface SlotBindingRequest {
   model?: string;
   environment?: string;
   skills?: string[];
-  /** How this Slot compacts its context (ticket 26): a strategy and an optional compaction model. */
-  compaction?: { strategy?: string; model?: string };
+  /** How this Slot compacts its context (ticket 26): a strategy, an optional compaction model and its options (ticket 27). */
+  compaction?: { strategy?: string; model?: string; options?: Record<string, number> };
 }
 
 /** Whether an Agent's Container is up right now (ticket 12). */
@@ -1310,12 +1319,23 @@ export async function fetchWorkflows(token: string, signal?: AbortSignal): Promi
   return body.workflows;
 }
 
-/** One Compaction strategy a Slot may be bound to (ticket 26). */
+/** One option a Compaction strategy declares (ticket 27): a whole number in a range, with a default. */
+export interface CompactionOptionSpec {
+  name: string;
+  description: string;
+  default: number;
+  min: number;
+  max: number;
+}
+
+/** One Compaction strategy a Slot may be bound to (tickets 26–27). */
 export interface CompactionStrategyInfo {
   name: string;
   description: string;
   /** True when the strategy compacts with a model of its own, so the Slot must name one. */
   requiresModel: boolean;
+  /** The options a Slot may set for this strategy (`threshold-summary`'s X and N); empty for `truncation`. */
+  options: CompactionOptionSpec[];
 }
 
 /** `GET /api/compaction-strategies`: the Compaction strategies a Slot may be bound to (ticket 26). */

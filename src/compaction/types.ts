@@ -4,26 +4,29 @@
  * A **Compaction strategy** is a **pure transform** from messages, a budget and
  * an optional compaction model to messages:
  *
- *     (messages, budget, compactionModel?) -> messages
+ *     (messages, budget, compactionModel?, options?) -> messages
  *
- * "Pure" is a contract, not a suggestion: a strategy reads its three arguments
- * and returns a new message list. It must not mutate the list or any message
- * in it, must not read the clock, the filesystem or the network (the compaction
+ * "Pure" is a contract, not a suggestion: a strategy reads its arguments and
+ * returns a new message list. It must not mutate the list or any message in
+ * it, must not read the clock, the filesystem or the network (the compaction
  * model is its only way out), and must be deterministic — the same input must
  * give the same output, on every run and in every test.
  *
  * The framework calls a strategy **at most once per model request**, with the
  * messages the request would carry (the leading system message, then the
- * conversation), the Agent's `ContextBudget` and, when the Slot has a
- * compaction model, a `CompactionModel` handle. If the result is still over
- * budget the request goes out anyway: the framework never re-runs a strategy on
- * its own output (no compaction loop, no thrash). The compaction changes what
- * is **sent**, never what is recorded: the Agent's transcript keeps every
- * message.
+ * conversation), the Agent's `ContextBudget`, when the Slot has a compaction
+ * model a `CompactionModel` handle, and the strategy's **resolved options**
+ * (ticket 27: the Slot's options for this strategy, with the strategy's
+ * defaults filled in — `{}` for a strategy that declares none). If the result
+ * is still over budget the request goes out anyway: the framework never re-runs
+ * a strategy on its own output (no compaction loop, no thrash). The compaction
+ * changes what is **sent**, never what is recorded: the Agent's transcript
+ * keeps every message.
  *
- * Four strategies are planned (SPEC "Compaction"); this build ships
- * `truncation`, v1's heuristics, as the default. The other three register
- * through the same registry without touching the framework:
+ * Four strategies are planned (SPEC "Compaction"); this build registers
+ * `truncation`, v1's heuristics, as the default and `threshold-summary`
+ * (ticket 27). The other two register through the same registry without
+ * touching the framework:
  *
  * - `threshold-summary` (ticket 27): at X% of the window, the oldest N% becomes
  *   one summary note written by the compaction model;
@@ -89,14 +92,41 @@ export interface CompactionResult {
   notes?: string;
 }
 
+/**
+ * One option a Compaction strategy declares (ticket 27): its name, what it
+ * means, its default and the whole-number range a Slot may set it in.
+ *
+ * The option specs are how `GET /api/compaction-strategies` tells the launch
+ * form (and any API client) what a strategy accepts, and how `#resolveCompaction`
+ * validates a Slot's `compaction.options` at launch: an unknown name or a value
+ * outside `[min, max]` is `400 invalid_compaction_option`, before anything
+ * exists. Every option is a whole number in a declared range; the resolved
+ * binding persists the **effective** options (the defaults filled in).
+ */
+export interface CompactionOptionSpec {
+  /** The option's name, e.g. `thresholdPercent`: `[a-z][A-Za-z0-9]{0,31}`. */
+  name: string;
+  /** One line saying what the option means, for the API and the launch form. */
+  description: string;
+  /** The value a Slot gets when it does not set the option (must be inside the range). */
+  default: number;
+  min: number;
+  max: number;
+}
+
+/** A strategy's resolved options: every declared option, with its default filled in. */
+export type CompactionOptions = Readonly<Record<string, number>>;
+
 /** A Compaction strategy: a pure transform, synchronous or asynchronous. */
 export type CompactionStrategy = (
   messages: readonly Message[],
   budget: ContextBudget,
   compactionModel?: CompactionModel,
+  /** The strategy's resolved options (ticket 27): every declared option, defaults filled in. */
+  options?: CompactionOptions,
 ) => CompactionResult | Promise<CompactionResult>;
 
-/** One registered Compaction strategy: its name, what it needs and its transform. */
+/** One registered Compaction strategy: its name, what it needs, its options and its transform. */
 export interface CompactionStrategyEntry {
   /** The name an Operator binds to a Slot, e.g. `truncation`. */
   name: string;
@@ -108,6 +138,8 @@ export interface CompactionStrategyEntry {
    * compaction_model_required`).
    */
   requiresModel: boolean;
+  /** The options a Slot may set for this strategy; omitted or empty: it takes none (ticket 27). */
+  options?: readonly CompactionOptionSpec[];
   run: CompactionStrategy;
 }
 
@@ -167,7 +199,7 @@ export interface CompactionRecord {
   /** The compaction model the Slot named (`<provider>/<model>`), or null when it named none. */
   compactionModel: string | null;
   costMicros: number | null;
-  /** The base of the usage records the compaction model's calls were recorded under, or null. */
+  /** The base of the usage records the compaction model's calls were recorded under, or null when no call was made. */
   usageKey: string | null;
   /** The strategy's own short note. */
   notes: string | null;

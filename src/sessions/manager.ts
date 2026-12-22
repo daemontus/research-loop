@@ -55,6 +55,7 @@ import {
   CompactionRegistry,
   DEFAULT_COMPACTION_STRATEGY,
   defaultCompactionRegistry,
+  resolveCompactionOptions,
   truncationEntry,
 } from "../compaction/registry.ts";
 import { createCompactionProvider } from "../compaction/provider.ts";
@@ -2293,8 +2294,9 @@ export class Factory {
 
   /**
    * The Compaction strategies a Slot may be bound to
-   * (`GET /api/compaction-strategies`, ticket 26): `truncation`, plus any this
-   * Factory was given (tickets 27–29).
+   * (`GET /api/compaction-strategies`, ticket 26): `truncation`,
+   * `threshold-summary` (ticket 27), plus any this Factory was given, each with
+   * the option specs (name, description, default, min, max) a Slot may set.
    */
   compactionStrategyList(): CompactionStrategyListResponse {
     return {
@@ -2302,6 +2304,13 @@ export class Factory {
         name: entry.name,
         description: entry.description,
         requiresModel: entry.requiresModel,
+        options: (entry.options ?? []).map((spec) => ({
+          name: spec.name,
+          description: spec.description,
+          default: spec.default,
+          min: spec.min,
+          max: spec.max,
+        })),
       })),
       default: DEFAULT_COMPACTION_STRATEGY,
     };
@@ -3242,14 +3251,18 @@ export class Factory {
   }
 
   /**
-   * Resolve one Slot's compaction binding at launch (ticket 26), before
-   * anything is created: the strategy must be one the registry holds
-   * (`400 unknown_compaction_strategy`, naming what is registered), a strategy
-   * that needs the compaction model must be given one (`400
-   * compaction_model_required`) and the model must resolve (`400
-   * unsupported_model` / `invalid_request` / `provider_not_configured`, like
-   * any other model string — the compaction model may be a model of **any**
-   * configured Provider). A Slot that names no compaction truncates.
+   * Resolve one Slot's compaction binding at launch (tickets 26–27), before
+   * anything is created. In this order: the strategy must be one the registry
+   * holds (`400 unknown_compaction_strategy`, naming what is registered); the
+   * Slot's `options` must be ones the strategy declared, whole numbers inside
+   * their ranges (`400 invalid_compaction_option`; a strategy that declares
+   * none takes `{}` only); a strategy that needs the compaction model must be
+   * given one (`400 compaction_model_required`); and the model must resolve
+   * (`400 unsupported_model` / `invalid_request` / `provider_not_configured`,
+   * like any other model string — the compaction model may be a model of
+   * **any** configured Provider). The resolved binding persists the
+   * **effective** options: every declared option, the Slot's value or the
+   * strategy's default. A Slot that names no compaction truncates.
    */
   #resolveCompaction(slotId: string, requested: CompactionBinding | undefined): ResolvedCompactionBinding {
     const strategy = requested?.strategy ?? DEFAULT_COMPACTION_STRATEGY;
@@ -3261,6 +3274,16 @@ export class Factory {
         "unknown_compaction_strategy",
         `Slot ${JSON.stringify(slotId)} names the Compaction strategy ${JSON.stringify(strategy)}, which this build ` +
           `does not register: it registers ${known.map((name) => JSON.stringify(name)).join(", ")}`,
+      );
+    }
+    let options: Record<string, number>;
+    try {
+      options = resolveCompactionOptions(entry, requested?.options);
+    } catch (error) {
+      throw new FactoryError(
+        400,
+        "invalid_compaction_option",
+        `Slot ${JSON.stringify(slotId)}: ${error instanceof Error ? error.message : String(error)}`,
       );
     }
     const raw = requested?.model?.trim() ?? "";
@@ -3279,7 +3302,7 @@ export class Factory {
       // compaction model has turns of its own and never eats the Agent's.
       resolveCompactionModel(model, { slot: slotId, env: this.#env, providers: this.#providers });
     }
-    return { strategy, model };
+    return { strategy, model, options };
   }
 
   /** Turn the API's source into the store's: an archive names an upload, the store a file. */
@@ -3529,7 +3552,7 @@ export class Factory {
         skills: row.skills.map((entry) => entry.name),
         allowedTools,
         // A pre-ticket-18 Session predates compaction too: its Slots truncate.
-        compaction: { strategy: DEFAULT_COMPACTION_STRATEGY, model: null },
+        compaction: { strategy: DEFAULT_COMPACTION_STRATEGY, model: null, options: {} },
       };
     });
   }
@@ -4690,10 +4713,11 @@ export class Factory {
         skills,
         allowedTools: allowedToolsFor(effectiveSlot(slot, row.options), slot, definition, row.options),
         // A child Workflow's Slot compacts the way the Session's binding for
-        // the same Slot id (or else the same Role) does; a child Slot with
-        // neither truncates (ticket 26).
+        // the same Slot id (or else the same Role) does — its strategy, its
+        // compaction model and its effective options (ticket 27); a child Slot
+        // with neither truncates (ticket 26).
         compaction: sessionSlot?.compaction ??
-          sessionRole?.compaction ?? { strategy: DEFAULT_COMPACTION_STRATEGY, model: null },
+          sessionRole?.compaction ?? { strategy: DEFAULT_COMPACTION_STRATEGY, model: null, options: {} },
       };
       bindings.push(resolved);
       slots.set(slot.id, {
@@ -5735,7 +5759,11 @@ export class Factory {
     // own strategy, or a Session recovered by a build that lost it) truncates
     // rather than failing a request: the launch validated the name, and a
     // compaction must never break a recovered Session.
-    const entry = this.#compactionStrategies.get(binding.compaction.strategy) ?? truncationEntry();
+    const registered = this.#compactionStrategies.get(binding.compaction.strategy);
+    const entry = registered ?? truncationEntry();
+    // A strategy this Factory does not have truncates; its Slot's options are
+    // the recovered binding's, so only the registered strategy is given them.
+    const options = registered === null ? {} : binding.compaction.options;
     const budget = contextBudgetFor(model.model);
     const spec = binding.compaction.model;
     const compactionModel =
@@ -5773,6 +5801,7 @@ export class Factory {
       entry,
       budget,
       compactionModel,
+      options,
     });
   }
 

@@ -540,24 +540,29 @@ export const AGENT_GENERIC_TOOLS = [
 /**
  * A Compaction strategy's name (ticket 26): lower-case letters, digits and
  * dashes. The registry decides which names exist; `truncation` is the default
- * and the one this build registers.
+ * and `threshold-summary` is the second this build registers.
  */
 export const CompactionStrategyName = Type.String({
   pattern: "^[a-z][a-z0-9-]{0,31}$",
   maxLength: 32,
-  description: "the name of a registered Compaction strategy, e.g. `truncation`",
+  description: "the name of a registered Compaction strategy, e.g. `truncation` or `threshold-summary`",
   $id: "CompactionStrategyName",
 });
 
 /**
- * How a Slot compacts its context (ticket 26): the strategy and the compaction
- * model, which may be a model of **any** configured Provider (SPEC feature 86:
- * compaction has to work even when the Agent's own Provider limits output
- * tokens per Session).
+ * How a Slot compacts its context (ticket 26; options by ticket 27): the
+ * strategy, the compaction model (a model of **any** configured Provider —
+ * SPEC feature 86: compaction has to work even when the Agent's own Provider
+ * limits output tokens per Session) and, when the strategy declares options,
+ * their values for this Slot (`threshold-summary`'s X and N).
  *
  * A Slot that names no compaction at all gets `truncation` and no compaction
- * model. A strategy that requires a model (tickets 27–29) without one is a
- * `400 compaction_model_required` at launch; `truncation` never needs one.
+ * model. A strategy that requires a model (`threshold-summary`) without one is
+ * `400 compaction_model_required` at launch. `options` are whole numbers keyed
+ * by an option name the strategy declared (`GET /api/compaction-strategies`
+ * lists them with defaults and bounds); an unknown name or an out-of-range
+ * value is `400 invalid_compaction_option`, both before anything exists. A
+ * value that is not a number at all is `400 invalid_request` (the schema).
  */
 export const CompactionBinding = Type.Object(
   {
@@ -565,17 +570,29 @@ export const CompactionBinding = Type.Object(
     model: Type.Optional(
       Type.String({ minLength: 1, description: "the compaction model as `<provider>/<model>`, e.g. `faux/m1`" }),
     ),
+    options: Type.Optional(
+      Type.Record(Type.String(), Type.Number(), {
+        description:
+          "the strategy's options for this Slot, by name (e.g. `thresholdPercent`, `oldestPercent`); omitted = the " +
+          "strategy's defaults. Unknown names and out-of-range values are 400 invalid_compaction_option",
+      }),
+    ),
   },
   { $id: "CompactionBinding", additionalProperties: false },
 );
 export type CompactionBinding = Static<typeof CompactionBinding>;
 
-/** One Slot's compaction as resolved at launch and persisted on the Session (ticket 26). */
+/** One Slot's compaction as resolved at launch and persisted on the Session (tickets 26–27). */
 export const ResolvedCompactionBinding = Type.Object(
   {
     strategy: CompactionStrategyName,
     model: Type.Union([Type.String(), Type.Null()], {
       description: "the compaction model string, or null when the Slot names none",
+    }),
+    options: Type.Record(Type.String(), Type.Number(), {
+      description:
+        "the effective options of the Slot's strategy, defaults filled in (e.g. `thresholdPercent`, " +
+        "`oldestPercent`); `{}` for a strategy that declares none",
     }),
   },
   { $id: "ResolvedCompactionBinding", additionalProperties: false },
@@ -1923,13 +1940,37 @@ export const Compaction = Type.Object(
 );
 export type Compaction = Static<typeof Compaction>;
 
-/** One Compaction strategy this build registers, as `GET /api/compaction-strategies` reports it (ticket 26). */
+/**
+ * One option a Compaction strategy declares (ticket 27): its name, what it
+ * means, its default and the whole-number range a Slot may set it in. The
+ * launch form renders one number input per spec.
+ */
+export const CompactionOptionSpec = Type.Object(
+  {
+    name: Type.String({
+      pattern: "^[a-z][A-Za-z0-9]{0,31}$",
+      maxLength: 32,
+      description: "the option's name, e.g. `thresholdPercent`",
+    }),
+    description: Type.String({ description: "one line saying what the option means" }),
+    default: Type.Number({ description: "the value a Slot gets when it does not set the option" }),
+    min: Type.Number({ description: "the smallest whole number a Slot may set" }),
+    max: Type.Number({ description: "the largest whole number a Slot may set" }),
+  },
+  { $id: "CompactionOptionSpec", additionalProperties: false },
+);
+export type CompactionOptionSpec = Static<typeof CompactionOptionSpec>;
+
+/** One Compaction strategy this build registers, as `GET /api/compaction-strategies` reports it (tickets 26–27). */
 export const CompactionStrategyInfo = Type.Object(
   {
     name: CompactionStrategyName,
     description: Type.String({ description: "one line saying what the strategy does" }),
     requiresModel: Type.Boolean({
       description: "true when the strategy compacts with a model of its own (a Slot using it must name one)",
+    }),
+    options: Type.Array(CompactionOptionSpec, {
+      description: "the options a Slot may set for this strategy in its compaction binding; none for `truncation`",
     }),
   },
   { $id: "CompactionStrategyInfo", additionalProperties: false },

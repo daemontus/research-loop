@@ -487,19 +487,20 @@ test("v1 parity: the helper functions behave as they did", () => {
 // ---------------------------------------------------------------------------
 
 test("the registry holds the truncation strategy by default and refuses what it does not know", () => {
-  // The SPEC's four strategies; only `truncation` is registered in this build.
+  // The SPEC's four strategies; `truncation` and `threshold-summary` (ticket 27)
+  // are registered in this build.
   assert.deepEqual([...PLANNED_COMPACTION_STRATEGIES], ["truncation", "threshold-summary", "triage-walk", "handoff-restart"]);
   assert.equal(COMPACTION_STRATEGY_NAME.test("threshold-summary"), true);
   assert.equal(COMPACTION_STRATEGY_NAME.test("Bad_Name"), false);
   const registry = defaultCompactionRegistry();
-  assert.deepEqual(registry.names(), ["truncation"]);
+  assert.deepEqual(registry.names(), ["truncation", "threshold-summary"]);
   assert.equal(DEFAULT_COMPACTION_STRATEGY, "truncation");
   const entry = registry.get("truncation");
   assert.equal(entry?.requiresModel, false, "truncation never needs a compaction model");
-  assert.equal(registry.has("triage-walk"), false, "a strategy of tickets 27–29 is unknown until it is registered");
+  assert.equal(registry.has("triage-walk"), false, "a strategy of tickets 28–29 is unknown until it is registered");
   assert.equal(registry.get("triage-walk"), null);
 
-  // A strategy of its own (tickets 27–29, or a test) registers through the same seam.
+  // A strategy of its own (tickets 28–29, or a test) registers through the same seam.
   const custom: CompactionStrategyEntry = {
     name: "test-noop",
     description: "leaves the context alone",

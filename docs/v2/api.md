@@ -76,6 +76,7 @@ Responses also carry `Cache-Control: no-store`.
 | 400 | `missing_slot_binding` | a Slot has neither a binding at launch nor a default binding in its Workflow (ticket 18) |
 | 400 | `not_bundled` | resetting an Agent definition that is not a bundled one (ticket 18) |
 | 400 | `unknown_compaction_strategy` | a Slot binding named a Compaction strategy nothing registered; the message lists what is (ticket 26) |
+| 400 | `invalid_compaction_option` | a Slot bound a Compaction option its strategy does not declare, a non-whole value, or a value outside the option's range (ticket 27) |
 | 400 | `compaction_model_required` | a Slot bound a Compaction strategy that compacts with a model of its own and named no compaction model (ticket 26) |
 | 400 | `invalid_skill` | a local skill folder, or what the `skills` CLI installed, is not a usable skill: no `SKILL.md`, a missing or invalid name or description, a symbolic link or special file, or over the caps (ticket 10) |
 | 401 | `unauthorized` | no valid bearer token |
@@ -163,11 +164,13 @@ A Slot binding is `{ definition, model?, environment?, skills?, compaction? }`:
 - The definition's **`allowedTools`** filters the generic tools the Slot's
   Agent is offered; the Workflow's control tools are always added by the
   engine.
-- **`compaction`** (ticket 26) is `{ strategy?, model? }`: how this Slot
-  compacts its context before a model request — the Compaction strategy and
-  the compaction model (a model of any configured Provider). Omitted fields
-  mean `truncation` and no compaction model. See "Context compaction (ticket
-  26)" below.
+- **`compaction`** (ticket 26; options by ticket 27) is
+  `{ strategy?, model?, options? }`: how this Slot compacts its context before
+  a model request — the Compaction strategy, the compaction model (a model of
+  any configured Provider) and the strategy's options (`threshold-summary`'s
+  `thresholdPercent` and `oldestPercent`). Omitted fields mean `truncation`,
+  no compaction model and the strategy's default options. See "Context
+  compaction (tickets 26–27)" below.
 
 The Agent's system prompt is `definition.body` + the `## Environment` section
 of the Slot's Environment + the `## Skills` section of the Slot's skills, and
@@ -4329,15 +4332,18 @@ Both tables cascade with their Session (`ON DELETE CASCADE`).
   `waiting` with `.status-waiting`, the overview's Active Agents line says
   `worker (waiting)`, and both follow the wake live over the WebSocket.
 
-## Context compaction (ticket 26)
+## Context compaction (tickets 26–27)
 
 Every Agent compacts its context before a model request whose context is over
 its **budget**. A **Compaction strategy** is a pure transform from messages, a
-budget and an optional compaction model to messages; the strategy and the
-compaction model are chosen **per Slot**; every compaction is logged with its
-strategy, the token estimates before and after and its cost. The full contract
-for a strategy author is `docs/v2/compaction.md`; the decision is
+budget, an optional compaction model and its own resolved options to messages;
+the strategy, its options and the compaction model are chosen **per Slot**;
+every compaction is logged with its strategy, the token estimates before and
+after and its cost. The full contract for a strategy author is
+`docs/v2/compaction.md`; the decision is
 [ADR-0011](../adr/0011-compaction-is-a-pure-transform-before-each-request.md).
+This build registers **`truncation`** (the default) and
+**`threshold-summary`** (ticket 27).
 
 ### Per Slot at launch
 
@@ -4347,7 +4353,9 @@ for a strategy author is `docs/v2/compaction.md`; the decision is
 {
   "prompt": "…", "model": "faux/m1", "workflow": "one-shot",
   "bindings": {
-    "worker": { "definition": "worker", "compaction": { "strategy": "truncation", "model": "faux/m1" } }
+    "worker": { "definition": "worker", "compaction": {
+      "strategy": "threshold-summary", "model": "faux/m1",
+      "options": { "thresholdPercent": 70, "oldestPercent": 25 } } }
   }
 }
 ```
@@ -4356,43 +4364,62 @@ for a strategy author is `docs/v2/compaction.md`; the decision is
 | --- | --- |
 | `strategy` | a name `GET /api/compaction-strategies` lists; omitted = `truncation`, the default |
 | `model` | the **compaction model**, `<provider>/<model>` — a model of **any** configured Provider; omitted = none |
+| `options` | the strategy's options by name, whole numbers (ticket 27): each option's default, bounds and description come from the strategy's specs in `GET /api/compaction-strategies`. `threshold-summary` declares `thresholdPercent` (1–99, default 80) and `oldestPercent` (1–99, default 50); `truncation` declares none. Omitted options get the defaults; a value that is not a number at all is `400 invalid_request` |
 
-The resolved pair is persisted on the Session's bindings (`Session.bindings[].
-compaction = { strategy, model|null }`), so a Session detail says how each Slot
-compacts and a restart keeps it. A child Workflow's Slot compacts the way the
-Session's binding for the same Slot id (or else the same Role) does; a child
-Slot with neither truncates. Tiers do not override compaction.
+The resolved binding is persisted on the Session (`Session.bindings[].compaction
+= { strategy, model|null, options }`), where `options` is the **effective**
+record (defaults filled in; `{}` for `truncation`), so a Session detail says
+exactly how each Slot compacts and a restart keeps it. A child Workflow's Slot
+compacts the way the Session's binding for the same Slot id (or else the same
+Role) does, options included; a child Slot with neither truncates. Tiers do
+not override compaction.
 
-Errors, all `400` before anything exists:
+Errors, all `400` before anything exists, checked in this order: strategy name
+→ options → required model → model resolution.
 
 | code | when |
 | --- | --- |
 | `unknown_compaction_strategy` | the name is not registered; the message lists what is |
-| `compaction_model_required` | the strategy compacts with a model of its own and the Slot named none |
+| `invalid_compaction_option` | an option the strategy does not declare, a non-whole value, or a value outside the option's `min`–`max` (`Slot "worker": the threshold-summary Compaction strategy's option thresholdPercent must be a whole number between 1 and 99, got 0`) |
+| `compaction_model_required` | the strategy compacts with a model of its own (`threshold-summary`) and the Slot named none |
 | `unsupported_model` / `provider_not_configured` | the compaction model string does not resolve (the same errors an Agent's model gives) |
 | `faux_script_invalid` | a compaction model on the faux Provider with no turns under its key (`agents["<slot>:compaction"]`) |
 
 A compaction model is resolved exactly like an Agent's model — any configured
 Provider, with its Provider limits and key — with one difference: a faux
 compaction model's script key is `<slot>:compaction`, so it never eats the
-Agent's own turns.
+Agent's own turns (a child Agent's key uses its Agent key, e.g.
+`sa-1.critic:compaction`).
 
 ### `GET /api/compaction-strategies`
 
 ```json
 {
   "strategies": [
-    { "name": "truncation", "description": "v1's heuristics: …", "requiresModel": false }
+    { "name": "truncation", "description": "v1's heuristics: …", "requiresModel": false, "options": [] },
+    {
+      "name": "threshold-summary",
+      "description": "at X% of the context window, summarises the oldest N% of the history into one note with the compaction model (X = thresholdPercent, default 80; N = oldestPercent, default 50)",
+      "requiresModel": true,
+      "options": [
+        { "name": "thresholdPercent", "description": "X: the share of the model's context window at which summarising starts, in percent; below it the context is left unchanged", "default": 80, "min": 1, "max": 99 },
+        { "name": "oldestPercent", "description": "N: the share of the history, counted in tokens from the oldest message, that is summarised into one note; the newest interaction always stays", "default": 50, "min": 1, "max": 99 }
+      ]
+    }
   ],
   "default": "truncation"
 }
 ```
 
-What this build registers, in registration order: `truncation` today; tickets
-27–29 add `threshold-summary`, `triage-walk` and `handoff-restart`. The launch
-form offers this list per Slot (`launch-slot-<slot>-compaction-strategy` and
-`launch-slot-<slot>-compaction-model`). `404` on any sub-path, `405` on a
-non-read method.
+What this build registers, in registration order: `truncation` and
+`threshold-summary` (ticket 27); tickets 28–29 add `triage-walk` and
+`handoff-restart`. Each strategy reports the option specs a Slot may set
+(`options`; `[]` for `truncation`). The launch form offers this list per Slot:
+the strategy select (`launch-slot-<slot>-compaction-strategy`), the compaction
+model field (`launch-slot-<slot>-compaction-model`) and, for each option of
+the chosen strategy, a number input `launch-slot-<slot>-compaction-option-<name>`
+with the default and bounds as its placeholder and `min`/`max` from the spec
+(empty means the default). `404` on any sub-path, `405` on a non-read method.
 
 ### The trigger, the budget and the counting rule
 
@@ -4437,6 +4464,40 @@ replaces the context handed to the model and nothing else.
   takes a Provider slot through `limitedStream` and its usage is recorded
   (below).
 
+### The `threshold-summary` strategy (ticket 27)
+
+When the context reaches X% of the model's context window, the oldest N% of the
+history is summarised by the compaction model into one note. X =
+`thresholdPercent` (default 80, 1–99), N = `oldestPercent` (default 50, 1–99).
+The full contract is in `docs/v2/compaction.md`; in brief:
+
+- **X is a real threshold on `estimateMessagesTokens(messages)` against
+  `contextWindow`**: below X% the strategy returns the input **unchanged** and
+  makes **no** compaction-model call (its `notes` say so). The framework's
+  trigger is still `promptBudget`: a context over the budget but under X% is
+  left unchanged, the request goes out, and the record says `overBudget: true`
+  with `costMicros: null`, `usageKey: null`.
+- **N chooses the oldest interaction units** covering at least N% of the
+  history's token estimate (the history is everything after the bootstrap;
+  an interaction unit is an assistant message with the tool results that
+  follow it, or any other single message). The cut never splits a tool call
+  from its results, the newest unit is always kept, and the bootstrap is never
+  summarised.
+- The selected messages are handed to the compaction model **exactly as they
+  are** (`CompactionModel.complete({ systemPrompt, messages })`, one call per
+  compaction, the documented instruction, no output cap), and its text becomes
+  **one summary note**: a `user` message, one text block,
+  `[compaction summary: the oldest N% of the history (M messages)]
+<text>`,
+  placed where the summarised segment was. The note never looks like a tool
+  call or a result, and its header is not the truncation marker.
+- If that result is still over `promptBudget`, the `truncation` heuristics run
+  on it in-process (**no second model call**); a context too small for the
+  bootstrap, the note and the last turn stays over budget (`overBudget: true`).
+- A compaction model that throws (or a missing model on a direct call) makes
+  the strategy throw: the framework logs it and sends the request uncompacted,
+  with no record and no usage row.
+
 ### `GET /api/sessions/{id}/agents/{slot}/compactions`
 
 `{ "compactions": [Compaction] }`, oldest first (`seq` 1, 2, 3 …). `slot` is
@@ -4457,14 +4518,16 @@ One `Compaction`:
 | `budget` | the `promptBudget` that was exceeded |
 | `overBudget` | true when the result was still over it and the request went out anyway |
 | `compactionModel` | the compaction model string the Slot named, or null |
-| `costMicros` | the estimated cost of the compaction model's calls in micro-USD; null when no model was called (truncation calls none) or a call's model was unpriced |
-| `usageKey` | the base of the usage records those calls were made under (`aux:compaction:<session>:<slot>:<seq>`), or null |
-| `notes` | the strategy's own line: what it dropped, summarised or kept |
+| `costMicros` | the estimated cost of the compaction model's calls in micro-USD; null when no model was called (truncation calls none, and threshold-summary below X% calls none) or a call's model was unpriced |
+| `usageKey` | the base of the usage records those calls were made under (`aux:compaction:<session>:<slot>:<seq>`), or null when no call was made |
+| `notes` | the strategy's own line: what it dropped, summarised or kept (or that it was below its threshold) |
 
-The log lives in the `compactions` table (migration 20, `SCHEMA_VERSION` 20)
-and goes with its Session: a purge removes it, an archive keeps it. A
-compaction that is retried after a crash lands on the same `id` and is not
-logged twice.
+The log lives in the `compactions` table (migration 20) and goes with its
+Session: a purge removes it, an archive keeps it. A compaction that is retried
+after a crash lands on the same `id` and is not logged twice. The Slot's
+compaction options live in `sessions.bindings` (migration 21 bumps
+`SCHEMA_VERSION` to **21**; no SQL change — `parseBindings` reads a binding
+without `options` as `{}`, its strategy's defaults).
 
 ### Usage and cost of a compaction model
 
@@ -4491,6 +4554,14 @@ The agent page (the transcript page) has a **Compaction panel**, fed by
 when `costMicros` is null), `compaction-model`, `compaction-notes`,
 `compaction-at`. The cost cell uses the Dashboard's own money formatting
 (`$0.0042`), and shows the raw micro-USD next to it so a test can match either.
+
+The **Session page** (`#/sessions/{id}`) lists each Slot's resolved binding in
+a Slots section (ticket 27): `session-slots` (`data-count`), `session-slot`
+(`data-slot`), `session-slot-name`, `session-slot-definition`,
+`session-slot-compaction` (`data-strategy`, `data-model`, text
+`threshold-summary (faux/m1)`) and, when the strategy has options,
+`session-slot-compaction-options` (`"oldestPercent 25, thresholdPercent 70"`,
+sorted by option name; absent for `truncation`).
 
 ### Tests (ticket 26)
 
@@ -4524,12 +4595,59 @@ when `costMicros` is null), `compaction-model`, `compaction-notes`,
   page shows the compaction rows live (before → after, budget, cost, notes) and
   after a reload.
 
+### Tests (ticket 27, `threshold-summary`)
+
+- `test/compaction-threshold-summary.test.ts` — seam 3, with a faux compaction
+  model: X is a real threshold (below it the input comes back unchanged with
+  zero model calls, at X% one call, both sides tuned to the exact
+  `estimateMessagesTokens`; including a context over `promptBudget` but under
+  X% and the 80% default); N chooses the summarised portion (two N values hand
+  the model different oldest segments, the newest part is kept unchanged, the
+  bootstrap never reaches the model and never changes, N at 1 and 99); the
+  documented instruction and note shape (one `user` text message, its
+  timestamp from the first summarised message, never tool-shaped); the shared
+  invariants; pairing across a multi-call turn, result groups and a previously
+  trimmed history for many N values; the budget fit (a non-vacuous fallback:
+  the naive summary result is measured over the budget and the fallback fits
+  it with one model call; the impossible case stays over with
+  `expectFits: false`); a throwing model and a missing model; invalid options
+  in a direct call; the registry's option specs and `resolveCompactionOptions`.
+- `test/compaction-threshold-summary-factory.test.ts` — an in-process Factory
+  on the **production** registry: the strategy and its option specs are in
+  `compactionStrategyList()`; launch refusals (`invalid_compaction_option`,
+  `compaction_model_required`, `unknown_compaction_strategy`) before anything
+  exists; defaults and given options persisted as the effective record,
+  durable across a reopened store and a new Factory; a Session crossing the
+  threshold compacts with a summary note carried by the next request (faux
+  trace) while the transcript keeps the whole history, the compaction record
+  and the `aux:compaction:…` usage row and cost roll up; the compaction
+  model's usage crosses the Session's token budget; over budget but below X%
+  is unchanged with no model call (`overBudget: true`, `usageKey: null`, no
+  usage row); a compaction-model error leaves the request uncompacted and the
+  Session completes; a child Workflow's Slot inherits the binding, its options
+  included, and compacts with them.
+- `test/dashboard-threshold-summary.test.ts` (Chromium) — the launch form
+  renders the option inputs from the specs (defaults, bounds), sends the
+  typed X and N, the Session carries the resolved options and its page lists
+  them, the agent page's Compaction panel shows the `threshold-summary` row
+  (model, tokens, cost, notes); empty options resolve to the defaults and the
+  form refuses an out-of-range value.
+- Additive fixture edits in existing tests: `test/compaction-e2e.test.ts` (the
+  strategy list includes `threshold-summary` and every strategy reports
+  `options`; the resolved compaction includes `options`; HTTP refusals for
+  `invalid_compaction_option` and `compaction_model_required`),
+  `test/compaction-truncation.test.ts` (the default registry's names),
+  `test/compaction-factory.test.ts` (the unknown-strategy message lists
+  `threshold-summary`), `test/jobs-unit.test.ts` (`SCHEMA_VERSION` 21), and
+  `test/compaction-provider.test.ts` (two new tests: the frozen options
+  argument; a strategy that made no call records no usage key).
+
 ## Deliberately not here yet
 
-- **The three other Compaction strategies**: `threshold-summary` (ticket 27),
-  `triage-walk` (ticket 28) and `handoff-restart` (ticket 29) are not
-  registered, so a Slot naming one is `400 unknown_compaction_strategy` until
-  then. The framework, the compaction-model handle, the usage and cost
+- **The two other Compaction strategies**: `triage-walk` (ticket 28) and
+  `handoff-restart` (ticket 29) are not registered, so a Slot naming one is
+  `400 unknown_compaction_strategy` until then. The framework, the
+  compaction-model handle, the per-Slot option specs, the usage and cost
   accounting, the log and the agent page are in place for them.
 - **A compaction setting per Tier, per Agent definition or on the Session**:
   compaction is per Slot at launch only (a child Workflow's Slot inherits the

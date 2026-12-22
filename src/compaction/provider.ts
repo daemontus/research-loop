@@ -36,6 +36,7 @@ import type { ContextBudget } from "./tokens.ts";
 import { estimateMessagesTokens, needsCompaction } from "./tokens.ts";
 import type {
   CompactionModel,
+  CompactionOptions,
   CompactionProvider,
   CompactionRecord,
   CompactionStrategyEntry,
@@ -102,6 +103,12 @@ export interface CompactionProviderOptions {
   budget: ContextBudget;
   /** The Slot's compaction model, when it names one. */
   compactionModel?: CompactionModelSpec | undefined;
+  /**
+   * The Slot's effective options for the strategy (ticket 27), as persisted on
+   * its resolved binding (`ResolvedCompactionBinding.options`); omitted = `{}`.
+   * The strategy gets a frozen copy as its fourth argument.
+   */
+  options?: CompactionOptions | undefined;
 }
 
 /** The deterministic id of one compaction record. */
@@ -120,6 +127,9 @@ export function compactionUsageKey(sessionId: string, slot: string, seq: number)
 export function createCompactionProvider(options: CompactionProviderOptions): CompactionProvider {
   const { host, entry, budget } = options;
   const modelSpec = options.compactionModel;
+  // The strategy's resolved options, frozen so a strategy cannot change them
+  // for the next request.
+  const strategyOptions: CompactionOptions = Object.freeze({ ...(options.options ?? {}) });
 
   return {
     strategy: entry.name,
@@ -171,7 +181,7 @@ export function createCompactionProvider(options: CompactionProviderOptions): Co
 
       let result: { messages: Message[]; notes?: string };
       try {
-        result = await entry.run(messages, budget, model);
+        result = await entry.run(messages, budget, model, strategyOptions);
       } catch (error) {
         host.log(
           `session ${host.sessionId}: the ${host.slot} compaction with strategy ${entry.name} failed, so the request ` +
@@ -195,10 +205,11 @@ export function createCompactionProvider(options: CompactionProviderOptions): Co
         overBudget: needsCompaction(tokensAfter, budget),
         compactionModel: modelSpec === undefined ? null : modelSpec.spec,
         // A compaction whose model calls were all unpriced has no cost, like an
-        // unpriced request in the usage rollups; no call at all (truncation) is
-        // null too.
+        // unpriced request in the usage rollups; no call at all (truncation, or
+        // a strategy that left the context unchanged) is null too, and so is
+        // the usage key when nothing was recorded under it.
         costMicros: calls === 0 || unpriced ? null : costMicros,
-        usageKey,
+        usageKey: calls === 0 ? null : usageKey,
         notes: result.notes ?? null,
       };
       const stored = host.storeCompaction(record);

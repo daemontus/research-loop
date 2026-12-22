@@ -2,10 +2,11 @@
 
 Every Agent compacts its context before a model request whose context is over
 its **budget**. A **Compaction strategy** is a pure transform from messages, a
-budget and an optional compaction model to messages; the strategy and the
-compaction model are chosen **per Slot** at launch; every compaction is logged
-with its strategy, the token estimates before and after and its cost, and the
-log is on the agent page.
+budget, an optional compaction model and its own resolved options to messages;
+the strategy, its options and the compaction model are chosen **per Slot** at
+launch; every compaction is logged with its strategy, the token estimates
+before and after and its cost, and the log is on the agent page. This build
+ships `truncation` (the default) and `threshold-summary` (ticket 27).
 
 The architecture is fixed by
 [ADR-0011](../adr/0011-compaction-is-a-pure-transform-before-each-request.md).
@@ -20,11 +21,20 @@ type CompactionStrategy = (
   messages: readonly Message[],   // what the request would carry: system prompt, then the conversation
   budget: ContextBudget,          // the Agent's budget, from its model's metadata
   compactionModel?: CompactionModel,
+  options?: Readonly<Record<string, number>>,  // the strategy's resolved options (ticket 27), defaults filled in
 ) => CompactionResult | Promise<CompactionResult>;
 
 interface CompactionResult {
   messages: Message[];   // what the request carries instead
   notes?: string;        // one line for the compaction log; never sent to a model
+}
+
+interface CompactionOptionSpec {   // one option a strategy declares for its Slots (ticket 27)
+  name: string;                    // [a-z][A-Za-z0-9]{0,31}, e.g. `thresholdPercent`
+  description: string;             // one line for the API and the launch form
+  default: number;                 // whole number inside [min, max]
+  min: number;
+  max: number;
 }
 ```
 
@@ -65,6 +75,14 @@ the Factory-side provider.
    assistant turn cannot be met: keep those two and say so (`notes`).
 5. **Say what you did** in `notes` (one short line: what was dropped,
    summarised or kept). It goes to the compaction log and the agent page.
+6. **Options are declared, resolved and read only from the fourth argument**
+   (ticket 27). A strategy that takes options declares their specs on its
+   registry entry (`options`); the launch validates the Slot's values
+   (`400 invalid_compaction_option`), persists the **effective** record
+   (defaults filled in) on the Slot's binding and the framework hands the
+   strategy a frozen copy as its fourth argument. A strategy must not keep
+   its options anywhere else: the same function serves every Slot. A strategy
+   with no specs takes `{}` only.
 
 ### The budget and the counting rule
 
@@ -108,7 +126,8 @@ Provider limits) and **before** the model request:
 
 ```json
 { "bindings": { "worker": { "definition": "worker",
-    "compaction": { "strategy": "truncation", "model": "faux/m1" } } } }
+    "compaction": { "strategy": "threshold-summary", "model": "faux/m1",
+                    "options": { "thresholdPercent": 70, "oldestPercent": 25 } } } } }
 ```
 
 - `strategy` — a name `GET /api/compaction-strategies` lists. Omitted: the
@@ -119,14 +138,26 @@ Provider limits) and **before** the model request:
   and has none is `400 compaction_model_required`. A model string that does not
   resolve is the same error an Agent's model gives (`400 unsupported_model`,
   `400 provider_not_configured`).
-- The resolved pair is persisted on the Session's bindings
-  (`bindings[].compaction = { strategy, model|null }`), so it survives a
-  restart and is part of the Session record. A child Workflow's Slot compacts
-  the way the Session's binding for the same Slot id (or else the same Role)
-  does; a child Slot with neither truncates.
+- `options` — the strategy's own options, by name, whole numbers (ticket 27):
+  the specs `GET /api/compaction-strategies` lists give each one's default,
+  bounds and description (`threshold-summary` declares `thresholdPercent` 1–99
+  default 80 and `oldestPercent` 1–99 default 50). An unknown name, a value
+  outside its range or a non-whole number is `400 invalid_compaction_option`;
+  a strategy that declares none takes no option (any name is that error); a
+  value that is not a number at all is `400 invalid_request` (the schema).
+  Omitted options get the strategy's defaults.
+- Validation order is strategy name → options → required model → model
+  resolution, all before anything exists.
+- The resolved binding is persisted on the Session
+  (`bindings[].compaction = { strategy, model|null, options }`), where
+  `options` is the **effective** record — every declared option, the Slot's
+  value or the default (`{}` for `truncation`) — so it survives a restart and
+  a Session detail says exactly how each Slot compacts. A child Workflow's
+  Slot compacts the way the Session's binding for the same Slot id (or else
+  the same Role) does, options included; a child Slot with neither truncates.
 - A compaction model on the **faux** Provider gets the script key
   `<slot>:compaction` (`agents["worker:compaction"]`), never the Agent's own
-  turns.
+  turns (a child Agent's key uses its Agent key, e.g. `sa-1.critic:compaction`).
 
 Tiers do not override compaction.
 
@@ -175,19 +206,32 @@ const entry: CompactionStrategyEntry = {
   name: "threshold-summary",          // [a-z][a-z0-9-]{0,31}, unique
   description: "one line for the API and the launch form",
   requiresModel: true,                // a Slot using it must name a compaction model
-  run: async (messages, budget, model) => {
-    // ... pure transform ...
-    return { messages, notes: "summarised the oldest 30%" };
+  options: [                          // the options a Slot may set (ticket 27); omit for none
+    { name: "thresholdPercent", description: "X: …", default: 80, min: 1, max: 99 },
+    { name: "oldestPercent", description: "N: …", default: 50, min: 1, max: 99 },
+  ],
+  run: async (messages, budget, model, options) => {
+    // ... pure transform, reading only its arguments ...
+    return { messages, notes: "summarised the oldest 25%" };
   },
 };
 ```
 
+Option specs are checked when the strategy registers (usable names, unique,
+whole numbers, `min <= default <= max`). `resolveCompactionOptions(entry, raw)`
+in `src/compaction/registry.ts` fills the defaults, refuses unknown names and
+out-of-range values, and returns the effective record (`#resolveCompaction`
+turns its error into `400 invalid_compaction_option`).
+
 `defaultCompactionRegistry(extra)` — what the Factory builds — registers
-`truncation` first and then whatever a test or a later ticket hands in. The
-daemon passes nothing, so a Slot may only name `truncation`; tickets 27–29
-register theirs where the Factory is constructed and add the name to
-`PLANNED_COMPACTION_STRATEGIES`'s place in the docs. `GET
-/api/compaction-strategies` reports what is registered, with `default`.
+`truncation` first, `threshold-summary` second and then whatever a test or a
+later ticket hands in. The daemon passes nothing extra: the two built-ins are
+the production registry, so a Slot may name either; `triage-walk` and
+`handoff-restart` (tickets 28–29) are `400 unknown_compaction_strategy` until
+they are registered where the Factory is constructed (and added to
+`PLANNED_COMPACTION_STRATEGIES` where it is documented). `GET
+/api/compaction-strategies` reports what is registered, with each strategy's
+option specs and `default`.
 
 ## Testing a strategy (seam 3)
 
@@ -198,18 +242,118 @@ const result = await expectCompaction(strategy, {
   messages,        // the fixture: system prompt, opening, turns
   budget,          // contextBudgetFor({ contextWindow, maxTokens })
   model,           // new FauxCompactionModel(["a summary"]) when it needs one
+  options,         // the resolved options a Slot's binding would carry (ticket 27)
   expectFits: true,  // false when the fixture's bootstrap is over the budget
   twice: true,       // false when the model's script can only be read once
 });
 ```
 
-`expectCompaction` deep-freezes the input, runs the strategy, and asserts the
-invariants of the seam: the input is untouched, the bootstrap is kept first and
-unchanged, `pairingProblems(result.messages)` is empty (calls ↔ results, one
-result per call), the estimate fits `budget.promptBudget` and a second run
-gives the same output. `FauxCompactionModel` implements `CompactionModel` from a
+`expectCompaction` deep-freezes the input and the options, runs the strategy
+with `(messages, budget, model, options)`, and asserts the invariants of the
+seam: the input is untouched, the bootstrap is kept first and unchanged,
+`pairingProblems(result.messages)` is empty (calls ↔ results, one result per
+call), the estimate fits `budget.promptBudget` and a second run gives the same
+output. `FauxCompactionModel` implements `CompactionModel` from a
 script of texts and counts its calls, so a strategy that compacts with a model
 is tested with no Provider, no daemon and no network.
+
+## The `threshold-summary` strategy (ticket 27)
+
+SPEC feature 85: "when the context reaches X% of the window, the oldest N% of
+the history is summarised by the compaction model into one note". The strategy
+is registered by `defaultCompactionRegistry` (the production registry), declares
+`requiresModel: true` and two options, and is implemented in
+`src/compaction/threshold-summary.ts`.
+
+### X and N, precisely
+
+| option | default | bounds | meaning |
+| --- | --- | --- | --- |
+| `thresholdPercent` (X) | 80 | 1–99 | a share of the model's **`contextWindow`** — not of `promptBudget` |
+| `oldestPercent` (N) | 50 | 1–99 | a share of the **history**, counted in tokens from the oldest message |
+
+- **X is a threshold on the estimated context.** With `tokens =
+  estimateMessagesTokens(messages)` (the one counting rule), the strategy
+  summarises iff `tokens * 100 >= contextWindow * X` — integer arithmetic, so
+  the boundary is exact. Below it the strategy returns the input messages
+  **unchanged** and makes **no** compaction-model call; its `notes` say
+  "below the X% threshold (tokens of contextWindow tokens): the context was
+  left unchanged". The framework's trigger is separate and unchanged: it asks
+  a strategy only when `tokens > promptBudget`. A context over the budget but
+  under X% (possible when X is above `promptBudget`'s share of the window) is
+  therefore left unchanged and goes out with `overBudget: true`. The default
+  X = 80 sits below the usual budget share (a quarter of the window is the
+  reserve at most, so `promptBudget` is up to 75 % of the window when
+  `maxTokens` is that large, and 87.2 % for pi-ai's 128 000 / 16 384 defaults).
+- **N chooses the oldest part of the history.** The **history** is every
+  message after the bootstrap (the messages before the first assistant
+  message: the system prompt and the Session's opening). It is split into
+  **interaction units**: an assistant message together with the tool-result
+  messages that follow it — however many tool calls one turn made (ticket 23)
+  — or any other single message (a nudge, a human message, a wake, an
+  existing compaction note). The cut is the **smallest prefix of whole units
+  whose token estimate reaches `ceil(N% of the history's estimate)`**, so at
+  least N% of the history is summarised; the cut is rounded **up** to a whole
+  interaction, which is what keeps pairing intact. The newest unit is always
+  kept when the history has more than one, so a request never loses the turn
+  the model is about to answer. The bootstrap is never summarised and never
+  cut, and the kept newest part is passed through unchanged.
+
+### What one compaction does
+
+1. With `tokens * 100 >= contextWindow * X` and an assistant message in the
+   context, the oldest units are handed to the Slot's compaction model
+   exactly as they are — `complete({ systemPrompt: THRESHOLD_SUMMARY_PROMPT,
+   messages: <the selected units, flattened> })`, **one call per compaction**,
+   no `maxOutputTokens` (the compaction model's own output cap applies). The
+   bootstrap is **not** part of that conversation. A context with only the
+   bootstrap is returned unchanged with a note ("only the bootstrap is in the
+   context: nothing to summarise yet") and no call.
+2. The answer becomes **one summary note** — a `user` message with a single
+   text block (so it can never be mistaken for a tool call or a result):
+   `[compaction summary: the oldest N% of the history (M messages)]
+<the
+   model's text verbatim>`. It is inserted where the summarised segment was
+   (right after the bootstrap). Its `timestamp` is the first summarised
+   message's, never the clock, so the transform is deterministic.
+3. The result (`bootstrap + note + newest units`) is measured by the one
+   counting rule. If it fits `budget.promptBudget`, that is the result and the
+   `notes` line is `summarised the oldest N% of the history (M messages) into
+   one note`.
+4. **If the summary result is still over `promptBudget`**, the `truncation`
+   heuristics run on that result (in-process, **no second model call**):
+   older tool results are stripped/clipped, long tool-call arguments cut, the
+   oldest kept messages dropped until it fits, and pairing repaired. The notes
+   line says `…, but still over the budget (tokens > promptBudget): <what the
+   truncation did>`. A context too small to hold the bootstrap, the note and
+   the last turn stays over the budget and the record says `overBudget: true`,
+   exactly as truncation's impossible case does.
+
+The strategy is pure: it mutates neither the messages nor their array nor its
+options, and it is deterministic given the model's answer (the same input and
+answer give the same output).
+
+### Failure paths
+
+- **No compaction model**: a direct call throws ("summarises with a compaction
+  model, and the Slot named none"); at launch such a binding is already `400
+  compaction_model_required`. Below X% the strategy needs no model and returns
+  the input unchanged.
+- **The compaction model throws** (a failed or aborted model request): the
+  strategy lets it propagate, so the framework logs "the <slot> compaction with
+  strategy threshold-summary failed, so the request goes out uncompacted" and
+  sends the request with the full context; no compaction record and no usage
+  row are written. A failed compaction never fails a Session.
+- **Invalid options on a direct call** (out of range, non-whole, unknown name):
+  the strategy throws before any model call; the launch already refuses them.
+
+### The summary note and the truncation strategy
+
+The note's header starts with `[compaction summary: `, **not** the truncation
+marker `[context compaction `: `isCompactionMarker` is false for it, so the
+truncation heuristics never shrink it to its first line (whether the fallback
+of this strategy or a later request's compaction runs truncation over a
+context with the note in it). `isThresholdSummaryNote(message)` recognises it.
 
 ## The `truncation` strategy (the default)
 

@@ -32,6 +32,7 @@ import type {
   CompactionModel,
   CompactionModelRequest,
   CompactionModelResponse,
+  CompactionOptions,
   CompactionResult,
   CompactionStrategy,
 } from "../../src/compaction/types.ts";
@@ -93,6 +94,8 @@ export interface CompactionInvariantInput {
   budget: ContextBudget;
   /** The compaction model, when the Slot names one. */
   model?: CompactionModel;
+  /** The strategy's resolved options (ticket 27), as its Slot's binding would carry them. */
+  options?: CompactionOptions;
   /** False when the strategy is allowed to leave the result over the budget (a budget too small for the bootstrap). */
   expectFits?: boolean;
   /** False to skip the determinism run (a strategy whose script is consumed once). */
@@ -109,7 +112,10 @@ export async function expectCompaction(
 ): Promise<CompactionResult> {
   const original = JSON.stringify(input.messages);
   const frozen = deepFreezeMessages([...input.messages]);
-  const result = await strategy(frozen, input.budget, input.model);
+  const copied: Record<string, number> = { ...(input.options ?? {}) };
+  deepFreeze(copied);
+  const options: CompactionOptions = copied;
+  const result = await strategy(frozen, input.budget, input.model, options);
   assert.equal(JSON.stringify(input.messages), original, "a strategy must not touch the messages it was given");
 
   // The bootstrap stays, unchanged and first.
@@ -134,7 +140,7 @@ export async function expectCompaction(
     );
   }
   if (input.twice !== false) {
-    const again = await strategy(deepFreezeMessages([...input.messages]), input.budget, input.model);
+    const again = await strategy(deepFreezeMessages([...input.messages]), input.budget, input.model, options);
     assert.equal(
       JSON.stringify(again.messages),
       JSON.stringify(result.messages),

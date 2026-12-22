@@ -230,6 +230,43 @@ export function SessionView({ token, sessionId, events, onOpenTranscript, onBack
               <dt>Final approval</dt>
               <dd>{session.autoApproveFinal ? "auto-approved by the launch flag" : "given by the Operator"}</dd>
             </dl>
+
+            <h3>Slots</h3>
+            <section className="slots" data-testid="session-slots" data-count={session.bindings.length}>
+              <p className="muted">
+                Each Slot&apos;s resolved binding, including how it compacts its context (tickets 26–27): the
+                strategy, its compaction model and the strategy&apos;s effective options.
+              </p>
+              <ul className="slot-list">
+                {session.bindings.map((binding) => (
+                  <li key={binding.slot} data-testid="session-slot" data-slot={binding.slot}>
+                    <span className="slot-name" data-testid="session-slot-name">
+                      {binding.slot}
+                    </span>{" "}
+                    <span className="muted" data-testid="session-slot-definition">
+                      {binding.definition}
+                    </span>{" "}
+                    <span
+                      className="badge"
+                      data-testid="session-slot-compaction"
+                      data-strategy={binding.compaction.strategy}
+                      data-model={binding.compaction.model ?? ""}
+                    >
+                      {binding.compaction.strategy}
+                      {binding.compaction.model === null ? "" : ` (${binding.compaction.model})`}
+                    </span>
+                    {Object.keys(binding.compaction.options).length === 0 ? null : (
+                      <span className="muted" data-testid="session-slot-compaction-options">
+                        {Object.entries(binding.compaction.options)
+                          .sort(([left], [right]) => left.localeCompare(right))
+                          .map(([name, value]) => `${name} ${value}`)
+                          .join(", ")}
+                      </span>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </section>
             {session.error !== null ? (
               <p className="error" role="alert">
                 {session.error}

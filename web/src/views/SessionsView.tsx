@@ -33,7 +33,7 @@ import { costLabel, sumUsage, tokensLabel } from "../cost.ts";
 import { useEventView, type EventClient } from "../events.ts";
 import { activeAgentsLabel, formatBytes, progressLabel, statusLabel, timeLabel } from "../format.ts";
 
-/** One Slot's binding draft in the launch form (ticket 18; compaction added by ticket 26). */
+/** One Slot's binding draft in the launch form (ticket 18; compaction by ticket 26, options by ticket 27). */
 interface SlotBindingDraft {
   definition: string;
   model: string;
@@ -43,6 +43,8 @@ interface SlotBindingDraft {
   compactionStrategy: string;
   /** The Slot's compaction model (`<provider>/<model>`), when it names one. */
   compactionModel: string;
+  /** The chosen strategy's option values, as typed, by option name; empty means the strategy's default. */
+  compactionOptions: Record<string, string>;
 }
 
 /** The four Sandbox sources the launch form offers (ticket 07). */
@@ -366,6 +368,7 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
           skills: prev?.skills ?? [],
           compactionStrategy: prev?.compactionStrategy ?? "",
           compactionModel: prev?.compactionModel ?? "",
+          compactionOptions: prev?.compactionOptions ?? {},
         };
       }
       return next;
@@ -538,12 +541,27 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
           if (draft === undefined || draft.definition === "") continue;
           const compactionStrategy = draft.compactionStrategy.trim();
           const compactionModel = draft.compactionModel.trim();
+          const compactionOptions: Record<string, number> = {};
+          const chosenStrategy = compactionStrategies.find((entry) => entry.name === compactionStrategy) ?? null;
+          for (const option of chosenStrategy?.options ?? []) {
+            const raw = (draft.compactionOptions[option.name] ?? "").trim();
+            if (raw === "") continue;
+            const value = Number(raw);
+            if (!Number.isInteger(value)) {
+              throw new Error(
+                `The ${option.name} compaction option must be a whole number between ${option.min} and ` +
+                  `${option.max}, or empty for the default (${option.default}).`,
+              );
+            }
+            compactionOptions[option.name] = value;
+          }
           const compaction =
-            compactionStrategy === "" && compactionModel === ""
+            compactionStrategy === "" && compactionModel === "" && Object.keys(compactionOptions).length === 0
               ? undefined
               : {
                   ...(compactionStrategy === "" ? {} : { strategy: compactionStrategy }),
                   ...(compactionModel === "" ? {} : { model: compactionModel }),
+                  ...(Object.keys(compactionOptions).length === 0 ? {} : { options: compactionOptions }),
                 };
           bindings[slot.id] = {
             definition: draft.definition,
@@ -799,6 +817,7 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
                   skills: [],
                   compactionStrategy: "",
                   compactionModel: "",
+                  compactionOptions: {},
                 };
                 const options = definitions.filter((entry) => entry.role === slot.role);
                 return (
@@ -924,6 +943,38 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
                         }))
                       }
                     />
+                    {(compactionStrategies.find((entry) => entry.name === draft.compactionStrategy)?.options ?? []).map(
+                      (option) => (
+                        <div key={option.name} className="compaction-option">
+                          <label htmlFor={`launch-slot-${slot.id}-compaction-option-${option.name}`}>
+                            {option.name} ({slot.name})
+                          </label>
+                          <input
+                            id={`launch-slot-${slot.id}-compaction-option-${option.name}`}
+                            data-testid={`launch-slot-${slot.id}-compaction-option-${option.name}`}
+                            type="number"
+                            min={option.min}
+                            max={option.max}
+                            step={1}
+                            placeholder={`${option.default} (default, ${option.min}–${option.max})`}
+                            value={draft.compactionOptions[option.name] ?? ""}
+                            onChange={(event) =>
+                              setSlotBindings((current) => ({
+                                ...current,
+                                [slot.id]: {
+                                  ...draft,
+                                  compactionOptions: {
+                                    ...draft.compactionOptions,
+                                    [option.name]: event.target.value,
+                                  },
+                                },
+                              }))
+                            }
+                          />
+                          <span className="muted">{option.description}</span>
+                        </div>
+                      ),
+                    )}
                   </div>
                 );
               })}

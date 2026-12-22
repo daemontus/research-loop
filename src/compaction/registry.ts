@@ -1,27 +1,36 @@
 /**
- * The Compaction strategy registry (ticket 26).
+ * The Compaction strategy registry (ticket 26; option specs by ticket 27).
  *
- * A strategy is looked up by name: at launch, to validate the `strategy` a
- * Slot's binding names, and at request time, to run it. The registry is the one
- * injection seam: the built-in `truncation` is registered by
- * `defaultCompactionRegistry()`, and `FactoryOptions.compactionStrategies`
- * registers more — which is how tickets 27–29 add `threshold-summary`,
- * `triage-walk` and `handoff-restart` and how a test registers a strategy of
- * its own (for instance one that calls a compaction model, to prove the
- * framework's usage and cost accounting without a real Provider).
+ * A strategy is looked up by name: at launch, to validate the `strategy` and
+ * `options` a Slot's binding names, and at request time, to run it. The
+ * registry is the one injection seam: the built-ins `truncation` and
+ * `threshold-summary` are registered by `defaultCompactionRegistry()`, and
+ * `FactoryOptions.compactionStrategies` registers more — which is how tickets
+ * 28–29 add `triage-walk` and `handoff-restart` and how a test registers a
+ * strategy of its own (for instance one that calls a compaction model, to prove
+ * the framework's usage and cost accounting without a real Provider).
  *
  * Names of strategies that are planned but not registered yet are refused like
  * any unknown name: `400 unknown_compaction_strategy`, listing what is
- * registered. `RESERVED_COMPACTION_STRATEGIES` exists for the docs, the error
+ * registered. `PLANNED_COMPACTION_STRATEGIES` exists for the docs, the error
  * message and the progress notes, not for a silent fallback.
+ *
+ * A strategy declares the **options** a Slot may set for it
+ * (`CompactionOptionSpec`: name, description, default, min, max — all whole
+ * numbers). `resolveCompactionOptions` turns a Slot's raw options into the
+ * effective record (defaults filled in) or throws with the reason;
+ * `#resolveCompaction` turns that into `400 invalid_compaction_option` before
+ * anything exists, and the effective record is what the Session persists and
+ * the strategy is handed.
  */
-import type { CompactionStrategyEntry } from "./types.ts";
+import type { CompactionOptionSpec, CompactionStrategyEntry } from "./types.ts";
+import { thresholdSummaryEntry } from "./threshold-summary.ts";
 import { truncationStrategy } from "./truncate.ts";
 
 /** The strategy every Slot gets when its binding names none. */
 export const DEFAULT_COMPACTION_STRATEGY = "truncation";
 
-/** The four strategies of the SPEC; `truncation` is the one this build registers. */
+/** The four strategies of the SPEC; this build registers `truncation` and `threshold-summary`. */
 export const PLANNED_COMPACTION_STRATEGIES = [
   "truncation",
   "threshold-summary",
@@ -31,6 +40,9 @@ export const PLANNED_COMPACTION_STRATEGIES = [
 
 /** A strategy name: lower-case letters, digits and dashes, at most 32 characters. */
 export const COMPACTION_STRATEGY_NAME = /^[a-z][a-z0-9-]{0,31}$/;
+
+/** An option name: lower-case first letter, then letters and digits (`thresholdPercent`), at most 32 characters. */
+export const COMPACTION_OPTION_NAME = /^[a-z][A-Za-z0-9]{0,31}$/;
 
 /** The built-in `truncation` strategy: v1's heuristics, the default of every Slot. */
 export function truncationEntry(): CompactionStrategyEntry {
@@ -43,6 +55,97 @@ export function truncationEntry(): CompactionStrategyEntry {
   };
 }
 
+/** Check one option spec a strategy declared; throws with the reason when it is unusable. */
+function checkOptionSpec(strategy: string, spec: CompactionOptionSpec): CompactionOptionSpec {
+  if (!COMPACTION_OPTION_NAME.test(spec.name)) {
+    throw new Error(
+      `the Compaction strategy ${JSON.stringify(strategy)} declares an invalid option name ${JSON.stringify(spec.name)}: ` +
+        "use a lower-case first letter, then letters and digits, at most 32 characters",
+    );
+  }
+  if (typeof spec.description !== "string" || spec.description.trim() === "") {
+    throw new Error(`the Compaction strategy ${JSON.stringify(strategy)}'s option ${spec.name} has no description`);
+  }
+  for (const key of ["default", "min", "max"] as const) {
+    if (typeof spec[key] !== "number" || !Number.isFinite(spec[key]) || !Number.isInteger(spec[key])) {
+      throw new Error(
+        `the Compaction strategy ${JSON.stringify(strategy)}'s option ${spec.name} has a non-whole ${key}: ` +
+          `${JSON.stringify(spec[key])}`,
+      );
+    }
+  }
+  if (spec.min > spec.max) {
+    throw new Error(
+      `the Compaction strategy ${JSON.stringify(strategy)}'s option ${spec.name} has min ${spec.min} above max ${spec.max}`,
+    );
+  }
+  if (spec.default < spec.min || spec.default > spec.max) {
+    throw new Error(
+      `the Compaction strategy ${JSON.stringify(strategy)}'s option ${spec.name} has default ${spec.default} outside ` +
+        `${spec.min}–${spec.max}`,
+    );
+  }
+  return { name: spec.name, description: spec.description, default: spec.default, min: spec.min, max: spec.max };
+}
+
+/** Check a strategy's declared option specs: usable names, no duplicates, defaults inside their ranges. */
+export function checkOptionSpecs(strategy: string, specs: readonly CompactionOptionSpec[] = []): CompactionOptionSpec[] {
+  const out: CompactionOptionSpec[] = [];
+  const seen = new Set<string>();
+  for (const spec of specs) {
+    const checked = checkOptionSpec(strategy, spec);
+    if (seen.has(checked.name)) {
+      throw new Error(`the Compaction strategy ${JSON.stringify(strategy)} declares the option ${checked.name} twice`);
+    }
+    seen.add(checked.name);
+    out.push(checked);
+  }
+  return out;
+}
+
+/**
+ * Turn a Slot's raw compaction options into the **effective** options of its
+ * strategy: every declared option, the Slot's value or the default. An unknown
+ * option name, a missing value that is not a whole number, or a value outside
+ * the option's range throws an `Error` whose message says what is wrong —
+ * `#resolveCompaction` wraps it in `400 invalid_compaction_option`. A strategy
+ * that declares no options accepts `{}` only.
+ */
+export function resolveCompactionOptions(
+  entry: Pick<CompactionStrategyEntry, "name" | "options">,
+  raw: Readonly<Record<string, unknown>> | undefined,
+): Record<string, number> {
+  const specs = entry.options ?? [];
+  const given = raw ?? {};
+  const names = specs.map((spec) => spec.name);
+  for (const key of Object.keys(given)) {
+    if (!names.includes(key)) {
+      throw new Error(
+        `the ${entry.name} Compaction strategy has no option ${JSON.stringify(key)}: ` +
+          (names.length === 0 ? "it takes no options" : `it accepts ${names.join(", ")}`),
+      );
+    }
+  }
+  const out: Record<string, number> = {};
+  for (const spec of specs) {
+    const value = given[spec.name] === undefined ? spec.default : given[spec.name];
+    if (
+      typeof value !== "number" ||
+      !Number.isFinite(value) ||
+      !Number.isInteger(value) ||
+      value < spec.min ||
+      value > spec.max
+    ) {
+      throw new Error(
+        `the ${entry.name} Compaction strategy's option ${spec.name} must be a whole number between ${spec.min} ` +
+          `and ${spec.max}, got ${JSON.stringify(value)}`,
+      );
+    }
+    out[spec.name] = value;
+  }
+  return out;
+}
+
 /** The registry of Compaction strategies that can be bound to a Slot. */
 export class CompactionRegistry {
   #entries = new Map<string, CompactionStrategyEntry>();
@@ -53,7 +156,9 @@ export class CompactionRegistry {
 
   /**
    * Add one strategy. The name must be a usable name and must not be taken;
-   * `requiresModel` says whether the strategy needs the Slot's compaction model.
+   * `requiresModel` says whether the strategy needs the Slot's compaction
+   * model; `options` are the option specs a Slot may set (checked here, so a
+   * strategy author sees a bad spec at start-up).
    */
   register(entry: CompactionStrategyEntry): void {
     if (!COMPACTION_STRATEGY_NAME.test(entry.name)) {
@@ -72,6 +177,7 @@ export class CompactionRegistry {
       name: entry.name,
       description: entry.description,
       requiresModel: entry.requiresModel === true,
+      options: checkOptionSpecs(entry.name, entry.options ?? []),
       run: entry.run,
     });
   }
@@ -96,9 +202,9 @@ export class CompactionRegistry {
   }
 }
 
-/** The registry a daemon starts with: `truncation`, plus whatever a test registers. */
+/** The registry a daemon starts with: `truncation` and `threshold-summary`, plus whatever a test registers. */
 export function defaultCompactionRegistry(
   extra: readonly CompactionStrategyEntry[] = [],
 ): CompactionRegistry {
-  return new CompactionRegistry([truncationEntry(), ...extra]);
+  return new CompactionRegistry([truncationEntry(), thresholdSummaryEntry(), ...extra]);
 }

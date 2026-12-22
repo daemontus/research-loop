@@ -43,7 +43,7 @@ import { normalizeSessionLimits } from "../sessions/limits.ts";
 import { utcDayOf } from "../usage/cost.ts";
 
 /** Schema version written by this build. */
-export const SCHEMA_VERSION = 20;
+export const SCHEMA_VERSION = 21;
 
 const MIGRATIONS: string[] = [
   // 1: the configuration records and the Factory's own metadata.
@@ -419,6 +419,18 @@ const MIGRATIONS: string[] = [
     notes TEXT
   );
   CREATE INDEX compactions_agent ON compactions(session_id, agent_slot, seq);
+  `,
+  // 21: the per-Slot Compaction strategy options (ticket 27) live inside each
+  // binding's `compaction` object in `sessions.bindings`, beside `strategy`
+  // and `model` (`options`: the effective options of the Slot's strategy, e.g.
+  // `{"thresholdPercent": 80, "oldestPercent": 50}`, `{}` for a strategy that
+  // declares none). The column is already JSON and `parseBindings` reads a
+  // binding without `options` as `{}` — the strategy's own defaults — so there
+  // is no row to rewrite; the version is bumped so a database written by this
+  // build is recognisably newer than one whose bindings predate
+  // `threshold-summary`.
+  `
+  SELECT 1;
   `,
 ];
 
@@ -1221,6 +1233,16 @@ function parseSessionSkills(raw: string | null | undefined): SessionSkillRow[] {
   }
 }
 
+/** A plain record of finite numbers (a persisted compaction options record); anything else is dropped. */
+function plainNumberRecord(raw: unknown): Record<string, number> {
+  const out: Record<string, number> = {};
+  if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return out;
+  for (const [key, value] of Object.entries(raw as Record<string, unknown>)) {
+    if (typeof value === "number" && Number.isFinite(value)) out[key] = value;
+  }
+  return out;
+}
+
 /** Parse the stored per-Slot bindings; anything unreadable is dropped rather than crashing the daemon. */
 function parseBindings(raw: string | null | undefined): ResolvedSlotBindingRow[] {
   if (raw === null || raw === undefined || raw.trim() === "") return [];
@@ -1242,7 +1264,11 @@ function parseBindings(raw: string | null | undefined): ResolvedSlotBindingRow[]
       }
       // A binding recorded before ticket 26 has no compaction: it was
       // `truncation` with no compaction model, which is what the defaults say.
-      const compaction = record.compaction as { strategy?: unknown; model?: unknown } | undefined;
+      // A binding recorded before ticket 27 has no compaction `options`: `{}`,
+      // which every strategy reads as its own defaults.
+      const compaction = record.compaction as
+        | { strategy?: unknown; model?: unknown; options?: unknown }
+        | undefined;
       out.push({
         slot: record.slot,
         role: record.role as ResolvedSlotBinding["role"],
@@ -1257,6 +1283,7 @@ function parseBindings(raw: string | null | undefined): ResolvedSlotBindingRow[]
         compaction: {
           strategy: typeof compaction?.strategy === "string" ? compaction.strategy : "truncation",
           model: typeof compaction?.model === "string" ? compaction.model : null,
+          options: plainNumberRecord(compaction?.options),
         },
       });
     }

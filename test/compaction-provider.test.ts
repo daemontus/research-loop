@@ -362,3 +362,61 @@ test("the compaction's id and usage key are deterministic", () => {
     "two Agents of one Session never share a usage key",
   );
 });
+
+test("the strategy is handed the Slot's resolved options as its fourth argument, frozen", async () => {
+  const state = fakeHost();
+  let seen: unknown = null;
+  let frozen = false;
+  const entry: CompactionStrategyEntry = {
+    name: "test-options",
+    description: "records what options it sees",
+    requiresModel: false,
+    options: [{ name: "amount", description: "how much", default: 3, min: 1, max: 9 }],
+    run: (messages, _budget, _model, options) => {
+      seen = options;
+      frozen = Object.isFrozen(options);
+      return { messages: messages.slice(0, 2), notes: `amount ${options?.amount ?? "-"}` };
+    },
+  };
+  const provider = createCompactionProvider({ host: state.host, entry, budget: SMALL_BUDGET, options: { amount: 7 } });
+  const outcome = await provider.compact(bigConversation(), { requestIndex: 1 });
+  assert.deepEqual(seen, { amount: 7 }, "the resolved options arrive as the fourth argument");
+  assert.equal(frozen, true, "the options are frozen, so a strategy cannot change them for the next request");
+  assert.equal(outcome?.notes, "amount 7");
+
+  // Without options the strategy gets an empty record.
+  const state2 = fakeHost();
+  const plain = createCompactionProvider({ host: state2.host, entry, budget: SMALL_BUDGET });
+  await plain.compact(bigConversation(), { requestIndex: 1 });
+  assert.deepEqual(seen, {});
+});
+
+test("a compaction that made no model call records no usage key, even when the Slot names a compaction model", async () => {
+  const state = fakeHost();
+  const unchanged: CompactionStrategyEntry = {
+    name: "test-unchanged",
+    description: "leaves the context exactly as it is",
+    requiresModel: true,
+    run: (messages) => ({ messages: [...messages], notes: "left unchanged" }),
+  };
+  const faux = new FauxCompactionModel(["never used"]);
+  const provider = createCompactionProvider({
+    host: state.host,
+    entry: unchanged,
+    budget: SMALL_BUDGET,
+    compactionModel: {
+      providerId: faux.providerId,
+      modelId: faux.modelId,
+      spec: faux.spec,
+      complete: (request) => faux.complete(request),
+    },
+  });
+  const outcome = await provider.compact(bigConversation(), { requestIndex: 1 });
+  assert.equal(faux.calls, 0, "the strategy made no model call");
+  assert.ok(outcome !== null);
+  assert.equal(state.records.get(outcome.id)?.compactionModel, "faux/compact", "the Slot still named a compaction model");
+  assert.equal(outcome.costMicros, null);
+  assert.equal(state.usage.size, 0);
+  assert.equal(state.records.get(outcome.id)?.usageKey, null, "no call was made, so the record names no usage key");
+  assert.equal(state.records.get(outcome.id)?.costMicros, null);
+});

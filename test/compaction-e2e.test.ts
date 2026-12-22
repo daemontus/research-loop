@@ -239,6 +239,32 @@ test("a Slot's compaction binding is validated at launch, and the strategies are
         description:
           "v1's heuristics: strip older tool output, clip the last turn's results, truncate tool-call arguments, drop the oldest messages and keep the bootstrap",
         requiresModel: false,
+        options: [],
+      },
+      {
+        name: "threshold-summary",
+        description:
+          "at X% of the context window, summarises the oldest N% of the history into one note with the compaction model " +
+          "(X = thresholdPercent, default 80; N = oldestPercent, default 50)",
+        requiresModel: true,
+        options: [
+          {
+            name: "thresholdPercent",
+            description:
+              "X: the share of the model's context window at which summarising starts, in percent; below it the context is left unchanged",
+            default: 80,
+            min: 1,
+            max: 99,
+          },
+          {
+            name: "oldestPercent",
+            description:
+              "N: the share of the history, counted in tokens from the oldest message, that is summarised into one note; the newest interaction always stays",
+            default: 50,
+            min: 1,
+            max: 99,
+          },
+        ],
       },
     ],
     default: "truncation",
@@ -260,6 +286,20 @@ test("a Slot's compaction binding is validated at launch, and the strategies are
   assert.equal(unknown.status, 400);
   assert.equal(errorOf(unknown.body).code, "unknown_compaction_strategy");
   assert.match(errorOf(unknown.body).message, /it registers "truncation"/);
+  // A strategy that needs a model and has none.
+  const noModel = await launch({ strategy: "threshold-summary" });
+  assert.equal(noModel.status, 400);
+  assert.equal(errorOf(noModel.body).code, "compaction_model_required");
+  // threshold-summary's options are validated at launch too: an out-of-range X
+  // or N, or an option no strategy declared, is refused before anything exists.
+  for (const options of [{ thresholdPercent: 0 }, { oldestPercent: 100 }, { oldestPercent: 50.5 }, { bogus: 1 }]) {
+    const refused = await launch({ strategy: "threshold-summary", model: "faux/m1", options });
+    assert.equal(refused.status, 400, `options ${JSON.stringify(options)}`);
+    assert.equal(errorOf(refused.body).code, "invalid_compaction_option");
+  }
+  const truncationOption = await launch({ strategy: "truncation", options: { thresholdPercent: 50 } });
+  assert.equal(truncationOption.status, 400);
+  assert.equal(errorOf(truncationOption.body).code, "invalid_compaction_option");
   // A compaction model that cannot be resolved.
   const badModel = await launch({ strategy: "truncation", model: "not-a-model" });
   assert.equal(badModel.status, 400);
@@ -283,8 +323,8 @@ test("a Slot's compaction binding is validated at launch, and the strategies are
   assert.deepEqual(
     session.bindings.map((binding) => binding.compaction),
     [
-      { strategy: "truncation", model: null },
-      { strategy: "truncation", model: null },
+      { strategy: "truncation", model: null, options: {} },
+      { strategy: "truncation", model: null, options: {} },
     ],
   );
   // The compaction log of an Agent that never compacted is empty, and an

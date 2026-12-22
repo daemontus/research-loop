@@ -15,11 +15,18 @@ compaction is allowed to change.
 ## Decision
 
 - **A strategy is a pure function and the framework never loops it.**
-  `CompactionStrategy = (messages, budget, compactionModel?) => { messages,
-  notes? }` (`src/compaction/types.ts`). It reads its three arguments and
-  returns a new list; it does not mutate them, read the clock or the network,
-  or reach outside the compaction model handle. The framework calls it **at most
-  once per model request**. If the result is still over the budget the request
+  `CompactionStrategy = (messages, budget, compactionModel?, options?) =>
+  { messages, notes? }` (`src/compaction/types.ts`). It reads its arguments
+  and returns a new list; it does not mutate them, read the clock or the
+  network, or reach outside the compaction model handle. The fourth argument —
+  the strategy's resolved options, frozen, defaults filled in — was added
+  additively by ticket 27 (`threshold-summary`'s X and N): a strategy declares
+  its option specs (`CompactionOptionSpec`: name, description, default, min,
+  max, whole numbers) on its registry entry, the launch validates a Slot's
+  values (`400 invalid_compaction_option`), persists the effective record on
+  the Slot's binding and the framework hands it to the strategy; a strategy
+  keeps its options nowhere else, so one function serves every Slot. The
+  framework calls it **at most once per model request**. If the result is still over the budget the request
   goes out anyway and the record says `overBudget: true`: a strategy is never
   run on its own output, so there is no compaction loop and no thrash.
 - **Compaction changes what is sent, never what is recorded.** The transform
@@ -66,10 +73,11 @@ compaction is allowed to change.
   transcript entry changes. `AgentRuntime.open` gained one optional field
   (`compaction`), and the runtime only forwards what the Factory put there.
 - The four strategies of the SPEC register in one `CompactionRegistry`
-  (`truncation` today; `threshold-summary`, `triage-walk` and `handoff-restart`
-  in tickets 27–29). `FactoryOptions.compactionStrategies` is the injection seam
-  a test uses to register a strategy of its own; `GET
-  /api/compaction-strategies` is what the launch form offers.
+  (`truncation` and `threshold-summary` today; `triage-walk` and
+  `handoff-restart` in tickets 28–29). `FactoryOptions.compactionStrategies`
+  is the injection seam a test uses to register a strategy of its own; `GET
+  /api/compaction-strategies` lists what is registered with each strategy's
+  option specs, and is what the launch form offers.
 - A strategy that needs a model can only rely on `CompactionModel.complete`:
   one conversation in, one text and its token counts out. Triage walk (ticket
   28) can put the whole session in the prefix it sends; it cannot keep

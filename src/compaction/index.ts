@@ -1,6 +1,7 @@
 /**
- * Compaction (ticket 26): the strategies, the budget and the registry, in one
- * import for a strategy author (tickets 27–29) and for the Factory itself.
+ * Compaction (tickets 26–27): the strategies (`truncation`,
+ * `threshold-summary`), the budget, the option specs and the registry, in one
+ * import for a strategy author (tickets 28–29) and for the Factory itself.
  *
  * See `docs/v2/compaction.md` for the contract a strategy keeps, the budget and
  * counting rules, and the invariant helper the tests share.
@@ -9,6 +10,8 @@ export type {
   CompactionModel,
   CompactionModelRequest,
   CompactionModelResponse,
+  CompactionOptionSpec,
+  CompactionOptions,
   CompactionOutcome,
   CompactionProvider,
   CompactionRecord,
@@ -54,12 +57,34 @@ export {
   userMessageText,
 } from "./truncate.ts";
 export {
+  COMPACTION_OPTION_NAME,
   COMPACTION_STRATEGY_NAME,
   CompactionRegistry,
   DEFAULT_COMPACTION_STRATEGY,
   PLANNED_COMPACTION_STRATEGIES,
+  checkOptionSpecs,
   defaultCompactionRegistry,
+  resolveCompactionOptions,
   truncationEntry,
 } from "./registry.ts";
+export {
+  DEFAULT_OLDEST_PERCENT,
+  DEFAULT_THRESHOLD_PERCENT,
+  MAX_PERCENT,
+  MIN_PERCENT,
+  OLDEST_PERCENT_OPTION,
+  THRESHOLD_PERCENT_OPTION,
+  THRESHOLD_SUMMARY_NOTE_PREFIX,
+  THRESHOLD_SUMMARY_OPTIONS,
+  THRESHOLD_SUMMARY_PROMPT,
+  THRESHOLD_SUMMARY_STRATEGY,
+  interactionUnits,
+  isThresholdSummaryNote,
+  oldestUnitCount,
+  thresholdSummaryEntry,
+  thresholdSummaryNote,
+  thresholdSummaryNoteText,
+  thresholdSummaryStrategy,
+} from "./threshold-summary.ts";
 export type { CompactionCompletion, CompactionHost, CompactionModelSpec, CompactionProviderOptions } from "./provider.ts";
 export { compactionRecordId, compactionUsageKey, createCompactionProvider } from "./provider.ts";

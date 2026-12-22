@@ -380,7 +380,7 @@ test("a bad compaction binding is refused at launch, before anything exists", as
   await refuse(
     { worker: { definition: "worker", compaction: { strategy: "triage-walk" } } },
     "unknown_compaction_strategy",
-    /it registers "truncation", "test-summary"/,
+    /it registers "truncation", "threshold-summary", "test-summary"/,
   );
   // A strategy that needs a compaction model, with none.
   await refuse(
