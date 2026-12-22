@@ -2928,7 +2928,8 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
   - **The harness reuses the real code, never a copy:** `defaultCompactionRegistry()`, `replayedEntries`, `contextBudgetFor`, `estimateMessagesTokens`, `resolveCompactionOptions`. The compaction model is `OfflineCompactionModel` (scripted deterministic answers for `THRESHOLD_SUMMARY_PROMPT`, `TRIAGE_WALK_PROMPT` and `HANDOFF_NOTE_PROMPT`); the `handoff-restart` Session state is rendered from the transcript. Defaults: context window 32768, max tokens 4096 (prompt budget 28672), strategy defaults 80/50 and windowSize 20. `--transcript <path>` or a positional path for the human's own transcript; `--context-window`, `--max-tokens`, `--threshold-percent`, `--oldest-percent`, `--window-size`, `--json`, `--help`. Documented in README ("Comparing compaction strategies") and `docs/v2/compaction.md` ("Comparing the strategies (R3)"); `scripts/**/*.ts` is in `tsconfig.json`, so the harness is typechecked.
   - **The fixture is synthetic**, not captured from a real Podman Session: deterministic message shapes in the daemon's transcript format (system prompt, task, 30 tool turns, a nudge, submit_result + result, every call paired). A real transcript is the human's input (`<home>/sessions/<id>/agents/<slot>/transcript.jsonl`); a torn last line is ignored and reported (`ignoredTrailingLines`).
   - **The waits and budgets the flake fixes raised (do not lower them again without a load measurement):** `waitFor` and `waitForStatus` default **240 s** (was 120), `startDaemonProcess` waits **120 s** for "listening on" (was 60); `provider-limits`' Session waits 120 s and `waitForQueued` 120 s; `waitForJob` 120 s; `jobs-e2e`/`wait-container-e2e`/`recovery`'s explicit 30–90 s waits 120–180 s; the Dashboard/setup browser locator waits are at least 60 s (`timeout: 10_000|15_000|20_000|30_000` → `60_000`, `timeoutMs: 10_000..30_000` → `60_000`). No assertion was weakened; the new positive controls (the stop IS logged after the Job ends; the mixed turn's bash sees a write_file of its own turn) make two of them stronger.
-  - **The flake root causes and fixes (details and evidence under R3's decision entry and the M4 summary):** the grace whole-log assertion (the idle stop was logged while a Checkpoint's own `podman rm` was in flight; fixed in the product with `removing`, and the test counts stops in the Job's window); the two grace tests' Jobs are now release-driven (`WAIT_FOR_RELEASE` waits for `/scratch/release`, which the test creates on the host) instead of fixed `sleep 6/8`, and the paused test has spare delayed turns for a late pause; a failed `podman rm` (a 60 s timeout at load 23) is retried once and logged; the read-only orchestrator's `write_file` (Podman under I/O load returned exit 1 with no output at all; `execFile` retries the idempotent file execs once; `bash`, `rg` and the Job signals are not retried); `parallel-tools-e2e` (a `synced` timestamp after all three calls saw each other; the parallel window is measured from it, `< 4500 ms`; the mixed turn's `mix-0` bash waits for `new.txt` written by `mix-3` → `saw-new.txt`; the turn wall is bounded by `6000 + the warm turn's single-exec wall`); `parallel-subagents-e2e` (both children live + both Containers polled as one condition, names captured in that iteration); `wait-container-e2e` (Container id and mounts captured while `AgentSummary.container === "running"` and inspected by that id; 30 s grace shortened to 1.5 s after the capture; a 2.5 s `delayMs` keeps the restarted Container up while its new id's mounts are read; `restarted !== runningId`); the provider-limits, recovery, session-e2e, environments-session, multi-task-tiers and skills-e2e budgets.
+  - **The flake root causes and fixes (details and evidence under R3's decision entry and the M4 summary):** the grace whole-log assertion (the idle stop was logged while a Checkpoint's own `podman rm` was in flight; fixed in the product with `removing`, and the test counts stops in the Job's window); the two grace tests' Jobs are now release-driven (`WAIT_FOR_RELEASE` waits for `/scratch/release`, which the test creates on the host) instead of fixed `sleep 6/8`, and the paused test has spare delayed turns for a late pause; a failed `podman rm` (observed at load 23: the Agent reported its Container stopped while Podman still listed it) is retried once and logged; the read-only orchestrator's `write_file` (Podman under I/O load returned exit 1 with no output at all; `execFile` retries the idempotent file execs once; `bash`, `rg` and the Job signals are not retried); `parallel-tools-e2e` (a `synced` timestamp after all three calls saw each other; the parallel window is measured from it, `< 4500 ms`; the mixed turn's `mix-0` bash waits for `new.txt` written by `mix-3` → `saw-new.txt`; the turn wall is bounded by `6000 + the warm turn's single-exec wall`); `parallel-subagents-e2e` (the advisor's probe: `podman ps` takes 0.1–16 s on a loaded host while the two worker Containers coexisted only ~1.5 s; each child worker's second turn is now a blocking `bash` wait on `/scratch/release`, the poll looks for both live Subagent records + both `-sa-N.worker` Containers in one `podman ps` while they stay blocked — then the test releases them; it fails at once if the Session goes terminal; the blocking bash's `timeoutMs` is 600 s, longer than the poll's 240 s deadline); `wait-container-e2e` (Container id and mounts captured while `AgentSummary.container === "running"` and inspected by that id; 30 s grace shortened to 1.5 s after the capture; a 2.5 s `delayMs` keeps the restarted Container up while its new id's mounts are read; `restarted !== runningId`); the provider-limits, recovery, session-e2e, environments-session, multi-task-tiers and skills-e2e budgets. `waitForNoContainers(label, message?, timeoutMs = 120_000)` in `test/helpers/podman.ts` is the condition wait for "no Container with this label" (29 bare `containersWithLabel(...) === []` assertions in nine files now use it — `podman ps` lags a completed `rm` by seconds on a loaded host), and the long `sleep 47` markers five files matched with a global `pgrep -f 'sleep 47'` got their own durations (`sleep 45/44/46/43/42`, patterns too) so concurrent files under `--test-concurrency=2` cannot see each other's Container process.
+  - **`podman ps` is slow, and a fixed-window observation of it is a race (read this before timing any Podman test):** `containersWithLabel` (`podman ps -a --filter label=...`) measured 0.1–16 s per call on this host under load (the advisor's probe; 610/688/922 ms early, 11.8 s and 15.9 s at load 13.5), while two worker Containers coexisted only ~1.5 s. Do not observe a short-lived Container state with one snapshot: hold the state open (a blocking bash or release file) until a condition has been seen, or poll a condition that cannot stop being true. `waitForNoContainers` is the helper for the empty-list case. Also: `ManagedContainer.hasContainer` stays true while a removal is in flight (`.removing`), and a blocking bash tool call must have a `timeoutMs` longer than the poll that will release it (600 s vs 240 s here).
   - **`execFile` (generic.ts) and later tools:** a new generic tool whose exec is **not** idempotent must not use it; a read, a `stat` or writing the same bytes should. `isSilentFailure` requires exit code 1, empty stdout, blank stderr, no timeout/abort/spawn error — the probe's deliberate exit 2 is not retried. A second silent failure still reads `exit code 1`.
   - **Dead-code and glossary checks as R3 left them:** `npx tsc -p tsconfig.json --noEmit --noUnusedLocals` and the same for `web/tsconfig.json` clean; a reference scan of `src`, `web/src`, `bin`, `scripts` and `test` finds only `globalSetup`/`globalTeardown` (Node hooks, referenced by the runner by name) and `type WorkflowRunResult` (re-exported for Workflow authors and documented in `docs/v2/workflows.md`); `bash scripts/v2/check-glossary.sh` checks 294 files (it now also scans `docs/v2/compaction.md` and `*.mjs` scripts).
   - **Gotchas:** (1) the harness's default fixture is 54 721 tokens before compaction; a `--context-window` below ~6 000 leaves the result over the prompt budget (`over budget? yes`) by design. (2) `--window-size 1` asks one triage question per interaction. (3) `ManagedContainer.hasContainer` stays true while a removal is in flight — read `.removing` when "did this call remove it" matters. (4) `idleStopsLogged` in `test/jobs-e2e.test.ts` counts `was stopped after` lines of the daemon log: scope such assertions to a window (the log is global). (5) keep new browser locator waits at `timeout: 60_000`. (6) temporary `test/zz-*.test.ts` copies match `test/*.test.ts` and debug `console.log` leaks into `daemon.output()`: remove both before a full run. (7) the R1/R2 sweep commands are `npx tsc -p tsconfig.json --noEmit --noUnusedLocals`, the same for `web/tsconfig.json`, the export scan, `bash scripts/v2/check-glossary.sh`, `node scripts/v2/smoke-run.mjs` and `cd v1 && npm test`.
@@ -6650,11 +6651,46 @@ The acceptance criteria, one by one:
     The old `mixWallMs < 5000` is gone (it was the 7 196 ms flake); the six calls still
     report in call order with the failing read as an error result and the bash after it
     still runs.
-  - **`parallel-subagents-e2e`: both live and both Containers are one condition.** The
-    old snapshot could land between a child's worker and reviewer Containers; the poll
-    succeeds only on the iteration where both Subagent records are live **and**
-    `containersWithLabel` lists both `-sa-1.worker` and `-sa-2.worker`, and the names it
-    saw are the ones asserted.
+  - **`parallel-subagents-e2e`: the workers hold their Containers until the test has seen
+    them (second pass, after the advisor's probe).** The first R3 fix ("both live and
+    both Containers in one poll") was not enough: on the submitted tree the test still
+    failed once in a full run (665/666 at load 2.6–5.2, 240 s timeout) and once in 3
+    focused runs (load 4–5). The probe found the cause: `podman ps`
+    (`containersWithLabel`) takes 0.1–16 s per call on a loaded host while the two
+    worker Containers coexisted only ~1.5 s (both present at t=0 and 716 ms,
+    `sa-1.worker` gone at 1 508 ms); one slow `podman ps` missed the window, and once
+    both children finished the condition could never become true again, so the poll ran
+    into its 240 s deadline. Now each child worker's second turn is a `bash` call that
+    blocks on `/scratch/release`; the test polls one condition — both Subagent records
+    non-terminal **and** both `-sa-N.worker` Containers in one `podman ps` — while the
+    workers stay blocked, then writes the two release files in the children's `/scratch`
+    bind mounts on the host and the children finish normally (ignored build output,
+    submit, reviewer, integration). The poll throws at once if the Session is terminal
+    or a child failed (nothing but the test can release them), so a failure costs seconds
+    instead of 240 s. The blocking bash's `timeoutMs` is 600 s (longer than the poll's
+    240 s deadline, so a worker cannot time out before the test has looked); the file's
+    local `until` deadline is 240 s like the other waits. Strength is kept: both
+    Containers are seen in one `podman ps` listing while both Subagent records are live,
+    and the earlier assertions (separate Overlays, nothing integrated yet) are unchanged.
+    Evidence: the old test, 5 focused runs under I/O + CPU churn at load 3.9→36.9 — 103 s
+    pass, 277 s pass (its inner wait took 206 s), **timed out at 360 s** (`Promise
+    resolution is still pending but the event loop has already resolved`), 143 s pass,
+    66 s pass; the new test, 5 focused runs at load 4.7–18.2 — **all pass**, test times
+    25.7 s, 32.8 s, 139.5 s (the 18.2 spike), 32.2 s, 32.4 s, plus one more pass on the
+    final file (22.9 s); the three full runs below are the rest.
+  - **`podman ps` lag and cross-file process markers (found while re-working the flake).**
+    `waitForNoContainers(label, message?, timeoutMs = 120_000)` in `test/helpers/podman.ts`
+    replaces 29 bare `assert.deepEqual(await containersWithLabel(...), [])` assertions in
+    nine files (`container-lifecycle`, `environments-cache`, `environments-session`,
+    `jobs-e2e`, `parallel-tools-e2e`, `recovery`, `session-control`, `session-e2e`,
+    `skills-e2e`): "no Container is left" is a condition with a deadline, because
+    `podman ps` can still list a Container whose `rm` has returned (the paused-grace
+    finding). `container-lifecycle`'s existing local helper (60 s) stays. And the long
+    `sleep 47` marker five files matched with a global `pgrep -f 'sleep 47'` could see
+    another file's Container process when two files ran side by side under
+    `--test-concurrency=2` (a focused 5-file run hit exactly that in `session-control`'s
+    abort test: `slee[p] 47` found recovery's in-flight command): each file now has its
+    own duration (`sleep 45/44/46/43/42`) and its own pattern. No assertion was weakened.
   - **`wait-container-e2e`: no by-name inspect race.** The 30 s grace (shortened to
     1.5 s once the mount list is captured) keeps the Container up while `containerId`
     and `containerMountsOf(<that id>)` read it; the worker's submit turn has
@@ -6718,10 +6754,14 @@ $ TMPDIR=/dev/shm/tmp npm test           # 666 tests in 118 files
   run 3 (6cf740c):                 664 pass, 1 fail — 906.6 s at load 4.8–23.1
     the one failure was the paused grace test at the load peak (`podman rm`
     had failed or timed out and its result was ignored); fixed in c1ebab5; re-run:
-  final code (`c1ebab5`), three consecutive full runs:
+  first fix (`c1ebab5`, before the advisor's re-review), three consecutive full runs:
   run A: 666 pass, 0 fail — 260.6 s at load 1.7–8.2
   run B: 666 pass, 0 fail — 267.0 s at load 2.7–4.1
   run C: 666 pass, 0 fail — 704.3 s at load 2.7–26.8 (a spike to 26.8 mid-run)
+  after the second pass (`582eaf2`), three consecutive full runs:
+  run A: 666 pass, 0 fail — 594.1 s at load 1.5–3.5 (a slow I/O window)
+  run B: 666 pass, 0 fail — 268.2 s at load 2.0–2.7
+  run C: 666 pass, 0 fail — 955.6 s at load 2.2–29.1 (a spike to 29 mid-run)
 
 $ cd v1 && npm test                      # 229 pass, 0 fail — 1.9 s
 $ node scripts/v2/smoke-run.mjs          # exit 0, 32 s at load ~2–4
@@ -6739,7 +6779,7 @@ under /dev/shm/tmp, no daemon process, git status clean
 | `jobs-e2e` grace whole-log assertion (26/27/28) | focused loops on the pre-R3 tree failed **5/5** at load 5.9–32.9 (the idle stop logged during the Checkpoint's own `podman rm`) | the product fix (`removing`): the **old** assertion passes **3/3** at load 5.5–31.4; the new tests count stops in the Job window and assert the stop after the Job ends; the Jobs are release-driven |
 | `multi-task-e2e` read-only orchestrator (26) | silent Podman exec (exit 1, no output) reproduced **2/8** focused runs at load 29–36 under I/O churn | the assertion is unchanged; the idempotent file exec is retried once (`test/tool-exec-retry.test.ts`, 5 tests) |
 | `parallel-tools-e2e` spans and mixed turn (27/28) | fixed wall thresholds (`turnWallMs < 5000`, `insideSpan < 4500`, `mixWallMs < 5000`; the mixed turn saw 7 196 ms) | a `synced` timestamp after all three calls saw each other; `parallelWindow < 4500 ms` from `firstSynced`; `turnWallMs < 6000 + warmWallMs`; the mixed turn's bash waits for a `write_file` of the same turn (`saw-new.txt`) — no fixed wall bound |
-| `parallel-subagents-e2e` both Containers (28) | a live check, then a separate container snapshot | one poll condition: both live **and** both Containers listed, the names captured in that iteration |
+| `parallel-subagents-e2e` both Containers (28) | a live check, then a separate snapshot; the first R3 fix polled both in one iteration, but `podman ps` can take 0.1–16 s while the worker Containers coexisted ~1.5 s (the advisor's probe), so it still failed ~30 % (1 full run at load 2.6–5.2, 1 of 3 focused runs at load 4–5) | each child worker blocks in a `bash` on `/scratch/release`; one poll needs both Subagent records live **and** both `-sa-N.worker` Containers in one `podman ps` while they stay blocked; the test then releases them, and fails at once if the Session goes terminal. Old code: 5 focused runs under churn at load 3.9→36.9 → 103 s, 277 s (inner wait 206 s), **timeout at 360 s**, 143 s, 66 s. New code: 5 focused runs at load 4.7–18.2 → all pass (25.7 s, 32.8 s, 139.5 s at the 18.2 spike, 32.2 s, 32.4 s) + 1 more (22.9 s) |
 | `wait-container-e2e` container-id race (28) | `podman inspect` by name after the wait began, 1.5 s grace | 30 s grace while id and mounts are captured, then 1.5 s; inspect by the captured id; a 2.5 s submit delay keeps the restarted Container up; `restarted !== runningId`; the empty list is a condition wait |
 | `provider-limits` 30 s / 20 s waits | fixed 30 s / 20 s status budgets | 120 s (and `waitForQueued` 120 s); the abort-latency assertions are unchanged |
 | `recovery`, `session-e2e`, `environments-session`, `multi-task-tiers`, `skills-e2e` 60–120 s waits | helper defaults 120 s, daemon start 60 s | `waitFor`/`waitForStatus` default 240 s, daemon start 120 s, explicit waits 120–180 s |
@@ -6751,8 +6791,10 @@ under /dev/shm/tmp, no daemon process, git status clean
 | --- | --- | --- |
 | `src/tools/generic.ts` | a Podman exec that lost its output gave `exit code 1` | `execFile`/`isSilentFailure`: an idempotent file exec that returns exit 1 with no stdout and no stderr is retried once; `bash`, `rg` and the Job signals are never retried |
 | `src/container/managed.ts` + `#stopIdleContainer` | an idle stop could log during a Checkpoint's own `podman rm` | `ManagedContainer.removing`; a stop that only awaits another removal does not log it |
-| `src/container/podman.ts` | `podman rm`'s result (a 60 s timeout at load 23) was ignored | retried once; a persistent failure is logged |
+| `src/container/podman.ts` | `podman rm`'s result was ignored (a failure or timeout at load 23 left the Container listed while the Agent said stopped) | retried once; a persistent failure is logged |
 | `jobs-e2e` grace tests | fixed `sleep 6`/`sleep 8` Jobs, whole-log and single-snapshot assertions | release-file Jobs, stops counted in the Job window + a positive control, a condition wait for the empty container list, spare turns for a late pause |
+| `podman ps` lag / process markers | 29 bare "containers empty" asserts; five files sharing a global `sleep 47` marker | `waitForNoContainers` in `test/helpers/podman.ts` for all of them; per-file `sleep 45/44/46/43/42` markers and patterns |
+| `parallel-subagents-e2e` (second pass) | the poll needed both live + both Containers inside a ~1.5 s window that a slow `podman ps` missed | the workers block in a `bash` on `/scratch/release` until the test has seen both; then released; fails fast if the Session ends |
 | `scripts/v2/` | no comparison tool | `compare-compaction.ts`, `fixtures/long-transcript.jsonl` (237 967 bytes), `make-transcript-fixture.mjs`; `scripts/**/*.ts` added to `tsconfig.json` |
 | tests | 657 | **666** (+5 `tool-exec-retry`, +2 `compare-compaction`, +1 `ManagedContainer` removal, +1 `podman-remove-retry`) |
 | glossary check | scanned 290 files (not `compaction.md`, not `.mjs`) | 294 files: `docs/v2/compaction.md` and `*.mjs` scripts added |
@@ -7479,13 +7521,28 @@ found stale. No real LLM, no GitHub, no SMTP; the faux Provider scripts every fl
     the `podman rm` retry + log, release-driven grace Jobs and a condition wait for
     the empty container list; the focused files then passed 11/11 in ~50 s, and
     both grace tests are faster (~4–5 s each).
+  - **`parallel-subagents-e2e` (second pass, after the advisor's probe)**: the first R3
+    fix ("both live and both Containers in one poll") did not fix it — on the submitted
+    tree it still failed once in a full run (665/666 at load 2.6–5.2, 240 s timeout) and
+    once in 3 focused runs (load 4–5). Root cause: `podman ps` takes 0.1–16 s on a loaded
+    host while the two worker Containers existed together for only ~1.5 s. Fixed by
+    holding each child worker in a blocking `bash` on `/scratch/release` until the test
+    has polled both live Subagents + both worker Containers in one `podman ps`, then
+    releasing them (the poll fails fast if the Session ends). Old test, 5 focused runs
+    under churn at load 3.9→36.9: 103 s pass, 277 s pass, **360 s timeout**, 143 s pass,
+    66 s pass; new test, 5 focused runs at load 4.7–18.2: all pass (25.7 s, 32.8 s,
+    139.5 s at an 18.2 spike, 32.2 s, 32.4 s) plus one more on the final file (22.9 s).
+  - **Two more flakes found while re-working**: bare "containers empty" assertions that
+    could race a lagging `podman ps` (29 converted to `waitForNoContainers` in nine
+    files) and the shared `sleep 47` process marker five files matched with a global
+    `pgrep` (each file now has its own `sleep 45/44/46/43/42`).
   - **The other listed flakes** (`parallel-tools-e2e` spans and mixed turn,
-    `parallel-subagents-e2e` both Containers, `wait-container-e2e` container-id race,
-    `provider-limits` 30 s waits, `recovery` waits, `dashboard-lifecycle`/
-    `dashboard-sources`/`dashboard-providers` browser timeouts, `session-e2e`,
-    `environments-session`, `multi-task-tiers`, `skills-e2e` 120 s waits): fixed with
-    the condition-based assertions and the budgets above; the full runs below are the
-    evidence (they include the heaviest browser and Podman files).
+    `wait-container-e2e` container-id race, `provider-limits` 30 s waits, `recovery`
+    waits, `dashboard-lifecycle`/`dashboard-sources`/`dashboard-providers` browser
+    timeouts, `session-e2e`, `environments-session`, `multi-task-tiers`, `skills-e2e`
+    120 s waits): fixed with the condition-based assertions and the budgets above; the
+    full runs below are the evidence (they include the heaviest browser and Podman
+    files).
 - **Runs** (`--test-concurrency=2`, `TMPDIR=/dev/shm/tmp`, all on this host):
   - run 1 (working tree of `9291ed0`, 664 tests): **664/664**, 272.7 s, load 1.1–4.4
   - run 2 (`5d3864b`, 664 tests): **664/664**, 270.8 s, load 2.2–4.0
@@ -7494,6 +7551,10 @@ found stale. No real LLM, no GitHub, no SMTP; the faux Provider scripts every fl
   - run C (`c1ebab5`): **666/666**, 704.3 s, load 2.7–26.8 (a spike to 26.8 mid-run)
   - (and the run that failed while the fix was being written: `6cf740c`, 664/665 in
     906.6 s at load 4.8–23.1 — the paused grace test, fixed in `c1ebab5`)
+  - after the second pass (`582eaf2`, 666 tests, three consecutive full runs):
+  - run A: **666/666**, 594.1 s, load 1.5–3.5 (a slow I/O window; one test over 30 s)
+  - run B: **666/666**, 268.2 s, load 2.0–2.7
+  - run C: **666/666**, 955.6 s, load 2.2–29.1 (a spike to 29 mid-run)
   `cd v1 && npm test`: 229/229 in 1.9 s. `node scripts/v2/smoke-run.mjs`: exit 0 in
   32 s (three Sessions: one-shot, planned one-shot, multi-task with a Conflict;
   cleanup verified: no Containers, images, temp directories or daemons left).
