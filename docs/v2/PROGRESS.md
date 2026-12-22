@@ -6256,15 +6256,26 @@ $ TMPDIR=/dev/shm/tmp node --test --test-global-setup=test/global-setup.ts test/
   # 1 pass, ~10 s (Chromium, one Container)
 
 $ TMPDIR=/dev/shm/tmp npm test                            # 558 tests, --test-concurrency=2
-  run 1: 554 pass, 4 fail — 738.8 s at load 16-48   (jobs-e2e grace, multi-task-e2e read-only, parallel-subagents-e2e, provider-limits)
-  run 2: 556 pass, 2 fail — ~700 s at load 11-19    (jobs-e2e grace, parallel-tools-e2e)
-  run 3: 557 pass, 1 fail — 244.2 s at load 3.2     (multi-task-e2e read-only)
-  run 4: **558 pass, 0 fail — 331.3 s at load 4-14** (green, on the tree of 2fc29c5)
-  run 5: 556 pass, 2 fail — 810.8 s at load 4-17    (jobs-e2e grace, parallel-tools-e2e)
-  run 6: 554 pass, 4 fail — 1112.6 s at load 10-25  (jobs-e2e grace, parallel-subagents-e2e, recovery crash, import roots; two hit the 120 s wait)
-  (the 558 tests are the 525 of ticket 25 plus 33: 17 + 7 + 5 + 2 + 1 new files = 32, plus the routing test in
-   test/events-hub.test.ts; the suite has no test of its own that flakes)
+  run 1:  554 pass,  4 fail —  738.8 s at load 16-48   (jobs-e2e grace, multi-task-e2e read-only, parallel-subagents-e2e, provider-limits)
+  run 2:  556 pass,  2 fail —  679.5 s at load 11-19   (jobs-e2e grace, parallel-tools-e2e)
+  run 3:  557 pass,  1 fail —  244.2 s at load 3.2     (multi-task-e2e read-only)
+  run 4: **558 pass,  0 fail —  331.3 s at load 4-14** (green; tree of c48c3a4, before the docs-only commits)
+  run 5:  556 pass,  2 fail —  810.8 s at load 4-17    (jobs-e2e grace, parallel-tools-e2e)
+  run 6:  554 pass,  4 fail — 1112.6 s at load 10-25   (jobs-e2e grace, parallel-subagents-e2e, recovery, import roots; two hit the 120 s wait)
+  run 7:  555 pass,  3 fail —  297.2 s at load 5-12    (three Environment tests: a stale `localhost/pat-a-mat/env:*` image from a killed
+                                                        single-file run made a fresh build report "reused" — see below)
+  run 8:  555 pass,  3 fail —  574.5 s at load 2-25    (parallel-tools-e2e, session-e2e, environments-session)
+  run 9:  hung in jobs-e2e (three of its tests failed and left daemons alive) — killed by hand
+  run 10: killed at load 12-20 after 75-80 s timeouts in two browser tests
+  run 11: **558 pass, 0 fail —  260.6 s at load 1.8-3.4** (green, on the submitted tree `1b5c567`)
+  (the 558 tests are the 525 of ticket 25 plus 33: the 17 + 7 + 5 + 2 + 1 new tests of the five new files, plus the routing
+   test in test/events-hub.test.ts)
 ```
+
+Ticket 26's own five new files, re-run on the submitted tree in a quiet window:
+`node --test` of the 63 tests in the two compaction unit files + `compaction-factory` + `events-hub` + `jobs-unit`
++ `usage-cost` + `workflows-generic` + `glossary-check` = **63 pass in 1.9 s**, and
+`test/compaction-e2e.test.ts` + `test/dashboard-compaction.test.ts` = **3 pass in 12.1 s** (with the global setup).
 
 **The failures are all in tests this ticket did not touch, and they are host-load flakes.** Evidence:
 
@@ -6280,6 +6291,11 @@ $ TMPDIR=/dev/shm/tmp npm test                            # 558 tests, --test-co
   line stays in the log. A focused repro of that sequence fails **4/4 rounds on this tree and 3/3 on
   the tree of ticket 25** (`3e1a531`, a worktree, no compaction code), so the mechanism predates this
   ticket. It is listed under "Flakes to fix in R3" below rather than papered over here.
+- The Environment failures in run 7 were **stale images**: an interrupted single-file run (my own, killed at
+  23:06) left `localhost/pat-a-mat/env:*` images behind, they went into the next runs' name-based baseline
+  (ticket 14's warning), and a fresh `mini` Environment then reported `reused` instead of `built`. Removing
+  every image (`podman rmi -f`) before a run fixed it: the run from an empty store (run 8) has no such
+  failure, and a full run leaves the store empty again.
 - Nothing in the ticket touches Container, Job or idle-grace code: the only runtime-path change is a
   pure function call inside `streamFn` before the model request.
 
