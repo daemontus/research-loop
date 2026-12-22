@@ -48,7 +48,7 @@ export async function waitForStatus(
   daemon: DaemonHandle,
   sessionId: string,
   statuses: string[],
-  timeoutMs = 120_000,
+  timeoutMs = 240_000,
 ): Promise<Session> {
   return await waitFor(
     `Session ${sessionId} to be ${statuses.join(" or ")}`,

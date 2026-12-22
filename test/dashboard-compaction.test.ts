@@ -70,11 +70,11 @@ test("the agent page shows the Agent's compactions, and the launch form binds a 
   // The launch form offers the Slot's compaction strategy and a compaction
   // model field, under the Slot binding section.
   const prompt = page.getByTestId("launch-prompt");
-  await prompt.waitFor({ timeout: 10_000 });
+  await prompt.waitFor({ timeout: 60_000 });
   await prompt.fill("Read the numbers and report.");
   await page.getByTestId("launch-model").fill("faux/m1");
   const strategy = page.getByTestId("launch-slot-worker-compaction-strategy");
-  await strategy.waitFor({ timeout: 30_000 });
+  await strategy.waitFor({ timeout: 60_000 });
   const offered = await strategy.locator("option").allTextContents();
   assert.ok(
     offered.some((text) => text.includes("truncation")),
@@ -83,7 +83,7 @@ test("the agent page shows the Agent's compactions, and the launch form binds a 
   await strategy.selectOption("truncation");
   // A compaction model can be named for the Slot (truncation needs none, so it
   // is left empty here).
-  await page.getByTestId("launch-slot-worker-compaction-model").waitFor({ timeout: 10_000 });
+  await page.getByTestId("launch-slot-worker-compaction-model").waitFor({ timeout: 60_000 });
   await page.getByRole("button", { name: "Launch" }).click();
 
   // The one-shot Session opens its worker's agent page. The Compaction panel
@@ -126,7 +126,7 @@ test("the agent page shows the Agent's compactions, and the launch form binds a 
   assert.match((await row.getByTestId("compaction-budget").textContent()) ?? "", new RegExp(`budget ${PROMPT_BUDGET.toLocaleString("en-US")}`));
   assert.match((await row.getByTestId("compaction-notes").textContent()) ?? "", /older tool output omitted/);
   assert.equal(await row.getAttribute("data-over-budget"), "false");
-  await row.getByTestId("compaction-at").waitFor({ timeout: 10_000 });
+  await row.getByTestId("compaction-at").waitFor({ timeout: 60_000 });
 
   // The panel survives a reload: the rows come from the API, not the socket.
   await page.reload({ waitUntil: "domcontentloaded" });
@@ -146,7 +146,7 @@ test("the agent page shows the Agent's compactions, and the launch form binds a 
       const count = await page.getByTestId("compactions").getAttribute("data-count");
       return count === "0" ? true : null;
     },
-    { timeoutMs: 30_000, intervalMs: 100 },
+    { timeoutMs: 60_000, intervalMs: 100 },
   );
-  await page.getByTestId("compactions-empty").waitFor({ timeout: 10_000 });
+  await page.getByTestId("compactions-empty").waitFor({ timeout: 60_000 });
 });

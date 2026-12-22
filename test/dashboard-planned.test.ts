@@ -101,7 +101,7 @@ test("the Dashboard shows a planned one-shot Session's Plan with a status per ta
   await page.goto(daemon.url, { waitUntil: "domcontentloaded" });
   await page.getByLabel("API token").fill(daemon.token);
   await page.getByRole("button", { name: "Unlock" }).click();
-  await page.getByTestId("launch-prompt").waitFor({ timeout: 10_000 });
+  await page.getByTestId("launch-prompt").waitFor({ timeout: 60_000 });
 
   // The launch form lists both Workflows, and choosing the planned one shows
   // its two Slots' binding controls.
@@ -120,7 +120,7 @@ test("the Dashboard shows a planned one-shot Session's Plan with a status per ta
   assert.equal(await page.getByTestId("launch-workflow").inputValue(), "one-shot", "the one-shot stays the default");
 
   await page.getByTestId("launch-workflow").selectOption("planned-one-shot");
-  await page.getByTestId("launch-slot-worker-definition").waitFor({ timeout: 10_000 });
+  await page.getByTestId("launch-slot-worker-definition").waitFor({ timeout: 60_000 });
   assert.equal(await page.getByTestId("launch-slot-worker-definition").inputValue(), "worker");
   assert.equal(await page.getByTestId("launch-slot-reviewer-definition").inputValue(), "reviewer");
 
@@ -129,7 +129,7 @@ test("the Dashboard shows a planned one-shot Session's Plan with a status per ta
   await page.getByTestId("launch-prompt").fill("Write notes.txt, then extend it.");
   await page.getByTestId("launch-model").fill("faux/m1");
   await page.getByRole("button", { name: "Launch" }).click();
-  await page.getByTestId("plan").waitFor({ timeout: 30_000 });
+  await page.getByTestId("plan").waitFor({ timeout: 60_000 });
   assert.equal(await page.getByTestId("session-page-skipped-note").count(), 0, "a planned Session does not skip its page");
   assert.equal(await page.getByTestId("plans-empty").count(), 0, "the Plan replaces the Plans empty state");
 
@@ -146,7 +146,7 @@ test("the Dashboard shows a planned one-shot Session's Plan with a status per ta
 
   // t1 is the task the worker is on: `in progress`, with t2 still `pending`.
   await waitFor("task t1 to be in progress", async () => ((await taskStatus("t1")) === "in_progress" ? true : null), {
-    timeoutMs: 30_000,
+    timeoutMs: 60_000,
     intervalMs: 50,
   });
   assert.equal(await taskStatus("t2"), "pending");

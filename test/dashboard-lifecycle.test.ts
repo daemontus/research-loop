@@ -67,7 +67,7 @@ test("the Dashboard shows an Agent's Container state, sends a human message and 
   // Launch a Session from the form; a one-shot Session opens its worker's
   // transcript straight away.
   const prompt = page.getByTestId("launch-prompt");
-  await prompt.waitFor({ timeout: 10_000 });
+  await prompt.waitFor({ timeout: 60_000 });
   await prompt.fill("Do the task.");
   await page.getByTestId("launch-model").fill("faux/m1");
   await page.getByRole("button", { name: "Launch" }).click();
@@ -76,7 +76,7 @@ test("the Dashboard shows an Agent's Container state, sends a human message and 
   // Container went with its Checkpoint freeze, so the badge says stopped.
   await page.getByRole("button", { name: "Give Final approval" }).waitFor({ timeout: 60_000 });
   const badge = page.getByTestId("agent-container-worker");
-  await badge.waitFor({ timeout: 10_000 });
+  await badge.waitFor({ timeout: 60_000 });
   assert.equal(await badge.getAttribute("data-container"), "stopped");
   assert.match((await badge.textContent()) ?? "", /container stopped/);
 
@@ -107,16 +107,16 @@ test("the Dashboard shows an Agent's Container state, sends a human message and 
   // The Settings page shows the idle grace period and saves a new one.
   await page.evaluate("window.location.hash = '#/settings'");
   const grace = page.getByTestId("idle-grace-seconds");
-  await grace.waitFor({ timeout: 10_000 });
+  await grace.waitFor({ timeout: 60_000 });
   // The field renders before the settings load answers: wait for the value.
   await waitFor(
     "the idle grace period to load",
     async () => ((await grace.inputValue()) === String(DEFAULT_IDLE_GRACE_SECONDS) ? true : null),
-    { timeoutMs: 15_000, intervalMs: 50 },
+    { timeoutMs: 60_000, intervalMs: 50 },
   );
   await grace.fill("1.5");
   await page.getByTestId("save-settings").click();
-  await page.getByTestId("settings-saved").waitFor({ timeout: 10_000 });
+  await page.getByTestId("settings-saved").waitFor({ timeout: 60_000 });
   const stored = (await getJson(`${daemon.url}/api/settings`, daemon.token)).body as Settings;
   assert.equal(stored.idleGraceSeconds, 1.5);
 
@@ -124,10 +124,10 @@ test("the Dashboard shows an Agent's Container state, sends a human message and 
   // reopening the Session's transcript shows the badge flip to stopped from the
   // live `session` event.
   await page.evaluate("window.location.hash = '#/'");
-  await page.getByTestId("open-session").first().waitFor({ timeout: 10_000 });
+  await page.getByTestId("open-session").first().waitFor({ timeout: 60_000 });
   await page.getByTestId("open-session").first().click();
   await page
     .locator('[data-testid="agent-container-worker"][data-container="stopped"]')
-    .waitFor({ timeout: 30_000 });
+    .waitFor({ timeout: 60_000 });
   assert.ok(!page.url().includes(daemon.token), "the token is never in the page URL");
 });

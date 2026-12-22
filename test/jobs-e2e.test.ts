@@ -51,6 +51,17 @@ function completionEntries(entries: readonly TranscriptEntry[]): TranscriptEntry
   return entries.filter((entry) => entry.purpose === "job-completed");
 }
 
+/**
+ * How many idle-grace Container stops the daemon has logged so far. The log is
+ * global to the daemon, so a test that cares about one window counts the
+ * occurrences before and after it (R3): an idle Agent whose previous turn
+ * started a Container can legitimately have it stopped in the gap before its
+ * next message arrives.
+ */
+function idleStopsLogged(daemon: DaemonHandle): number {
+  return daemon.output().match(/was stopped after/g)?.length ?? 0;
+}
+
 /** One Agent's Jobs, through `GET /api/sessions/{id}/agents/{slot}/jobs`. */
 async function jobsOf(daemon: DaemonHandle, sessionId: string, slot: string): Promise<Job[]> {
   const { status, body } = await getJson(
@@ -97,7 +108,7 @@ async function waitForJob(
   slot: string,
   id: string,
   statuses: string[],
-  timeoutMs = 60_000,
+  timeoutMs = 120_000,
 ): Promise<Job> {
   return await waitFor(
     `job ${id} to be ${statuses.join(" or ")}`,
@@ -428,11 +439,14 @@ test("the idle grace period does not stop a Container with a live Job, and stops
       const current = sessionOf((await getJson(`${daemon.url}/api/sessions/${session.id}`, daemon.token)).body);
       return current.agents.find((agent) => agent.slot === "worker")?.container === "running" ? current : null;
     },
-    { timeoutMs: 30_000, intervalMs: 50 },
+    { timeoutMs: 120_000, intervalMs: 50 },
   );
 
   // Past the idle grace by a wide margin, the Container is still there: its
-  // Agent has a live Job.
+  // Agent has a live Job. The stops counted from here on are the ones this
+  // window cares about: a stop logged before the Job started (the idle spell
+  // between the earlier submission's turn and this message) is legitimate.
+  const stopsBeforeWindow = idleStopsLogged(daemon);
   await new Promise((resolve) => setTimeout(resolve, 1_500));
   const stillRunning = (await jobsOf(daemon, session.id, "worker"))[0] as Job;
   assert.equal(stillRunning.status, "running", "the Job still runs");
@@ -443,7 +457,11 @@ test("the idle grace period does not stop a Container with a live Job, and stops
     "running",
     "the idle grace period did not stop the Container of an Agent with a live Job",
   );
-  assert.equal(daemon.output().includes("was stopped after"), false, "no Container was stopped");
+  assert.equal(
+    idleStopsLogged(daemon),
+    stopsBeforeWindow,
+    "no Container was stopped while its Agent was idle with a live Job",
+  );
 
   // The Job ends by itself: its completion message is pending (no turn boundary
   // has come) and the grace period runs out for real now.
@@ -457,9 +475,13 @@ test("the idle grace period does not stop a Container with a live Job, and stops
       const current = sessionOf((await getJson(`${daemon.url}/api/sessions/${session.id}`, daemon.token)).body);
       return current.agents.find((agent) => agent.slot === "worker")?.container === "stopped" ? current : null;
     },
-    { timeoutMs: 30_000, intervalMs: 100 },
+    { timeoutMs: 120_000, intervalMs: 100 },
   );
   assert.deepEqual(await containersWithLabel(`pat-a-mat.session=${session.id}`), [], "the stopped Container is gone");
+  assert.ok(
+    idleStopsLogged(daemon) > stopsBeforeWindow,
+    "the idle grace then stopped the Container and logged it",
+  );
 
   // A human message wakes the worker: the pending completion message is
   // delivered at that turn boundary — before the Operator's message — once.
@@ -473,7 +495,7 @@ test("the idle grace period does not stop a Container with a live Job, and stops
       const entries = await transcriptOf(daemon, session.id, "worker");
       return completionEntries(entries).length > 0 && entries.some((entry) => entry.purpose === "human") ? entries : null;
     },
-    { timeoutMs: 30_000, intervalMs: 100 },
+    { timeoutMs: 120_000, intervalMs: 100 },
   );
   const notices = completionEntries(delivered);
   assert.equal(notices.length, 1, "exactly one completion message");
@@ -519,6 +541,7 @@ test("the idle grace period does not stop a paused Session's Container with a li
   });
   assert.equal(launched.status, 201, JSON.stringify(launched.body));
   const session = sessionOf(launched.body);
+  const stopsBeforeWindow = idleStopsLogged(daemon);
   await waitForJob(daemon, session.id, "worker", "job-1", ["running"]);
 
   // Pause the Session while the Job runs: the Agent parks at the pause gate
@@ -538,10 +561,14 @@ test("the idle grace period does not stop a paused Session's Container with a li
     "a paused Session's Container with a live Job is not stopped",
   );
   assert.equal((await jobsOf(daemon, session.id, "worker"))[0]?.status, "running");
-  assert.equal(daemon.output().includes("was stopped after"), false, "no Container was stopped");
+  assert.equal(
+    idleStopsLogged(daemon),
+    stopsBeforeWindow,
+    "no Container was stopped while the paused Agent still had a live Job",
+  );
 
   // The Job ends; the grace period runs out; the Container is stopped.
-  const ended = await waitForJob(daemon, session.id, "worker", "job-1", ["exited", "failed"], 60_000);
+  const ended = await waitForJob(daemon, session.id, "worker", "job-1", ["exited", "failed"], 120_000);
   assert.equal(ended.exitCode, 0);
   await waitFor(
     "the paused worker's Container to be stopped once its Job is over",
@@ -549,9 +576,13 @@ test("the idle grace period does not stop a paused Session's Container with a li
       const current = sessionOf((await getJson(`${daemon.url}/api/sessions/${session.id}`, daemon.token)).body);
       return current.agents.find((agent) => agent.slot === "worker")?.container === "stopped" ? current : null;
     },
-    { timeoutMs: 30_000, intervalMs: 100 },
+    { timeoutMs: 120_000, intervalMs: 100 },
   );
   assert.deepEqual(await containersWithLabel(`pat-a-mat.session=${session.id}`), []);
+  assert.ok(
+    idleStopsLogged(daemon) > stopsBeforeWindow,
+    "the idle grace then stopped the paused Agent's Container and logged it",
+  );
   assert.equal((await jobsOf(daemon, session.id, "worker"))[0]?.completionDelivered, false, "nothing was delivered while paused");
 
   // Abort ends the Session; the pending completion message is never delivered
@@ -607,7 +638,7 @@ test("a completion message that was pending across a crash is delivered exactly 
       const list = await transcriptOf(daemon, session.id, "worker");
       return completionEntries(list).length > 0 ? list : null;
     },
-    { timeoutMs: 90_000, intervalMs: 200 },
+    { timeoutMs: 180_000, intervalMs: 200 },
   );
   const notices = completionEntries(entries);
   assert.equal(notices.length, 1, "the completion message is delivered once");
@@ -625,7 +656,7 @@ test("a completion message that was pending across a crash is delivered exactly 
       const list = await transcriptOf(daemon, session.id, "worker");
       return list.length > noticeIndex + 2 ? list : null;
     },
-    { timeoutMs: 60_000, intervalMs: 200 },
+    { timeoutMs: 120_000, intervalMs: 200 },
   );
   const later = await transcriptOf(daemon, session.id, "worker");
   assert.equal(completionEntries(later).length, 1, "and it is never sent a second time");
@@ -696,7 +727,7 @@ test("a Job still running when the daemon crashes keeps its Container, is follow
       const current = sessionOf((await getJson(`${daemon.url}/api/sessions/${session.id}`, daemon.token)).body);
       return current.agents.find((agent) => agent.slot === "worker")?.container === "running" ? current : null;
     },
-    { timeoutMs: 30_000, intervalMs: 50 },
+    { timeoutMs: 120_000, intervalMs: 50 },
   );
   const running = (await jobsOf(daemon, session.id, "worker"))[0] as Job;
   assert.equal(running.status, "running");
@@ -737,7 +768,7 @@ test("a Job still running when the daemon crashes keeps its Container, is follow
   // waits for the Agent's next turn boundary (the Session is at
   // `awaiting_final_approval`, so it is delivered when the Operator's message
   // wakes the worker).
-  const ended = await waitForJob(daemon, session.id, "worker", "job-1", ["failed", "exited", "interrupted"], 60_000);
+  const ended = await waitForJob(daemon, session.id, "worker", "job-1", ["failed", "exited", "interrupted"], 120_000);
   assert.equal(ended.status, "failed", `the Job survived the restart and ended by itself: ${JSON.stringify(ended)}`);
   assert.equal(ended.exitCode, 5);
   assert.equal(ended.completionDelivered, false);
@@ -751,7 +782,7 @@ test("a Job still running when the daemon crashes keeps its Container, is follow
       const list = await transcriptOf(daemon, session.id, "worker");
       return completionEntries(list).length > 0 ? list : null;
     },
-    { timeoutMs: 60_000, intervalMs: 200 },
+    { timeoutMs: 120_000, intervalMs: 200 },
   );
   const notices = completionEntries(entries);
   assert.equal(notices.length, 1, "exactly one completion message");
@@ -761,7 +792,7 @@ test("a Job still running when the daemon crashes keeps its Container, is follow
   await waitFor(
     "the aborted Session's Container to be removed",
     async () => ((await containersWithLabel(`pat-a-mat.session=${session.id}`)).length === 0 ? true : null),
-    { timeoutMs: 30_000, intervalMs: 100 },
+    { timeoutMs: 120_000, intervalMs: 100 },
   );
 });
 

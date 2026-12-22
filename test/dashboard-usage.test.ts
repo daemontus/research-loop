@@ -37,8 +37,8 @@ async function unlock(page: Page, url: string, token: string): Promise<void> {
   await page.goto(url, { waitUntil: "domcontentloaded" });
   await page.getByLabel("API token").fill(token);
   await page.getByRole("button", { name: "Unlock" }).click();
-  await page.getByTestId("launch-prompt").waitFor({ timeout: 20_000 });
-  await page.locator('[data-testid="connection-status"][data-status="live"]').waitFor({ timeout: 20_000 });
+  await page.getByTestId("launch-prompt").waitFor({ timeout: 60_000 });
+  await page.locator('[data-testid="connection-status"][data-status="live"]').waitFor({ timeout: 60_000 });
 }
 
 test("the overview, the Session page and the Usage page show the estimated cost; a price edit on the Providers page leaves recorded totals alone", async (t) => {
@@ -98,7 +98,7 @@ test("the overview, the Session page and the Usage page show the estimated cost;
 
   // -- the overview, unpriced ---------------------------------------------
   const unpricedRow = page.locator(`[data-testid="session"][data-session-id="${unpricedId}"]`);
-  await unpricedRow.waitFor({ timeout: 20_000 });
+  await unpricedRow.waitFor({ timeout: 60_000 });
   assert.equal((await unpricedRow.getByTestId("session-cost").textContent())?.trim(), "—");
   assert.equal((await unpricedRow.getByTestId("session-cost-note").textContent())?.trim(), "unpriced");
   assert.equal((await unpricedRow.getByTestId("session-tokens").textContent())?.trim(), "1,310 tokens");
@@ -106,7 +106,7 @@ test("the overview, the Session page and the Usage page show the estimated cost;
 
   // -- the Session page, unpriced -----------------------------------------
   await page.goto(`${daemon.url}/#/sessions/${unpricedId}`, { waitUntil: "domcontentloaded" });
-  await page.getByTestId("session-usage").waitFor({ timeout: 20_000 });
+  await page.getByTestId("session-usage").waitFor({ timeout: 60_000 });
   assert.equal((await page.getByTestId("session-usage-cost").textContent())?.trim(), "—");
   assert.match((await page.getByTestId("session-usage-cost-note").textContent()) ?? "", /\(unpriced\)/);
   assert.equal((await page.getByTestId("session-usage-tokens").textContent())?.trim(), "1,310 tokens");
@@ -117,13 +117,13 @@ test("the overview, the Session page and the Usage page show the estimated cost;
 
   // -- the Usage page, unpriced -------------------------------------------
   await page.getByTestId("nav-usage").click();
-  await page.getByTestId("usage-total").waitFor({ timeout: 20_000 });
+  await page.getByTestId("usage-total").waitFor({ timeout: 60_000 });
   assert.equal((await page.getByTestId("usage-total-requests").textContent())?.trim(), "2 requests");
   assert.equal((await page.getByTestId("usage-total-cost").textContent())?.trim(), "—");
   assert.match((await page.getByTestId("usage-total-cost-note").textContent()) ?? "", /\(unpriced\)/);
   const today = new Date().toISOString().slice(0, 10);
   const day = page.locator(`[data-testid="usage-day"][data-day="${today}"]`);
-  await day.waitFor({ timeout: 20_000 });
+  await day.waitFor({ timeout: 60_000 });
   assert.equal((await day.getByTestId("usage-day-cost").textContent())?.trim(), "— (unpriced)");
   assert.equal((await day.getByTestId("usage-day-tokens").textContent())?.trim(), "1,310 tokens");
 
@@ -142,7 +142,7 @@ test("the overview, the Session page and the Usage page show the estimated cost;
     "the Usage page to show the first priced cost",
     async () =>
       (await page.getByTestId("usage-total-cost").textContent())?.trim() === "$0.00525" ? true : null,
-    { timeoutMs: 30_000, intervalMs: 100 },
+    { timeoutMs: 60_000, intervalMs: 100 },
   );
   assert.equal((await page.getByTestId("usage-total-requests").textContent())?.trim(), "4 requests");
   assert.equal((await page.getByTestId("usage-total-tokens").textContent())?.trim(), "2,620 tokens");
@@ -169,7 +169,7 @@ test("the overview, the Session page and the Usage page show the estimated cost;
   // -- the overview: the priced Session's cost ----------------------------
   await page.getByTestId("nav-sessions").click();
   const row = page.locator(`[data-testid="session"][data-session-id="${sessionId}"]`);
-  await row.waitFor({ timeout: 20_000 });
+  await row.waitFor({ timeout: 60_000 });
   assert.equal((await row.getByTestId("session-cost").textContent())?.trim(), "$0.00525");
   assert.equal((await row.getByTestId("session-tokens").textContent())?.trim(), "1,310 tokens");
   assert.equal(await row.getByTestId("session-cost-note").count(), 0, "every request of this Session was priced");
@@ -179,7 +179,7 @@ test("the overview, the Session page and the Usage page show the estimated cost;
 
   // -- the Session page: the total and each Agent's -----------------------
   await page.goto(`${daemon.url}/#/sessions/${sessionId}`, { waitUntil: "domcontentloaded" });
-  await page.getByTestId("session-usage").waitFor({ timeout: 20_000 });
+  await page.getByTestId("session-usage").waitFor({ timeout: 60_000 });
   assert.equal((await page.getByTestId("session-usage-cost").textContent())?.trim(), "$0.00525");
   assert.equal((await page.getByTestId("session-usage-tokens").textContent())?.trim(), "1,310 tokens");
   assert.match((await page.getByTestId("session-usage-breakdown").textContent()) ?? "", /in 1,200 · out 110/);
@@ -193,12 +193,12 @@ test("the overview, the Session page and the Usage page show the estimated cost;
   // -- the Providers page: edit the price there ---------------------------
   await page.getByTestId("nav-providers").click();
   const faux = page.locator('[data-testid="provider"][data-provider-id="faux"]');
-  await faux.waitFor({ timeout: 20_000 });
+  await faux.waitFor({ timeout: 60_000 });
   await faux.getByRole("button", { name: "Edit" }).click();
   const editor = page.locator('[data-testid="provider-editor"][data-provider-id="faux"]');
-  await editor.waitFor({ timeout: 10_000 });
+  await editor.waitFor({ timeout: 60_000 });
   const model = editor.locator('[data-testid="provider-model"][data-model-id="m1"]');
-  await model.waitFor({ timeout: 10_000 });
+  await model.waitFor({ timeout: 60_000 });
   assert.match((await model.getByTestId("model-price").textContent()) ?? "", /in 3 · out 15 · cache read 0\.3/);
   await model.getByRole("button", { name: "Edit" }).click();
   assert.equal(await model.getByTestId("model-price-input").inputValue(), "3");
@@ -217,10 +217,10 @@ test("the overview, the Session page and the Usage page show the estimated cost;
 
   // The recorded totals are history: the price edit changed none of them.
   await page.getByTestId("nav-usage").click();
-  await page.getByTestId("usage-total").waitFor({ timeout: 20_000 });
+  await page.getByTestId("usage-total").waitFor({ timeout: 60_000 });
   assert.equal((await page.getByTestId("usage-total-cost").textContent())?.trim(), "$0.00525");
   await page.getByTestId("nav-sessions").click();
   const afterEdit = page.locator(`[data-testid="session"][data-session-id="${sessionId}"]`);
-  await afterEdit.waitFor({ timeout: 20_000 });
+  await afterEdit.waitFor({ timeout: 60_000 });
   assert.equal((await afterEdit.getByTestId("session-cost").textContent())?.trim(), "$0.00525");
 });

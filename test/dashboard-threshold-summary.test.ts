@@ -75,11 +75,11 @@ test("the launch form takes threshold-summary's X and N, and the Session and age
   await page.getByRole("button", { name: "Unlock" }).click();
 
   const prompt = page.getByTestId("launch-prompt");
-  await prompt.waitFor({ timeout: 10_000 });
+  await prompt.waitFor({ timeout: 60_000 });
   await prompt.fill("Read the numbers and report.");
   await page.getByTestId("launch-model").fill("faux/m1");
   const strategy = page.getByTestId("launch-slot-worker-compaction-strategy");
-  await strategy.waitFor({ timeout: 30_000 });
+  await strategy.waitFor({ timeout: 60_000 });
   const offered = await strategy.locator("option").allTextContents();
   assert.ok(
     offered.some((text) => text.includes("threshold-summary") && text.includes("needs a compaction model")),
@@ -92,8 +92,8 @@ test("the launch form takes threshold-summary's X and N, and the Session and age
   // defaults and bounds in the placeholder and the description beside them.
   const xInput = page.getByTestId("launch-slot-worker-compaction-option-thresholdPercent");
   const nInput = page.getByTestId("launch-slot-worker-compaction-option-oldestPercent");
-  await xInput.waitFor({ timeout: 10_000 });
-  await nInput.waitFor({ timeout: 10_000 });
+  await xInput.waitFor({ timeout: 60_000 });
+  await nInput.waitFor({ timeout: 60_000 });
   assert.equal(await xInput.getAttribute("placeholder"), "80 (default, 1–99)");
   assert.equal(await nInput.getAttribute("placeholder"), "50 (default, 1–99)");
   assert.equal(await xInput.getAttribute("min"), "1");
@@ -153,7 +153,7 @@ test("the launch form takes threshold-summary's X and N, and the Session and age
   // lists each Slot's resolved compaction, its options included.
   await page.evaluate(`window.location.hash = "#/sessions/${session.id}"`);
   const slots = page.getByTestId("session-slots");
-  await slots.waitFor({ timeout: 30_000 });
+  await slots.waitFor({ timeout: 60_000 });
   assert.equal(await slots.getAttribute("data-count"), "2");
   const worker = page.locator('[data-testid="session-slot"][data-slot="worker"]');
   const workerCompaction = worker.getByTestId("session-slot-compaction");
@@ -191,11 +191,11 @@ test("options left empty resolve to the strategy's defaults, and the form refuse
   await page.getByLabel("API token").fill(daemon.token);
   await page.getByRole("button", { name: "Unlock" }).click();
   const prompt = page.getByTestId("launch-prompt");
-  await prompt.waitFor({ timeout: 10_000 });
+  await prompt.waitFor({ timeout: 60_000 });
   await prompt.fill("Do the task.");
   await page.getByTestId("launch-model").fill("faux/m1");
   const strategy = page.getByTestId("launch-slot-worker-compaction-strategy");
-  await strategy.waitFor({ timeout: 30_000 });
+  await strategy.waitFor({ timeout: 60_000 });
   await strategy.selectOption("threshold-summary");
   await page.getByTestId("launch-slot-worker-compaction-model").fill("faux/m1");
   // X and N left empty: the daemon resolves the strategy's defaults.
@@ -219,10 +219,10 @@ test("options left empty resolve to the strategy's defaults, and the form refuse
   // browser refuses an out-of-range value before any request is made; the
   // daemon's own 400 invalid_compaction_option is tested over HTTP elsewhere.
   await page.goto(daemon.url, { waitUntil: "domcontentloaded" });
-  await page.getByTestId("launch-prompt").waitFor({ timeout: 10_000 });
+  await page.getByTestId("launch-prompt").waitFor({ timeout: 60_000 });
   await page.getByTestId("launch-slot-worker-compaction-strategy").selectOption("threshold-summary");
   const xInput = page.getByTestId("launch-slot-worker-compaction-option-thresholdPercent");
-  await xInput.waitFor({ timeout: 10_000 });
+  await xInput.waitFor({ timeout: 60_000 });
   await xInput.fill("250");
   assert.equal(
     await page.evaluate(

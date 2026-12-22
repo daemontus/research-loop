@@ -79,7 +79,7 @@ test("the Dashboard shows a multi-task Session's Subagent tree, live, and opens 
   await page.goto(daemon.url, { waitUntil: "domcontentloaded" });
   await page.getByLabel("API token").fill(daemon.token);
   await page.getByRole("button", { name: "Unlock" }).click();
-  await page.getByTestId("launch-prompt").waitFor({ timeout: 10_000 });
+  await page.getByTestId("launch-prompt").waitFor({ timeout: 60_000 });
 
   const launched = await postJson(`${daemon.url}/api/sessions`, daemon.token, {
     prompt: "Run a multi-task Session for the Subagent tree.",
@@ -91,7 +91,7 @@ test("the Dashboard shows a multi-task Session's Subagent tree, live, and opens 
   const session = sessionOf(launched.body);
 
   await page.goto(`${daemon.url}/#/sessions/${session.id}`, { waitUntil: "domcontentloaded" });
-  await page.getByTestId("subagent-tree").waitFor({ timeout: 30_000 });
+  await page.getByTestId("subagent-tree").waitFor({ timeout: 60_000 });
 
   // Watch the tree move live: poll the nodes until the three Subagents are
   // there and completed, remembering every status seen on the way.
@@ -163,12 +163,12 @@ test("the Dashboard shows a multi-task Session's Subagent tree, live, and opens 
   // A Subagent's own Agent link opens the nested Agent's transcript page.
   const reviewerLink = sa1.locator('[data-testid="subagent-agent-link"][data-agent-key="sa-1.reviewer"]');
   await reviewerLink.click();
-  await page.getByTestId("transcript-window").waitFor({ timeout: 30_000 });
+  await page.getByTestId("transcript-window").waitFor({ timeout: 60_000 });
   await waitFor(
     "the nested Agent's transcript to show its entries",
     async () => ((await page.getByTestId("transcript-entry").count()) > 0 ? true : null),
-    { timeoutMs: 30_000, intervalMs: 100 },
+    { timeoutMs: 60_000, intervalMs: 100 },
   );
-  await page.getByText("sa-1 verdict").first().waitFor({ timeout: 15_000 });
+  await page.getByText("sa-1 verdict").first().waitFor({ timeout: 60_000 });
   assert.ok(page.url().includes(`#/sessions/${session.id}/agents/sa-1.reviewer`), `the route is the nested Agent's: ${page.url()}`);
 });

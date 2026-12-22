@@ -89,7 +89,7 @@ test("the Dashboard launches a Session from a host path with a prompt file, and 
   await page.getByRole("button", { name: "Unlock" }).click();
 
   const prompt = page.getByTestId("launch-prompt");
-  await prompt.waitFor({ timeout: 10_000 });
+  await prompt.waitFor({ timeout: 60_000 });
 
   // All four Sandbox sources are offered, each with its own fields.
   const source = page.getByTestId("launch-source");
@@ -113,32 +113,32 @@ test("the Dashboard launches a Session from a host path with a prompt file, and 
   // The Settings page saves the Import roots.
   await page.getByTestId("nav-settings").click();
   const importRoots = page.getByTestId("import-roots");
-  await importRoots.waitFor({ timeout: 10_000 });
+  await importRoots.waitFor({ timeout: 60_000 });
   assert.equal(await importRoots.inputValue(), "", "no Import root is configured yet");
   await importRoots.fill(`${roots}\n`);
   await page.getByTestId("save-settings").click();
-  await page.getByTestId("settings-saved").waitFor({ timeout: 10_000 });
+  await page.getByTestId("settings-saved").waitFor({ timeout: 60_000 });
   assert.match((await page.getByTestId("import-roots-count").textContent()) ?? "", /1 Import root configured/);
 
   // A root that is not there is refused with a message, and nothing is stored.
   await importRoots.fill(path.join(dir, "not-there"));
   await page.getByTestId("save-settings").click();
-  await page.getByTestId("settings-error").waitFor({ timeout: 10_000 });
+  await page.getByTestId("settings-error").waitFor({ timeout: 60_000 });
   assert.match((await page.getByTestId("settings-error").textContent()) ?? "", /does not exist/);
   await importRoots.fill(roots);
   await page.getByTestId("save-settings").click();
-  await page.getByTestId("settings-saved").waitFor({ timeout: 10_000 });
+  await page.getByTestId("settings-saved").waitFor({ timeout: 60_000 });
 
   // Back to the launch form: a host-path source, and the prompt from a file.
   await page.getByTestId("nav-sessions").click();
-  await prompt.waitFor({ timeout: 10_000 });
+  await prompt.waitFor({ timeout: 60_000 });
   await page.getByTestId("launch-source").selectOption("host-path");
   await page.getByTestId("launch-host-path").fill(project);
   await page.getByTestId("launch-prompt-file").setInputFiles(promptFile);
   await waitFor(
     "the prompt file to fill the prompt field",
     async () => ((await prompt.inputValue()) === promptText ? true : null),
-    { timeoutMs: 10_000 },
+    { timeoutMs: 60_000 },
   );
   assert.equal(await prompt.inputValue(), promptText, "the prompt file filled the prompt field");
   assert.match((await page.getByTestId("launch-prompt-file-name").textContent()) ?? "", /task\.md/);
@@ -158,24 +158,24 @@ test("the Dashboard launches a Session from a host path with a prompt file, and 
     .locator('[data-testid="transcript-entry"]')
     .filter({ hasText: "hello from the host path" })
     .first()
-    .waitFor({ timeout: 30_000 });
+    .waitFor({ timeout: 60_000 });
   await page
     .locator('[data-testid="transcript-entry"]')
     .filter({ hasText: "Read seed.txt and write out/result.txt with what it says." })
     .first()
-    .waitFor({ timeout: 30_000 });
+    .waitFor({ timeout: 60_000 });
 
   // Final approval completes the Session, then the Sandbox is exported.
   await page.goto(`${daemon.url}/#/sessions/${sessionId}`, { waitUntil: "domcontentloaded" });
-  await page.getByTestId("give-final-approval").waitFor({ timeout: 30_000 });
+  await page.getByTestId("give-final-approval").waitFor({ timeout: 60_000 });
   await page.getByTestId("give-final-approval").click();
   await page
     .getByTestId("session-status")
     .filter({ hasText: /\bcompleted\b/ })
     .first()
-    .waitFor({ timeout: 30_000 });
+    .waitFor({ timeout: 60_000 });
   const [download] = await Promise.all([
-    page.waitForEvent("download", { timeout: 30_000 }),
+    page.waitForEvent("download", { timeout: 60_000 }),
     page.getByTestId("export-session").click(),
   ]);
   assert.equal(download.suggestedFilename(), `pat-a-mat-${sessionId}.tar`);

@@ -43,12 +43,12 @@ test("the Dashboard lists, edits, resets, creates and deletes Agent definitions,
   await page.goto(daemon.url, { waitUntil: "domcontentloaded" });
   await page.getByLabel("API token").fill(daemon.token);
   await page.getByRole("button", { name: "Unlock" }).click();
-  await page.getByTestId("launch-prompt").waitFor({ timeout: 10_000 });
+  await page.getByTestId("launch-prompt").waitFor({ timeout: 60_000 });
 
   // The Agent definitions page lists the five bundled definitions with their Roles.
   await page.getByTestId("nav-agents").click();
-  await page.getByTestId("agents-panel").waitFor({ timeout: 10_000 });
-  await page.locator('[data-testid="agent-definition"][data-definition-id="integration-worker"]').waitFor({ timeout: 10_000 });
+  await page.getByTestId("agents-panel").waitFor({ timeout: 60_000 });
+  await page.locator('[data-testid="agent-definition"][data-definition-id="integration-worker"]').waitFor({ timeout: 60_000 });
   const rows = page.locator('[data-testid="agent-definition"]');
   assert.equal(await rows.count(), 5, "the five bundled definitions are listed");
   const roles: Record<string, string | null> = {};
@@ -70,7 +70,7 @@ test("the Dashboard lists, edits, resets, creates and deletes Agent definitions,
   // reset (bundled) but not deleted.
   const reviewerRow = page.locator('[data-testid="agent-definition"][data-definition-id="reviewer"]');
   await reviewerRow.getByTestId("agent-definition-open").click();
-  await page.getByTestId("agent-editor").waitFor({ timeout: 10_000 });
+  await page.getByTestId("agent-editor").waitFor({ timeout: 60_000 });
   assert.equal(await page.getByTestId("agent-name").inputValue(), "General Reviewer");
   assert.equal(await page.getByTestId("agent-role").inputValue(), "reviewer");
   const doctrine = await page.getByTestId("agent-body").inputValue();
@@ -108,7 +108,7 @@ test("the Dashboard lists, edits, resets, creates and deletes Agent definitions,
   await page.getByTestId("agent-role").selectOption("reviewer");
   await page.getByTestId("agent-body").fill("You are DASH_CUSTOM_REVIEWER_MARKER, a Rust reviewer.");
   await page.getByTestId("save-agent-definition").click();
-  await page.locator('[data-testid="agent-definition"][data-definition-id="rust-reviewer"]').waitFor({ timeout: 10_000 });
+  await page.locator('[data-testid="agent-definition"][data-definition-id="rust-reviewer"]').waitFor({ timeout: 60_000 });
   assert.equal(
     await page.locator('[data-testid="agent-definition"][data-definition-id="rust-reviewer"]').getAttribute("data-bundled"),
     "false",
@@ -116,8 +116,8 @@ test("the Dashboard lists, edits, resets, creates and deletes Agent definitions,
 
   // Launch a Session from the overview with the reviewer Slot bound to it.
   await page.getByTestId("nav-sessions").click();
-  await page.getByTestId("launch-prompt").waitFor({ timeout: 10_000 });
-  await page.getByTestId("launch-slot-reviewer").waitFor({ timeout: 10_000 });
+  await page.getByTestId("launch-prompt").waitFor({ timeout: 60_000 });
+  await page.getByTestId("launch-slot-reviewer").waitFor({ timeout: 60_000 });
   // The selects offer only definitions of the Slot's Role.
   await waitFor("the reviewer definition option", async () =>
     (await page.getByTestId("launch-slot-reviewer-definition").locator('option[value="rust-reviewer"]').count()) === 1
@@ -180,7 +180,7 @@ test("the Dashboard lists, edits, resets, creates and deletes Agent definitions,
   assert.equal(aborted.status, 200, JSON.stringify(aborted.body));
   await page.getByTestId("nav-agents").click();
   await page.locator('[data-testid="agent-definition"][data-definition-id="rust-reviewer"]').getByTestId("agent-definition-open").click();
-  await page.getByTestId("agent-editor").waitFor({ timeout: 10_000 });
+  await page.getByTestId("agent-editor").waitFor({ timeout: 60_000 });
   await page.getByTestId("delete-agent-definition").click();
   await waitFor("the deleted definition to leave the list", async () =>
     (await page.locator('[data-testid="agent-definition"][data-definition-id="rust-reviewer"]').count()) === 0 ? true : null,

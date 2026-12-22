@@ -138,7 +138,7 @@ test("a Tier selection uses that Tier's bindings, and a child without a Tier inh
     reviewer: { definition: "loose-reviewer", model: "faux/m2" },
   });
 
-  const finished = await waitForStatus(daemon, session.id, ["completed", "failed"], 120_000);
+  const finished = await waitForStatus(daemon, session.id, ["completed", "failed"], 240_000);
   assert.equal(finished.status, "completed", `the Session failed: ${finished.error ?? ""}`);
   // Only the two legal proposals became Subagents; no Checkpoint was frozen
   // for a refused one.

@@ -52,20 +52,20 @@ test("the Dashboard adds, pins and removes a local skill, and launches a Session
   await page.goto(daemon.url, { waitUntil: "domcontentloaded" });
   await page.getByLabel("API token").fill(daemon.token);
   await page.getByRole("button", { name: "Unlock" }).click();
-  await page.getByTestId("launch-prompt").waitFor({ timeout: 10_000 });
+  await page.getByTestId("launch-prompt").waitFor({ timeout: 60_000 });
 
   // With no skill installed the launch form says so.
-  await page.getByTestId("launch-skills-empty").waitFor({ timeout: 10_000 });
+  await page.getByTestId("launch-skills-empty").waitFor({ timeout: 60_000 });
   assert.equal(await page.getByTestId("launch-skills").count(), 0);
 
   // The Skill library page starts empty.
   await page.getByTestId("nav-skills").click();
-  await page.getByTestId("skills-empty").waitFor({ timeout: 10_000 });
+  await page.getByTestId("skills-empty").waitFor({ timeout: 60_000 });
 
   // A bad folder is refused with a clear error and leaves the library empty.
   await page.getByTestId("skill-local-path").fill(path.join(dir, "not-a-folder"));
   await page.getByTestId("add-local-skill").click();
-  await page.getByTestId("skills-error").waitFor({ timeout: 10_000 });
+  await page.getByTestId("skills-error").waitFor({ timeout: 60_000 });
   assert.match((await page.getByTestId("skills-error").textContent()) ?? "", /there is no folder/);
   assert.equal(await page.locator('[data-testid="skill"]').count(), 0);
 
@@ -73,7 +73,7 @@ test("the Dashboard adds, pins and removes a local skill, and launches a Session
   await page.getByTestId("skill-local-path").fill(folder);
   await page.getByTestId("add-local-skill").click();
   const row = page.locator('[data-testid="skill"][data-skill-name="demo-skill"]');
-  await row.waitFor({ timeout: 10_000 });
+  await row.waitFor({ timeout: 60_000 });
   assert.equal((await row.getByTestId("skill-name").textContent()) ?? "", "demo-skill");
   assert.match((await row.getByTestId("skill-description").textContent()) ?? "", /The demo skill: how to demo in the browser\./);
   assert.match((await row.getByTestId("skill-source").textContent()) ?? "", new RegExp(`local folder ${folder.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}`));
@@ -84,7 +84,7 @@ test("the Dashboard adds, pins and removes a local skill, and launches a Session
 
   // Pin it: the badge appears and the button flips.
   await row.getByTestId("pin-skill").click();
-  await row.getByTestId("skill-pinned").waitFor({ timeout: 10_000 });
+  await row.getByTestId("skill-pinned").waitFor({ timeout: 60_000 });
   assert.match((await row.getByTestId("pin-skill").textContent()) ?? "", /Unpin/);
   assert.match((await page.getByTestId("skills-notice").textContent()) ?? "", /Pinned demo-skill/);
 
@@ -94,21 +94,21 @@ test("the Dashboard adds, pins and removes a local skill, and launches a Session
     (await row.getByTestId("skill-pinned").count()) === 0 ? true : null,
   );
   await row.getByTestId("pin-skill").click();
-  await row.getByTestId("skill-pinned").waitFor({ timeout: 10_000 });
+  await row.getByTestId("skill-pinned").waitFor({ timeout: 60_000 });
 
   // Remove it: the row goes and the page is empty again.
   await row.getByTestId("remove-skill").click();
-  await page.getByTestId("skills-empty").waitFor({ timeout: 10_000 });
+  await page.getByTestId("skills-empty").waitFor({ timeout: 60_000 });
   assert.deepEqual((await getJson(`${daemon.url}/api/skills`, daemon.token)).body, { skills: [] });
 
   // Add it back (unpinned this time), then launch with it.
   await page.getByTestId("skill-local-path").fill(folder);
   await page.getByTestId("add-local-skill").click();
-  await page.locator('[data-testid="skill"][data-skill-name="demo-skill"]').waitFor({ timeout: 10_000 });
+  await page.locator('[data-testid="skill"][data-skill-name="demo-skill"]').waitFor({ timeout: 60_000 });
 
   await page.getByTestId("nav-sessions").click();
   const select = page.getByTestId("launch-skills");
-  await select.waitFor({ timeout: 10_000 });
+  await select.waitFor({ timeout: 60_000 });
   await select.selectOption("demo-skill");
   await page.getByTestId("launch-prompt").fill("Use the demo skill.");
   await page.getByTestId("launch-model").fill("faux/m1");

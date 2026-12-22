@@ -63,7 +63,7 @@ test("the Dashboard pauses, resumes and aborts a Session from its buttons", asyn
 
   // Launch a Session from the form; the Session page opens.
   const prompt = page.getByTestId("launch-prompt");
-  await prompt.waitFor({ timeout: 10_000 });
+  await prompt.waitFor({ timeout: 60_000 });
   await prompt.fill("Write notes.txt with a greeting.");
   await page.getByTestId("launch-model").fill("faux/m1");
   await page.getByRole("button", { name: "Launch" }).click();
@@ -77,26 +77,26 @@ test("the Dashboard pauses, resumes and aborts a Session from its buttons", asyn
 
   // Pause: the badge appears, Resume replaces Pause, Abort stays.
   await pause.click();
-  await page.getByTestId("session-paused").waitFor({ timeout: 10_000 });
+  await page.getByTestId("session-paused").waitFor({ timeout: 60_000 });
   assert.match((await page.getByTestId("session-paused").textContent()) ?? "", /paused/);
-  await page.getByTestId("resume-session").waitFor({ timeout: 10_000 });
+  await page.getByTestId("resume-session").waitFor({ timeout: 60_000 });
   assert.equal(await page.getByTestId("pause-session").count(), 0, "Pause is gone while the Session is paused");
   assert.equal(await page.getByTestId("abort-session").count(), 1, "a paused Session can still be aborted");
 
   // Resume: Pause comes back and the paused badge goes.
   await page.getByTestId("resume-session").click();
-  await page.getByTestId("pause-session").waitFor({ timeout: 10_000 });
+  await page.getByTestId("pause-session").waitFor({ timeout: 60_000 });
   assert.equal(await page.getByTestId("session-paused").count(), 0);
 
   // Pause again, then abort it while paused: the Session ends in `aborted`.
   await page.getByTestId("pause-session").click();
-  await page.getByTestId("resume-session").waitFor({ timeout: 10_000 });
+  await page.getByTestId("resume-session").waitFor({ timeout: 60_000 });
   await page.getByTestId("abort-session").click();
   await page
     .getByTestId("session-status")
     .filter({ hasText: /\baborted\b/ })
     .first()
-    .waitFor({ timeout: 30_000 });
+    .waitFor({ timeout: 60_000 });
   assert.equal(await page.getByTestId("pause-session").count(), 0, "no Pause once the Session is over");
   assert.equal(await page.getByTestId("resume-session").count(), 0, "no Resume once the Session is over");
   assert.equal(await page.getByTestId("abort-session").count(), 0, "no Abort once the Session is over");
@@ -105,7 +105,7 @@ test("the Dashboard pauses, resumes and aborts a Session from its buttons", asyn
   // Back to the overview: the Session is listed as aborted.
   await page.goto(daemon.url, { waitUntil: "domcontentloaded" });
   const listed = page.getByTestId("session").first();
-  await listed.waitFor({ timeout: 10_000 });
+  await listed.waitFor({ timeout: 60_000 });
   assert.match((await listed.getByTestId("session-status").textContent()) ?? "", /aborted/);
   assert.ok(!page.url().includes(daemon.token), "the token is never in the page URL");
 });

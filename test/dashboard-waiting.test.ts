@@ -49,7 +49,7 @@ test("an Agent that is waiting shows as waiting on the Session page, and wakes l
 
   // Launch a one-shot Session from the form: it opens the worker's transcript.
   const prompt = page.getByTestId("launch-prompt");
-  await prompt.waitFor({ timeout: 10_000 });
+  await prompt.waitFor({ timeout: 60_000 });
   await prompt.fill("Wait for a message from the Operator, then submit.");
   await page.getByTestId("launch-model").fill("faux/m1");
   await page.getByRole("button", { name: "Launch" }).click();
@@ -79,7 +79,7 @@ test("an Agent that is waiting shows as waiting on the Session page, and wakes l
     return /worker \(waiting\)/.test(text) ? true : null;
   }, { timeoutMs: 60_000, intervalMs: 100 });
   await page.goto(`${daemon.url}/#/sessions/${sessionId}`, { waitUntil: "domcontentloaded" });
-  await page.getByTestId("agent-status-worker").waitFor({ timeout: 30_000 });
+  await page.getByTestId("agent-status-worker").waitFor({ timeout: 60_000 });
 
   // The Operator's message wakes it: the badge and the line change live, with
   // no reload — the page follows the Session's events.

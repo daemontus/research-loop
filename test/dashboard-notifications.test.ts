@@ -126,8 +126,8 @@ async function unlock(page: Page, url: string, token: string): Promise<void> {
   await page.goto(url, { waitUntil: "domcontentloaded" });
   await page.getByLabel("API token").fill(token);
   await page.getByRole("button", { name: "Unlock" }).click();
-  await page.getByTestId("launch-prompt").waitFor({ timeout: 20_000 });
-  await page.locator('[data-testid="connection-status"][data-status="live"]').waitFor({ timeout: 20_000 });
+  await page.getByTestId("launch-prompt").waitFor({ timeout: 60_000 });
+  await page.locator('[data-testid="connection-status"][data-status="live"]').waitFor({ timeout: 60_000 });
 }
 
 /** The two-turn faux script of a Session that reaches Final approval. */
@@ -196,7 +196,7 @@ test("the Gmail preset, the write-only SMTP password, the launch recipients, the
 
   // -- the settings page: the Gmail preset and the write-only password ----
   await page.getByTestId("nav-settings").click();
-  await page.getByTestId("smtp-operator-email").waitFor({ timeout: 10_000 });
+  await page.getByTestId("smtp-operator-email").waitFor({ timeout: 60_000 });
   await page.getByTestId("smtp-operator-email").fill(OWNER);
   await page.getByTestId("gmail-preset").click();
   assert.equal(await page.getByTestId("smtp-host").inputValue(), "smtp.gmail.com", "the preset fills the server");
@@ -214,7 +214,7 @@ test("the Gmail preset, the write-only SMTP password, the launch recipients, the
   assert.equal(await page.getByTestId("smtp-password").inputValue(), "", "the password field starts empty");
   await page.getByTestId("smtp-password").fill(SMTP_PASSWORD);
   await page.getByTestId("save-settings").click();
-  await page.getByTestId("settings-saved").waitFor({ timeout: 10_000 });
+  await page.getByTestId("settings-saved").waitFor({ timeout: 60_000 });
 
   // The password is gone from the page — write-only — and a Secret is stored.
   assert.equal(await page.getByTestId("smtp-password").inputValue(), "", "the password field is cleared on save");
@@ -232,24 +232,24 @@ test("the Gmail preset, the write-only SMTP password, the launch recipients, the
   assert.equal(JSON.stringify(secrets).includes(SMTP_PASSWORD), false);
   // A reload shows the stored settings and still no password.
   await page.reload({ waitUntil: "domcontentloaded" });
-  await page.getByTestId("smtp-operator-email").waitFor({ timeout: 10_000 });
+  await page.getByTestId("smtp-operator-email").waitFor({ timeout: 60_000 });
   await page.getByTestId("smtp-host").fill("127.0.0.1"); // the reload lands on the overview; go back to settings
   await page.goto(`${daemon.url}/#/settings`, { waitUntil: "domcontentloaded" });
-  await page.getByTestId("smtp-operator-email").waitFor({ timeout: 10_000 });
+  await page.getByTestId("smtp-operator-email").waitFor({ timeout: 60_000 });
   assert.equal(await page.getByTestId("smtp-password").inputValue(), "", "the password is never shown again");
   assert.equal(await page.getByTestId("smtp-operator-email").inputValue(), OWNER);
 
   // -- the inbox page: turn browser notifications on ------------------------
   await page.getByTestId("nav-inbox").click();
-  await page.getByTestId("inbox-empty").waitFor({ timeout: 10_000 });
+  await page.getByTestId("inbox-empty").waitFor({ timeout: 60_000 });
   assert.equal(await page.getByTestId("inbox-count").textContent(), "Nothing needs you");
   await page.getByTestId("enable-browser-notifications").click();
-  await page.locator('[data-testid="browser-notifications-status"][data-state="on"]').waitFor({ timeout: 10_000 });
+  await page.locator('[data-testid="browser-notifications-status"][data-state="on"]').waitFor({ timeout: 60_000 });
 
   // -- the launch form: the recipients field, defaulting to the Operator -----
   await page.getByTestId("nav-sessions").click();
   const prompt = page.getByTestId("launch-prompt");
-  await prompt.waitFor({ timeout: 10_000 });
+  await prompt.waitFor({ timeout: 60_000 });
   // The launch form reads the setting when it opens: wait for it to arrive.
   await until("the recipients placeholder to show the Operator's address", async () =>
     (await page.getByTestId("launch-recipients").getAttribute("placeholder")) === OWNER ? true : null,
@@ -292,7 +292,7 @@ test("the Gmail preset, the write-only SMTP password, the launch recipients, the
     true,
     "the notification closes itself once it was clicked",
   );
-  await page.getByTestId("session-status").first().waitFor({ timeout: 20_000 });
+  await page.getByTestId("session-status").first().waitFor({ timeout: 60_000 });
 
   // The header badge counts it, and the Session's recipients are shown.
   await until("the inbox badge to show one item", async () =>
@@ -310,12 +310,12 @@ test("the Gmail preset, the write-only SMTP password, the launch recipients, the
 
   // -- the inbox: give Final approval from the inbox item -------------------
   await page.getByTestId("inbox-badge").click();
-  await page.getByTestId("inbox-item").waitFor({ timeout: 10_000 });
+  await page.getByTestId("inbox-item").waitFor({ timeout: 60_000 });
   assert.equal((await page.getByTestId("inbox-count").textContent()) ?? "", "1 item needs you");
   assert.equal(await page.getByTestId("inbox-item").getAttribute("data-kind"), "final_approval_needed");
   assert.match((await page.getByTestId("inbox-item-title").textContent()) ?? "", /Final approval needed/);
   await page.getByTestId("inbox-give-final-approval").click();
-  await page.getByTestId("inbox-empty").waitFor({ timeout: 30_000 });
+  await page.getByTestId("inbox-empty").waitFor({ timeout: 60_000 });
   assert.equal(await page.getByTestId("inbox-count").textContent(), "Nothing needs you");
   const finishNote = await waitForBrowserNotification(page, /^Session finished: Dashboard notifications run$/);
   assert.match(finishNote.body, /completed/);
@@ -407,7 +407,7 @@ test("the disk guard and crash notices reach the Owner only, and the inbox clear
   await unlock(page, daemon.url, token);
   await page.getByTestId("nav-inbox").click();
   await page.getByTestId("enable-browser-notifications").click();
-  await page.locator('[data-testid="browser-notifications-status"][data-state="on"]').waitFor({ timeout: 10_000 });
+  await page.locator('[data-testid="browser-notifications-status"][data-state="on"]').waitFor({ timeout: 60_000 });
 
   // A Session that is still working: its recipients are the Owner's default.
   const launched = await postJson(`${daemon.url}/api/sessions`, token, {
@@ -440,7 +440,7 @@ test("the disk guard and crash notices reach the Owner only, and the inbox clear
     const kinds = inbox.items.map((item) => item.kind).sort();
     return kinds.length === 2 && kinds[0] === "disk_guard" && kinds[1] === "session_blocked" ? inbox : null;
   });
-  await page.getByTestId("inbox-item").first().waitFor({ timeout: 10_000 });
+  await page.getByTestId("inbox-item").first().waitFor({ timeout: 60_000 });
   assert.equal(await page.getByTestId("inbox-item").count(), 2);
   assert.equal((await page.getByTestId("inbox-count").textContent()) ?? "", "2 items need you");
 
@@ -469,7 +469,7 @@ test("the disk guard and crash notices reach the Owner only, and the inbox clear
   // Resuming the Session clears the blocked item; the Session carries on.
   const resumed = await postJson(`${daemon.url}/api/sessions/${sessionId}/resume`, token, {});
   assert.equal(resumed.status, 200, JSON.stringify(resumed.body));
-  await page.getByTestId("inbox-empty").waitFor({ timeout: 30_000 });
+  await page.getByTestId("inbox-empty").waitFor({ timeout: 60_000 });
   assert.equal(await page.getByTestId("inbox-count").textContent(), "Nothing needs you");
   let current = "";
   await until("the resumed Session to finish", async () => {
@@ -487,7 +487,7 @@ test("the disk guard and crash notices reach the Owner only, and the inbox clear
   const crashNote = await waitForBrowserNotification(page, /^The Factory stopped unexpectedly$/);
   assert.match(crashNote.body, /did not shut down cleanly/);
   const crashItem = page.locator('[data-testid="inbox-item"][data-kind="crash"]');
-  await crashItem.waitFor({ timeout: 10_000 });
+  await crashItem.waitFor({ timeout: 60_000 });
   await crashItem.getByTestId("inbox-dismiss").click();
   await until("the crash item to leave the inbox", async () => {
     const inbox = (await getJson(`${daemon.url}/api/inbox`, token)).body as InboxResponse;

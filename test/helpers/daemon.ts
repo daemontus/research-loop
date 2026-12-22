@@ -133,8 +133,8 @@ export async function startDaemonProcess(
     // seconds, so the bound is generous (ticket 16 lost a run to 20 s).
     const timer = setTimeout(() => {
       child.kill("SIGKILL");
-      reject(new Error(`the daemon did not start in 60 s. Output:\n${output}`));
-    }, 60_000);
+      reject(new Error(`the daemon did not start in 120 s. Output:\n${output}`));
+    }, 120_000);
     const onData = (chunk: Buffer): void => {
       output += chunk.toString("utf8");
       const match = /^listening on (http:\/\/\S+)$/m.exec(output);
@@ -307,9 +307,10 @@ export async function completeSetup(daemon: { url: string; token: string }): Pro
  * Poll `probe` until it returns something other than null; fail loudly on
  * timeout. Every poll is one cheap call (an HTTP request, a file read, a
  * `podman ps`), so the bound only decides how long a genuinely stuck test
- * waits before it fails: two minutes, because a Session that starts rootless
- * Podman Containers through the faux Provider has taken over a minute on this
- * shared host at load 20+ (see `docs/v2/PROGRESS.md` → R1). It is a deadline
+ * waits before it fails: four minutes (R3; it was two), because a Session that
+ * starts rootless Podman Containers through the faux Provider has taken over a
+ * minute on this shared host at load 20+ and a stalled host has stretched a
+ * whole run fourfold (see `docs/v2/PROGRESS.md` → R1 and R3). It is a deadline
  * for a condition, never a substitute for one — a test that needs to know
  * *that* something happened waits for it, however long it takes.
  */
@@ -318,7 +319,7 @@ export async function waitFor<T>(
   probe: () => Promise<T | null>,
   options: { timeoutMs?: number; intervalMs?: number } = {},
 ): Promise<T> {
-  const timeoutMs = options.timeoutMs ?? 120_000;
+  const timeoutMs = options.timeoutMs ?? 240_000;
   const intervalMs = options.intervalMs ?? 200;
   const deadline = Date.now() + timeoutMs;
   let lastError: unknown = null;

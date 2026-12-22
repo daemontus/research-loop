@@ -92,7 +92,7 @@ function fileExists(file: string): boolean {
 
 /** Wait until a path exists. */
 async function waitForFile(what: string, file: string): Promise<void> {
-  await waitFor(what, async () => (fileExists(file) ? true : null), { timeoutMs: 60_000, intervalMs: 50 });
+  await waitFor(what, async () => (fileExists(file) ? true : null), { timeoutMs: 120_000, intervalMs: 50 });
 }
 
 test("a paused Session stays paused across a crash and completes with no repeated turns", async (t) => {
@@ -165,7 +165,7 @@ test("a paused Session stays paused across a crash and completes with no repeate
       const worker = await transcriptOf(daemon, session.id, "worker");
       return toolResults(worker, "write_file").length >= 1 ? true : null;
     },
-    { timeoutMs: 60_000, intervalMs: 50 },
+    { timeoutMs: 120_000, intervalMs: 50 },
   );
   await settle(1_000);
   assert.equal(readTrace(trace).length, requestsWhilePaused, "no new model request while paused");
@@ -564,7 +564,7 @@ test("a crash with Overlay and Review views mounted leaves no stale mount: the n
       }
       return null;
     },
-    { timeoutMs: 60_000, intervalMs: 50 },
+    { timeoutMs: 120_000, intervalMs: 50 },
   );
   const mountsBefore = fuseMountsUnder(home);
   assert.ok(
@@ -598,7 +598,7 @@ test("a crash with Overlay and Review views mounted leaves no stale mount: the n
   await waitFor(
     "the orphaned Review view directory to be cleaned up",
     async () => (!fs.existsSync(oldViewDir) ? true : null),
-    { timeoutMs: 30_000, intervalMs: 50 },
+    { timeoutMs: 120_000, intervalMs: 50 },
   );
   assert.equal(
     fuseMountsUnder(home).some((point) => point.startsWith(oldViewDir)),

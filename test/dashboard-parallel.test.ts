@@ -80,7 +80,7 @@ test("the Dashboard shows two sibling Subagents of one proposal at once, live, w
   await page.goto(daemon.url, { waitUntil: "domcontentloaded" });
   await page.getByLabel("API token").fill(daemon.token);
   await page.getByRole("button", { name: "Unlock" }).click();
-  await page.getByTestId("launch-prompt").waitFor({ timeout: 10_000 });
+  await page.getByTestId("launch-prompt").waitFor({ timeout: 60_000 });
 
   const launched = await postJson(`${daemon.url}/api/sessions`, daemon.token, {
     prompt: "Run a multi-task Session with two children at once.",
@@ -92,7 +92,7 @@ test("the Dashboard shows two sibling Subagents of one proposal at once, live, w
   const session = sessionOf(launched.body);
 
   await page.goto(`${daemon.url}/#/sessions/${session.id}`, { waitUntil: "domcontentloaded" });
-  await page.getByTestId("subagent-tree").waitFor({ timeout: 30_000 });
+  await page.getByTestId("subagent-tree").waitFor({ timeout: 60_000 });
 
   // Watch the tree live: both siblings are rendered, and both passed through
   // their own states before they completed.

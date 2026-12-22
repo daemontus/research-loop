@@ -69,7 +69,7 @@ test("the Dashboard launches a Session from the form, takes Final approval and s
 
   // The launch form asks for a prompt and a model, nothing else.
   const prompt = page.getByTestId("launch-prompt");
-  await prompt.waitFor({ timeout: 10_000 });
+  await prompt.waitFor({ timeout: 60_000 });
   assert.equal(await page.getByTestId("launch-model").count(), 1);
   await prompt.fill("Write notes.txt with a greeting.");
   await page.getByTestId("launch-model").fill("faux/m1");
@@ -88,18 +88,18 @@ test("the Dashboard launches a Session from the form, takes Final approval and s
     .getByTestId("session-status")
     .filter({ hasText: /\bcompleted\b/ })
     .first()
-    .waitFor({ timeout: 30_000 });
+    .waitFor({ timeout: 60_000 });
   assert.equal(await page.getByTestId("give-final-approval").count(), 0, "no approval button once completed");
 
   // The worker's transcript shows every message, in order.
   await page.getByTestId("agent-link-worker").click();
   const entries = page.getByTestId("transcript-entry");
-  await entries.first().waitFor({ timeout: 30_000 });
+  await entries.first().waitFor({ timeout: 60_000 });
   await page
     .locator('[data-testid="transcript-entry"]')
     .filter({ hasText: "wrote notes.txt (25 bytes)" })
     .first()
-    .waitFor({ timeout: 30_000 });
+    .waitFor({ timeout: 60_000 });
   const transcript = await entries.allTextContents();
   const joined = transcript.join("\n");
   assert.ok(transcript.length >= 6, `the transcript holds the conversation: ${transcript.length} entries`);
@@ -115,6 +115,6 @@ test("the Dashboard launches a Session from the form, takes Final approval and s
   // Back to the overview: the Session is listed as completed.
   await page.goto(daemon.url, { waitUntil: "domcontentloaded" });
   const listed = page.getByTestId("session").first();
-  await listed.waitFor({ timeout: 10_000 });
+  await listed.waitFor({ timeout: 60_000 });
   assert.match((await listed.getByTestId("session-status").textContent()) ?? "", /completed/);
 });

@@ -51,7 +51,7 @@ test("the Dashboard creates, builds and edits an Environment and launches a Sess
   await page.goto(daemon.url, { waitUntil: "domcontentloaded" });
   await page.getByLabel("API token").fill(daemon.token);
   await page.getByRole("button", { name: "Unlock" }).click();
-  await page.getByTestId("launch-prompt").waitFor({ timeout: 10_000 });
+  await page.getByTestId("launch-prompt").waitFor({ timeout: 60_000 });
 
   // The launch form offers the built-in default Environment to begin with.
   const launchEnvironment = page.getByTestId("launch-environment");
@@ -64,7 +64,7 @@ test("the Dashboard creates, builds and edits an Environment and launches a Sess
   // the editor, without a Delete button.
   await page.getByTestId("nav-environments").click();
   const defaultRow = page.locator('[data-testid="environment"][data-environment-id="default"]');
-  await defaultRow.waitFor({ timeout: 10_000 });
+  await defaultRow.waitFor({ timeout: 60_000 });
   assert.equal(await page.getByTestId("delete-environment").count(), 0, "the built-in default cannot be deleted");
 
   // Create an Environment from a minimal Dockerfile.
@@ -75,7 +75,7 @@ test("the Dashboard creates, builds and edits an Environment and launches a Sess
   await page.getByTestId("environment-description").fill(DESCRIPTION);
   await page.getByTestId("environment-cache-paths").fill("/sandbox/target\n");
   await page.getByTestId("save-environment").click();
-  await page.locator('[data-testid="environment"][data-environment-id="browser"]').waitFor({ timeout: 10_000 });
+  await page.locator('[data-testid="environment"][data-environment-id="browser"]').waitFor({ timeout: 60_000 });
 
   const created = await getJson(`${daemon.url}/api/environments/browser`, daemon.token);
   assert.equal(created.status, 200);
@@ -87,7 +87,7 @@ test("the Dashboard creates, builds and edits an Environment and launches a Sess
 
   // Build it: the log streams into the page and the Environment ends up built.
   await page.getByTestId("build-environment").click();
-  await page.getByTestId("environment-build-log").waitFor({ timeout: 10_000 });
+  await page.getByTestId("environment-build-log").waitFor({ timeout: 60_000 });
   await waitFor(
     "the build log to say the image was built",
     async () => {
@@ -107,7 +107,7 @@ test("the Dashboard creates, builds and edits an Environment and launches a Sess
   // Edit the description and save it.
   await page.getByTestId("environment-description").fill(`${DESCRIPTION} Edited in the browser.`);
   await page.getByTestId("save-environment").click();
-  await page.getByTestId("environment-notice").waitFor({ timeout: 10_000 });
+  await page.getByTestId("environment-notice").waitFor({ timeout: 60_000 });
   const edited = (await getJson(`${daemon.url}/api/environments/browser`, daemon.token)).body as {
     description: string;
     built: boolean;
@@ -118,7 +118,7 @@ test("the Dashboard creates, builds and edits an Environment and launches a Sess
   // Back to the launch form: the new Environment is offered and is chosen.
   await page.getByTestId("nav-sessions").click();
   const prompt = page.getByTestId("launch-prompt");
-  await prompt.waitFor({ timeout: 10_000 });
+  await prompt.waitFor({ timeout: 60_000 });
   await waitFor("the new Environment in the launch form", async () =>
     (await page.locator('[data-testid="launch-environment"] option[value="browser"]').count()) === 1 ? true : null,
   );
@@ -159,9 +159,9 @@ test("the Dashboard creates, builds and edits an Environment and launches a Sess
   // Deleting an Environment from the page removes it from the list.
   await page.getByTestId("nav-environments").click();
   const row = page.locator('[data-testid="environment"][data-environment-id="browser"]');
-  await row.waitFor({ timeout: 10_000 });
+  await row.waitFor({ timeout: 60_000 });
   await row.locator("button").click();
-  await page.getByTestId("delete-environment").waitFor({ timeout: 10_000 });
+  await page.getByTestId("delete-environment").waitFor({ timeout: 60_000 });
   await page.getByTestId("delete-environment").click();
   await waitFor("the Environment to be gone from the page", async () =>
     (await page.locator('[data-testid="environment"][data-environment-id="browser"]').count()) === 0 ? true : null,

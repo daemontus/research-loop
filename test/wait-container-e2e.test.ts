@@ -49,7 +49,7 @@ async function waitForAgent(
   slot: string,
   label: string,
   condition: (agent: Session["agents"][number]) => boolean,
-  timeoutMs = 60_000,
+  timeoutMs = 120_000,
 ): Promise<void> {
   await waitFor(
     `the ${slot} of ${sessionId} to be ${label}`,
@@ -86,14 +86,17 @@ test("a waiting Agent's Container stops after the idle grace and starts again on
         { toolCalls: [{ id: "w1", name: "wait", arguments: { for: ["human_message"] } }] },
         // 3: after the wake the Container has to be started again for this call.
         { toolCalls: [{ id: "r1", name: "bash", arguments: { command: "cat notes.txt" } }] },
-        // 4: submit.
-        SUBMIT("waited in a stopped Container", "Wrote notes.txt, waited, and read it back after the wake."),
+        // 4: submit. The slow answer keeps the restarted Container up for a
+        // moment after the read, which is when the test reads its mounts by
+        // the id it captured (R3: the submit's Checkpoint freeze removes the
+        // worker's Container, so the mounts must be read while it is up).
+        {
+          ...SUBMIT("waited in a stopped Container", "Wrote notes.txt, waited, and read it back after the wake."),
+          delayMs: 2_500,
+        },
       ],
-      // A slow reviewer: the worker's Container stays up for a moment after the
-      // wake, which is when the test reads its mounts again.
       reviewer: [
         {
-          delayMs: 1_500,
           toolCalls: [{ id: "a1", name: "accept_result", arguments: { feedback: "accepted", verification: ["read the transcript"] } }],
         },
       ],
@@ -101,8 +104,11 @@ test("a waiting Agent's Container stops after the idle grace and starts again on
   });
   const daemon = await startDaemonProcess({ env: { PAT_A_MAT_FAUX_SCRIPT: scriptFile } });
   t.after(() => daemon.stop());
-  // A short grace: three quarters of a second of waiting stops the Container.
-  await setIdleGrace(daemon, 1.5);
+  // A long grace first: the Container is certainly still up while the test
+  // captures its id and mounts. The grace is shortened once they are read
+  // (R3: with the short grace the race was between `podman inspect` and the
+  // idle stop, which can remove the Container before the inspect runs).
+  await setIdleGrace(daemon, 30);
 
   const launched = await postJson(`${daemon.url}/api/sessions`, daemon.token, {
     prompt: "Write notes.txt, wait for the Operator, then read it back.",
@@ -115,10 +121,20 @@ test("a waiting Agent's Container stops after the idle grace and starts again on
   const container = containerName(session.id, "worker");
 
   // The Container is up for the write, and the Agent is waiting for a message.
-  await waitForAgent(daemon, session.id, "worker", "waiting with its Container up", (agent) => agent.status === "waiting");
+  // The status and the Container state are one condition: the mounts are only
+  // read while the Agent summary still says the Container is running.
+  await waitForAgent(
+    daemon,
+    session.id,
+    "worker",
+    "waiting with its Container up",
+    (agent) => agent.status === "waiting" && agent.container === "running",
+  );
   const runningId = await containerId(container);
   assert.notEqual(runningId, null, "the worker's Container is up when the wait starts");
-  const mountsBefore: ContainerMount[] = await containerMountsOf(container);
+  // By the id captured while it was running, not by name: the Container is
+  // what may disappear next.
+  const mountsBefore: ContainerMount[] = await containerMountsOf(runningId as string);
   assert.ok(mountsBefore.length > 0, "the Container has mounts");
   assert.equal(
     (await containersWithLabel(label)).length,
@@ -126,14 +142,14 @@ test("a waiting Agent's Container stops after the idle grace and starts again on
     "one Container for the waiting Agent, before the grace runs out",
   );
 
-  // The grace runs out with no Job alive: the Container is **removed**.
+  // Now let the grace run out with no Job alive: the Container is **removed**.
+  await setIdleGrace(daemon, 1.5);
   await waitForAgent(
     daemon,
     session.id,
     "worker",
     "waiting with its Container stopped",
     (agent) => agent.status === "waiting" && agent.container === "stopped",
-    30_000,
   );
   assert.deepEqual(await containersWithLabel(label), [], "the waiting Agent's Container is gone");
   assert.equal(await containerId(container), null);
@@ -151,10 +167,11 @@ test("a waiting Agent's Container stops after the idle grace and starts again on
       const id = await containerId(container);
       return id === null ? null : id;
     },
-    { timeoutMs: 60_000, intervalMs: 100 },
+    { timeoutMs: 120_000, intervalMs: 100 },
   );
-  assert.equal(await containerId(container), restarted);
-  const mountsAfter: ContainerMount[] = await containerMountsOf(container);
+  assert.notEqual(restarted, runningId, "the Container was removed and restarted: it has a new id");
+  // Read by the new id while the slow submit keeps it up.
+  const mountsAfter: ContainerMount[] = await containerMountsOf(restarted);
   assert.deepEqual(mountsAfter, mountsBefore, "the restarted Container mounts exactly what it mounted before");
 
   const finished = await waitForStatus(daemon, session.id, ["completed", "failed"]);

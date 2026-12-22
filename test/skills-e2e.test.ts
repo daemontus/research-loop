@@ -281,8 +281,8 @@ test("a runtime skill proposal is approved, installed into the running Session's
   const sessionId = await launch(daemon, ["alpha"]);
 
   // The Session passes through the skill-review status while the reviewer decides.
-  await waitForStatus(daemon, sessionId, ["reviewer_skill_review", "failed", "completed"], 60_000);
-  const finished = await waitForStatus(daemon, sessionId, ["completed", "failed"], 120_000);
+  await waitForStatus(daemon, sessionId, ["reviewer_skill_review", "failed", "completed"], 240_000);
+  const finished = await waitForStatus(daemon, sessionId, ["completed", "failed"], 240_000);
   assert.equal(finished.status, "completed", `the Session failed: ${finished.error ?? ""}`);
   assert.deepEqual(
     finished.skills.map((entry) => entry.name).sort(),
@@ -385,7 +385,7 @@ test("a rejected skill proposal installs nothing, tells the worker, and the skil
   const beta = await installLocal(daemon, betaFolder);
   const sessionId = await launch(daemon, ["alpha"]);
 
-  const finished = await waitForStatus(daemon, sessionId, ["completed", "failed"], 120_000);
+  const finished = await waitForStatus(daemon, sessionId, ["completed", "failed"], 240_000);
   assert.equal(finished.status, "completed", `the Session failed: ${finished.error ?? ""}`);
   assert.deepEqual(finished.skills, [{ name: "alpha", contentHash: alpha.contentHash }], "only alpha was installed");
   assert.equal(
@@ -471,7 +471,7 @@ test("illegal and unusable skill control-tool calls get corrections and change n
   const alpha = await installLocal(daemon, alphaFolder);
   const sessionId = await launch(daemon, ["alpha"]);
 
-  const finished = await waitForStatus(daemon, sessionId, ["completed", "failed"], 120_000);
+  const finished = await waitForStatus(daemon, sessionId, ["completed", "failed"], 240_000);
   assert.equal(finished.status, "completed", `the Session failed: ${finished.error ?? ""}`);
   assert.deepEqual(finished.skills, [{ name: "alpha", contentHash: alpha.contentHash }], "nothing was installed");
 
@@ -594,7 +594,7 @@ test("a crash after a runtime approval keeps the Session's skills view, and an a
   );
   assert.equal(swept, true);
 
-  const finished = await waitForStatus(daemon, sessionId, ["completed", "failed"], 120_000);
+  const finished = await waitForStatus(daemon, sessionId, ["completed", "failed"], 240_000);
   assert.equal(finished.status, "completed", `the Session failed after recovery: ${finished.error ?? ""}`);
   assert.deepEqual(
     finished.skills.map((entry) => entry.name).sort(),

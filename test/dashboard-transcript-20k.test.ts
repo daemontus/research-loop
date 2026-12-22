@@ -65,11 +65,11 @@ test("the 20k-entry transcript page opens fast and stays windowed while scrollin
   const startedAt = performance.now();
   await page.goto(`${daemon.url}/#/sessions/${seeded.id}/agents/worker`, { waitUntil: "domcontentloaded" });
   const window = page.getByTestId("transcript-window");
-  await page.locator('[data-testid="transcript-window"][data-loaded="true"]').waitFor({ timeout: 30_000 });
+  await page.locator('[data-testid="transcript-window"][data-loaded="true"]').waitFor({ timeout: 60_000 });
   await page
     .locator('[data-testid="transcript-entry"][data-seq="20000"]')
     .first()
-    .waitFor({ timeout: 30_000 });
+    .waitFor({ timeout: 60_000 });
   const firstRenderMs = Math.round(performance.now() - startedAt);
 
   // Only the newest page is in memory and only the visible rows are in the DOM.

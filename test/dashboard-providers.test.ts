@@ -37,7 +37,7 @@ test("the Dashboard adds a Provider, masks its key and offers it in the launch f
   await page.goto(daemon.url, { waitUntil: "domcontentloaded" });
   await page.getByLabel("API token").fill(daemon.token);
   await page.getByRole("button", { name: "Unlock" }).click();
-  await page.getByTestId("launch-prompt").waitFor({ timeout: 10_000 });
+  await page.getByTestId("launch-prompt").waitFor({ timeout: 60_000 });
 
   // The launch form offers the Providers the API reports, starting with the
   // built-in faux Provider. The select holds a "(no Provider configured)"
@@ -50,7 +50,7 @@ test("the Dashboard adds a Provider, masks its key and offers it in the launch f
 
   // Go to the Providers page and add a catalog Provider with a key.
   await page.getByTestId("nav-providers").click();
-  await page.getByTestId("provider-kind-select").waitFor({ timeout: 10_000 });
+  await page.getByTestId("provider-kind-select").waitFor({ timeout: 60_000 });
   await page.getByTestId("provider-kind-select").selectOption("catalog");
   await waitFor("the catalog to load", async () =>
     (await page.getByTestId("provider-catalog-id").locator("option").count()) > 1 ? true : null,
@@ -62,7 +62,7 @@ test("the Dashboard adds a Provider, masks its key and offers it in the launch f
 
   // The new Provider appears, with its key masked and never in full.
   const anthropic = page.locator('[data-testid="provider"][data-provider-id="anthropic"]');
-  await anthropic.waitFor({ timeout: 10_000 });
+  await anthropic.waitFor({ timeout: 60_000 });
   assert.match((await anthropic.getByTestId("provider-name").textContent()) ?? "", /Anthropic/);
   assert.match((await anthropic.getByTestId("provider-kind").textContent()) ?? "", /catalog/);
   const masked = (await anthropic.getByTestId("provider-key-mask").textContent()) ?? "";
@@ -73,7 +73,7 @@ test("the Dashboard adds a Provider, masks its key and offers it in the launch f
   // Editing the Provider: the same key state, and the secrets file on disk.
   await anthropic.getByRole("button", { name: "Edit" }).click();
   const editor = page.getByTestId("provider-editor");
-  await editor.waitFor({ timeout: 10_000 });
+  await editor.waitFor({ timeout: 60_000 });
   assert.match((await editor.getByTestId("provider-key-state").textContent()) ?? "", /••••4321/);
 
   // Limits: a concurrency cap and a request budget.
@@ -124,7 +124,7 @@ test("the Dashboard adds a Provider, masks its key and offers it in the launch f
 
   // The launch form now offers the Provider and its models.
   await page.getByTestId("nav-sessions").click();
-  await page.getByTestId("launch-provider").waitFor({ timeout: 10_000 });
+  await page.getByTestId("launch-provider").waitFor({ timeout: 60_000 });
   await waitFor("the new Provider in the launch form", async () =>
     (await page.getByTestId("launch-provider").locator('option[value="anthropic"]').count()) === 1 ? true : null,
   );
@@ -146,7 +146,7 @@ test("the Dashboard adds a Provider, masks its key and offers it in the launch f
   // Deleting the Provider from the page leaves only the built-in faux Provider.
   await page.getByTestId("nav-providers").click();
   const doomed = page.locator('[data-testid="provider"][data-provider-id="anthropic"]');
-  await doomed.waitFor({ timeout: 10_000 });
+  await doomed.waitFor({ timeout: 60_000 });
   await doomed.getByTestId("delete-provider").click();
   await waitFor("the Provider to be gone", async () =>
     (await page.locator('[data-testid="provider"][data-provider-id="anthropic"]').count()) === 0 ? true : null,
@@ -206,7 +206,7 @@ test("the Dashboard shows an Agent as queued while a Provider limit holds its re
 
   // The Session page shows the waiting Agent as queued.
   const queued = page.getByTestId("agent-status-worker");
-  await queued.waitFor({ timeout: 20_000 });
+  await queued.waitFor({ timeout: 60_000 });
   await waitFor("the worker's badge to say queued", async () =>
     (await queued.textContent())?.trim() === "queued" ? true : null,
   );

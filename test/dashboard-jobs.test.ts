@@ -72,7 +72,7 @@ test("the agent page shows an Agent's Jobs and their status changes live", async
   // Launch a Session from the form; a one-shot Session opens its worker's
   // transcript page (the agent page) straight away.
   const prompt = page.getByTestId("launch-prompt");
-  await prompt.waitFor({ timeout: 10_000 });
+  await prompt.waitFor({ timeout: 60_000 });
   await prompt.fill("Run a background Job.");
   await page.getByTestId("launch-model").fill("faux/m1");
   await page.getByRole("button", { name: "Launch" }).click();
@@ -82,7 +82,7 @@ test("the agent page shows an Agent's Jobs and their status changes live", async
   const jobs = page.getByTestId("jobs");
   await jobs.waitFor({ timeout: 60_000 });
   assert.equal(await jobs.getAttribute("data-count"), "0");
-  await page.getByTestId("jobs-empty").waitFor({ timeout: 10_000 });
+  await page.getByTestId("jobs-empty").waitFor({ timeout: 60_000 });
   await page
     .locator('[data-testid="job"][data-job-id="job-1"][data-status="running"]')
     .waitFor({ timeout: 60_000 });
@@ -101,7 +101,7 @@ test("the agent page shows an Agent's Jobs and their status changes live", async
   assert.match((await finishedRow.getByTestId("job-status").textContent()) ?? "", /failed/);
   assert.match((await finishedRow.getByTestId("job-exit").textContent()) ?? "", /exit 3/);
   assert.equal(await finishedRow.getByTestId("job-exit").getAttribute("data-exit-code"), "3");
-  await finishedRow.getByTestId("job-finished").waitFor({ timeout: 10_000 });
+  await finishedRow.getByTestId("job-finished").waitFor({ timeout: 60_000 });
   assert.match((await finishedRow.getByTestId("job-started").textContent()) ?? "", /started/);
 
   // What the page shows is what the API reports. (The launch form's Session

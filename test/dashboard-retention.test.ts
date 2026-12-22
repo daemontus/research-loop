@@ -32,8 +32,8 @@ async function unlock(page: Page, url: string, token: string): Promise<void> {
   await page.goto(url, { waitUntil: "domcontentloaded" });
   await page.getByLabel("API token").fill(token);
   await page.getByRole("button", { name: "Unlock" }).click();
-  await page.getByTestId("launch-prompt").waitFor({ timeout: 20_000 });
-  await page.locator('[data-testid="connection-status"][data-status="live"]').waitFor({ timeout: 20_000 });
+  await page.getByTestId("launch-prompt").waitFor({ timeout: 60_000 });
+  await page.locator('[data-testid="connection-status"][data-status="live"]').waitFor({ timeout: 60_000 });
 }
 
 test("the overview shows real disk use, the Session page its Layers, and archive, delete and purge each warn about git hazards first", async (t) => {
@@ -69,7 +69,7 @@ test("the overview shows real disk use, the Session page its Layers, and archive
   // -- the overview: free space and each Session's own disk use -------------
   const row = (sessionId: string): ReturnType<Page["locator"]> =>
     page.locator(`[data-testid="session"][data-session-id="${sessionId}"]`);
-  await row(archiving.id).waitFor({ timeout: 30_000 });
+  await row(archiving.id).waitFor({ timeout: 60_000 });
   assert.match((await page.getByTestId("storage-free").textContent()) ?? "", /^[\d.]+ (B|kB|MB|GB|TB) free$/);
   assert.match((await page.getByTestId("storage-total").textContent()) ?? "", /^[\d.]+ (B|kB|MB|GB|TB)$/);
   assert.match((await page.getByTestId("storage-threshold").textContent()) ?? "", /10\.0 GB/);
@@ -82,10 +82,10 @@ test("the overview shows real disk use, the Session page its Layers, and archive
 
   // -- the Session page: each Layer of its Sandbox --------------------------
   await page.goto(`${daemon.url}/#/sessions/${archiving.id}`, { waitUntil: "domcontentloaded" });
-  await page.getByTestId("session-storage").waitFor({ timeout: 20_000 });
+  await page.getByTestId("session-storage").waitFor({ timeout: 60_000 });
   const layerRows = page.getByTestId("layer-usage");
   await waitFor("the Layer rows to render", async () => ((await layerRows.count()) === 2 ? true : null), {
-    timeoutMs: 20_000,
+    timeoutMs: 60_000,
     intervalMs: 100,
   });
   const layerIds = (await layerRows.evaluateAll((nodes) =>
@@ -111,9 +111,9 @@ test("the overview shows real disk use, the Session page its Layers, and archive
   // -- archive: the hazard warning comes first -------------------------------
   await page.getByTestId("archive-session").click();
   const confirm = page.locator('[data-testid="retention-confirm"][data-action="archive"]');
-  await confirm.waitFor({ timeout: 20_000 });
+  await confirm.waitFor({ timeout: 60_000 });
   const hazardRepo = confirm.locator('[data-testid="hazard-repo"][data-repo-path="repo-a"]');
-  await hazardRepo.waitFor({ timeout: 20_000 });
+  await hazardRepo.waitFor({ timeout: 60_000 });
   assert.match((await confirm.getByTestId("hazard-scan-summary").textContent()) ?? "", /Git hazards found/i);
   assert.match((await hazardRepo.getByTestId("hazard-uncommitted").textContent()) ?? "", /README\.md/);
   assert.match((await hazardRepo.getByTestId("hazard-unpushed").textContent()) ?? "", /Commits no remote has/);
@@ -121,7 +121,7 @@ test("the overview shows real disk use, the Session page its Layers, and archive
   assert.match((await hazardRepo.getByTestId("hazard-stashes").textContent()) ?? "", /stash@\{0\}/);
   // Going ahead anyway is allowed: a hazard is a warning, not a block.
   await confirm.getByTestId("confirm-archive").click();
-  await page.getByTestId("session-archived-note").waitFor({ timeout: 30_000 });
+  await page.getByTestId("session-archived-note").waitFor({ timeout: 60_000 });
   assert.match((await page.getByTestId("session-archived-note").textContent()) ?? "", /archived/i);
   await waitFor("the archived Session's Layers to go", async () =>
     (await page.getByTestId("session-storage-no-layers").count()) === 1 ? true : null,
@@ -134,26 +134,26 @@ test("the overview shows real disk use, the Session page its Layers, and archive
 
   // -- back to the overview: the archived badge, fewer bytes -----------------
   await page.getByTestId("back-to-overview").click();
-  await row(archiving.id).waitFor({ timeout: 20_000 });
-  await row(archiving.id).getByTestId("session-archived").waitFor({ timeout: 20_000 });
+  await row(archiving.id).waitFor({ timeout: 60_000 });
+  await row(archiving.id).getByTestId("session-archived").waitFor({ timeout: 60_000 });
   assert.equal((await row(archiving.id).getByTestId("session-layers-count").textContent())?.trim(), "no Layers");
   const diskAfter = Number(await row(archiving.id).getByTestId("session-disk").getAttribute("data-bytes"));
   assert.ok(diskAfter < diskBefore, `archiving freed space: ${String(diskAfter)} < ${String(diskBefore)}`);
 
   // -- delete: the same warning, then a Tombstone ---------------------------
   await page.goto(`${daemon.url}/#/sessions/${deleting.id}`, { waitUntil: "domcontentloaded" });
-  await page.getByTestId("delete-session").waitFor({ timeout: 20_000 });
+  await page.getByTestId("delete-session").waitFor({ timeout: 60_000 });
   await page.getByTestId("delete-session").click();
   const deleteConfirm = page.locator('[data-testid="retention-confirm"][data-action="delete"]');
-  await deleteConfirm.locator('[data-testid="hazard-repo"][data-repo-path="repo-a"]').waitFor({ timeout: 20_000 });
+  await deleteConfirm.locator('[data-testid="hazard-repo"][data-repo-path="repo-a"]').waitFor({ timeout: 60_000 });
   assert.match((await deleteConfirm.textContent()) ?? "", /Tombstone/);
   await deleteConfirm.getByTestId("confirm-delete").click();
   // The page goes back to the overview, where the Tombstone is listed.
-  await page.getByTestId("removed-message").waitFor({ timeout: 30_000 });
+  await page.getByTestId("removed-message").waitFor({ timeout: 60_000 });
   assert.match((await page.getByTestId("removed-message").textContent()) ?? "", /Deleted Delete this one/);
-  await page.getByTestId("tombstones").waitFor({ timeout: 20_000 });
+  await page.getByTestId("tombstones").waitFor({ timeout: 60_000 });
   const tombstoneRow = page.locator(`[data-testid="tombstone"][data-session-id="${deleting.id}"]`);
-  await tombstoneRow.waitFor({ timeout: 20_000 });
+  await tombstoneRow.waitFor({ timeout: 60_000 });
   assert.equal((await tombstoneRow.getByTestId("tombstone-title").textContent())?.trim(), "Delete this one");
   assert.equal((await tombstoneRow.getByTestId("tombstone-outcome").textContent())?.trim(), "completed");
   assert.equal((await tombstoneRow.getByTestId("tombstone-cost").textContent())?.trim(), "$0.00525");
@@ -162,10 +162,10 @@ test("the overview shows real disk use, the Session page its Layers, and archive
 
   // -- the Usage page: the Tombstone is marked, and still counted -----------
   await page.getByTestId("nav-usage").click();
-  await page.getByTestId("usage-total").waitFor({ timeout: 20_000 });
+  await page.getByTestId("usage-total").waitFor({ timeout: 60_000 });
   const sessionRow = (sessionId: string): ReturnType<Page["locator"]> =>
     page.locator(`[data-testid="usage-session"][data-session="${sessionId}"]`);
-  await sessionRow(deleting.id).waitFor({ timeout: 20_000 });
+  await sessionRow(deleting.id).waitFor({ timeout: 60_000 });
   assert.equal(await sessionRow(deleting.id).getAttribute("data-tombstoned"), "true");
   assert.equal((await sessionRow(deleting.id).getByTestId("usage-session-tombstone").textContent())?.trim(), "tombstoned");
   assert.equal(await sessionRow(archiving.id).getAttribute("data-tombstoned"), "false", "an archived Session is not tombstoned");
@@ -173,27 +173,27 @@ test("the overview shows real disk use, the Session page its Layers, and archive
 
   // -- purge: everything goes, usage records too ----------------------------
   await page.goto(`${daemon.url}/#/sessions/${purging.id}`, { waitUntil: "domcontentloaded" });
-  await page.getByTestId("purge-session").waitFor({ timeout: 20_000 });
+  await page.getByTestId("purge-session").waitFor({ timeout: 60_000 });
   await page.getByTestId("purge-session").click();
   const purgeConfirm = page.locator('[data-testid="retention-confirm"][data-action="purge"]');
-  await purgeConfirm.locator('[data-testid="hazard-repo"][data-repo-path="repo-a"]').waitFor({ timeout: 20_000 });
+  await purgeConfirm.locator('[data-testid="hazard-repo"][data-repo-path="repo-a"]').waitFor({ timeout: 60_000 });
   assert.match((await purgeConfirm.textContent()) ?? "", /cannot be undone/i);
   await purgeConfirm.getByTestId("confirm-purge").click();
-  await page.getByTestId("removed-message").waitFor({ timeout: 30_000 });
+  await page.getByTestId("removed-message").waitFor({ timeout: 60_000 });
   assert.match((await page.getByTestId("removed-message").textContent()) ?? "", /Purged/);
-  await row(purging.id).waitFor({ state: "detached", timeout: 20_000 });
+  await row(purging.id).waitFor({ state: "detached", timeout: 60_000 });
   assert.equal(fs.existsSync(path.join(home, "sessions", purging.id)), false);
 
   // Its usage records went with it: the row is gone and the total dropped.
   await page.getByTestId("nav-usage").click();
-  await page.getByTestId("usage-total").waitFor({ timeout: 20_000 });
+  await page.getByTestId("usage-total").waitFor({ timeout: 60_000 });
   await waitFor(
     "the purged Session's usage to leave the report",
     async () => ((await sessionRow(purging.id).count()) === 0 ? true : null),
-    { timeoutMs: 20_000, intervalMs: 100 },
+    { timeoutMs: 60_000, intervalMs: 100 },
   );
   assert.equal((await page.getByTestId("usage-total-requests").textContent())?.trim(), "4 requests");
   // The deleted Session's row is still there: a delete keeps usage history.
-  await sessionRow(deleting.id).waitFor({ timeout: 20_000 });
+  await sessionRow(deleting.id).waitFor({ timeout: 60_000 });
   assert.equal((await getJson(`${daemon.url}/api/tombstones`, daemon.token)).status, 200);
 });

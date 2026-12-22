@@ -202,26 +202,37 @@ test("two parallel Subagents touch disjoint files and build gitignored output: b
   assert.equal(fs.existsSync(overlayFile("sa-1.worker", "b.txt")), false, "sa-1's Overlay holds nothing of sa-2's work");
   assert.equal(fs.existsSync(overlayFile("sa-2.worker", "a.txt")), false, "sa-2's Overlay holds nothing of sa-1's work");
   // Both children are live at the same moment: their Subagent records are in
-  // their own states at once, and both of their Containers exist at once.
+  // their own states at once, and both of their Containers exist at once. The
+  // two are polled together (R3): a child goes from its worker's Container to
+  // its reviewer's one in between, and a single snapshot taken after the other
+  // condition held could land in that gap on a loaded host. The poll succeeds
+  // only on the iteration where both conditions hold at the same moment, and
+  // records the Container names it saw then.
   let bothLive = false;
+  let containers: string[] = [];
   await waitFor(
-    "both Subagents to be in flight at the same time",
+    "both Subagents to be in flight at the same time, each with its Container up",
     async () => {
       const { status, body } = await getJson(`${daemon.url}/api/sessions/${session.id}`, daemon.token);
       if (status !== 200) return null;
       const live = sessionOf(body).subagents.filter(
         (entry) => entry.status !== "completed" && entry.status !== "failed" && entry.status !== "aborted",
       );
-      if (live.length === 2) {
-        bothLive = true;
-        return true;
+      if (live.length !== 2) return null;
+      const names = await containersWithLabel(`pat-a-mat.session=${session.id}`);
+      if (
+        !names.some((name) => name.endsWith("-sa-1.worker")) ||
+        !names.some((name) => name.endsWith("-sa-2.worker"))
+      ) {
+        return null;
       }
-      return null;
+      bothLive = true;
+      containers = names;
+      return true;
     },
-    { timeoutMs: 120_000, intervalMs: 25 },
+    { timeoutMs: 240_000, intervalMs: 25 },
   );
   assert.equal(bothLive, true, "both children of the batch were running before either finished");
-  const containers = await containersWithLabel(`pat-a-mat.session=${session.id}`);
   assert.ok(
     containers.some((name) => name.endsWith("-sa-1.worker")) && containers.some((name) => name.endsWith("-sa-2.worker")),
     `both children's Containers exist: ${containers.join(", ")}`,

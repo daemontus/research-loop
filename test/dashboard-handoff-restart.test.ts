@@ -80,11 +80,11 @@ test("the launch form offers handoff-restart, and the agent page shows its compa
   await page.getByRole("button", { name: "Unlock" }).click();
 
   const prompt = page.getByTestId("launch-prompt");
-  await prompt.waitFor({ timeout: 10_000 });
+  await prompt.waitFor({ timeout: 60_000 });
   await prompt.fill("Read the numbers and report.");
   await page.getByTestId("launch-model").fill("faux/m1");
   const strategy = page.getByTestId("launch-slot-worker-compaction-strategy");
-  await strategy.waitFor({ timeout: 30_000 });
+  await strategy.waitFor({ timeout: 60_000 });
   const offered = await strategy.locator("option").allTextContents();
   assert.ok(
     offered.includes("handoff-restart"),
@@ -154,7 +154,7 @@ test("the launch form offers handoff-restart, and the agent page shows its compa
   // The agent page's transcript shows the handoff's three messages beside the
   // history they replaced: the note, the Session state and the instruction to
   // continue, each with its purpose.
-  await page.locator('[data-testid="transcript-entry"]').first().waitFor({ timeout: 30_000 });
+  await page.locator('[data-testid="transcript-entry"]').first().waitFor({ timeout: 60_000 });
   const texts = await page.locator('[data-testid="transcript-entry"]').allTextContents();
   assert.equal(
     texts.some((text) => text.includes("[handoff note: written by the Agent before the restart]") && text.includes(NOTE)),

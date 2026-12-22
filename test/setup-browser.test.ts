@@ -47,7 +47,7 @@ test("a fresh data directory leads to the setup flow, and finishing it opens the
 
   // The page goes to the setup flow by itself: nothing is configured yet.
   const wizard = page.getByTestId("setup-wizard");
-  await wizard.waitFor({ timeout: 20_000 });
+  await wizard.waitFor({ timeout: 60_000 });
   assert.equal(new URL(page.url()).hash, "#/setup", "the page redirected to the setup flow");
   await waitFor("the setup steps to render", async () =>
     (await page.getByTestId("setup-step").count()) === 4 ? true : null,
@@ -73,7 +73,7 @@ test("a fresh data directory leads to the setup flow, and finishing it opens the
   await page.getByTestId("setup-provider-id").selectOption("anthropic");
   await page.getByTestId("setup-provider-key").fill(FAKE_KEY);
   await page.getByTestId("setup-add-provider").click();
-  await page.getByTestId("setup-provider-done").waitFor({ timeout: 15_000 });
+  await page.getByTestId("setup-provider-done").waitFor({ timeout: 60_000 });
   const pageText = await page.content();
   assert.equal(pageText.includes(FAKE_KEY), false, "the key is write-only: it is nowhere in the page");
   assert.equal(await step("provider").getAttribute("data-done"), "true");
@@ -93,7 +93,7 @@ test("a fresh data directory leads to the setup flow, and finishing it opens the
 
   // Finish: the flow is recorded and the page opens the overview.
   await page.getByTestId("setup-finish").click();
-  await page.getByTestId("launch-prompt").waitFor({ timeout: 20_000 });
+  await page.getByTestId("launch-prompt").waitFor({ timeout: 60_000 });
   assert.equal(await page.getByTestId("setup-wizard").count(), 0, "the setup flow is gone");
   assert.equal(new URL(page.url()).hash, "#/", "the page is on the overview");
   const finished = await setupStatus(daemon);
@@ -105,14 +105,14 @@ test("a fresh data directory leads to the setup flow, and finishing it opens the
 
   // A reload goes straight to the overview: the flow is not shown again.
   await page.reload({ waitUntil: "domcontentloaded" });
-  await page.getByTestId("launch-prompt").waitFor({ timeout: 20_000 });
+  await page.getByTestId("launch-prompt").waitFor({ timeout: 60_000 });
   assert.equal(await page.getByTestId("setup-wizard").count(), 0);
   assert.equal(new URL(page.url()).hash, "#/");
 
   // The Settings page can open the flow again, and it reports that setup is done.
   await page.getByTestId("nav-settings").click();
   await page.getByTestId("open-setup-wizard").click();
-  await page.getByTestId("setup-wizard").waitFor({ timeout: 20_000 });
+  await page.getByTestId("setup-wizard").waitFor({ timeout: 60_000 });
   assert.equal(await page.getByTestId("setup-wizard").getAttribute("data-needed"), "false");
 
   // A second daemon on the same (now configured) data directory skips the flow.
@@ -120,7 +120,7 @@ test("a fresh data directory leads to the setup flow, and finishing it opens the
   t.after(() => second.stop());
   const page2 = await browser.newPage();
   await unlock(page2, second);
-  await page2.getByTestId("launch-prompt").waitFor({ timeout: 20_000 });
+  await page2.getByTestId("launch-prompt").waitFor({ timeout: 60_000 });
   assert.equal(await page2.getByTestId("setup-wizard").count(), 0, "a configured data directory skips the flow");
   assert.equal(new URL(page2.url()).hash, "", "and stays on the overview");
 });
@@ -133,7 +133,7 @@ test("a failing Podman check shows the remediation, and the Operator can still s
   const page = await browser.newPage();
 
   await unlock(page, daemon);
-  await page.getByTestId("setup-wizard").waitFor({ timeout: 20_000 });
+  await page.getByTestId("setup-wizard").waitFor({ timeout: 60_000 });
 
   const podman = page.getByTestId("setup-podman");
   assert.equal(await podman.getAttribute("data-ok"), "false", "the failing check is reported");
@@ -157,7 +157,7 @@ test("a failing Podman check shows the remediation, and the Operator can still s
 
   // The failure does not block the Operator: skipping finishes the flow.
   await page.getByTestId("setup-skip").click();
-  await page.getByTestId("launch-prompt").waitFor({ timeout: 20_000 });
+  await page.getByTestId("launch-prompt").waitFor({ timeout: 60_000 });
   assert.equal(await page.getByTestId("setup-wizard").count(), 0);
 
   const status = await setupStatus(daemon);

@@ -98,11 +98,11 @@ test("the launch form takes triage-walk's windowSize, and the agent and Session 
   await page.getByRole("button", { name: "Unlock" }).click();
 
   const prompt = page.getByTestId("launch-prompt");
-  await prompt.waitFor({ timeout: 10_000 });
+  await prompt.waitFor({ timeout: 60_000 });
   await prompt.fill("Read the numbers and report.");
   await page.getByTestId("launch-model").fill("faux/m1");
   const strategy = page.getByTestId("launch-slot-worker-compaction-strategy");
-  await strategy.waitFor({ timeout: 30_000 });
+  await strategy.waitFor({ timeout: 60_000 });
   const offered = await strategy.locator("option").allTextContents();
   assert.ok(
     offered.some((text) => text.includes("triage-walk") && text.includes("needs a compaction model")),
@@ -114,7 +114,7 @@ test("the launch form takes triage-walk's windowSize, and the agent and Session 
   // The windowSize input is rendered from the strategy's option spec, with the
   // default and bounds in the placeholder and the spec's min/max.
   const windowInput = page.getByTestId("launch-slot-worker-compaction-option-windowSize");
-  await windowInput.waitFor({ timeout: 10_000 });
+  await windowInput.waitFor({ timeout: 60_000 });
   assert.equal(await windowInput.getAttribute("placeholder"), "20 (default, 1–200)");
   assert.equal(await windowInput.getAttribute("min"), "1");
   assert.equal(await windowInput.getAttribute("max"), "200");
@@ -178,7 +178,7 @@ test("the launch form takes triage-walk's windowSize, and the agent and Session 
   // lists each Slot's resolved compaction, its options included.
   await page.evaluate(`window.location.hash = "#/sessions/${session.id}"`);
   const slots = page.getByTestId("session-slots");
-  await slots.waitFor({ timeout: 30_000 });
+  await slots.waitFor({ timeout: 60_000 });
   assert.equal(await slots.getAttribute("data-count"), "2");
   const worker = page.locator('[data-testid="session-slot"][data-slot="worker"]');
   const workerCompaction = worker.getByTestId("session-slot-compaction");
@@ -219,11 +219,11 @@ test("an empty windowSize resolves to the default 20, and the input refuses valu
   await page.getByLabel("API token").fill(daemon.token);
   await page.getByRole("button", { name: "Unlock" }).click();
   const prompt = page.getByTestId("launch-prompt");
-  await prompt.waitFor({ timeout: 10_000 });
+  await prompt.waitFor({ timeout: 60_000 });
   await prompt.fill("Do the task.");
   await page.getByTestId("launch-model").fill("faux/m1");
   const strategy = page.getByTestId("launch-slot-worker-compaction-strategy");
-  await strategy.waitFor({ timeout: 30_000 });
+  await strategy.waitFor({ timeout: 60_000 });
   await strategy.selectOption("triage-walk");
   await page.getByTestId("launch-slot-worker-compaction-model").fill("faux/m1");
   // windowSize left empty: the daemon resolves the strategy's default.
@@ -247,10 +247,10 @@ test("an empty windowSize resolves to the default 20, and the input refuses valu
   // out-of-range value before any request is made; the daemon's own 400
   // invalid_compaction_option is tested over HTTP elsewhere.
   await page.goto(daemon.url, { waitUntil: "domcontentloaded" });
-  await page.getByTestId("launch-prompt").waitFor({ timeout: 10_000 });
+  await page.getByTestId("launch-prompt").waitFor({ timeout: 60_000 });
   await page.getByTestId("launch-slot-worker-compaction-strategy").selectOption("triage-walk");
   const windowInput = page.getByTestId("launch-slot-worker-compaction-option-windowSize");
-  await windowInput.waitFor({ timeout: 10_000 });
+  await windowInput.waitFor({ timeout: 60_000 });
   await windowInput.fill("250");
   assert.equal(
     await page.evaluate(

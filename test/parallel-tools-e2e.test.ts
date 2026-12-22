@@ -7,11 +7,14 @@
  * - three `bash` calls in ONE assistant turn each sleep 2 s and finish well
  *   under 6 s; every one of them saw the other two in flight (they announce
  *   themselves with a file in /scratch and wait for all three announcements
- *   before they sleep), and each turn's timestamps show the three overlapping;
+ *   before they sleep), the sleep window measured from when all three were up
+ *   is about 2 s (well under the 6 s three sequential calls need), and each
+ *   turn's timestamps show the three overlapping;
  * - their tool results are recorded in call order, each paired to its own
  *   tool call id, whatever order they complete in;
- * - mixed tools in one turn (write_file, read_file, a failing read_file, bash)
- *   all report a result, the failure included, and the turn carries on;
+ * - mixed tools in one turn (a bash waiting for a file a write_file of the
+ *   same turn creates, write_file, read_file, a failing read_file, bash) all
+ *   report a result, the failure included, and the turn carries on;
  * - bash's remembered working directory under concurrency: each call of the
  *   turn runs in the directory remembered when it starts, and the last one in
  *   call order that names `cwd` is what later turns remember;
@@ -49,14 +52,21 @@ function tempDir(t: { after: (fn: () => void) => void }, prefix: string): string
   return dir;
 }
 
-/** The command of one of the three parallel bash calls: announce, wait for all three, sleep 2 s. */
+/**
+ * The command of one of the three parallel bash calls: announce, wait for all
+ * three, record when all three were up (`saw all <ms>`), sleep 2 s.
+ *
+ * The `saw` timestamp is taken after the wait loop: from there to `end` is the
+ * sleep itself, independent of how long Podman took to start the three execs on
+ * a loaded host (R3: the old wall assertions measured that overhead too).
+ */
 function sleepingCall(n: number): string {
   return [
     `log=/scratch/par-${n}.log`,
     `echo "n=${n} start $(date +%s%3N)" > "$log"`,
     `touch /scratch/started-${n}`,
     "i=0",
-    "while [ $i -lt 100 ]; do",
+    "while [ $i -lt 600 ]; do",
     "  if [ -f /scratch/started-1 ] && [ -f /scratch/started-2 ] && [ -f /scratch/started-3 ]; then break; fi",
     "  i=$((i + 1))",
     "  sleep 0.05",
@@ -70,10 +80,16 @@ function sleepingCall(n: number): string {
 }
 
 /** One parallel bash call's own timestamps, from its output. */
-function parseSleepingCall(text: string): { n: number; saw: string; start: number; end: number } {
+function parseSleepingCall(text: string): { n: number; saw: string; start: number; synced: number; end: number } {
   const match = /n=(\d+) start (\d+)\nsaw (all|missing) (\d+)\nend (\d+)/.exec(text);
   assert.ok(match !== null, `a sleeping call's output: ${JSON.stringify(text)}`);
-  return { n: Number(match[1]), saw: match[3] as string, start: Number(match[2]), end: Number(match[5]) };
+  return {
+    n: Number(match[1]),
+    saw: match[3] as string,
+    start: Number(match[2]),
+    synced: Number(match[4]),
+    end: Number(match[5]),
+  };
 }
 
 /** Tool results by the id of the call they answer. */
@@ -128,11 +144,28 @@ test("a turn's tool calls run in parallel: three 2 s bash calls overlap, results
         { id: "par-3", name: "bash", arguments: { command: sleepingCall(3) } },
       ],
     },
-    // 3: mixed tools in one turn, with one that fails. The read of the log is
-    // of a file an earlier TURN wrote; nothing in a turn depends on something
-    // else in the same turn.
+    // 3: mixed tools in one turn, with one that fails. mix-0 is a bash that
+    // waits for new.txt — written by mix-3, a write_file of this same turn:
+    // it only ever sees the file if the turn's calls run at the same time
+    // (sequentially in call order it would spin until its own cap and print
+    // `missed-new.txt`). That is the mixed turn's parallelism proof,
+    // independent of host load. The read of the log is of a file an earlier
+    // TURN wrote.
     {
       toolCalls: [
+        {
+          id: "mix-0",
+          name: "bash",
+          arguments: {
+            command: [
+              "i=0",
+              "while [ ! -f /sandbox/new.txt ] && [ $i -lt 600 ]; do i=$((i + 1)); sleep 0.05; done",
+              "if [ -f /sandbox/new.txt ]; then echo saw-new.txt; else echo missed-new.txt; fi",
+              "sleep 1",
+              "echo from-bash",
+            ].join("; "),
+          },
+        },
         { id: "mix-1", name: "write_file", arguments: { path: "docs/a.txt", content: "alpha\n" } },
         { id: "mix-2", name: "write_file", arguments: { path: "other/b.txt", content: "beta\n" } },
         { id: "mix-3", name: "write_file", arguments: { path: "new.txt", content: "fresh\n" } },
@@ -231,31 +264,54 @@ test("a turn's tool calls run in parallel: three 2 s bash calls overlap, results
   assert.deepEqual(calls.map((call) => call.n), [1, 2, 3], "each result carries its own call's output");
   for (const call of calls) {
     assert.equal(call.saw, "all", `call ${call.n} saw the other two in flight while it ran`);
-    assert.ok(call.end - call.start >= 2000, `call ${call.n} slept 2 s: ${call.end - call.start} ms`);
+    // The sleep runs after the call saw all three up: from that moment to its
+    // end is the 2 s sleep itself, whatever Podman took to start the execs.
+    assert.ok(
+      call.end - call.synced >= 2000,
+      `call ${call.n} slept 2 s after all three were up: ${call.end - call.synced} ms`,
+    );
   }
   const firstStart = Math.min(...calls.map((call) => call.start));
   const lastEnd = Math.max(...calls.map((call) => call.end));
   const earliestEnd = Math.min(...calls.map((call) => call.end));
   const latestStart = Math.max(...calls.map((call) => call.start));
+  const firstSynced = Math.min(...calls.map((call) => call.synced));
   assert.ok(latestStart < earliestEnd, `all three calls were in flight at once: starts ${JSON.stringify(calls.map((c) => c.start - firstStart))}, ends ${JSON.stringify(calls.map((c) => c.end - firstStart))}`);
   const insideSpan = lastEnd - firstStart;
+  // From the moment all three calls were up to the last end: the parallel
+  // block itself. Three sequential 2 s calls would take at least 6 s; this is
+  // the sleep (2 s) plus the polling granularity of the wait loops, whatever
+  // the host's load does to the exec start-up (R3: measured in the
+  // Container's own clock so a loaded host cannot stretch the bound).
+  const parallelWindow = lastEnd - firstSynced;
 
   // The daemon-side measure of the turn: from the assistant message to the
-  // last tool result recorded. Sequential execution would take at least 6 s.
+  // last tool result recorded — the same window plus the exec start-up, which
+  // is what the warm turn measured for one call.
+  const warmAssistant = worker[assistantIndexOf(worker, "warm-1")] as TranscriptEntry;
+  const warmResult = results.get("warm-1") as TranscriptEntry;
+  const warmWallMs = Date.parse(warmResult.at) - Date.parse(warmAssistant.at);
   const parAssistant = worker[assistantIndexOf(worker, "par-1")] as TranscriptEntry;
   const parLastResult = results.get("par-3") as TranscriptEntry;
   const turnWallMs = Date.parse(parLastResult.at) - Date.parse(parAssistant.at);
   t.diagnostic(
-    `parallel bash turn: three 2 s calls, in-container span ${insideSpan} ms, daemon turn wall ${turnWallMs} ms`,
+    `parallel bash turn: three 2 s calls, all three up after ${latestStart - firstStart} ms, ` +
+      `parallel window ${parallelWindow} ms (in-container span ${insideSpan} ms), daemon turn wall ` +
+      `${turnWallMs} ms (one warm exec ${warmWallMs} ms)`,
   );
   assert.ok(
-    turnWallMs < 5000,
-    `the three 2 s calls finished in one turn in ${turnWallMs} ms, well under the 6 s sequential would take`,
+    parallelWindow < 4500,
+    `the three 2 s calls finished in ${parallelWindow} ms once all three were up, well under the 6 s sequential would take`,
   );
-  assert.ok(insideSpan < 4500, `the three commands overlapped for ${insideSpan} ms, not 3 x 2 s`);
+  assert.ok(
+    turnWallMs < 6000 + warmWallMs,
+    `the whole turn took ${turnWallMs} ms — the parallel window plus the exec start-up a single call took (${warmWallMs} ms), not 3 x 2 s sequential`,
+  );
 
   // Turn 3: mixed tools, one of them failing.
-  assertTurnResultsInCallOrder(worker, ["mix-1", "mix-2", "mix-3", "mix-4", "mix-5", "mix-6"]);
+  assertTurnResultsInCallOrder(worker, ["mix-0", "mix-1", "mix-2", "mix-3", "mix-4", "mix-5", "mix-6"]);
+  const mixedBash = textOf(results.get("mix-0") as TranscriptEntry);
+  assert.match(mixedBash, /saw-new\.txt/, "the bash of the mixed turn waited for a write_file of the same turn and saw it");
   assert.equal(textOf(results.get("mix-1") as TranscriptEntry), "wrote docs/a.txt (6 bytes)");
   assert.equal(textOf(results.get("mix-2") as TranscriptEntry), "wrote other/b.txt (5 bytes)");
   assert.equal(textOf(results.get("mix-3") as TranscriptEntry), "wrote new.txt (6 bytes)");
@@ -263,11 +319,10 @@ test("a turn's tool calls run in parallel: three 2 s bash calls overlap, results
   assert.equal(isErrorResult(results.get("mix-5") as TranscriptEntry), true, "the missing read is an error result");
   assert.match(textOf(results.get("mix-5") as TranscriptEntry), /no such file: missing\.txt/);
   assert.equal(isErrorResult(results.get("mix-6") as TranscriptEntry), false);
-  assert.equal(textOf(results.get("mix-6") as TranscriptEntry).trim(), "from-bash");
-  const mixAssistant = worker[assistantIndexOf(worker, "mix-1")] as TranscriptEntry;
+  assert.equal(textOf(results.get("mix-6") as TranscriptEntry).trim(), "from-bash", "the bash after the failing tool still ran");
+  const mixAssistant = worker[assistantIndexOf(worker, "mix-0")] as TranscriptEntry;
   const mixWallMs = Date.parse((results.get("mix-6") as TranscriptEntry).at) - Date.parse(mixAssistant.at);
-  t.diagnostic(`mixed turn (one bash sleep 1 + writes/reads incl. a failure): ${mixWallMs} ms`);
-  assert.ok(mixWallMs < 5000, `the mixed turn kept going after the failing tool (${mixWallMs} ms)`);
+  t.diagnostic(`mixed turn (bash waiting for a write_file of the turn + writes/reads incl. a failure): ${mixWallMs} ms`);
 
   // Turn 4 and 5: the remembered working directory under concurrency.
   assertTurnResultsInCallOrder(worker, ["cwd-1", "cwd-2", "cwd-3"]);

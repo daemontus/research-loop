@@ -37,9 +37,9 @@ async function unlock(page: Page, url: string, token: string): Promise<void> {
   await page.goto(url, { waitUntil: "domcontentloaded" });
   await page.getByLabel("API token").fill(token);
   await page.getByRole("button", { name: "Unlock" }).click();
-  await page.getByTestId("launch-prompt").waitFor({ timeout: 20_000 });
+  await page.getByTestId("launch-prompt").waitFor({ timeout: 60_000 });
   // The page's one WebSocket is authenticated and live.
-  await page.locator('[data-testid="connection-status"][data-status="live"]').waitFor({ timeout: 20_000 });
+  await page.locator('[data-testid="connection-status"][data-status="live"]').waitFor({ timeout: 60_000 });
 }
 
 async function launchFromForm(page: Page, prompt: string): Promise<string> {
@@ -50,7 +50,7 @@ async function launchFromForm(page: Page, prompt: string): Promise<string> {
   await waitFor(
     "the transcript route to open",
     async () => (/#\/sessions\/[^/]+\/agents\/worker$/.test(new URL(page.url()).hash) ? true : null),
-    { timeoutMs: 30_000 },
+    { timeoutMs: 60_000 },
   );
   const match = /#\/sessions\/([^/]+)\/agents\/worker$/.exec(new URL(page.url()).hash);
   assert.ok(match?.[1] !== undefined, `the transcript page is open: ${page.url()}`);
@@ -86,7 +86,7 @@ test("a one-shot Session skips the Session page; the overview shows progress, ac
   const sessionId = await launchFromForm(page, "Write notes.txt with a greeting.");
 
   // The transcript page is live; the Session page was skipped.
-  await page.getByTestId("transcript-window").waitFor({ timeout: 30_000 });
+  await page.getByTestId("transcript-window").waitFor({ timeout: 60_000 });
   assert.equal(await page.getByTestId("task-tree").count(), 0, "a one-shot Session has no Session page in the flow");
   assert.equal(await page.getByTestId("open-session-page").count(), 0, "and no link to one");
   assert.ok(!page.url().includes(daemon.token), "the token is never in the page URL");
@@ -103,7 +103,7 @@ test("a one-shot Session skips the Session page; the overview shows progress, ac
   // cost and disk placeholders.
   await page.getByTestId("nav-sessions").click();
   const row = page.locator(`[data-testid="session"][data-session-id="${sessionId}"]`);
-  await row.waitFor({ timeout: 20_000 });
+  await row.waitFor({ timeout: 60_000 });
   assert.match((await row.getByTestId("session-status").textContent()) ?? "", /awaiting final approval/);
   assert.match((await row.getByTestId("session-progress").textContent()) ?? "", /waiting for your Final approval/);
   assert.equal((await row.getByTestId("session-active-agents").textContent())?.trim(), "none");
@@ -137,14 +137,14 @@ test("a one-shot Session skips the Session page; the overview shows progress, ac
   // Opening the one-shot Session from the overview goes straight to its
   // Agent's transcript — no Session page in between.
   await row.getByTestId("open-session").click();
-  await page.getByTestId("transcript-window").waitFor({ timeout: 20_000 });
+  await page.getByTestId("transcript-window").waitFor({ timeout: 60_000 });
   assert.match(new URL(page.url()).hash, new RegExp(`^#/sessions/${sessionId}/agents/worker$`));
   assert.equal(await page.getByTestId("task-tree").count(), 0, "the Session page was skipped");
 
   // The Session page still exists for its deep link: task tree, Plans,
   // reviews, statuses and controls — and no transcript content.
   await page.goto(`${daemon.url}/#/sessions/${sessionId}`, { waitUntil: "domcontentloaded" });
-  await page.getByTestId("task-tree").waitFor({ timeout: 20_000 });
+  await page.getByTestId("task-tree").waitFor({ timeout: 60_000 });
   assert.equal(await page.getByTestId("task-node").count(), 2, "the tree holds the worker and the reviewer");
   assert.match((await page.getByTestId("agent-status-worker").textContent()) ?? "", /idle|done/);
   assert.equal(await page.getByTestId("agent-link-worker").count(), 1);
@@ -164,22 +164,22 @@ test("a one-shot Session skips the Session page; the overview shows progress, ac
   // The Session page's controls work: Final approval completes the Session
   // over the live socket, without a reload.
   await page.getByTestId("pause-session").click();
-  await page.getByTestId("session-paused").waitFor({ timeout: 10_000 });
+  await page.getByTestId("session-paused").waitFor({ timeout: 60_000 });
   await page.getByTestId("resume-session").click();
-  await page.getByTestId("pause-session").waitFor({ timeout: 10_000 });
+  await page.getByTestId("pause-session").waitFor({ timeout: 60_000 });
   assert.equal(await page.getByTestId("session-paused").count(), 0);
   await page.getByTestId("give-final-approval").click();
   await page
     .getByTestId("session-status")
     .filter({ hasText: /^completed$/ })
-    .waitFor({ timeout: 30_000 });
+    .waitFor({ timeout: 60_000 });
   assert.equal(await page.getByTestId("give-final-approval").count(), 0, "no approval once completed");
   assert.equal(await page.getByTestId("abort-session").count(), 0, "no Abort once completed");
 
   // The overview updates live: the same Session row now says completed.
   await page.getByTestId("nav-sessions").click();
   const updated = page.locator(`[data-testid="session"][data-session-id="${sessionId}"]`);
-  await updated.waitFor({ timeout: 10_000 });
+  await updated.waitFor({ timeout: 60_000 });
   await waitFor("the overview row to show completed", async () =>
     /completed/.test((await updated.getByTestId("session-status").textContent()) ?? "") ? true : null,
   );
@@ -189,10 +189,10 @@ test("a one-shot Session skips the Session page; the overview shows progress, ac
   // the transcript page's Agent tabs switch to the reviewer's transcript.
   await page.goto(`${daemon.url}/#/sessions/${sessionId}`, { waitUntil: "domcontentloaded" });
   await page.getByTestId("agent-link-worker").click();
-  await page.getByTestId("transcript-window").waitFor({ timeout: 20_000 });
+  await page.getByTestId("transcript-window").waitFor({ timeout: 60_000 });
   assert.match(new URL(page.url()).hash, new RegExp(`^#/sessions/${sessionId}/agents/worker$`));
   await page.getByTestId("agent-link-reviewer").click();
-  await page.locator('[data-testid="transcript-window"][data-loaded="true"]').waitFor({ timeout: 20_000 });
+  await page.locator('[data-testid="transcript-window"][data-loaded="true"]').waitFor({ timeout: 60_000 });
   assert.match(new URL(page.url()).hash, new RegExp(`^#/sessions/${sessionId}/agents/reviewer$`));
   await waitFor("the reviewer's transcript to render", async () =>
     (await page.getByTestId("transcript-entry").count()) > 0 ? true : null,
@@ -232,7 +232,7 @@ test("a streaming turn shows partial tokens on the transcript page and replaces 
 
   await unlock(page, daemon.url, daemon.token);
   const sessionId = await launchFromForm(page, "Stream the answer to me.");
-  await page.getByTestId("transcript-window").waitFor({ timeout: 30_000 });
+  await page.getByTestId("transcript-window").waitFor({ timeout: 60_000 });
 
   // Partial tokens arrive before the turn is finalized: the partial row is on
   // screen and is not a transcript entry.
@@ -326,8 +326,8 @@ test("a forced close (daemon restart) reconnects, resyncs and neither duplicates
     content: `window.localStorage.setItem("pat-a-mat.token", ${JSON.stringify(daemon.token)});`,
   });
   await page.goto(`${daemon.url}/#/sessions/${sessionId}/agents/worker`, { waitUntil: "domcontentloaded" });
-  await page.getByTestId("transcript-window").waitFor({ timeout: 20_000 });
-  await page.locator('[data-testid="connection-status"][data-status="live"]').waitFor({ timeout: 20_000 });
+  await page.getByTestId("transcript-window").waitFor({ timeout: 60_000 });
+  await page.locator('[data-testid="connection-status"][data-status="live"]').waitFor({ timeout: 60_000 });
 
   // The worker's first turn (a tool call) is on the page before the crash.
   await page
@@ -346,7 +346,7 @@ test("a forced close (daemon restart) reconnects, resyncs and neither duplicates
       const status = await page.getByTestId("connection-status").getAttribute("data-status");
       return status !== "live" ? String(status) : null;
     },
-    { timeoutMs: 10_000, intervalMs: 20 },
+    { timeoutMs: 60_000, intervalMs: 20 },
   );
 
   // A new daemon on the same data directory and port recovers the Session:

@@ -482,7 +482,7 @@ test("the orchestrator is read-only: it reads the Sandbox, and neither write_fil
   });
   assert.equal(launched.status, 201, `launch: ${JSON.stringify(launched.body)}`);
   const session = sessionOf(launched.body);
-  const finished = await waitForStatus(daemon, session.id, ["completed", "failed"], 120_000);
+  const finished = await waitForStatus(daemon, session.id, ["completed", "failed"], 240_000);
   assert.equal(finished.status, "completed", `the Session failed: ${finished.error ?? ""}`);
 
   const entries = await transcriptOf(daemon, session.id, "orchestrator");
@@ -558,7 +558,7 @@ test("a Subagent that fails does not fail the Session: the orchestrator is told 
   });
   assert.equal(launched.status, 201, `launch: ${JSON.stringify(launched.body)}`);
   const session = sessionOf(launched.body);
-  const finished = await waitForStatus(daemon, session.id, ["completed", "failed"], 120_000);
+  const finished = await waitForStatus(daemon, session.id, ["completed", "failed"], 240_000);
   assert.equal(finished.status, "completed", `the Session failed: ${finished.error ?? ""}`);
 
   const sa1 = subagentOf(finished, "sa-1");
@@ -654,7 +654,7 @@ test("a daemon killed with SIGKILL in the middle of a Subagent resumes the child
       if (body.status === "failed") throw new Error(`the Session failed: ${body.error ?? ""}`);
       return body.subagents[0]?.status === "reviewer_reviewing" ? body : null;
     },
-    { timeoutMs: 60_000, intervalMs: 20 },
+    { timeoutMs: 120_000, intervalMs: 20 },
   );
   const sa1Before = midChild.subagents[0];
   assert.ok(sa1Before !== undefined);
@@ -670,7 +670,7 @@ test("a daemon killed with SIGKILL in the middle of a Subagent resumes the child
   // Subagent up.
   const restarted = await startDaemonProcess({ home, env });
   daemon = restarted;
-  const finished = await waitForStatus(restarted, session.id, ["completed", "failed"], 120_000);
+  const finished = await waitForStatus(restarted, session.id, ["completed", "failed"], 240_000);
   assert.equal(finished.status, "completed", `the recovered Session failed: ${finished.error ?? ""}`);
   assert.equal(finished.subagents.length, 1, "the replay did not spawn a second Subagent");
   const sa1 = finished.subagents[0] as Subagent;

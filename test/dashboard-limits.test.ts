@@ -68,7 +68,7 @@ test("the launch form's advanced options set the limits and the budget, and the 
   await page.getByLabel("API token").fill(daemon.token);
   await page.getByRole("button", { name: "Unlock" }).click();
   const prompt = page.getByTestId("launch-prompt");
-  await prompt.waitFor({ timeout: 10_000 });
+  await prompt.waitFor({ timeout: 60_000 });
   await prompt.fill("Run a multi-task Session with limits and a token budget.");
   await page.getByTestId("launch-model").fill("faux/m1");
   await page.getByTestId("launch-workflow").selectOption("multi-task");
@@ -124,7 +124,7 @@ test("the launch form's advanced options set the limits and the budget, and the 
   await blockedReason.waitFor({ timeout: 60_000 });
   assert.equal(await blockedReason.getAttribute("data-reason"), "token_budget");
   assert.match((await blockedReason.textContent()) ?? "", /reached its token budget/);
-  await page.getByTestId("session-paused").waitFor({ timeout: 30_000 });
+  await page.getByTestId("session-paused").waitFor({ timeout: 60_000 });
   assert.match((await page.getByTestId("session-paused").textContent()) ?? "", /paused by the token budget/);
   await waitFor(
     "the Session page to show the tokens used",
@@ -132,7 +132,7 @@ test("the launch form's advanced options set the limits and the budget, and the 
       const text = (await page.getByTestId("session-tokens-used").textContent()) ?? "";
       return /tokens used so far/.test(text) && !/^0 tokens/.test(text.trim()) ? true : null;
     },
-    { timeoutMs: 30_000, intervalMs: 100 },
+    { timeoutMs: 60_000, intervalMs: 100 },
   );
   assert.match((await page.getByTestId("session-tokens-used").textContent()) ?? "", /tokens used so far/);
 
@@ -146,7 +146,7 @@ test("the launch form's advanced options set the limits and the budget, and the 
       if ((await page.getByTestId("session-token-budget").getAttribute("data-budget")) !== "1000") return null;
       return (await page.getByTestId("session-paused").count()) === 0 ? true : null;
     },
-    { timeoutMs: 30_000, intervalMs: 100 },
+    { timeoutMs: 60_000, intervalMs: 100 },
   );
   assert.match((await page.getByTestId("session-token-budget").textContent()) ?? "", /1,000 tokens/);
   assert.equal(await blockedReason.count(), 0, "the blocked note is gone with the block");
@@ -159,7 +159,7 @@ test("the launch form's advanced options set the limits and the budget, and the 
     .getByTestId("session-status")
     .filter({ hasText: /\bcompleted\b/ })
     .first()
-    .waitFor({ timeout: 30_000 });
+    .waitFor({ timeout: 60_000 });
 
   // The daemon's record agrees with the page.
   const response = await getJson(`${daemon.url}/api/sessions`, daemon.token);

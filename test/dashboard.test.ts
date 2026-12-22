@@ -32,7 +32,7 @@ test("the Dashboard shell loads in the browser and shows Factory and the daemon 
   await page.goto(daemon.url, { waitUntil: "domcontentloaded" });
 
   // The shell is served and rendered.
-  await page.getByRole("heading", { name: "Factory" }).waitFor({ timeout: 10_000 });
+  await page.getByRole("heading", { name: "Factory" }).waitFor({ timeout: 60_000 });
 
   // The version only appears for an authenticated page: the token is never in a URL.
   assert.equal(await page.getByTestId("daemon-version").count(), 0, "no version before unlocking");
@@ -42,12 +42,12 @@ test("the Dashboard shell loads in the browser and shows Factory and the daemon 
   await page.getByRole("button", { name: "Unlock" }).click();
 
   const version = page.getByTestId("daemon-version");
-  await version.waitFor({ timeout: 10_000 });
+  await version.waitFor({ timeout: 60_000 });
   assert.equal((await version.textContent())?.trim(), `pat-a-mat ${PACKAGE_VERSION}`);
 
   // A reload keeps the Operator unlocked: the token is remembered by the page.
   await page.reload({ waitUntil: "domcontentloaded" });
-  await version.waitFor({ timeout: 10_000 });
+  await version.waitFor({ timeout: 60_000 });
   assert.equal((await version.textContent())?.trim(), `pat-a-mat ${PACKAGE_VERSION}`);
   assert.ok(!page.url().includes(daemon.token), "the token is still not in the page URL");
 });
@@ -64,6 +64,6 @@ test("the Dashboard refuses a wrong token", async (t) => {
   await page.getByLabel("API token").fill("pat_wrong-token");
   await page.getByRole("button", { name: "Unlock" }).click();
 
-  await page.getByRole("alert").waitFor({ timeout: 10_000 });
+  await page.getByRole("alert").waitFor({ timeout: 60_000 });
   assert.equal(await page.getByTestId("daemon-version").count(), 0, "no version with a wrong token");
 });

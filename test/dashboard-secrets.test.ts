@@ -50,7 +50,7 @@ test("the Dashboard stores a Secret without ever showing its value, warns before
   await page.goto(daemon.url, { waitUntil: "domcontentloaded" });
   await page.getByLabel("API token").fill(daemon.token);
   await page.getByRole("button", { name: "Unlock" }).click();
-  await page.getByTestId("launch-prompt").waitFor({ timeout: 10_000 });
+  await page.getByTestId("launch-prompt").waitFor({ timeout: 60_000 });
 
   // With no Secret stored there is nothing to grant, and no grant warning.
   assert.equal(await page.getByTestId("launch-secrets-empty").count(), 1, "the launch form says there are no Secrets");
@@ -58,7 +58,7 @@ test("the Dashboard stores a Secret without ever showing its value, warns before
 
   // The Secrets page: its own warning, and the new-Secret form.
   await page.getByTestId("nav-secrets").click();
-  await page.getByTestId("new-secret-name").waitFor({ timeout: 10_000 });
+  await page.getByTestId("new-secret-name").waitFor({ timeout: 60_000 });
   assert.match(
     (await page.getByTestId("secrets-warning").textContent()) ?? "",
     /Agent granted a Secret can read its value/,
@@ -70,7 +70,7 @@ test("the Dashboard stores a Secret without ever showing its value, warns before
   await page.getByTestId("new-secret-value").fill(VALUE);
   await page.getByTestId("create-secret").click();
   const row = page.locator('[data-testid="secret"][data-secret-name="OPENALEX_KEY"]');
-  await row.waitFor({ timeout: 10_000 });
+  await row.waitFor({ timeout: 60_000 });
   assert.match((await row.getByTestId("secret-variable").textContent()) ?? "", /OPENALEX_KEY/, "the variable it is injected as is named");
   assert.equal(
     await page.getByTestId("new-secret-value").inputValue(),
@@ -104,7 +104,7 @@ test("the Dashboard stores a Secret without ever showing its value, warns before
   // The launch form now offers the Secret to grant, with a prominent warning.
   await page.getByTestId("nav-sessions").click();
   const warning = page.getByTestId("launch-secrets-warning");
-  await warning.waitFor({ timeout: 10_000 });
+  await warning.waitFor({ timeout: 60_000 });
   assert.match(
     (await warning.textContent()) ?? "",
     /Agents can read every Secret you grant/,
@@ -134,7 +134,7 @@ test("the Dashboard stores a Secret without ever showing its value, warns before
   // Deleting the Secret takes the warning away again and leaves no value behind.
   await page.getByTestId("nav-secrets").click();
   const doomed = page.locator('[data-testid="secret"][data-secret-name="OPENALEX_KEY"]');
-  await doomed.waitFor({ timeout: 10_000 });
+  await doomed.waitFor({ timeout: 60_000 });
   await doomed.getByTestId("delete-secret").click();
   await waitFor("the Secret to be gone from the page", async () =>
     (await page.locator('[data-testid="secret"][data-secret-name="OPENALEX_KEY"]').count()) === 0 ? true : null,
@@ -143,6 +143,6 @@ test("the Dashboard stores a Secret without ever showing its value, warns before
   assert.equal(fs.readFileSync(path.join(daemon.home, "secrets.json"), "utf8").includes(ROTATED), false);
   assert.equal((await page.content()).includes(ROTATED), false);
   await page.getByTestId("nav-sessions").click();
-  await page.getByTestId("launch-secrets-empty").waitFor({ timeout: 10_000 });
+  await page.getByTestId("launch-secrets-empty").waitFor({ timeout: 60_000 });
   assert.equal(await page.getByTestId("launch-secrets-warning").count(), 0, "no Secret, nothing to warn about");
 });

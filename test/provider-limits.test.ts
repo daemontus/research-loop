@@ -72,7 +72,7 @@ async function agentsOf(daemon: DaemonHandle, sessionId: string): Promise<Array<
 }
 
 /** Poll until an Agent of a Session reports `queued`, and return which one. */
-async function waitForQueued(daemon: DaemonHandle, sessionId: string, timeoutMs = 90_000): Promise<string> {
+async function waitForQueued(daemon: DaemonHandle, sessionId: string, timeoutMs = 120_000): Promise<string> {
   return await waitFor(
     `an Agent of ${sessionId} to be queued`,
     async () => {
@@ -84,7 +84,7 @@ async function waitForQueued(daemon: DaemonHandle, sessionId: string, timeoutMs 
 }
 
 /** Poll until an Agent of any of these Sessions reports `queued`. */
-async function waitForAnyQueued(daemon: DaemonHandle, sessionIds: string[], timeoutMs = 90_000): Promise<string> {
+async function waitForAnyQueued(daemon: DaemonHandle, sessionIds: string[], timeoutMs = 120_000): Promise<string> {
   return await waitFor(
     `an Agent of ${sessionIds.join(" or ")} to be queued`,
     async () => {
@@ -229,7 +229,7 @@ test("a request budget delays the requests beyond it until the window rolls over
   assert.deepEqual(limited.limits.requestBudget, { requests: 2, windowMs });
 
   const session = await launch(daemon, "three requests, a budget of two");
-  const done = await waitForStatus(daemon, session, ["completed", "failed"], 30_000);
+  const done = await waitForStatus(daemon, session, ["completed", "failed"], 120_000);
   assert.equal(done.status, "completed", `the Session: ${done.error ?? ""}`);
 
   const spans = traceSpans(trace);
@@ -272,7 +272,7 @@ test("a faux 429 backs off with a growing delay, then succeeds without leaving a
   });
 
   const session = await launch(daemon, "get throttled");
-  const done = await waitForStatus(daemon, session, ["completed", "failed"], 30_000);
+  const done = await waitForStatus(daemon, session, ["completed", "failed"], 120_000);
   assert.equal(done.status, "completed", `the Session: ${done.error ?? ""}`);
   assert.equal(done.error, null);
 
@@ -323,7 +323,7 @@ test("a usage-limit error backs off and the request succeeds on the retry", asyn
 
   await setLimits(daemon, { throttle: { baseMs: 200, maxMs: 2000, maxRetries: 2, jitter: 0 } });
   const session = await launch(daemon, "hit the usage limit");
-  const done = await waitForStatus(daemon, session, ["completed", "failed"], 30_000);
+  const done = await waitForStatus(daemon, session, ["completed", "failed"], 120_000);
   assert.equal(done.status, "completed", `the Session: ${done.error ?? ""}`);
 
   const spans = traceSpans(trace).filter((span) => span.slot === "worker");
@@ -351,7 +351,7 @@ test("v1's outage retry policy waits out a 503, and gives up once the outage bud
     throttle: { baseMs: 100, maxMs: 1000, maxRetries: 0, jitter: 0 },
   });
   const session = await launch(daemon, "survive the outage");
-  const done = await waitForStatus(daemon, session, ["completed", "failed"], 30_000);
+  const done = await waitForStatus(daemon, session, ["completed", "failed"], 120_000);
   assert.equal(done.status, "completed", `the Session: ${done.error ?? ""}`);
   const spans = traceSpans(trace).filter((span) => span.slot === "worker");
   assert.equal(spans.length, 3, "two outages and the attempt that worked");
@@ -372,7 +372,7 @@ test("v1's outage retry policy waits out a 503, and gives up once the outage bud
   });
   fs.rmSync(trace, { force: true });
   const failing = await launch(daemon, "run into a long outage");
-  const failed = await waitForStatus(daemon, failing, ["completed", "failed"], 30_000);
+  const failed = await waitForStatus(daemon, failing, ["completed", "failed"], 120_000);
   assert.equal(failed.status, "failed");
   assert.match(failed.error ?? "", /503 Service Unavailable/);
   const attempts = readTrace(trace).filter((line) => line.slot === "worker").length;
@@ -411,7 +411,7 @@ test("pausing a Session frees its slot for another Session, and a paused Agent h
 
   // The holder finishes its whole Session: its reviewer's request gets the
   // slot the paused Session was queued for.
-  const holderDone = await waitForStatus(daemon, holder, ["completed", "failed"], 30_000);
+  const holderDone = await waitForStatus(daemon, holder, ["completed", "failed"], 120_000);
   assert.equal(holderDone.status, "completed", `the holder: ${holderDone.error ?? ""}`);
   assert.equal(
     readTrace(trace).filter((line) => line.slot === "worker").length,
@@ -434,7 +434,7 @@ test("pausing a Session frees its slot for another Session, and a paused Agent h
   // Resume: it takes the slot the holder gave back and completes.
   const resumed = await postJson(`${daemon.url}/api/sessions/${waiter}/resume`, daemon.token, {});
   assert.equal(resumed.status, 200, JSON.stringify(resumed.body));
-  const waiterDone = await waitForStatus(daemon, waiter, ["completed", "failed"], 30_000);
+  const waiterDone = await waitForStatus(daemon, waiter, ["completed", "failed"], 120_000);
   assert.equal(waiterDone.status, "completed", `the waiter: ${waiterDone.error ?? ""}`);
   assert.equal(readTrace(trace).filter((line) => line.slot === "worker").length, 2);
   assert.equal(maxInFlight(traceSpans(trace)), 1, "and nothing ever overlapped");
@@ -504,7 +504,7 @@ test("a slot is released after a success, after a failed request and after an ab
     agents: { worker: [{ toolCalls: [{ name: "submit_result", arguments: { summary: "done", report: "ok" } }] }], reviewer: [ACCEPT] },
   });
   const last = await launch(daemon, "a Session that must still get the slot");
-  const lastDone = await waitForStatus(daemon, last, ["completed", "failed"], 20_000);
+  const lastDone = await waitForStatus(daemon, last, ["completed", "failed"], 120_000);
   assert.equal(lastDone.status, "completed", `the slot was not released: ${lastDone.error ?? ""}`);
   assert.equal(maxInFlight(traceSpans(trace)), 1, "and nothing ever overlapped");
 });
@@ -537,13 +537,13 @@ test("a Session aborted while it queues for a slot ends at once and holds nothin
   assert.ok(Date.now() - startedAt < 5_000, "the abort did not wait for the slot");
 
   // The holder finishes, and the aborted Session never made a request.
-  const holderDone = await waitForStatus(daemon, holder, ["completed", "failed"], 30_000);
+  const holderDone = await waitForStatus(daemon, holder, ["completed", "failed"], 120_000);
   assert.equal(holderDone.status, "completed", holderDone.error ?? "");
   assert.equal(readTrace(trace).filter((line) => line.slot === "worker").length, 1);
 
   // And the slot it never took is free for the next Session.
   const later = await launch(daemon, "the next Session");
-  const laterDone = await waitForStatus(daemon, later, ["completed", "failed"], 20_000);
+  const laterDone = await waitForStatus(daemon, later, ["completed", "failed"], 120_000);
   assert.equal(laterDone.status, "completed", `the slot was not free: ${laterDone.error ?? ""}`);
   assert.equal(maxInFlight(traceSpans(trace)), 1);
 });
