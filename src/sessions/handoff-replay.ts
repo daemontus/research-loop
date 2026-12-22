@@ -31,8 +31,8 @@
  */
 import type { TranscriptEntry } from "../schema.ts";
 
-/** Where the last handoff sits in a transcript. */
-export interface HandoffBoundary {
+/** Where the last handoff sits in a transcript (`findHandoffBoundary`'s return type). */
+interface HandoffBoundary {
   /** The handoff's id: the id of the compaction record that made it. */
   id: string;
   /** Index of the handoff's first entry (the note). */
