@@ -1,4 +1,4 @@
-# Compaction (tickets 26–28)
+# Compaction (tickets 26–29)
 
 Every Agent compacts its context before a model request whose context is over
 its **budget**. A **Compaction strategy** is a pure transform from messages, a
@@ -6,13 +6,15 @@ budget, an optional compaction model and its own resolved options to messages;
 the strategy, its options and the compaction model are chosen **per Slot** at
 launch; every compaction is logged with its strategy, the token estimates
 before and after and its cost, and the log is on the agent page. This build
-ships `truncation` (the default), `threshold-summary` (ticket 27) and
-`triage-walk` (ticket 28).
+ships all four strategies of the SPEC: `truncation` (the default),
+`threshold-summary` (ticket 27), `triage-walk` (ticket 28) and
+`handoff-restart` (ticket 29).
 
 The architecture is fixed by
-[ADR-0011](../adr/0011-compaction-is-a-pure-transform-before-each-request.md).
-This guide is the contract a strategy author (tickets 27–29) keeps, and the
-rules a test uses.
+[ADR-0011](../adr/0011-compaction-is-a-pure-transform-before-each-request.md)
+and, for the one strategy that is not a one-request replacement,
+[ADR-0012](../adr/0012-a-handoff-replaces-the-agent-conversation.md). This
+guide is the contract a strategy author keeps, and the rules a test uses.
 
 ## The seam
 
@@ -23,11 +25,25 @@ type CompactionStrategy = (
   budget: ContextBudget,          // the Agent's budget, from its model's metadata
   compactionModel?: CompactionModel,
   options?: Readonly<Record<string, number>>,  // the strategy's resolved options (ticket 27), defaults filled in
+  context?: CompactionRunContext, // what the framework knows about this run (ticket 29): the Session state
 ) => CompactionResult | Promise<CompactionResult>;
 
 interface CompactionResult {
   messages: Message[];   // what the request carries instead
   notes?: string;        // one line for the compaction log; never sent to a model
+  handoff?: CompactionHandoff;  // ticket 29: this result is a restart, not a one-request replacement
+}
+
+interface CompactionHandoff {              // what a handoff adds to the transcript (ticket 29)
+  entries: readonly CompactionHandoffEntry[];
+}
+interface CompactionHandoffEntry {
+  purpose: "handoff-note" | "handoff-state" | "handoff-continue";
+  message: Message;
+}
+
+interface CompactionRunContext {           // ticket 29: the framework's, for a `handoff` strategy only
+  sessionState?: string;                   // the Session state as `renderHandoffState` rendered it
 }
 
 interface CompactionOptionSpec {   // one option a strategy declares for its Slots (ticket 27)
@@ -76,7 +92,17 @@ the Factory-side provider.
    assistant turn cannot be met: keep those two and say so (`notes`).
 5. **Say what you did** in `notes` (one short line: what was dropped,
    summarised or kept). It goes to the compaction log and the agent page.
-6. **Options are declared, resolved and read only from the fourth argument**
+6. **A handoff says so** (ticket 29). A strategy whose result is a **restart**
+   — not a replacement for one request — declares `handoff: true` on its
+   registry entry and returns a `handoff`. The framework then replaces the
+   Agent's conversation with `messages` (ADR-0012), records `handoff.entries`
+   in the transcript under the compaction record's id, and gives the strategy
+   what a fresh context needs: the Agent's own model as the compaction-model
+   handle when the Slot named none, and the Session state in its
+   `CompactionRunContext`. **`handoff-restart` is the only such strategy**;
+   every other strategy leaves `handoff` unset and treats its result as the
+   messages of one request.
+7. **Options are declared, resolved and read only from the fourth argument**
    (ticket 27). A strategy that takes options declares their specs on its
    registry entry (`options`); the launch validates the Slot's values
    (`400 invalid_compaction_option`), persists the **effective** record
@@ -117,7 +143,10 @@ Provider limits) and **before** the model request:
 - over it, the Slot's strategy runs **once** — never in a loop. Whatever it
   returns is what the request carries, even when that is still over the budget
   (`overBudget: true` in the record). The next request starts from the Agent's
-  full transcript again;
+  full transcript again — **unless the strategy handed the conversation off**
+  (ticket 29): then the next request starts from the fresh context, because
+  the framework replaced the Agent's conversation with it (see "The
+  `handoff-restart` strategy" below);
 - a strategy that throws is logged and the request goes out uncompacted: a
   compaction never fails a Session.
 
@@ -138,7 +167,11 @@ Provider limits) and **before** the model request:
   configured Provider. Omitted: none. A strategy that declares `requiresModel`
   and has none is `400 compaction_model_required`. A model string that does not
   resolve is the same error an Agent's model gives (`400 unsupported_model`,
-  `400 provider_not_configured`).
+  `400 provider_not_configured`). `handoff-restart` declares
+  `requiresModel: false`: with no `model` its note writer is the Agent's own
+  model, resolved at launch under the same `<slot>:compaction` script key
+  (ticket 29), so a faux script without turns there is `faux_script_invalid`;
+  a `model` on that binding overrides the writer.
 - `options` — the strategy's own options, by name, whole numbers (ticket 27):
   the specs `GET /api/compaction-strategies` lists give each one's default,
   bounds and description (`threshold-summary` declares `thresholdPercent` 1–99
@@ -159,6 +192,8 @@ Provider limits) and **before** the model request:
 - A compaction model on the **faux** Provider gets the script key
   `<slot>:compaction` (`agents["worker:compaction"]`), never the Agent's own
   turns (a child Agent's key uses its Agent key, e.g. `sa-1.critic:compaction`).
+  A `handoff-restart` Slot's note writer — the Slot's compaction model, or the
+  Agent's own model when it named none — uses that key too (ticket 29).
 
 Tiers do not override compaction.
 
@@ -178,7 +213,7 @@ Tiers do not override compaction.
 | `tokensBefore`, `tokensAfter` | `estimateMessagesTokens` of the context before, and of what was sent |
 | `budget` | the `promptBudget` that was exceeded |
 | `overBudget` | true when the result was still over the budget: the request went out anyway |
-| `compactionModel` | the compaction model the Slot named, or null |
+| `compactionModel` | the compaction model the Slot named, or null (a `handoff-restart` Slot that named none writes its note with the Agent's own model: `compactionModel` stays null and `notes` says which model wrote it) |
 | `costMicros` | the estimated cost of the compaction model's calls in micro-USD; null when no model was called or it was unpriced |
 | `usageKey` | the base of the usage records those calls were made under, or null |
 | `notes` | the strategy's own line |
@@ -225,14 +260,13 @@ out-of-range values, and returns the effective record (`#resolveCompaction`
 turns its error into `400 invalid_compaction_option`).
 
 `defaultCompactionRegistry(extra)` — what the Factory builds — registers
-`truncation` first, `threshold-summary` second, `triage-walk` third and then
-whatever a test or a later ticket hands in. The daemon passes nothing extra:
-the three built-ins are the production registry, so a Slot may name any of
-them; `handoff-restart` (ticket 29) is `400 unknown_compaction_strategy` until
-it is registered where the Factory is constructed (and added to
-`PLANNED_COMPACTION_STRATEGIES` where it is documented). `GET
-/api/compaction-strategies` reports what is registered, with each strategy's
-option specs and `default`.
+`truncation` first, `threshold-summary` second, `triage-walk` third,
+`handoff-restart` fourth and then whatever a test or a later ticket hands in.
+The daemon passes nothing extra: the four built-ins are the production
+registry, so a Slot may name any of them, and `PLANNED_COMPACTION_STRATEGIES`
+lists exactly those four. A name nothing registered is `400
+unknown_compaction_strategy`. `GET /api/compaction-strategies` reports what is
+registered, with each strategy's option specs and `default`.
 
 ## Testing a strategy (seam 3)
 
@@ -244,14 +278,18 @@ const result = await expectCompaction(strategy, {
   budget,          // contextBudgetFor({ contextWindow, maxTokens })
   model,           // new FauxCompactionModel(["a summary"]) when it needs one
   options,         // the resolved options a Slot's binding would carry (ticket 27)
+  context,         // the CompactionRunContext the framework would pass (ticket 29): { sessionState }
   expectFits: true,  // false when the fixture's bootstrap is over the budget
   twice: true,       // false when the model's script can only be read once
 });
 ```
 
-`expectCompaction` deep-freezes the input and the options, runs the strategy
-with `(messages, budget, model, options)`, and asserts the invariants of the
-seam: the input is untouched, the bootstrap is kept first and unchanged,
+`expectCompaction` deep-freezes the input, the options and the context, runs
+the strategy with `(messages, budget, model, options, context)`, and asserts
+the invariants of the seam: the input is untouched, the bootstrap is kept
+first and unchanged (for a result that carries a `handoff`, the Agent's own
+bootstrap: what is before the first assistant message *minus* the previous
+handoff's messages),
 `pairingProblems(result.messages)` is empty (calls ↔ results, one result per
 call), the estimate fits `budget.promptBudget` and a second run gives the same
 output. `FauxCompactionModel` implements `CompactionModel` from a
@@ -507,6 +545,165 @@ Factory records it as its own usage row `aux:compaction:<session>:<slot>:<seq>:<
 record's `costMicros` (null when any call was unpriced), and sets `usageKey`
 when at least one call was made. A replayed compaction re-uses the same ordinal
 and the same per-window keys, so nothing is billed twice.
+
+## The `handoff-restart` strategy (ticket 29)
+
+SPEC feature 85 and "Compaction": "handoff restart: the agent writes its own
+handoff note and continues in a fresh context. The new context contains the
+bootstrap, the note and the Session state." The strategy is registered by
+`defaultCompactionRegistry` (the production registry) as the fourth strategy,
+declares `requiresModel: false` (the Agent's **own** model writes the note
+unless the Slot names a compaction model), declares **no options**, declares
+`handoff: true` — the one strategy that restarts the conversation instead of
+replacing one request — and is implemented in `src/compaction/handoff-restart.ts`.
+
+### What one compaction does
+
+1. **Nothing to hand off.** A context with no assistant message yet (the
+   bootstrap only) is returned unchanged, with the note "only the bootstrap is
+   in the context: nothing to hand off yet" and **no** model call.
+2. **The note-writing call.** One call, with the fixed instruction
+   `HANDOFF_NOTE_PROMPT` as its system prompt and the whole conversation —
+   every message except the Agent's leading system prompt, the instruction
+   replacing it — as its messages:
+   `complete({ systemPrompt: HANDOFF_NOTE_PROMPT, messages })`, no
+   `maxOutputTokens`. The writer is the **Agent the note is for**: the Agent's
+   own model, and the same conversation the request was about to send (the
+   pending tail included). A Slot may name a **compaction model** instead
+   (`bindings.<slot>.compaction.model`): then that model writes the note and
+   the compaction row's `compactionModel` is it. Its answer, with surrounding
+   whitespace trimmed, is the note.
+3. **The fresh context**, in this order and with nothing else:
+
+   | the message | recorded as | text |
+   | --- | --- | --- |
+   | the **bootstrap** | (already in the transcript) | every message before the first assistant message — the system prompt and the Session's opening — minus the messages a handoff inserted, so a **second** handoff keeps the Agent's own two opening messages and not the previous note |
+   | the **note** | purpose `handoff-note` | `[handoff note: written by the Agent before the restart]\n<the note verbatim>` |
+   | the **Session state** | purpose `handoff-state` | `[session state: reported by the Factory at the handoff]\n<the state>` |
+   | the **instruction to continue** | purpose `handoff-continue` | `Continue the task from the handoff note and the session state above.` |
+
+   The three new messages are `user` messages with a single `text` block (they
+   can never pair with a tool call), and they carry **one** timestamp: the last
+   message's, never the clock. `HANDOFF_NOTE_PREFIX`, `HANDOFF_STATE_PREFIX`
+   and `isHandoffNote`/`isHandoffState`/`isHandoffContinue`/`isHandoffMessage`
+   recognise them; none of the headers starts with the truncation marker
+   `[context compaction `, so `truncation` never shrinks a note to its header.
+4. **The budget.** If the fresh context is over `budget.promptBudget`, the note
+   text is clipped to the **longest prefix** that fits (plus
+   `[handoff note clipped to fit the context budget]`), never below
+   `HANDOFF_MIN_NOTE_CHARS` (200) characters, and then the Session state the
+   same way (floor `HANDOFF_MIN_STATE_CHARS`, 100). The bootstrap and the
+   instruction to continue are **never** cut. A budget too small for the
+   bootstrap stays over it, the record says `overBudget: true`, and there is no
+   second model call.
+
+The result carries `handoff: { entries }` — the three new messages, in order,
+with the purposes the transcript records them under — and
+`notes`: `wrote a handoff note (N characters) with <model spec> and restarted
+in a fresh context: bootstrap + note + session state, T tokens`, plus
+`; the note was clipped …` / `; the session state was clipped …` /
+`; the Agent's answer was empty, so a placeholder note was written` /
+`; still over the budget (T > B)` when they apply.
+
+### What the framework does with a handoff (ADR-0012)
+
+- **The conversation is replaced.** The `AgentRuntime` (`PiAgentConversation`)
+  sets the Agent's messages to the fresh context, so the request that
+  triggered the handoff and **every later request** of that conversation carry
+  the bootstrap, the note, the Session state and the instruction to continue,
+  and the old history appears in no request again. The loop keeps its own copy
+  of the conversation: `prepareRequest` swaps it for the fresh context plus
+  whatever the loop appended after the handoff point, so a tool call made by
+  the handoff's own request survives into the next request of the same run.
+- **The transcript keeps everything.** The three entries are appended (marked
+  with `handoffId`, the compaction record's id) and **no line is ever
+  removed**: the pre-handoff history stays in the JSONL file, and
+  `inspectPhase`, the `wait`/Job/child lookups, the `consumed` count and usage
+  dedupe still read the whole transcript.
+- **Recovery replays the fresh context.** `replayedEntries`
+  (`src/sessions/handoff-replay.ts`) is what `#openAgent` hands the runtime as
+  `history`: with no handoff in the transcript, the whole transcript; with one,
+  the **bootstrap** (everything before the first assistant entry or the first
+  handoff entry), the **last** handoff's group of entries, and every entry
+  after it. A second handoff therefore replaces the first one's fresh context
+  (the earlier group is dropped from the replay too). Nothing but the
+  transcript is consulted: the boundary is the entries' `handoffId`.
+- **The log row is one compaction.** `strategy: "handoff-restart"`,
+  `tokensBefore` the context the request would have carried, `tokensAfter` the
+  fresh context, `budget`, `overBudget`, `compactionModel` (the compaction
+  model the Slot named, or **null** — the note was written by the Agent's own
+  model), `costMicros` and `usageKey` (the note-writing call's usage row,
+  `aux:compaction:<session>:<slot>:<seq>:1`), and `notes`. The note-writing
+  call goes through the same handle, the same Provider limits, the same usage
+  keys and the same token-budget accounting as any compaction-model call.
+- **It is not a turn of the Agent.** The note-writing call is not recorded in
+  the Agent's transcript, is not counted as a nudge, does not advance the
+  Workflow and does not appear in the Agent's turn counts: the Workflow's
+  control handoffs (`submit_result`, `wait`, reviews) work exactly as before,
+  in the fresh context.
+
+### Launch and options
+
+`bindings.<slot>.compaction = { "strategy": "handoff-restart" }` is enough: no
+compaction model is needed (`requiresModel: false`), and the strategy declares
+no options, so any option is `400 invalid_compaction_option`. At launch the
+Factory resolves the **note writer** the same way it resolves a named
+compaction model (`#resolveCompaction`): the Agent's model, under the faux
+script key `<slot>:compaction`. A faux script without turns under that key is
+`400 faux_script_invalid` before anything exists — a `handoff-restart` Session
+therefore needs `agents["<slot>:compaction"]` for its note writer as well as
+`agents["<slot>"]` for the Agent. A child Agent whose Slot inherits the
+binding uses its own Agent key (`sa-1.worker:compaction`).
+
+### The Session state
+
+`renderHandoffState` (`src/sessions/handoff-state.ts`) renders the Session
+record into the text the fresh context carries, one `key: value` line each, in
+this order:
+
+```
+workflow: one-shot
+session: ses_abc123
+status: worker_working (paused: no)
+agent: worker, role worker, agent agt_1234
+plan: none
+subagents: none
+usage: 12345 tokens, 700 micro-USD
+token budget: none
+at: 2026-05-01T12:34:56.789Z
+```
+
+`plan` is `none` or `<status>, version <v>, "<title>": <done> of <n> tasks done
+(<task id> <status>, …)`; `subagents` is `none` or `<count> (<n> <status>, …)`;
+`token budget` is `none` or `<budget> tokens (<used> used)`. `at` is the
+Factory's clock — the only part of the state that is not reproducible. The
+Factory renders it when the compaction runs, so the state says what is true at
+the handoff.
+
+### Failure paths and edge cases
+
+- **The note writer fails** (an error turn, a transport failure, a missing
+  script key at runtime): the strategy throws, the framework logs "the <slot>
+  compaction with strategy handoff-restart failed, so the request goes out
+  uncompacted" and sends the full context; no compaction record, no usage row,
+  **no handoff** — the conversation is not replaced.
+- **An empty or blank answer** becomes the placeholder note
+  `(the Agent wrote no handoff note: nothing of the old context was carried
+  over)` — never a silent gap — and the notes line says so.
+- **No Session state** (a seam-3 test that passes none): the state message
+  says `(the Factory reported no session state for this handoff)`; the shape of
+  the fresh context is the same.
+- **A fresh context still over the budget**: the note, then the state, is
+  clipped (above); the impossible case is `overBudget: true`.
+- **A second handoff** keeps the Agent's own bootstrap, replaces the first
+  fresh context (bootstrap + new note + new state + continue), and the note
+  writer reads the current context — the previous note included — because
+  that is what the conversation holds.
+- **A crash** after the handoff but before the reply: the recovered Agent
+  replays the fresh context, `inspectPhase` sees the phase's tail as the
+  instruction to continue (`next: "continue"`), and it makes the same request
+  again. The compaction row and the note's usage row already exist and are
+  idempotent by id and key, so nothing is logged or billed twice.
 
 ## The `truncation` strategy (the default)
 

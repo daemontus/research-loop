@@ -874,8 +874,9 @@ that does not exist yet is an empty page; a torn last line is never an entry.
 | `sessionId`, `agentId`, `slot` | string | |
 | `role` | `system`, `user`, `assistant`, `toolResult` | the pi-ai message's own role |
 | `source` | `system-prompt`, `factory`, `operator`, `agent`, `tool` | who produced the message; `operator` is a human message the Operator sent (ticket 12) |
-| `purpose` | `task`, `review`, `changes-requested`, `nudge`, `skill-review`, `skill-approved`, `skill-rejected`, `human` | present on messages the Factory sent |
+| `purpose` | `task`, `review`, `changes-requested`, `nudge`, `skill-review`, `skill-approved`, `skill-rejected`, `human`, `plan`, `plan-review`, `task-review`, `amendment-review`, `subagent-result`, `job-completed`, `wait-wake`, `subagent-spawned`, `handoff-note`, `handoff-state`, `handoff-continue` | present on messages the Factory sent |
 | `humanMessageId` | string (optional) | on an `operator` message: the id of the human message it carries (ticket 12) |
+| `handoffId` | string (optional) | on the three messages a `handoff-restart` Compaction inserts into a fresh context (ticket 29): the handoff they belong to — the id of the compaction record (`cmp_<session>_<slot>_<seq>`) — so a recovered Agent can find the boundary and replay the fresh context |
 | `message` | object | the pi-ai message object, verbatim |
 
 Everything sent to or received from the `AgentRuntime` is recorded: the system
@@ -894,6 +895,17 @@ The transcript is the conversation's source of truth: the daemon rebuilds an
 Agent's conversation from it after a restart, and the tool result of a call
 that crashed in flight (`isError: true`, text starting `Interrupted:`) is
 recorded in it like any other result.
+
+**A handoff (ticket 29).** A `handoff-restart` Compaction replaces the Agent's
+conversation but never removes a line: the three messages of its fresh context
+are appended as `user` entries with `source: factory`, the purposes
+`handoff-note`, `handoff-state` and `handoff-continue`, and the same
+`handoffId`. The daemon replays the **last** handoff's fresh context after a
+restart — the bootstrap (the entries before the first assistant entry), that
+group of three, and everything after them — and leaves the pre-handoff entries
+in the file; every other reader (recovery of the control tools, `inspectPhase`,
+usage dedupe, the `wait` and Job lookups, the `consumed` count) still reads the
+whole file.
 
 A transcript is read as **complete, newline-terminated lines**. A crash can
 leave a half-written last line; it is ignored (never a 500, never a gap in
@@ -4413,16 +4425,23 @@ Agent's own turns (a child Agent's key uses its Agent key, e.g.
       "options": [
         { "name": "windowSize", "description": "how many consecutive interactions each compaction-model call is asked about, in history order; the last window may be smaller", "default": 20, "min": 1, "max": 200 }
       ]
+    },
+    {
+      "name": "handoff-restart",
+      "description": "the Agent writes its own handoff note (with its own model, or the Slot's compaction model) and continues in a fresh context of bootstrap + note + Session state; the transcript keeps the whole history",
+      "requiresModel": false,
+      "options": []
     }
   ],
   "default": "truncation"
 }
 ```
 
-What this build registers, in registration order: `truncation`,
-`threshold-summary` (ticket 27) and `triage-walk` (ticket 28); ticket 29 adds
-`handoff-restart`. Each strategy reports the option specs a Slot may set
-(`options`; `[]` for `truncation`). The launch form offers this list per Slot:
+What this build registers, in registration order: all four strategies of the
+SPEC — `truncation`, `threshold-summary` (ticket 27), `triage-walk` (ticket 28)
+and `handoff-restart` (ticket 29). Each strategy reports the option specs a
+Slot may set (`options`; `[]` for `truncation` and `handoff-restart`). The
+launch form offers this list per Slot:
 the strategy select (`launch-slot-<slot>-compaction-strategy`), the compaction
 model field (`launch-slot-<slot>-compaction-model`) and, for each option of
 the chosen strategy, a number input `launch-slot-<slot>-compaction-option-<name>`
@@ -4562,6 +4581,57 @@ The resolved binding looks like the example above with
 `options: {"windowSize": 2}`; its effective options are persisted on the
 Session like any other strategy's. No schema change was needed (the options
 live in `sessions.bindings`; `SCHEMA_VERSION` stays **21**).
+
+### The `handoff-restart` strategy (ticket 29)
+
+The Agent writes its own handoff note and continues in a fresh context:
+the bootstrap, the note, the Session state and the instruction to continue.
+The full contract is in `docs/v2/compaction.md`; the runtime decision is
+[ADR-0012](../adr/0012-a-handoff-replaces-the-agent-conversation.md). In brief:
+
+- **One compaction, one note.** The note writer is the Slot's compaction model
+  when the binding names one, and the Agent's **own** model otherwise
+  (`requiresModel: false`; its faux script key is `<slot>:compaction`, resolved
+  at launch, so a script without turns there is `400 faux_script_invalid`). It
+  is asked once: `complete({ systemPrompt: HANDOFF_NOTE_PROMPT, messages })`
+  with the whole conversation (the Agent's own system prompt replaced by the
+  handoff prompt), the pending tail included. `handoff-restart` declares no
+  options, so any option is `400 invalid_compaction_option`.
+- **The fresh context** is the bootstrap (the messages before the first
+  assistant message, minus the messages a previous handoff inserted), a `user`
+  message `[handoff note: written by the Agent before the restart]\n<note>`,
+  a `user` message `[session state: reported by the Factory at the handoff]\n<the
+  Session state>`, and `Continue the task from the handoff note and the session
+  state above.` — nothing else of the old history. An empty or blank answer
+  becomes a placeholder note; a fresh context over `promptBudget` has its note
+  (then its Session state) clipped, never the bootstrap, and a budget too small
+  for the bootstrap is `overBudget: true`.
+- **The conversation is replaced, the transcript is not.** The request that
+  triggered the handoff and every later request of that Agent's conversation
+  carry the fresh context; the three new entries are appended to the transcript
+  with `handoffId` = the compaction record's id and the purposes `handoff-note`,
+  `handoff-state`, `handoff-continue`; the pre-handoff history stays in the file
+  and out of the requests. Everything that reads the whole transcript
+  (`inspectPhase`, the `wait`/Job/child lookups, usage dedupe, `consumed`)
+  is unchanged, and the note-writing call is not a turn of the Agent (no
+  transcript entry, no nudge, no Workflow state change).
+- **The Session state** is `renderHandoffState(session)`: `workflow:`,
+  `session:`, `status: … (paused: no|yes)`, `agent: <slot>, role …, agent
+  <agentId>`, `plan:` (or `none`), `subagents:` (or `none`), `usage: <tokens>
+  tokens, <micro-USD> micro-USD`, `token budget:` (or `none`), `at:`.
+- **Recovery** replays the fresh context from the transcript alone: the
+  bootstrap, the **last** handoff group and everything after it. A second
+  handoff replaces the first fresh context; a crash after the handoff replays
+  it and neither writes the note again nor bills it again.
+- **The log row**: `strategy: "handoff-restart"`, `compactionModel` null when
+  the Slot named none, `costMicros` and `usageKey` of the note-writing call
+  (`aux:compaction:<session>:<slot>:<seq>:1`), and `notes` =
+  `wrote a handoff note (N characters) with <model> and restarted in a fresh
+  context: bootstrap + note + session state, T tokens`.
+- **The launch form** offers `handoff-restart` in the per-Slot strategy select
+  without the `(needs a compaction model)` suffix; the agent page's Compaction
+  panel shows its row and the transcript shows the three handoff entries with
+  their purposes. No Dashboard change was needed.
 
 ### `GET /api/sessions/{id}/agents/{slot}/compactions`
 
@@ -4757,21 +4827,91 @@ sorted by option name; absent for `truncation`).
   error message lists `triage-walk`). No schema change: `SCHEMA_VERSION`
   stays 21.
 
+### Tests (ticket 29, `handoff-restart`)
+
+- `test/compaction-handoff-restart.test.ts` — seam 3: the fresh context is the
+  bootstrap, the note verbatim in its marked message, the Session state
+  verbatim in its own message and the instruction to continue, with nothing of
+  the old history; one note-writing call per compaction, with
+  `HANDOFF_NOTE_PROMPT` and the whole conversation (the pending tail included);
+  `handoff.entries` are exactly the three new messages with their purposes; a
+  bootstrap-only context hands nothing off (no call, no handoff); a second
+  handoff keeps the Agent's own bootstrap and the writer reads the previous
+  note; an empty or blank answer becomes a placeholder note; a note writer that
+  throws propagates; no model handle throws; a Session state the Factory did
+  not report still produces the documented shape; the note, then the Session
+  state, is clipped to the longest prefix that fits (with the one-character
+  boundary checked) or the result stays over budget with no second call;
+  `expectCompaction`'s invariants hold throughout; the entries are not
+  truncation markers; the registered entry (requiresModel false, the only
+  `handoff`, no options).
+- `test/compaction-handoff-restart-factory.test.ts` — an in-process Factory:
+  the production registry and the strategy list; launch validation
+  (`invalid_compaction_option` for any option, `unsupported_model`, and the
+  note writer resolved at launch: a faux script without
+  `agents["worker:compaction"]` is `400 faux_script_invalid` with no Session
+  and no Sandbox); a Session crossing its budget hands off (the row's strategy,
+  request ordinal, tokens, budget, `compactionModel: null`, cost, `usageKey`
+  and notes; the aux usage row; the totals; the trace's third request is the
+  fresh context and the second still held the sentinel; one note request with
+  the sentinel in it; the transcript keeps the history and carries the three
+  marked entries; two nudges and three worker turns, so the note call is no
+  turn); a recovered Factory replays the fresh context from the transcript
+  alone (the recovered request is the fresh context with no sentinel, the old
+  history is still in the transcript, one handoff, one note request, one aux
+  row, +2 usage requests only); the note's usage crosses a token budget; a note
+  writer that answers an error leaves the request uncompacted, writes no
+  record and bills nothing.
+- `test/handoff-replay.test.ts` — the boundary rule on its own: no handoff
+  replays in full; one handoff replays the bootstrap, its three entries and
+  everything after; a second handoff replaces the first fresh context; the
+  bootstrap stops at the earliest of the first assistant entry and the first
+  handoff entry.
+- `test/compaction-handoff-restart-e2e.test.ts` (real daemon, real rootless
+  Podman, faux, pinned window) — a Session crossing the threshold hands off and
+  **continues**: the note is written by the Agent's own model, the compaction
+  row and the aux usage row are logged, the third and fourth worker requests
+  carry the fresh context (the fourth is the same run's next request after a
+  tool call, carrying that answer too), the sentinel is in the second request
+  and in no later one, the transcript keeps the old history and the three
+  marked entries, the `submit_result`/`accept_result` handoff still works and
+  no nudge is counted; a **second handoff** replaces the first fresh context
+  (two rows, two notes, the last request carries only the second); a **daemon
+  crash** after the handoff: the recovered Agent's requests are still the fresh
+  context, the sentinel is still absent, one note, one row, one aux usage row
+  and the Session completes; a **`wait`** after a handoff ends the turn, the
+  timer wakes the Agent in the fresh context and its wake entry is delivered
+  once.
+- `test/dashboard-handoff-restart.test.ts` (Chromium) — the launch form offers
+  `handoff-restart` without the compaction-model suffix and with no option
+  input; the binding is persisted with `model: null`; the agent page's
+  Compaction panel shows the row (strategy, tokens, cost, no `compaction-model`
+  cell, the notes line); the transcript shows the three handoff entries with
+  their purposes beside the history they replaced.
+- Additive fixture edits in existing tests: the four unknown-strategy pins now
+  name `no-such-strategy` (`test/compaction-e2e.test.ts`,
+  `test/compaction-factory.test.ts`,
+  `test/compaction-threshold-summary-factory.test.ts`,
+  `test/compaction-truncation.test.ts`) and the registry / strategy-list pins
+  include `handoff-restart` (`test/compaction-truncation.test.ts`,
+  `test/compaction-threshold-summary.test.ts`,
+  `test/compaction-triage-walk.test.ts`,
+  `test/compaction-triage-walk-factory.test.ts`,
+  `test/compaction-e2e.test.ts`). `test/helpers/compaction.ts` passes the
+  `CompactionRunContext` and, for a `handoff` result, checks the Agent's own
+  bootstrap. No schema migration: `SCHEMA_VERSION` stays 21.
+
 ## Deliberately not here yet
 
-- **The last Compaction strategy**: `handoff-restart` (ticket 29) is not
-  registered, so a Slot naming it is `400 unknown_compaction_strategy` until
-  then. The framework, the compaction-model handle, the per-Slot option specs,
-  the usage and cost accounting, the log and the agent page are in place for
-  it.
+- **Compaction of a handoff's fresh context**: the four SPEC strategies are all
+  registered and a handoff replaces the Agent's conversation (ADR-0012), but
+  nothing compacts the fresh context a second time within one request (one
+  compaction per request, never on its own output).
 - **A compaction setting per Tier, per Agent definition or on the Session**:
   compaction is per Slot at launch only (a child Workflow's Slot inherits the
   Session's binding for its Slot id or Role) — there is no `compaction` field
   on a Tier binding, on an Agent definition, or a `PUT` to change it after the
   launch.
-- **Compaction of a `handoff-restart`'s fresh context** (ticket 29): replacing
-  an Agent's conversation is not something this framework does — a compaction
-  only changes what one request carries.
 - **CLI flags for the limits and the budget**: `pat-a-mat launch` has no
   `--max-depth`, `--max-active`, `--max-total`, `--max-review-rejections` or
   `--token-budget` flag and no command to raise a budget; `POST /api/sessions`
