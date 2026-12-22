@@ -13,7 +13,9 @@
  * adds the reads its polling `EventSource` needs on the same client: the
  * notifications API, a pull request, an issue's timeline events, issue
  * comments, review comments, reviews and a commit's check runs. Ticket 32 adds
- * creating issues and labels, ticket 33 the dependency graph.
+ * creating issues and labels, ticket 33 the dependency graph: `listIssues`
+ * (the open issues of one label) and `listBlockedBy` (the issues that block
+ * one issue — GitHub's native `blocked_by` dependencies).
  *
  * **Authentication.** Every request carries the Session's Git identity token
  * as `Authorization: Bearer <token>`; the token is never put in a URL, a log
@@ -267,21 +269,54 @@ export class GitHubApiClient {
   ): Promise<GitHubIssue> {
     const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${number}`;
     const body = asRecord(await this.#get(path, options), path);
-    const title = typeof body.title === "string" ? body.title : "";
-    if (title === "" || typeof body.number !== "number") {
+    const issue = issueOf({ ...body, number: body.number ?? number }, owner, repo);
+    if (issue === null) {
       throw new GitHubApiError(200, `the GitHub API answer for ${path} is not an issue`, JSON.stringify(body).slice(0, 500));
     }
-    return {
-      owner,
-      repo,
-      number,
-      title,
-      body: typeof body.body === "string" ? body.body : "",
-      state: typeof body.state === "string" ? body.state : "open",
-      author: loginOf(body.user),
-      labels: labelsOf(body.labels),
-      url: stringOr(body.html_url, issueUrlOf(owner, repo, number)),
+    return { ...issue, number };
+  }
+
+  /**
+   * The issues of a repository (ticket 33), filtered by label and state: what
+   * an epic run reads at launch to build its dependency graph.
+   *
+   * GitHub's issues endpoint also answers **pull requests** (they are issues
+   * with a `pull_request` field); they are left out here, so a list of issues
+   * is a list of issues. `labels` are ANDed: an issue must carry every label
+   * asked for. `state` defaults to `open`.
+   */
+  async listIssues(
+    owner: string,
+    repo: string,
+    options: GitHubRequestOptions & { labels?: readonly string[]; state?: "open" | "closed" | "all" } = {},
+  ): Promise<GitHubIssue[]> {
+    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues`;
+    const labels = options.labels ?? [];
+    const query: Record<string, string | number | boolean | undefined> = {
+      state: options.state ?? "open",
+      per_page: 100,
+      ...(labels.length === 0 ? {} : { labels: labels.join(",") }),
     };
+    const data = await this.#get(path, { ...options, query });
+    return issueListOf(data, path, owner, repo, { requireLabels: labels });
+  }
+
+  /**
+   * The issues that **block** one issue (ticket 33): GitHub's native
+   * `blocked_by` dependencies. The answer carries the blockers as issues
+   * (their number, title, state, labels and body), which is what says whether
+   * a blocker is still open.
+   */
+  async listBlockedBy(
+    owner: string,
+    repo: string,
+    number: number,
+    options: GitHubRequestOptions = {},
+  ): Promise<GitHubIssue[]> {
+    const path =
+      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${number}/dependencies/blocked_by`;
+    const data = await this.#get(path, { ...options, query: { per_page: 100 } });
+    return issueListOf(data, path, owner, repo, { requireLabels: [] });
   }
 
   /** One pull request (ticket 31). A 404 or an unusable answer is a `GitHubApiError`. */
@@ -561,6 +596,48 @@ function labelsOf(raw: unknown): string[] {
     .filter((name): name is string => typeof name === "string" && name !== "");
 }
 
+/** One issue of an issue list (`requireLabels`: every one of them must be on it). */
+function issueListOf(
+  raw: unknown,
+  path: string,
+  owner: string,
+  repo: string,
+  options: { requireLabels: readonly string[] },
+): GitHubIssue[] {
+  if (!Array.isArray(raw)) {
+    throw new GitHubApiError(200, `the GitHub API answer for ${path} is not a list`, JSON.stringify(raw).slice(0, 500));
+  }
+  const out: GitHubIssue[] = [];
+  for (const entry of raw) {
+    if (typeof entry !== "object" || entry === null) continue;
+    const record = entry as Record<string, unknown>;
+    // A pull request is an issue with a `pull_request` field: not an issue of a list.
+    if (record.pull_request !== undefined) continue;
+    const issue = issueOf(record, owner, repo);
+    if (issue === null) continue;
+    if (options.requireLabels.some((label) => !issue.labels.includes(label))) continue;
+    out.push(issue);
+  }
+  return out;
+}
+
+/** One issue object of the GitHub API, or null when it is not an issue (no title or number). */
+function issueOf(body: Record<string, unknown>, owner: string, repo: string): GitHubIssue | null {
+  const title = typeof body.title === "string" ? body.title : "";
+  if (title === "" || typeof body.number !== "number") return null;
+  return {
+    owner,
+    repo,
+    number: body.number,
+    title,
+    body: typeof body.body === "string" ? body.body : "",
+    state: typeof body.state === "string" ? body.state : "open",
+    author: loginOf(body.user),
+    labels: labelsOf(body.labels),
+    url: stringOr(body.html_url, issueUrlOf(owner, repo, body.number)),
+  };
+}
+
 function commentsOf(raw: unknown, path: string): GitHubComment[] {
   if (!Array.isArray(raw)) {
     throw new GitHubApiError(200, `the GitHub API answer for ${path} is not a list`, JSON.stringify(raw).slice(0, 500));
@@ -649,6 +726,16 @@ function parseGitHubRepoUrl(url: string): { owner: string; repo: string } | null
   const repo = (match[2] as string).replace(/\.git$/, "");
   if (repo === "") return null;
   return { owner: match[1] as string, repo };
+}
+
+/**
+ * The owner and repository of a `https://github.com/<owner>/<repo>` URL — a
+ * Project's `repo.url` — or null when the URL is not one (a local git remote,
+ * another host). An epic run reads its issues from GitHub through this
+ * repository (ticket 33).
+ */
+export function parseGitHubRepo(url: string): { owner: string; repo: string } | null {
+  return parseGitHubRepoUrl(url);
 }
 
 /**

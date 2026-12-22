@@ -60,6 +60,12 @@ export type SessionStatus =
   // The multi-task Workflow's own state (ticket 20): its read-only
   // orchestrator delegating to Subagents; it shares `reviewer_reviewing`.
   | "orchestrator_working"
+  // The epic-issue Workflow's own states (ticket 33): the worker implements one
+  // issue of an epic, its reviewer accepts the work, the worker opens its pull
+  // request and waits for the human to merge it.
+  | "issue_working"
+  | "issue_reviewing"
+  | "issue_pull_request"
   // The planner Workflow's own states (ticket 32): the planner collects the
   // issue set, the reviewer decides it, the planner creates the approved issues.
   | "planner_planning"
@@ -100,6 +106,33 @@ export interface Plan {
  * (the planner may create the issues) or `created` (every issue exists).
  */
 export type IssueSetStatus = "draft" | "in_review" | "changes_requested" | "approved" | "created";
+
+/**
+ * One issue of an epic (ticket 33), as the Factory read it from GitHub at
+ * launch: its words, and its `blocked_by` edges — the blockers of the epic
+ * (`blockedBy`), the blockers outside it (`externalBlockers`, which no run can
+ * merge) and whether it sits in a dependency cycle (`inCycle`).
+ */
+export interface EpicIssue {
+  number: number;
+  title: string;
+  url: string;
+  author: string;
+  labels: string[];
+  body: string;
+  blockedBy: number[];
+  externalBlockers: number[];
+  inCycle: boolean;
+}
+
+/** The issue graph of an epic run (ticket 33): `Session.epic`. */
+export interface Epic {
+  slug: string;
+  label: string;
+  owner: string;
+  repo: string;
+  issues: EpicIssue[];
+}
 
 /** One issue of an issue set (ticket 32): a tracer-bullet slice with its edges. */
 export interface IssueSetIssue {
@@ -306,6 +339,8 @@ export interface Session {
    * has none and until the planner's first `begin_issue_set`.
    */
   issueSet: IssueSet | null;
+  /** The issue graph of an epic run (ticket 33), read from GitHub at launch; null for every other Session. */
+  epic: Epic | null;
   /** The Tiers defined at launch (ticket 20). */
   tiers: Tier[];
   /**

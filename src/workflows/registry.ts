@@ -17,6 +17,7 @@
  */
 import { WORKFLOW_NAMES, type WorkflowInfo } from "../schema.ts";
 import { validateWorkflowDefinition } from "./engine.ts";
+import { EPIC_ISSUE_DEFINITION } from "./epic-issue.ts";
 import { MULTI_TASK_DEFINITION } from "./multi-task.ts";
 import { ONE_SHOT_DEFINITION } from "./one-shot.ts";
 import { PLANNED_ONE_SHOT_DEFINITION } from "./planned-one-shot.ts";
@@ -36,6 +37,7 @@ export const BUILTIN_WORKFLOWS: readonly RegisteredWorkflow[] = [
   PLANNED_ONE_SHOT_DEFINITION,
   MULTI_TASK_DEFINITION,
   PLANNER_DEFINITION,
+  EPIC_ISSUE_DEFINITION,
 ];
 
 /** What `GET /api/workflows` reports about one Workflow. */

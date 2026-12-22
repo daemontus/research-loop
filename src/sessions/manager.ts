@@ -131,6 +131,7 @@ import {
   type BindingState,
   type Compaction,
   type CompactionBinding,
+  type Epic,
   type CompactionStrategyListResponse,
   type ContainerState,
   type ResolvedCompactionBinding,
@@ -244,6 +245,7 @@ import {
   GitHubApiClient,
   GitHubApiError,
   composeIssuePrompt,
+  parseGitHubRepo,
   parseIssueReference,
   parseWatchReference,
   type GitHubIssue,
@@ -270,15 +272,19 @@ import {
 import { WorkflowRegistry, type RegisteredWorkflow } from "../workflows/registry.ts";
 import { ONE_SHOT_WORKFLOW } from "../workflows/one-shot.ts";
 import { PLANNER_WORKFLOW } from "../workflows/planner.ts";
-import { INTEGRATION_TIER } from "../workflows/multi-task.ts";
+import { INTEGRATION_TIER, MULTI_TASK_WORKFLOW } from "../workflows/multi-task.ts";
+import { parseIssueStarts } from "../workflows/epic-start.ts";
+import { buildEpic, epicIssueOf, parseEpicLabel } from "../epic/graph.ts";
 import { conflictEntries, renderConflictReport } from "../sandbox/conflicts.ts";
 import { ignoreRulesOfLayers } from "../sandbox/gitignore.ts";
 import type {
+  EpicHost,
   SkillProposal,
   SlotSpec,
   SubagentOutcome,
   SubagentRequest,
   ViewRequest,
+  WorkflowBinding,
   WorkflowHost,
 } from "../workflows/types.ts";
 /** Most entries one transcript page returns (re-exported from the transcript pager). */
@@ -988,6 +994,7 @@ function toSession(
     tokenBudget: row.tokenBudget,
     plan: row.plan,
     issueSet: row.issueSet,
+    epic: row.epic,
     tiers: row.tiers,
     options: { ...row.options },
     subagents,
@@ -997,6 +1004,11 @@ function toSession(
 
 function invalid(message: string): FactoryError {
   return new FactoryError(400, "invalid_request", message);
+}
+
+/** One Binding row as a Workflow sees it (ticket 33). */
+function toWorkflowBinding(row: BindingRow): WorkflowBinding {
+  return { kind: row.kind, owner: row.owner, repo: row.repo, number: row.number, url: row.url, state: row.state };
 }
 
 /** A Session's limits in one log line (ticket 22): `null` (unlimited) as `unlimited`. */
@@ -3206,7 +3218,8 @@ export class Factory {
    * shorthand forms), fetches the resource through the GitHub API client with
    * the Session's Git identity token, and stores the Binding. Two rules are the
    * store's own keys: **at most one Agent per pull request or issue**
-   * (`already_bound`, `409`) and one Binding per Agent (`agent_already_bound`).
+   * (`already_bound`, `409`) and **one Binding per kind per Agent**
+   * (`agent_already_bound`, ticket 33: one pull request and one issue at most).
    * Watching what this Agent already watches changes nothing and answers the
    * same again. The result carries the text an Agent is told.
    */
@@ -3315,7 +3328,9 @@ export class Factory {
         draft: isDraft,
         state: current,
       });
-    const mine = this.#store.getBindingForAgent(sessionId, agent);
+    // The Agent's own Binding of this kind (ticket 33: one Binding per kind per
+    // Agent — an epic's issue worker holds its issue and its own pull request).
+    const mine = this.#store.getBindingForAgent(sessionId, agent, reference.kind);
     if (
       mine !== null &&
       mine.host === DEFAULT_GITHUB_HOST &&
@@ -3351,8 +3366,8 @@ export class Factory {
         status: 409,
         code: "agent_already_bound",
         message:
-          `this Agent is already bound to ${mine.url}: an Agent is responsible for one pull request or issue at a ` +
-          "time.",
+          `this Agent is already bound to ${mine.url}: an Agent is responsible for one ` +
+          `${what} at a time (it may hold one pull request Binding and one issue Binding).`,
       };
     }
     let binding: BindingRow;
@@ -3404,6 +3419,146 @@ export class Factory {
     const outcome = await this.#bindResource(sessionId, agent, params);
     if (!outcome.ok) throw new FactoryError(outcome.status, outcome.code, outcome.message);
     return { binding: outcome.binding, created: outcome.created };
+  }
+
+  // -- Running an epic (ticket 33) ------------------------------------------
+
+  /**
+   * What one run's Workflow can ask the Factory about an **epic** (ticket 33):
+   * the issue graph on the Session row, the Factory's check of a
+   * `start_issues` call, and the Binding a Slot's Agent of this run holds.
+   *
+   * Everything is read from the Factory's own records — the Session row's
+   * `epic` and the `bindings` table — so a Workflow never guesses whether a
+   * blocker's pull request was merged, and a restart answers the same.
+   */
+  #epicHost(running: RunningSession, scope: RunScope): EpicHost {
+    const sessionId = running.id;
+    return {
+      graph: () => this.#store.getSession(sessionId)?.epic ?? null,
+      validateStart: (params) => this.#validateIssueStart(running, params),
+      bindingOf: (slotId, kind) => {
+        const binding = this.#store.getBindingForAgent(sessionId, agentKeyOf(scope.id, slotId), kind);
+        return binding === null ? null : toWorkflowBinding(binding);
+      },
+    };
+  }
+
+  /**
+   * The Factory's check of an epic orchestrator's `start_issues` call (ticket
+   * 33). A refusal is the `Correction:` the orchestrator reads and nothing is
+   * created. In order:
+   *
+   * - the Session was launched on an epic (else there are no issues to start);
+   * - every issue is an **open issue of this epic**;
+   * - it has **no Subagent yet** — the issue's Binding is the durable record of
+   *   which worker owns it (one Subagent per issue);
+   * - it can start at all: not in a dependency cycle, and not blocked by an
+   *   open issue outside the epic (nothing this run does merges that);
+   * - **every blocker's pull request is merged**: the blocker's issue Binding
+   *   names its worker Agent, that Agent's pull request Binding says `merged`,
+   *   or `open` (the human has not merged it yet) or `closed` (closed without
+   *   merging: the blocked issue cannot start from a merged main).
+   */
+  #validateIssueStart(running: RunningSession, params: Record<string, unknown>): string | null {
+    const row = this.#store.getSession(running.id);
+    if (row === null) return "the Session is gone.";
+    const epic = row.epic;
+    if (epic === null) {
+      return (
+        "this Session was not launched on an epic: there are no issues to start with `start_issues`. Delegate " +
+        "work with `propose_subagent` instead."
+      );
+    }
+    const parsed = parseIssueStarts(params);
+    if (!parsed.ok) return parsed.reason;
+    const bindings = this.#store.listBindings({ sessionId: running.id });
+    const issueBinding = (number: number): BindingRow | null =>
+      bindings.find(
+        (binding) =>
+          binding.kind === "issue" &&
+          binding.owner === epic.owner &&
+          binding.repo === epic.repo &&
+          binding.number === number,
+      ) ?? null;
+    for (const number of parsed.request.issues) {
+      const issue = epicIssueOf(epic, number);
+      if (issue === null) {
+        return (
+          `issue #${number} is not an open issue of the epic \`${epic.label}\` of ${epic.owner}/${epic.repo}. Its ` +
+          `issues are ${epic.issues.map((entry) => `#${entry.number}`).join(", ")}.`
+        );
+      }
+      const mine = issueBinding(number);
+      if (mine !== null) {
+        const worker = mine.agent.includes(".") ? mine.agent.slice(0, mine.agent.lastIndexOf(".")) : mine.agent;
+        return (
+          `issue #${number} already has its Subagent (${worker}): an issue gets one Subagent. Wait for it to finish ` +
+          `with \`wait { "for": ["child_finished"] }\` instead of starting it again.`
+        );
+      }
+      if (issue.inCycle) {
+        return (
+          `issue #${number} waits on itself through a dependency cycle (blocked by ` +
+          `${issue.blockedBy.map((entry) => `#${entry}`).join(", ")}): no Subagent can ever start it. Report it in ` +
+          "your result instead."
+        );
+      }
+      if (issue.externalBlockers.length > 0) {
+        const names = issue.externalBlockers.map((entry) => `#${entry}`).join(", ");
+        return (
+          `issue #${number} is blocked by ${names}, which ` +
+          `${issue.externalBlockers.length === 1 ? "is an open issue that is not part of this epic" : "are open issues that are not part of this epic"}: ` +
+          `nothing this run does merges ${issue.externalBlockers.length === 1 ? "it" : "them"}, so #${number} cannot ` +
+          "start. Report it in your result instead."
+        );
+      }
+      for (const blocker of issue.blockedBy) {
+        const blockerIssueBinding = issueBinding(blocker);
+        if (blockerIssueBinding === null) {
+          return (
+            `issue #${number} is blocked by #${blocker}: #${blocker}'s pull request is not merged yet — it has no ` +
+            "Subagent with a pull request on GitHub (it was not started, or its worker has not opened its pull " +
+            `request yet). Start #${blocker} first if you have not, and wait for it with ` +
+            `\`wait { "for": ["child_finished"] }\`; start #${number} after that.`
+          );
+        }
+        const pr =
+          bindings.find(
+            (binding) => binding.agent === blockerIssueBinding.agent && binding.kind === "pr",
+          ) ?? null;
+        if (pr === null) {
+          const subagentId = blockerIssueBinding.agent.includes(".")
+            ? blockerIssueBinding.agent.slice(0, blockerIssueBinding.agent.lastIndexOf("."))
+            : blockerIssueBinding.agent;
+          const subagent = running.subagents.find((entry) => entry.id === subagentId) ?? null;
+          if (subagent !== null && subagent.status === "failed") {
+            return (
+              `issue #${number} is blocked by #${blocker}, whose Subagent failed: ${subagent.error ?? "no reason " +
+              "given"}. Report it in your result instead of starting #${number}.`
+            );
+          }
+          return (
+            `issue #${number} is blocked by #${blocker}, whose Subagent has not opened its pull request yet: wait ` +
+            `for it to finish with \`wait { "for": ["child_finished"] }\`, then start #${number}.`
+          );
+        }
+        if (pr.state === "merged") continue;
+        if (pr.state === "closed") {
+          return (
+            `issue #${number} is blocked by #${blocker}, whose pull request ${pr.url} was closed without being ` +
+            `merged: none of its work is on main, so #${number} cannot start from it. Report it in your result ` +
+            "instead."
+          );
+        }
+        return (
+          `issue #${number} is blocked by #${blocker}: its pull request ${pr.url} is still open. The human merges ` +
+          `pull requests — the Factory never does — so wait for the blocker's Subagent to finish ` +
+          `(\`wait { "for": ["child_finished"] }\`) and start #${number} after that.`
+        );
+      }
+    }
+    return null;
   }
 
   /**
@@ -3554,6 +3709,44 @@ export class Factory {
         "the planner Workflow creates GitHub issues as the Session's Git identity, and this launch has none: name " +
           "one with `identity`, or launch in a Project that has one",
       );
+    }
+
+    // An epic run (ticket 33): the launch's `epic` names the GitHub label
+    // `epic/<slug>` whose open issues this Session runs. The Workflow, the
+    // label, the Project's repository and the Git identity are checked first;
+    // then the issue graph is read through the GitHub API client, before
+    // anything is created — a label that names no open issue is a
+    // `400 epic_not_found`, not a Session with nothing to do.
+    let epic: Epic | null = null;
+    if (request.epic !== undefined) {
+      if (workflow.name !== MULTI_TASK_WORKFLOW) {
+        throw invalid(
+          `\`epic\` runs an epic with the ${MULTI_TASK_WORKFLOW} Workflow: this launch's Workflow is ` +
+            `${JSON.stringify(workflow.name)}. Leave \`epic\` out, or launch with workflow ` +
+            `${JSON.stringify(MULTI_TASK_WORKFLOW)}`,
+        );
+      }
+      const parsedEpic = parseEpicLabel(request.epic);
+      if (!parsedEpic.ok) throw invalid(parsedEpic.reason);
+      const repoRef = project === null ? null : parseGitHubRepo(project.repo.url);
+      if (repoRef === null) {
+        throw invalid(
+          "an epic run reads the epic's issues and their blocked_by graph from the GitHub API, so the Session must " +
+            "be launched in a Project whose repository is a GitHub URL (https://github.com/<owner>/<repo>): " +
+            (project === null
+              ? "this launch names no Project"
+              : `this Project's repository is ${JSON.stringify(project.repo.url)}`),
+        );
+      }
+      if (resolvedIdentity === null || resolvedIdentity.token === null) {
+        throw new FactoryError(
+          400,
+          "identity_required",
+          "an epic run reads the epic's issues from GitHub as the Session's Git identity, and this launch has none: " +
+            "name one with `identity`, or launch in a Project that has one",
+        );
+      }
+      epic = await this.#readEpic(parsedEpic, repoRef, resolvedIdentity.token);
     }
 
     // The Secrets the Operator grants to this Session, checked before anything
@@ -3713,6 +3906,7 @@ export class Factory {
         recipients,
         limits,
         tokenBudget,
+        epic,
       });
       for (const binding of bindings) {
         this.#store.createAgent({
@@ -3738,6 +3932,7 @@ export class Factory {
         `${project === null ? "" : `, project ${project.id}`}` +
         `${identity === null ? "" : `, identity ${identity.id}`}` +
         `${issueReference === null ? "" : `, prompt from ${issueReference.url}`}` +
+        `${epic === null ? "" : `, epic ${epic.label} (${epic.issues.length} open issue${epic.issues.length === 1 ? "" : "s"})`}` +
         `${grants.length === 0 ? "" : `, Secrets granted: ${grants.join(", ")}`}` +
         `${verifiedSkills.length === 0 ? "" : `, skills: ${verifiedSkills.map((skill) => skill.name).join(", ")}`}` +
         `${autoApproveFinal ? ", final approval auto-approved" : ""}; slots ${bindingLog}` +
@@ -3749,6 +3944,55 @@ export class Factory {
     );
     this.#startRun(sessionId, new SessionGate(false), slots, grants);
     return this.getSession(sessionId);
+  }
+
+  /**
+   * Read one epic from GitHub (ticket 33): the open issues of its label and the
+   * issues that block each of them (GitHub's native `blocked_by`), through the
+   * one GitHub API client and with the Session's Git identity token. A label
+   * that names no open issue is a `400 epic_not_found`; a GitHub failure is a
+   * `502 github_api_error`. Both leave no Session behind.
+   */
+  async #readEpic(
+    epic: { slug: string; label: string },
+    repo: { owner: string; repo: string },
+    token: string,
+  ): Promise<Epic> {
+    const fail = (error: unknown): FactoryError | Error => {
+      if (error instanceof GitHubApiError) {
+        return new FactoryError(
+          502,
+          "github_api_error",
+          `the GitHub API answered ${error.status} while reading the epic ${JSON.stringify(epic.label)} of ` +
+            `${repo.owner}/${repo.repo}`,
+        );
+      }
+      return error instanceof Error ? error : new Error(String(error));
+    };
+    let issues: GitHubIssue[];
+    try {
+      issues = await this.#github.listIssues(repo.owner, repo.repo, { labels: [epic.label], state: "open", token });
+    } catch (error) {
+      throw fail(error);
+    }
+    if (issues.length === 0) {
+      throw new FactoryError(
+        400,
+        "epic_not_found",
+        `no open issue of ${repo.owner}/${repo.repo} carries the label ${JSON.stringify(epic.label)}: an epic run ` +
+          "starts from the open issues that label has on GitHub. Check the epic's name, or have the issues " +
+          "created first (the planner Workflow does that)",
+      );
+    }
+    const blockers = new Map<number, GitHubIssue[]>();
+    for (const issue of issues) {
+      try {
+        blockers.set(issue.number, await this.#github.listBlockedBy(repo.owner, repo.repo, issue.number, { token }));
+      } catch (error) {
+        throw fail(error);
+      }
+    }
+    return buildEpic(epic.slug, repo, issues, blockers);
   }
 
   /**
@@ -4940,6 +5184,7 @@ export class Factory {
     const sandbox = running.store;
     if (sandbox === null) throw new Error(`the Session ${sessionId} has no Sandbox store open`);
     return {
+      epic: this.#epicHost(running, scope),
       options: running.options,
       limits: this.#limitsOf(running),
       log: (line) => this.#log(`session ${sessionId}${scope.id === null ? "" : `: ${scope.id}`}: ${line}`),
@@ -5689,6 +5934,36 @@ export class Factory {
     const brief = request.brief;
     const tierName = request.tier === undefined || request.tier === "" ? null : request.tier;
     const { bindings, slots } = this.#childBindings(row, childWorkflow, tierName);
+    // A child that stands for a GitHub issue (ticket 33: an epic's issue
+    // worker): its worker Agent is **bound to the issue** before its run
+    // starts, through the one `#bindResource` path `watch` uses, so the store's
+    // own keys stay the rule and a replay finds the Binding it already holds
+    // without asking GitHub anything.
+    if (request.binding !== undefined) {
+      const workerSlot = childWorkflow.slots.find((slot) => slot.role === "worker") ?? childWorkflow.slots[0];
+      if (workerSlot === undefined) {
+        throw new Error(`the Subagent ${id} cannot be bound: the ${childWorkflow.name} Workflow declares no Slot`);
+      }
+      const agentKey = agentKeyOf(id, workerSlot.id);
+      const project = row.project === null ? null : this.#projects.find(row.project);
+      const parsed = parseWatchReference(request.binding.github, request.binding.ref, { repo: project?.repo ?? null });
+      if (!parsed.ok) throw new Error(`the Subagent ${id} could not be bound: ${parsed.reason}`);
+      const reference = parsed.reference;
+      const held = this.#store.getBindingForAgent(sessionId, agentKey, request.binding.github);
+      const same =
+        held !== null && held.owner === reference.owner && held.repo === reference.repo && held.number === reference.number;
+      if (!same) {
+        const outcome = await this.#bindResource(sessionId, agentKey, {
+          github: request.binding.github,
+          ref: reference.url,
+        });
+        if (!outcome.ok) {
+          throw new Error(
+            `the Subagent ${id} could not be bound to the ${request.binding.github} ${reference.url}: ${outcome.message}`,
+          );
+        }
+      }
+    }
     if (existing === undefined) {
       const parent = parentScope.id === null ? null : running.subagents.find((entry) => entry.id === parentScope.id);
       const now = new Date().toISOString();

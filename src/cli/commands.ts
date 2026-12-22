@@ -265,6 +265,8 @@ async function runLaunch(context: RunContext): Promise<void> {
   if (secrets.length > 0) body.secrets = secrets;
   const recipients = valuesOf(parsed, "--recipient");
   if (recipients.length > 0) body.recipients = recipients;
+  const epic = valueOf(parsed, "--epic");
+  if (epic !== undefined) body.epic = epic;
 
   const session = await context.client().post<Session>("/api/sessions", body);
   if (context.json) {

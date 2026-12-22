@@ -124,6 +124,12 @@ export function progressLabel(session: Session): string {
       return "reviewer deciding a Plan amendment";
     case "orchestrator_working":
       return "orchestrator splitting the work into Subagents";
+    case "issue_working":
+      return "issue worker implementing its issue";
+    case "issue_reviewing":
+      return "reviewer reviewing the issue's work";
+    case "issue_pull_request":
+      return "issue worker opening its pull request and waiting for the merge";
     case "planner_planning":
       return "planner writing the issue set";
     case "reviewer_issue_review":
@@ -177,6 +183,12 @@ export function reviewSummary(session: Session): string {
       return "The reviewer is deciding a Plan amendment the worker proposed.";
     case "orchestrator_working":
       return "Each Subagent has its own reviewer; the Session's reviewer decides the orchestrator's overall result.";
+    case "issue_working":
+      return "The reviewer reviews the issue's work once the worker submits it.";
+    case "issue_reviewing":
+      return "The reviewer is accepting the issue's work or asking for changes.";
+    case "issue_pull_request":
+      return "The work was accepted: the worker opens one pull request and waits for the human to merge it.";
     case "planner_planning":
       return "The reviewer reviews the issue set once the planner submits it; nothing is created on GitHub before that.";
     case "reviewer_issue_review":

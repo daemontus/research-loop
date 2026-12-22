@@ -180,7 +180,7 @@ export type UsageReport = Static<typeof UsageReport>;
 
 /**
  * The Workflow names this build can run. Ticket 18 adds the generic engine's
- * Workflows here and tickets 19, 20, 21 and 32 add their names to this union;
+ * Workflows here and tickets 19, 20, 21, 32 and 33 add their names to this union;
  * everything that has to know them — the API schema, and the CLI's
  * `--workflow` check (`WORKFLOW_NAMES`, below) — reads it from here.
  */
@@ -190,6 +190,7 @@ export const WorkflowName = Type.Union(
     Type.Literal("planned-one-shot"),
     Type.Literal("multi-task"),
     Type.Literal("planner"),
+    Type.Literal("epic-issue"),
   ],
   { $id: "WorkflowName" },
 );
@@ -227,6 +228,14 @@ export const WORKFLOW_NAMES: readonly WorkflowName[] = WorkflowName.anyOf.map(
  * run (its own `worker_working`, `reviewer_reviewing`, ... and `completed`,
  * `failed` or `aborted`), not the Session's status.
  *
+ * The `epic-issue` Workflow (ticket 33) — one issue of an epic: `issue_working`
+ * (the worker implements the issue), `issue_reviewing` (its reviewer accepts
+ * the work or asks for changes) and `issue_pull_request` (the worker pushes the
+ * branch, opens one pull request, binds itself to it and waits for the human to
+ * merge it). It shares `awaiting_final_approval` and the terminal states with
+ * the others. Its states are also what one issue Subagent of an epic run
+ * reports as its own `status`.
+ *
  * The planner Workflow (ticket 32) adds `planner_planning` (the planner is
  * collecting its issue set), `reviewer_issue_review` (the reviewer approves
  * the issue set or asks for changes) and `planner_creating` (the planner
@@ -248,6 +257,9 @@ export const SessionStatus = Type.Union(
     Type.Literal("reviewer_task_review"),
     Type.Literal("reviewer_amendment_review"),
     Type.Literal("orchestrator_working"),
+    Type.Literal("issue_working"),
+    Type.Literal("issue_reviewing"),
+    Type.Literal("issue_pull_request"),
     Type.Literal("planner_planning"),
     Type.Literal("reviewer_issue_review"),
     Type.Literal("planner_creating"),
@@ -917,6 +929,70 @@ export const IssueSet = Type.Object(
 export type IssueSet = Static<typeof IssueSet>;
 
 /**
+ * One issue of an **epic** as an epic run read it from GitHub (ticket 33): the
+ * open issues labelled `epic/<slug>`, with the dependency edges GitHub holds
+ * for them (`blocked_by`).
+ *
+ * - `blockedBy` are the numbers of the issues of **this epic** that block it:
+ *   its Subagent may not start until each of their pull requests is merged;
+ * - `externalBlockers` are the numbers of open issues that block it and are
+ *   **not** part of this epic: an epic run cannot start the issue, because
+ *   nothing it does will merge that blocker;
+ * - `inCycle` is true when the issue sits in a dependency cycle (it waits for
+ *   itself, directly or through others): it can never start either.
+ *
+ * A blocker that is already **closed** is not listed at all: it is satisfied,
+ * and the epic's Subagent branches from the main that holds it.
+ */
+export const EpicIssue = Type.Object(
+  {
+    number: Type.Integer({ minimum: 1, description: "the issue's number in the repository (`#<number>`)" }),
+    title: Type.String({ description: "the issue's title, as GitHub has it" }),
+    url: Type.String({ description: "the issue's web URL on github.com" }),
+    author: Type.String({ description: "the GitHub login that opened the issue (empty when GitHub names none)" }),
+    labels: Type.Array(Type.String(), { description: "the issue's labels, epic labels included" }),
+    body: Type.String({ description: "the issue's description, as GitHub has it" }),
+    blockedBy: Type.Array(Type.Integer(), {
+      description: "the numbers of the issues of this epic whose pull requests must be merged before this one starts",
+    }),
+    externalBlockers: Type.Array(Type.Integer(), {
+      description:
+        "the numbers of open issues that block this one and are not part of this epic: this run cannot start the " +
+        "issue",
+    }),
+    inCycle: Type.Boolean({
+      description:
+        "true when the issue can never start because of a dependency cycle: it sits in one, or it waits (directly " +
+        "or through other issues) on one",
+    }),
+  },
+  { $id: "EpicIssue", additionalProperties: false },
+);
+export type EpicIssue = Static<typeof EpicIssue>;
+
+/**
+ * An **epic** run's issue graph (ticket 33): the open issues of the GitHub
+ * label `epic/<slug>` and their native `blocked_by` edges, read through the
+ * GitHub API at launch — before any Session row exists, so a label that names
+ * no open issue is a `400 epic_not_found` rather than a Session that has
+ * nothing to do. It is `Session.epic`: the orchestrator's dependency graph and
+ * what a restart replays without asking GitHub again.
+ */
+export const Epic = Type.Object(
+  {
+    slug: IssueSetEpicSlug,
+    label: Type.String({ description: "the epic's GitHub label, `epic/<slug>`" }),
+    owner: Type.String({ description: "the GitHub owner of the repository the epic's issues live in" }),
+    repo: Type.String({ description: "the GitHub repository the epic's issues live in" }),
+    issues: Type.Array(EpicIssue, {
+      description: "the epic's open issues, in GitHub's order (oldest first)",
+    }),
+  },
+  { $id: "Epic", additionalProperties: false },
+);
+export type Epic = Static<typeof Epic>;
+
+/**
  * The result a Subagent handed back to its parent: the accepted result of the
  * child Workflow (`workflow.result`, e.g. the worker's `submit_result`).
  */
@@ -1097,6 +1173,11 @@ export const Session = Type.Object(
         "the issue set of a planner Session (ticket 32): the GitHub issues a goal becomes, with their epic label, " +
         "their dependency edges and — once they exist — their numbers; null for a Workflow that has no issue set " +
         "and until the planner's first `begin_issue_set`",
+    }),
+    epic: Type.Union([Epic, Type.Null()], {
+      description:
+        "the issue graph of an epic run (ticket 33): the open issues of the launch's `epic` label and their " +
+        "`blocked_by` edges, read from GitHub at launch; null for every Session that was not launched on an epic",
     }),
     tiers: Type.Array(Tier, {
       description:
@@ -1623,9 +1704,16 @@ export type BindingState = Static<typeof BindingState>;
  * **At most one Agent per pull request** (and per issue): the store carries a
  * unique key on `(host, owner, repo, kind, number)`, so a second Binding to a
  * pull request that already has one is refused with `409 already_bound` — by
- * any Agent, of any Session. An Agent holds one Binding at a time
- * (`(sessionId, agent)` is unique too) and can be bound again when its Session
- * is deleted (the rows cascade with the Session).
+ * any Agent, of any Session.
+ *
+ * **One Binding per kind per Agent** (ticket 33): `(sessionId, agent, kind)`
+ * is unique, so an Agent holds at most one pull request Binding and at most
+ * one issue Binding — the issue worker of an epic run is bound to its issue
+ * from the start and to its own pull request once it opens one, which is what
+ * lets the pull request's `merged` event reach the very Agent that opened it.
+ * A second Binding of the same kind is refused with `409 agent_already_bound`.
+ * The rows cascade with the Session, so a deleted Session frees its pull
+ * request and its issue.
  */
 export const Binding = Type.Object(
   {
@@ -1879,6 +1967,19 @@ export type SandboxSourceSpec = Static<typeof SandboxSourceSpec>;
 export const LaunchSessionRequest = Type.Object(
   {
     prompt: Type.String({ minLength: 1, description: "the task to carry out" }),
+    epic: Type.Optional(
+      Type.String({
+        minLength: 1,
+        maxLength: 64,
+        description:
+          "the epic this Session runs (ticket 33): its slug or its whole GitHub label (`epic/<slug>`). The " +
+          "multi-task Workflow's orchestrator then reads the epic's open issues and their `blocked_by` graph from " +
+          "the GitHub API at launch, runs one Subagent per issue and starts an issue only once its blockers' pull " +
+          "requests are merged. Needs the multi-task Workflow, a Project whose repository is a GitHub URL, and a " +
+          "Git identity (`400 invalid_request`, `400 identity_required`, `400 epic_not_found` before anything is " +
+          "created)",
+      }),
+    ),
     model: Type.Optional(
       Type.String({
         minLength: 1,
@@ -2596,6 +2697,8 @@ export const TranscriptPurpose = Type.Union(
     Type.Literal("issues"),
     Type.Literal("issue-review"),
     Type.Literal("issue-creation"),
+    Type.Literal("issue-task"),
+    Type.Literal("issue-pull-request"),
   ],
   { $id: "TranscriptPurpose" },
 );

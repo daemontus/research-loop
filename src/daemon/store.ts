@@ -35,6 +35,8 @@ import {
   Subagent as SubagentSchema,
   Tier as TierSchema,
   IssueSet as IssueSetSchema,
+  Epic as EpicSchema,
+  type Epic,
   type IssueSet,
   type Plan,
   type ResolvedSlotBinding,
@@ -49,7 +51,7 @@ import { normalizeSessionLimits } from "../sessions/limits.ts";
 import { utcDayOf } from "../usage/cost.ts";
 
 /** Schema version written by this build. */
-export const SCHEMA_VERSION = 24;
+export const SCHEMA_VERSION = 25;
 
 const MIGRATIONS: string[] = [
   // 1: the configuration records and the Factory's own metadata.
@@ -521,6 +523,21 @@ const MIGRATIONS: string[] = [
   `
   ALTER TABLE sessions ADD COLUMN issue_set TEXT;
   `,
+  // 25: an epic run's issue graph (ticket 33) — the open issues of the
+  // launch's `epic/<slug>` label with their native `blocked_by` edges, as JSON
+  // (`Epic`), read from the GitHub API at launch. NULL for every Session that
+  // was not launched on an epic. The same migration widens the Binding key
+  // `bindings_agent` from one Binding per Agent to **one Binding per kind per
+  // Agent** (ticket 33): an epic's issue worker is bound to its issue from the
+  // start and to its own pull request once it opens one, and the pull
+  // request's `merged` event has to reach the very Agent that opened it.
+  // `bindings_resource` is unchanged: at most one Agent per pull request or
+  // issue, across every Session.
+  `
+  ALTER TABLE sessions ADD COLUMN epic TEXT;
+  DROP INDEX bindings_agent;
+  CREATE UNIQUE INDEX bindings_agent ON bindings(session_id, agent, kind);
+  `,
 ];
 
 /** One Slot's resolved binding as stored on a Session (ticket 18). */
@@ -560,6 +577,8 @@ export interface SessionRow {
   plan: Plan | null;
   /** The Session's issue set (ticket 32), or null for a Workflow that has none (and until the plan exists). */
   issueSet: IssueSet | null;
+  /** The issue graph of an epic run (ticket 33), read from GitHub at launch; null for every other Session. */
+  epic: Epic | null;
   /** The Tiers defined at launch (ticket 20), by name. */
   tiers: Tier[];
   /** The Session's Subagents (ticket 20), in proposal order; their Agents are read from the agents table. */
@@ -1130,6 +1149,8 @@ export interface NewSession {
   limits?: SessionLimits;
   /** The Session's token budget in tokens (ticket 22); none when absent. */
   tokenBudget?: number | null;
+  /** The issue graph of an epic run (ticket 33), read from GitHub before the Session is recorded. */
+  epic?: Epic | null;
 }
 
 /** What is needed to record a new Agent. */
@@ -1170,6 +1191,7 @@ interface RawSession {
   bindings: string;
   plan: string | null;
   issue_set: string | null;
+  epic: string | null;
   tiers: string;
   subagents: string;
   options: string;
@@ -1470,7 +1492,7 @@ function toProviderModelRow(row: RawProviderModel): ProviderModelRow {
 }
 
 const SESSION_COLUMNS =
-  "SELECT id, workflow, prompt, model, project, identity, auto_approve_final, status, paused, pause_reason, recipients, environment, image, secrets, skills, bindings, plan, issue_set, tiers, subagents, options, limits, token_budget, error, archived, archived_at, finished_at, created_at, updated_at";
+  "SELECT id, workflow, prompt, model, project, identity, auto_approve_final, status, paused, pause_reason, recipients, environment, image, secrets, skills, bindings, plan, issue_set, epic, tiers, subagents, options, limits, token_budget, error, archived, archived_at, finished_at, created_at, updated_at";
 const GIT_IDENTITY_COLUMNS = "SELECT id, login, name, email, host, token_secret, created_at, updated_at";
 const PROJECT_COLUMNS =
   "SELECT id, name, repo_url, repo_branch, environment, workflow, model, bindings, skills, secrets, identity, recipients, allowlist, options, limits, token_budget, created_at, updated_at";
@@ -1625,6 +1647,22 @@ function parseIssueSet(raw: string | null | undefined): IssueSet | null {
   }
 }
 
+/**
+ * Parse a stored epic graph (ticket 33); anything unreadable is dropped rather
+ * than crashing the daemon. It is written once, at launch, from what the GitHub
+ * API answered.
+ */
+function parseEpic(raw: string | null | undefined): Epic | null {
+  if (raw === null || raw === undefined || raw.trim() === "") return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Value.Check(EpicSchema, parsed)) return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
 /** Parse stored Tiers (ticket 20); anything unreadable is dropped rather than crashing the daemon. */
 function parseTiers(raw: string | null | undefined): Tier[] {
   if (raw === null || raw === undefined || raw.trim() === "") return [];
@@ -1728,6 +1766,7 @@ function toSessionRow(row: RawSession): SessionRow {
     bindings: parseBindings(row.bindings),
     plan: parsePlan(row.plan),
     issueSet: parseIssueSet(row.issue_set),
+    epic: parseEpic(row.epic),
     tiers: parseTiers(row.tiers),
     subagents: parseSubagents(row.subagents),
     options: parseOptions(row.options),
@@ -2259,10 +2298,12 @@ export class FactoryStore {
   /**
    * Record a Binding. The store's own two unique keys are the rules: one
    * Binding per `(host, owner, repo, kind, number)` — **at most one Agent per
-   * pull request** — and one Binding per Agent of a Session. An insert that
-   * would break either throws (the Factory checks first and turns the same
-   * conflict into `409 already_bound`); a Binding is never rewritten by this
-   * call.
+   * pull request** (and per issue) — and **one Binding per kind per Agent**
+   * (`(session_id, agent, kind)`, ticket 33: an epic's issue worker is bound to
+   * its issue and to its own pull request). An insert that would break either
+   * throws (the Factory checks first and turns the same conflict into `409
+   * already_bound` or `409 agent_already_bound`); a Binding is never rewritten
+   * by this call.
    */
   createBinding(binding: NewBinding): BindingRow {
     const now = new Date().toISOString();
@@ -2311,11 +2352,15 @@ export class FactoryStore {
     return row === undefined ? null : toBindingRow(row);
   }
 
-  /** The single Binding one Agent of one Session holds, or null. */
-  getBindingForAgent(sessionId: string, agent: string): BindingRow | null {
+  /**
+   * The Binding one Agent of one Session holds of one kind, or null (ticket
+   * 33: an Agent holds at most one pull request Binding and at most one issue
+   * Binding).
+   */
+  getBindingForAgent(sessionId: string, agent: string, kind: BindingKind): BindingRow | null {
     const row = this.#db
-      .prepare(`${BINDING_COLUMNS} FROM bindings WHERE session_id = ? AND agent = ?`)
-      .get(sessionId, agent) as unknown as RawBinding | undefined;
+      .prepare(`${BINDING_COLUMNS} FROM bindings WHERE session_id = ? AND agent = ? AND kind = ?`)
+      .get(sessionId, agent, kind) as unknown as RawBinding | undefined;
     return row === undefined ? null : toBindingRow(row);
   }
 
@@ -2380,8 +2425,8 @@ export class FactoryStore {
         `INSERT INTO sessions
            (id, workflow, prompt, model, project, identity, auto_approve_final, status, paused, pause_reason,
             recipients, environment, image, secrets, skills, bindings, tiers, subagents, options, limits,
-            token_budget, error, archived, archived_at, finished_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, NULL, 0, NULL, ?, ?, ?)`,
+            token_budget, epic, error, archived, archived_at, finished_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, NULL, 0, NULL, ?, ?, ?)`,
       )
       .run(
         session.id,
@@ -2403,6 +2448,7 @@ export class FactoryStore {
         JSON.stringify({ ...(session.options ?? {}) }),
         JSON.stringify(normalizeSessionLimits(session.limits)),
         session.tokenBudget ?? null,
+        session.epic === undefined || session.epic === null ? null : JSON.stringify(session.epic),
         finished,
         now,
         now,

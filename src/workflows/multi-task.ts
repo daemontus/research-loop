@@ -30,6 +30,20 @@
  * "integration" }`, the Workflow's implicit Tier that binds the child's worker
  * Slot to the bundled `integration-worker` definition.
  *
+ * **On an epic label** (ticket 33) the orchestrator runs an epic instead: the
+ * Session was launched with `epic` (a launch field, `Session.epic` holds the
+ * issue graph the Factory read from GitHub at launch), and the orchestrator's
+ * first opening carries the epic's issues and their `blocked_by` edges. It then
+ * starts the issues that can start with `start_issues`, which runs one
+ * `epic-issue` Subagent per issue — bound to its issue, one pull request, bound
+ * until the human merges it — in parallel or in the background, and waits with
+ * `wait { "for": ["child_finished"] }` for a blocker's Subagent to finish (its
+ * pull request merged) before it starts the issues it unblocks. The Factory
+ * refuses a `start_issues` call whose blockers are not merged yet, an issue
+ * that already has a Subagent, one in a dependency cycle and one blocked from
+ * outside the epic (`host.epic.validateStart`). Nothing merges automatically:
+ * the human merges every pull request.
+ *
  * The orchestrator finishes with `submit_result`; the Workflow's own reviewer
  * (a fresh Agent of the Session's reviewer Slot) sees the prompt, the
  * orchestrator's submission and the recorded Subagents' reports and verdicts —
@@ -41,7 +55,15 @@ import { Type } from "typebox";
 
 import { resultFromHandoff } from "../notifications/content.ts";
 import type { ControlToolSpec, Handoff } from "../sessions/control-tools.ts";
-import type { Tier } from "../schema.ts";
+import type { Epic, Tier } from "../schema.ts";
+import {
+  epicOpeningSection,
+  issueStartRequests,
+  issuesStartedMessage,
+  parseIssueStarts,
+  startIssuesTool,
+  START_ISSUES,
+} from "./epic-start.ts";
 import {
   stringListParam,
   stringParam,
@@ -55,7 +77,7 @@ import {
 import { ONE_SHOT_CONTROL_TOOLS } from "./one-shot.ts";
 
 /** The multi-task Workflow's name. */
-const MULTI_TASK_WORKFLOW = "multi-task";
+export const MULTI_TASK_WORKFLOW = "multi-task";
 /** How many times the reviewer may send the orchestrator's result back before the Session fails. */
 const MAX_ORCHESTRATOR_ROUNDS = 25;
 /** How many Subagents one `propose_subagent` call may propose (ticket 21). */
@@ -284,18 +306,31 @@ const reviewerTools = ONE_SHOT_CONTROL_TOOLS.filter(
 
 const MULTI_TASK_CONTROL_TOOLS: readonly ControlToolSpec[] = [
   proposeSubagentTool,
+  // Ticket 33: the epic run's own tool. It is declared for every multi-task
+  // Session (a Workflow's tool list is static) and refused with a Correction
+  // when the Session was not launched on an epic.
+  startIssuesTool,
   submitResultTool,
   ...reviewerTools,
 ];
 
 /** How the orchestrator's next visit opens. */
-type OrchestratorOpening = "task" | "subagent-result" | "changes-requested" | "spawned";
+type OrchestratorOpening = "task" | "subagent-result" | "changes-requested" | "spawned" | "issues-started";
 
 /** What a transition carries from one state to the next: rebuilt by replaying the transitions. */
 export interface MultiTaskData {
   opening: OrchestratorOpening;
   /** The ids of the Subagents started in the background by the last `propose_subagent` (`wait: false`). */
   spawned: string[];
+  /** The GitHub issues the last `start_issues` call started in the background (`wait: false`, ticket 33). */
+  spawnedIssues: number[];
+  /**
+   * The epic's issues that were given a Subagent (ticket 33), in the order they
+   * were started: the issue's number and its Subagent's id. The Factory keeps
+   * the same link durably in the issue's Binding; this is what the openings
+   * and the outcomes are worded with.
+   */
+  issueWorkers: Array<{ issue: number; subagentId: string }>;
   /** How many Subagents were proposed so far (one handoff may propose several): the Subagent keys count from 1. */
   proposed: number;
   /** The outcomes of the last `propose_subagent` call: one for the single form, one per child for a batch. */
@@ -314,8 +349,12 @@ export interface MultiTaskData {
   verdict: string | null;
 }
 
-/** The message that starts the orchestrator's work. */
-function orchestratorTaskMessage(prompt: string, writes: boolean): string {
+/**
+ * The message that starts the orchestrator's work (ticket 20), with the epic's
+ * issues and dependency graph appended when the Session was launched on an
+ * epic label (ticket 33).
+ */
+function orchestratorTaskMessage(prompt: string, writes: boolean, epic: Epic | null): string {
   const lines = ["## Task", prompt, ""];
   if (writes) {
     lines.push(
@@ -349,13 +388,15 @@ function orchestratorTaskMessage(prompt: string, writes: boolean): string {
     `- When the whole task is done, call ${MT_SUBMIT_RESULT} with a summary, a report and the artifacts.`,
     "- A control tool must be the only tool call in its turn.",
   );
+  if (epic !== null) lines.push("", epicOpeningSection(epic));
   return lines.join("\n");
 }
 
-function outcomeLines(outcome: SubagentOutcome): string[] {
+function outcomeLines(outcome: SubagentOutcome, issue: number | null = null): string[] {
   const lines = [
     `- ${outcome.id} (${outcome.workflow}, depth ${outcome.depth}${outcome.tier === null ? "" : `, Tier ${outcome.tier}`}): ` +
-      `${outcome.status}`,
+      `${outcome.status}` +
+      (issue === null ? "" : ` — GitHub issue #${issue} (its pull request is bound to it)`),
   ];
   if (outcome.result !== null) {
     lines.push(`  - Summary: ${outcome.result.summary}`);
@@ -379,12 +420,17 @@ function outcomeLines(outcome: SubagentOutcome): string[] {
   return lines;
 }
 
+/** The issue number whose Subagent this is, when the orchestrator started it with `start_issues` (ticket 33). */
+function issueOfSubagent(data: MultiTaskData, subagentId: string): number | null {
+  return data.issueWorkers.find((entry) => entry.subagentId === subagentId)?.issue ?? null;
+}
+
 /** The opening that hands one Subagent's outcome back to the orchestrator. */
-function subagentOutcomeMessage(outcome: SubagentOutcome): string {
+function subagentOutcomeMessage(outcome: SubagentOutcome, issue: number | null = null): string {
   return [
-    `## Subagent ${outcome.id} is over (${outcome.status})`,
+    `## Subagent ${outcome.id} is over (${outcome.status})${issue === null ? "" : ` — issue #${issue}`}`,
     "",
-    ...outcomeLines(outcome),
+    ...outcomeLines(outcome, issue),
     "",
     "Decide what happens next: propose another Subagent, or finish the work with " +
       `${MT_SUBMIT_RESULT} { summary, report, artifacts? }.`,
@@ -396,11 +442,14 @@ function subagentOutcomeMessage(outcome: SubagentOutcome): string {
  * single form's one Subagent reads exactly as in ticket 20; a batch lists every
  * child of the batch, in the order they were proposed.
  */
-function subagentOutcomesMessage(outcomes: readonly SubagentOutcome[]): string {
-  if (outcomes.length === 1) return subagentOutcomeMessage(outcomes[0] as SubagentOutcome);
+function subagentOutcomesMessage(data: MultiTaskData, outcomes: readonly SubagentOutcome[]): string {
+  if (outcomes.length === 1) {
+    const only = outcomes[0] as SubagentOutcome;
+    return subagentOutcomeMessage(only, issueOfSubagent(data, only.id));
+  }
   const ids = outcomes.map((outcome) => outcome.id).join(", ");
   const lines = [`## Subagents ${ids} are over (proposed together, integrated in this order)`, ""];
-  for (const outcome of outcomes) lines.push(...outcomeLines(outcome), "");
+  for (const outcome of outcomes) lines.push(...outcomeLines(outcome, issueOfSubagent(data, outcome.id)), "");
   lines.push(
     "Decide what happens next: propose more Subagents (for a Conflict, an integration worker with the Tier " +
       `\`${INTEGRATION_TIER_NAME}\`), or finish the work with ` +
@@ -516,6 +565,8 @@ export const MULTI_TASK_DEFINITION: WorkflowDefinition<MultiTaskData> = {
   initialData: (): MultiTaskData => ({
     opening: "task",
     spawned: [],
+    spawnedIssues: [],
+    issueWorkers: [],
     proposed: 0,
     lastOutcomes: [],
     outcomes: [],
@@ -532,22 +583,36 @@ export const MULTI_TASK_DEFINITION: WorkflowDefinition<MultiTaskData> = {
     orchestrator_working: {
       kind: "agent",
       slot: "orchestrator",
-      legal: [PROPOSE_SUBAGENT, MT_SUBMIT_RESULT],
+      legal: [PROPOSE_SUBAGENT, START_ISSUES, MT_SUBMIT_RESULT],
       // The read-only default view: `overlay: "read-only"` on the Slot mounts
       // the current Sandbox stack read-only for every one of its phases.
       opening: ({ data, prompt, host }): OpeningMessage => {
         if (data.opening === "subagent-result" && data.lastOutcomes.length > 0) {
-          return { purpose: "subagent-result", text: subagentOutcomesMessage(data.lastOutcomes) };
+          return { purpose: "subagent-result", text: subagentOutcomesMessage(data, data.lastOutcomes) };
         }
         if (data.opening === "spawned" && data.spawned.length > 0) {
           return { purpose: "subagent-spawned", text: subagentSpawnedMessage(data.spawned) };
+        }
+        if (data.opening === "issues-started" && data.spawned.length > 0) {
+          const epic = host.epic.graph();
+          return {
+            purpose: "subagent-spawned",
+            text:
+              epic === null
+                ? subagentSpawnedMessage(data.spawned)
+                : issuesStartedMessage(epic, data.spawnedIssues, data.spawned),
+          };
         }
         if (data.opening === "changes-requested" && data.changes !== null) {
           return { purpose: "changes-requested", text: orchestratorChangesRequestedMessage(data.changes) };
         }
         return {
           purpose: "task",
-          text: orchestratorTaskMessage(prompt, host.options[ORCHESTRATOR_WRITES_OPTION] === true),
+          text: orchestratorTaskMessage(
+            prompt,
+            host.options[ORCHESTRATOR_WRITES_OPTION] === true,
+            host.epic.graph(),
+          ),
         };
       },
       validate: (tool, params, context) => {
@@ -560,6 +625,24 @@ export const MULTI_TASK_DEFINITION: WorkflowDefinition<MultiTaskData> = {
           const parsed = parseSubagentProposals(params);
           if (!parsed.ok) return parsed.reason;
           return validateSubagentProposals(context.host, parsed.children);
+        }
+        if (tool === START_ISSUES) {
+          // Ticket 33: an epic run's issue workers. The Factory parses the call
+          // and checks the epic's rules — the issue is one of the epic's open
+          // issues, it has no Subagent yet, it can start at all, and every
+          // blocker's pull request is merged — then the tree limits and the
+          // children's bindings, as for any Subagent proposal. A refusal
+          // changes nothing.
+          const parsed = parseIssueStarts(params);
+          if (!parsed.ok) return parsed.reason;
+          const refusal = context.host.epic.validateStart(params);
+          if (refusal !== null) return refusal;
+          const epic = context.host.epic.graph();
+          if (epic === null) return "this Session was not launched on an epic: there are no issues to start.";
+          return validateSubagentProposals(
+            context.host,
+            issueStartRequests(epic, parsed.request, context.data.proposed),
+          );
         }
         if (tool === MT_SUBMIT_RESULT) {
           if (stringParam(params.summary, "") === "") return "give a one-line summary in `summary`.";
@@ -577,6 +660,60 @@ export const MULTI_TASK_DEFINITION: WorkflowDefinition<MultiTaskData> = {
           data.outcomes = host.subagentOutcomes();
           host.log("the orchestrator submitted its result");
           return "reviewer_reviewing";
+        }
+        if (handoff.tool === START_ISSUES) {
+          // Ticket 33: one `epic-issue` Subagent per issue, in the order the
+          // call named them, each bound to its issue. The keys are the
+          // ordinals of the Subagents in proposal order, allocated before any
+          // child starts (as for `propose_subagent`), so a replay names the
+          // same children, transcripts, Bindings and Checkpoint keys.
+          const parsed = parseIssueStarts(handoff.params);
+          if (!parsed.ok) {
+            throw new Error(`the orchestrator's issue start was accepted but cannot be read: ${parsed.reason}`);
+          }
+          const epic = host.epic.graph();
+          if (epic === null) throw new Error("the orchestrator started issues in a Session that has no epic");
+          const requests = issueStartRequests(epic, parsed.request, data.proposed);
+          data.proposed += requests.length;
+          if (!parsed.request.wait) {
+            // Background issue workers (like ticket 25's background Subagents):
+            // they start now and each outcome reaches the orchestrator as the
+            // wake of `wait { for: ["child_finished"] }` — its pull request
+            // merged or closed — or at its next turn boundary.
+            //
+            // Each issue is its **own** background batch: a batch delivers its
+            // outcomes together when every child of it is over (ticket 25's
+            // Integration order), and an epic must go on the moment ONE
+            // blocker's pull request is merged — the other issue of the same
+            // call may stay open for days.
+            const ids: string[] = [];
+            for (const request of requests) ids.push(...host.startSubagents([request]));
+            data.spawned = ids;
+            data.spawnedIssues = [...parsed.request.issues];
+            data.lastOutcomes = [];
+            data.issueWorkers.push(...parsed.request.issues.map((issue, index) => ({ issue, subagentId: ids[index] as string })));
+            data.opening = "issues-started";
+            host.log(`the orchestrator started the issue workers ${ids.join(", ")} (issues ${parsed.request.issues.map((n) => `#${n}`).join(", ")})`);
+            return "orchestrator_working";
+          }
+          const outcomes =
+            requests.length === 1
+              ? [await host.runSubagent(requests[0] as SubagentRequest)]
+              : await host.runSubagents(requests);
+          data.lastOutcomes = outcomes;
+          data.outcomes.push(...outcomes);
+          data.spawned = [];
+          data.spawnedIssues = [];
+          data.issueWorkers.push(
+            ...parsed.request.issues.map((issue, index) => ({ issue, subagentId: (outcomes[index] as SubagentOutcome).id })),
+          );
+          data.opening = "subagent-result";
+          for (const outcome of outcomes) {
+            host.log(
+              `the issue ${issueOfSubagent(data, outcome.id) ?? "?"} worker ${outcome.id} ended ${outcome.status}`,
+            );
+          }
+          return "orchestrator_working";
         }
         // propose_subagent: the Subagent keys are the ordinals of the children
         // in proposal order, allocated before any child starts, so a replay

@@ -22,11 +22,12 @@
  *   `TerminalLogContext`, `OpeningMessage`, `OpeningPurpose`);
  * - **the Factory's effects**: `WorkflowHost` (`checkpoint`, `integrate`,
  *   `deleteNotes`, `installSkill`, `skillLookup`, `savePlan`, `saveIssueSet`,
- *   `validateSkillProposal`, `validateSubagentProposal`, `runSubagent`,
+ *   `epic`, `validateSkillProposal`, `validateSubagentProposal`, `runSubagent`,
  *   `runSubagents`, `startSubagents`, `subagentOutcomes`, `options`, `limits`,
  *   `log`) and their payloads
  *   (`SkillProposal`, `SkillInstallOutcome`, `SkillProposalContext`,
- *   `SubagentRequest`, `SubagentOutcome`, `SubagentProposalContext`);
+ *   `SubagentRequest`, `SubagentOutcome`, `SubagentProposalContext`,
+ *   `EpicHost`, `WorkflowBinding`);
  * - **the engine**: `runWorkflow`, `WorkflowEngineHost` (the Factory's side of
  *   a run; a fake one tests a Workflow without Podman), `PhaseRequest`,
  *   `WorkflowRunResult`, and the authoring helpers `validateWorkflowDefinition`,
@@ -46,6 +47,7 @@
  */
 export type {
   AgentState,
+  EpicHost,
   FinalApprovalContext,
   FinalApprovalState,
   OpeningContext,
@@ -65,6 +67,7 @@ export type {
   TransitionContext,
   ValidateContext,
   ViewRequest,
+  WorkflowBinding,
   WorkflowDefinition,
   WorkflowHost,
   WorkflowOptionSpec,

@@ -135,10 +135,12 @@ export function resultFromHandoff(params: Record<string, unknown>): AcceptedResu
 
 /**
  * The control tools that carry a Session's accepted result: `submit_result`
- * for the one-shot, and `complete_task` for the planned one-shot (ticket 19),
- * whose accepted result is the last task the reviewer approved.
+ * for the one-shot, `complete_task` for the planned one-shot (ticket 19),
+ * whose accepted result is the last task the reviewer approved, and
+ * `finish_issue` for the epic-issue Workflow (ticket 33), whose result is the
+ * worker's hand-back once its pull request was merged or closed.
  */
-const ACCEPTED_RESULT_TOOLS: readonly string[] = ["submit_result", "complete_task"];
+const ACCEPTED_RESULT_TOOLS: readonly string[] = ["submit_result", "complete_task", "finish_issue"];
 
 /**
  * The worker's accepted result, read back from its transcript. This is the

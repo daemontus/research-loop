@@ -30,7 +30,17 @@
  *   defers to a Session's `maxReviewRejections` when one is set.
  */
 import type { AcceptedResult } from "../notifications/content.ts";
-import type { AgentRole, IssueSet, Plan, SessionLimits, Skill, TranscriptPurpose } from "../schema.ts";
+import type {
+  AgentRole,
+  BindingKind,
+  BindingState,
+  Epic,
+  IssueSet,
+  Plan,
+  SessionLimits,
+  Skill,
+  TranscriptPurpose,
+} from "../schema.ts";
 import type { Handoff } from "../sessions/control-tools.ts";
 import type { ControlToolSpec } from "../sessions/control-tools.ts";
 
@@ -134,6 +144,17 @@ export interface SubagentRequest {
   brief: string;
   /** The Tier of the Session's launch configuration to bind the child's Slots with, if any. */
   tier?: string;
+  /**
+   * A GitHub pull request or issue the child's **worker** Slot's Agent is bound
+   * to before its run starts (ticket 33): how an epic's issue worker is bound
+   * to its issue, in the same way its own `watch` binds it to the pull request
+   * it opens. The Factory reads the resource through the GitHub API client with
+   * the Session's Git identity token and stores the Binding exactly as `watch`
+   * would; a resource that cannot be read fails the child before it asks a
+   * model anything. A child whose worker Slot is already bound to that resource
+   * (a recovery replay) is left as it is.
+   */
+  binding?: { github: BindingKind; ref: string };
 }
 
 /**
@@ -198,6 +219,52 @@ export interface SubagentProposalContext {
 }
 
 /**
+ * One **Binding** a run's Agent holds, as a Workflow sees it (ticket 33): the
+ * pull request or issue the Agent is responsible for and where the Binding
+ * stands. `open` while the pull request or issue is open, `merged` once it was
+ * merged, `closed` once it was closed (a merged pull request says `merged`).
+ */
+export interface WorkflowBinding {
+  kind: BindingKind;
+  owner: string;
+  repo: string;
+  number: number;
+  url: string;
+  state: BindingState;
+}
+
+/**
+ * What a Workflow can ask the Factory about an **epic** run (ticket 33): the
+ * issue graph the Session was launched on, the Factory's check of a
+ * `start_issues` call, and the Binding a run's Agent holds.
+ *
+ * Every member answers from the Factory's own records — the Session row's
+ * issue graph and the `bindings` table — so a Workflow never guesses whether a
+ * blocker's pull request was merged: it asks.
+ */
+export interface EpicHost {
+  /**
+   * The epic's issues and their dependency graph (ticket 33), or **null** when
+   * this Session was not launched on an epic label.
+   */
+  graph(): Epic | null;
+  /**
+   * The Factory's check of a `start_issues` call: every issue is an open issue
+   * of this epic, has no Subagent yet, can start at all (not in a cycle, not
+   * blocked from outside the epic), and every blocker's pull request is
+   * **merged**. Returns why the call is refused, or null when it is fine.
+   */
+  validateStart(params: Record<string, unknown>): string | null;
+  /**
+   * The Binding one Slot's Agent of this run holds, of one kind, or null when
+   * it holds none. An Agent holds at most one Binding per kind: the issue
+   * worker of an epic is bound to its issue from the start and to its own pull
+   * request once it opens one.
+   */
+  bindingOf(slot: string, kind: BindingKind): WorkflowBinding | null;
+}
+
+/**
  * The actions a Workflow author may call: the Factory's effects. Every one is
  * idempotent or safe to repeat, because a restart replays the transitions
  * that already ran (a `checkpoint` with the same key returns the Checkpoint it
@@ -210,6 +277,14 @@ export interface SubagentProposalContext {
  * take the raw arguments of the control tool call, as the model passed them.
  */
 export interface WorkflowHost {
+  /**
+   * What the Factory knows about an **epic** run (ticket 33): the issue graph
+   * the Session was launched on (`host.epic.graph()`), the Factory's check of a
+   * `start_issues` call (`host.epic.validateStart(params)`) and the Binding a
+   * run's Agent holds (`host.epic.bindingOf(slot, kind)`). `graph()` answers
+   * `null` for every Session that was not launched on an epic label.
+   */
+  epic: EpicHost;
   /**
    * The Session's effective Workflow options (ticket 21), by name: the
    * Workflow's declared defaults with the launch's values applied. Empty when

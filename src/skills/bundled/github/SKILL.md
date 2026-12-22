@@ -72,3 +72,6 @@ it names. A merge or a close ends your Binding: hand your result back and stop.
   its issues in dependency order and linking each one to the issues that block
   it with a native blocked-by dependency (the blocker's issue id, not its
   number).
+- [Running one issue of an epic](running-an-epic.md) — the branch cut from the
+  updated `origin/main`, exactly one pull request per issue, binding yourself
+  to it, waiting for the human to merge it, and the never-merge rule.
