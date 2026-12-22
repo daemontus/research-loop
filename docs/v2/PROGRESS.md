@@ -6575,8 +6575,11 @@ $ TMPDIR=/dev/shm/tmp npm test                               # 657 tests, --test
   run 7 (commit 78dd87f, load 1.1–3.8):             656 pass, 1 fail — 264 s
         (multi-task-e2e "the orchestrator is read-only": the documented `could not write hack.txt: exit code 1`
          instead of `/Read-only file system/` flake — the same failure as ticket 26's list and ticket 28's run 7)
-  run 8 (commit 78dd87f, the submitted tree, load 2.5–3.2): **657 pass, 0 fail — 263 s** (green)
+  run 8 (commit 78dd87f, load 2.5–3.2):             **657 pass, 0 fail — 263 s** (green)
+  run 9 (commit 8de6672, the submitted tree, load 2.0–3.2): **657 pass, 0 fail — 260 s** (green)
 ```
+
+Two consecutive green full runs on the submitted tree (runs 8 and 9, 263 s and 260 s at load 2–3.2), and the new tests passed in every run including the loaded ones.
 
 **The one recurring failure is pre-existing and proven so**: `test/jobs-e2e.test.ts` → "the idle grace period does not stop a Container with a live Job" asserts `daemon.output().includes("was stopped after") === false` over the **whole** daemon log (the item at the top of "Flakes to fix in R3"). It failed alone on this tree and, in a `git worktree` of the base commit `3b6dda8`, failed the same way (7/8 pass, same test) — so ticket 29 did not cause it and no assertion was touched. `git diff --stat 3b6dda8..HEAD -- src web bin` touches only `src/compaction/{index,provider,registry,types,handoff-restart}.ts`, `src/runtime/{types,pi-agent-runtime}.ts`, `src/sessions/{manager,handoff-replay,handoff-state}.ts`, `src/schema.ts`, `src/transcripts/transcript.ts` and `web/src/api.ts`; the whole-transcript readers (`inspectPhase`, the wait/Job/child lookups, usage dedupe, `consumed`) are unchanged and the e2e proved a `wait`, a tool call and a submission all work after a handoff.
 
