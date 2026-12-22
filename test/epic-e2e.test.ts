@@ -222,7 +222,7 @@ test("an epic's A and C run in parallel and open pull requests; B starts only af
         // the test has seen both Containers (R3: `podman ps` can be slow).
         {
           text: "Starting on issue #1.",
-          delayMs: 6000,
+          delayMs: 8000,
           toolCalls: [{ name: "bash", arguments: { command: WAIT_FOR_RELEASE, timeoutMs: 600_000 } }],
         },
         {
@@ -282,7 +282,7 @@ test("an epic's A and C run in parallel and open pull requests; B starts only af
       "sa-2.worker": [
         {
           text: "Starting on issue #3.",
-          delayMs: 6000,
+          delayMs: 8000,
           toolCalls: [{ name: "bash", arguments: { command: WAIT_FOR_RELEASE, timeoutMs: 600_000 } }],
         },
         {
