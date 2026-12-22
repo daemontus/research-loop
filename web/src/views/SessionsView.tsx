@@ -4,6 +4,8 @@ import {
   fetchAgentDefinitions,
   fetchCompactionStrategies,
   fetchEnvironments,
+  fetchGitIdentities,
+  fetchProjects,
   fetchProviders,
   fetchSecrets,
   fetchSettings,
@@ -17,6 +19,8 @@ import {
   type AgentDefinition,
   type CompactionStrategyInfo,
   type Environment,
+  type GitIdentity,
+  type Project,
   type Provider,
   type SandboxSourceSpec,
   type Secret,
@@ -112,6 +116,18 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
   const [providerId, setProviderId] = useState("");
   const [environments, setEnvironments] = useState<Environment[]>([]);
   const [environmentId, setEnvironmentId] = useState("default");
+  /** The Project this launch is in (ticket 30): its defaults pre-fill the form. */
+  const [projects, setProjects] = useState<Project[]>([]);
+  const [projectId, setProjectId] = useState("");
+  /** The Git identity the Session acts as (ticket 30); empty means none. */
+  const [identities, setIdentities] = useState<GitIdentity[]>([]);
+  const [identityId, setIdentityId] = useState("");
+  /**
+   * The Project's per-Slot bindings, kept apart from the form's draft so that
+   * the Slot-binding defaults can apply them however late the definitions
+   * arrive (ticket 30).
+   */
+  const projectBindings = useRef<Record<string, SlotBindingRequest>>({});
   const [sourceKind, setSourceKind] = useState<SourceKind>("empty");
   const [cloneUrl, setCloneUrl] = useState("");
   const [cloneBranch, setCloneBranch] = useState("");
@@ -356,15 +372,24 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
           prev !== undefined &&
           prev.definition !== "" &&
           definitions.some((entry) => entry.id === prev.definition && entry.role === slot.role);
+        // A Project's binding for this Slot (ticket 30) applies when the form
+        // has no valid choice of its own yet: the definitions load after the
+        // Project is chosen, so the Project's choice is kept here.
+        const wanted = projectBindings.current[slot.id];
+        const validWanted =
+          wanted !== undefined &&
+          definitions.some((entry) => entry.id === wanted.definition && entry.role === slot.role);
         const chosen = valid
           ? (prev as { definition: string }).definition
-          : (definitions.find((entry) => entry.id === preferred && entry.role === slot.role)?.id ??
-            definitions.find((entry) => entry.role === slot.role)?.id ??
-            "");
+          : validWanted
+            ? (wanted as SlotBindingRequest).definition
+            : (definitions.find((entry) => entry.id === preferred && entry.role === slot.role)?.id ??
+              definitions.find((entry) => entry.role === slot.role)?.id ??
+              "");
         next[slot.id] = {
           definition: chosen,
-          model: prev?.model ?? "",
-          environment: prev?.environment ?? "",
+          model: prev?.model ?? (validWanted ? (wanted?.model ?? "") : ""),
+          environment: prev?.environment ?? (validWanted ? (wanted?.environment ?? "") : ""),
           skills: prev?.skills ?? [],
           compactionStrategy: prev?.compactionStrategy ?? "",
           compactionModel: prev?.compactionModel ?? "",
@@ -409,6 +434,93 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
       });
     return () => controller.abort();
   }, [token]);
+
+  // The Projects (ticket 30) and the Git identities: the launch form's
+  // Project selector, and the identity selector.
+  useEffect(() => {
+    const controller = new AbortController();
+    fetchProjects(token, controller.signal)
+      .then((list) => {
+        if (!controller.signal.aborted) setProjects(list);
+      })
+      .catch(() => {
+        // Without the list the form simply launches outside any Project.
+      });
+    fetchGitIdentities(token, controller.signal)
+      .then((list) => {
+        if (!controller.signal.aborted) setIdentities(list);
+      })
+      .catch(() => {
+        // Without the list a Session can still be launched without an identity.
+      });
+    return () => controller.abort();
+  }, [token]);
+
+  /**
+   * Choosing a Project (ticket 30) fills the form with the Project's defaults:
+   * the clone source, the Environment, the Workflow and its Slot bindings, the
+   * model, the identity, the skills, the Secrets, the recipients, the tree
+   * limits and the token budget. Anything the Operator typed stays editable —
+   * the pre-fill is a head start, not a lock.
+   */
+  const chooseProject = useCallback(
+    (id: string) => {
+      setProjectId(id);
+      const project = projects.find((entry) => entry.id === id);
+      if (project === undefined) {
+        projectBindings.current = {};
+        return;
+      }
+      projectBindings.current = project.bindings;
+      setSourceKind("clone");
+      setCloneUrl(project.repo.url);
+      setCloneBranch(project.repo.branch ?? "");
+      setEnvironmentId(project.environment ?? "default");
+      if (project.workflow !== null) setWorkflowName(project.workflow);
+      if (project.model !== null) setModel(project.model);
+      setIdentityId(project.identity ?? "");
+      setChosenSkills([...project.skills]);
+      setGranted([...project.secrets]);
+      setRecipients(project.recipients.join("\n"));
+      setMaxDepth(project.limits.maxDepth === null || project.limits.maxDepth === undefined ? "" : String(project.limits.maxDepth));
+      setMaxDepthUnlimited(project.limits.maxDepth === null);
+      setMaxActive(
+        project.limits.maxConcurrentActiveAgents === null || project.limits.maxConcurrentActiveAgents === undefined
+          ? ""
+          : String(project.limits.maxConcurrentActiveAgents),
+      );
+      setMaxActiveUnlimited(project.limits.maxConcurrentActiveAgents === null);
+      setMaxTotal(
+        project.limits.maxTotalSpawned === null || project.limits.maxTotalSpawned === undefined
+          ? ""
+          : String(project.limits.maxTotalSpawned),
+      );
+      setMaxTotalUnlimited(project.limits.maxTotalSpawned === null);
+      setMaxReview(
+        project.limits.maxReviewRejections === null || project.limits.maxReviewRejections === undefined
+          ? ""
+          : String(project.limits.maxReviewRejections),
+      );
+      setMaxReviewUnlimited(project.limits.maxReviewRejections === null);
+      setTokenBudget(project.tokenBudget === null ? "" : String(project.tokenBudget));
+      for (const [slotId, binding] of Object.entries(project.bindings)) {
+        setSlotBindings((current) => ({
+          ...current,
+          [slotId]: {
+            definition: binding.definition,
+            model: binding.model ?? "",
+            environment: binding.environment ?? "",
+            skills: binding.skills ?? [],
+            compactionStrategy: binding.compaction?.strategy ?? "",
+            compactionModel: binding.compaction?.model ?? "",
+            compactionOptions: {},
+          },
+        }));
+      }
+      setLaunchError(null);
+    },
+    [projects],
+  );
 
   /** What one Session uses on disk, from the storage report; null until it has loaded. */
   const storageOf = useCallback(
@@ -574,6 +686,8 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
         return await launchSession(token, {
           prompt: trimmedPrompt,
           model: trimmedModel,
+          ...(projectId === "" ? {} : { project: projectId }),
+          identity: identityId === "" ? null : identityId,
           ...(selectedWorkflow === null ? {} : { workflow: selectedWorkflow.name }),
           ...(Object.keys(bindings).length === 0 ? {} : { bindings }),
           source,
@@ -625,8 +739,10 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
       maxReviewUnlimited,
       maxTotal,
       maxTotalUnlimited,
+      identityId,
       model,
       onOpen,
+      projectId,
       prompt,
       recipients,
       selectedWorkflow,
@@ -643,6 +759,42 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
       <section className="panel">
         <h2>Launch a Session</h2>
         <form className="launch-form" onSubmit={launch}>
+          <label htmlFor="launch-project">Project</label>
+          <select
+            id="launch-project"
+            data-testid="launch-project"
+            name="project"
+            value={projectId}
+            onChange={(event) => chooseProject(event.target.value)}
+          >
+            <option value="">(no Project — set everything by hand)</option>
+            {projects.map((project) => (
+              <option key={project.id} value={project.id}>
+                {project.name} ({project.id})
+              </option>
+            ))}
+          </select>
+          {projectId === "" ? null : (
+            <p className="muted" data-testid="launch-project-note">
+              The Project's defaults are filled in below. What you change here wins; the repository is the clone
+              source unless you choose another.
+            </p>
+          )}
+          <label htmlFor="launch-identity">Git identity</label>
+          <select
+            id="launch-identity"
+            data-testid="launch-identity"
+            name="identity"
+            value={identityId}
+            onChange={(event) => setIdentityId(event.target.value)}
+          >
+            <option value="">(no Git identity)</option>
+            {identities.map((identity) => (
+              <option key={identity.id} value={identity.id}>
+                {identity.id} ({identity.login})
+              </option>
+            ))}
+          </select>
           <label htmlFor="launch-prompt">Prompt</label>
           <textarea
             id="launch-prompt"

@@ -526,6 +526,38 @@ export const AgentDefinitionId = Type.String({
   $id: "AgentDefinitionId",
 });
 
+/**
+ * A Secret's name (ticket 09). It is also the environment variable name its
+ * value is injected as into a Session's tool execs, so it must be usable as
+ * one: a letter or underscore, then letters, digits or underscores.
+ */
+export const SecretName = Type.String({
+  pattern: "^[A-Za-z_][A-Za-z0-9_]{0,63}$",
+  description: "the Secret's name, e.g. `OPENALEX_KEY`; also the environment variable it is injected as",
+  $id: "SecretName",
+});
+
+/** A Git identity's id (ticket 30): a slug, the same shape as a Provider id. */
+export const GitIdentityId = Type.String({
+  pattern: "^[a-z0-9][a-z0-9-]{0,63}$",
+  description: "the identity's id, e.g. `bot`; derived from the login when a request names none",
+  $id: "GitIdentityId",
+});
+
+/** A GitHub login (ticket 30; a user account, not a GitHub App): letters, digits and single hyphens. */
+export const GitHubLogin = Type.String({
+  pattern: "^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}[A-Za-z0-9]?$",
+  description: "the bot user's GitHub login, e.g. `pat-a-mat-bot`",
+  $id: "GitHubLogin",
+});
+
+/** A Project's id (ticket 30): a slug, the same shape as a Provider id. */
+export const ProjectId = Type.String({
+  pattern: "^[a-z0-9][a-z0-9-]{0,63}$",
+  description: "the Project's id, e.g. `pat-a-mat`",
+  $id: "ProjectId",
+});
+
 /** The generic tools an Agent can be given; `allowedTools` of a definition is a subset of these. */
 export const AGENT_GENERIC_TOOLS = [
   "bash",
@@ -859,6 +891,17 @@ export const Session = Type.Object(
     workflow: WorkflowName,
     prompt: Type.String({ description: "the task the Operator launched the Session with" }),
     model: Type.String({ description: "the model string every Agent of the Session runs on" }),
+    project: Type.Union([ProjectId, Type.Null()], {
+      description:
+        "the Project the Session was launched in (ticket 30): its defaults were applied to the launch and it is " +
+        "what the Tombstone a delete keeps reports; null for a Session launched outside any Project",
+    }),
+    identity: Type.Union([GitIdentityId, Type.Null()], {
+      description:
+        "the Git identity the Session's Agents act as (ticket 30): its token is granted to the Session, a git " +
+        "credential helper serves it inside the Containers, and the bundled `github` skill is attached; null when " +
+        "the Session has no identity",
+    }),
     autoApproveFinal: Type.Boolean({ description: "true when the launch flag skips waiting for Final approval" }),
     status: SessionStatus,
     paused: Type.Boolean({
@@ -1133,17 +1176,6 @@ export type WorkflowListResponse = Static<typeof WorkflowListResponse>;
 // ---------------------------------------------------------------------------
 
 /**
- * A Secret's name. It is also the environment variable name its value is
- * injected as into a Session's tool execs, so it must be usable as one:
- * a letter or underscore, then letters, digits or underscores.
- */
-export const SecretName = Type.String({
-  pattern: "^[A-Za-z_][A-Za-z0-9_]{0,63}$",
-  description: "the Secret's name, e.g. `OPENALEX_KEY`; also the environment variable it is injected as",
-  $id: "SecretName",
-});
-
-/**
  * A named Secret, as the API reports it. **The value is never part of it** —
  * no route of the API returns a Secret's value, not even masked: `envVar` is
  * the only thing derived from it, and it is the name itself.
@@ -1191,6 +1223,249 @@ export const SetSecretValueRequest = Type.Object(
   { $id: "SetSecretValueRequest", additionalProperties: false },
 );
 export type SetSecretValueRequest = Static<typeof SetSecretValueRequest>;
+
+// ---------------------------------------------------------------------------
+// Git identities (ticket 30)
+// ---------------------------------------------------------------------------
+
+/** The name of the Secret a Git identity's fine-grained token lives in by default. */
+export const DEFAULT_GIT_TOKEN_SECRET = "GH_TOKEN";
+
+/** The GitHub host an identity acts on, unless its record names another. */
+export const DEFAULT_GITHUB_HOST = "github.com";
+
+/**
+ * A **Git identity** (ticket 30): the account and credentials Agents use on a
+ * code host — a GitHub bot user plus a fine-grained token stored as a named
+ * Secret. **The token is never part of this record** and no route returns it:
+ * `tokenSecret` is the name of the Secret that holds it and `hasToken` says
+ * whether that Secret is stored.
+ */
+export const GitIdentity = Type.Object(
+  {
+    id: GitIdentityId,
+    login: GitHubLogin,
+    name: Type.String({
+      description: "the git commit author and committer name: the Operator's choice, else the login",
+    }),
+    email: Type.String({
+      description: "the git commit author and committer email: the Operator's choice, else `<login>@users.noreply.github.com`",
+    }),
+    host: Type.String({
+      description: "the GitHub host this identity acts on (`github.com` unless the record names another); the credential helper answers for that host only",
+    }),
+    tokenSecret: SecretName,
+    hasToken: Type.Boolean({
+      description: "true when the fine-grained token's Secret is stored; the token itself is never returned",
+    }),
+    createdAt: Type.String({ format: "date-time" }),
+    updatedAt: Type.String({ format: "date-time" }),
+  },
+  { $id: "GitIdentity", additionalProperties: false },
+);
+export type GitIdentity = Static<typeof GitIdentity>;
+
+/** `GET /api/git-identities`: every Git identity, oldest first. Never a token. */
+export const GitIdentityListResponse = Type.Object(
+  { identities: Type.Array(GitIdentity) },
+  { $id: "GitIdentityListResponse", additionalProperties: false },
+);
+export type GitIdentityListResponse = Static<typeof GitIdentityListResponse>;
+
+/**
+ * `POST /api/git-identities`: register a Git identity. The token is
+ * write-only: it is validated like any Secret's value and stored as the named
+ * Secret `tokenSecret` (`GH_TOKEN` unless the request names another).
+ */
+export const CreateGitIdentityRequest = Type.Object(
+  {
+    id: Type.Optional(GitIdentityId),
+    login: GitHubLogin,
+    name: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
+    email: Type.Optional(Type.String({ minLength: 3, maxLength: 320 })),
+    host: Type.Optional(Type.String({ minLength: 1, maxLength: 255 })),
+    tokenSecret: Type.Optional(SecretName),
+    token: Type.String({
+      minLength: 1,
+      maxLength: 8192,
+      description: "the fine-grained token; write-only, stored as the named Secret `tokenSecret`",
+    }),
+  },
+  { $id: "CreateGitIdentityRequest", additionalProperties: false },
+);
+export type CreateGitIdentityRequest = Static<typeof CreateGitIdentityRequest>;
+
+/**
+ * `PUT /api/git-identities/{id}`: change an identity. `token` rotates the
+ * token (it replaces the value of the identity's Secret); `tokenSecret` is
+ * fixed once the identity exists.
+ */
+export const UpdateGitIdentityRequest = Type.Object(
+  {
+    login: Type.Optional(GitHubLogin),
+    name: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
+    email: Type.Optional(Type.String({ minLength: 3, maxLength: 320 })),
+    host: Type.Optional(Type.String({ minLength: 1, maxLength: 255 })),
+    token: Type.Optional(Type.String({ minLength: 1, maxLength: 8192 })),
+  },
+  { $id: "UpdateGitIdentityRequest", additionalProperties: false },
+);
+export type UpdateGitIdentityRequest = Static<typeof UpdateGitIdentityRequest>;
+
+// ---------------------------------------------------------------------------
+// Projects (ticket 30)
+// ---------------------------------------------------------------------------
+
+/** The repository a Project is for: a clone URL (or host path) and its base branch. */
+export const ProjectRepo = Type.Object(
+  {
+    url: Type.String({
+      minLength: 1,
+      maxLength: 2000,
+      description: "the repository to clone: a URL, or a local path (what a `clone` Sandbox source accepts)",
+    }),
+    branch: Type.Union([Type.String({ minLength: 1, maxLength: 200 }), Type.Null()], {
+      description: "the base branch the Project's Sessions clone; null means the repository's default branch",
+    }),
+  },
+  { $id: "ProjectRepo", additionalProperties: false },
+);
+export type ProjectRepo = Static<typeof ProjectRepo>;
+
+/**
+ * A **Project** (ticket 30): a GitHub repository registered with the Factory,
+ * together with the defaults its Sessions start from and its **Allowlist**.
+ *
+ * A launch that names a Project starts with these defaults filled in: the
+ * Environment, the Workflow and its per-Slot bindings, skills, Secrets,
+ * identity, recipients, the model, Workflow options, tree limits and token
+ * budget, and the repository as a `clone` source. What the launch itself names
+ * wins (see `docs/v2/api.md` for the merge rule of each field).
+ */
+export const Project = Type.Object(
+  {
+    id: ProjectId,
+    name: Type.String({ description: "the Project's display name" }),
+    repo: ProjectRepo,
+    environment: Type.Union([Type.String(), Type.Null()], {
+      description: "the id of the Environment the Project's Sessions run in; null = the built-in `default`",
+    }),
+    workflow: Type.Union([WorkflowName, Type.Null()], {
+      description: "the Workflow the Project's Sessions run; null = the one-shot Workflow",
+    }),
+    model: Type.Union([Type.String(), Type.Null()], {
+      description: "the model string the Project's Sessions default to; null = the launch must name one",
+    }),
+    bindings: SlotBindings,
+    skills: Type.Array(SkillName, {
+      description: "the skills every Session of the Project is given (the bundled `github` skill is added when the Session has an identity)",
+    }),
+    secrets: Type.Array(SecretName, {
+      description: "the Secrets every Session of the Project is granted, by name",
+    }),
+    identity: Type.Union([GitIdentityId, Type.Null()], {
+      description: "the Git identity the Project's Sessions act as; null = none",
+    }),
+    recipients: Type.Array(Type.String(), {
+      description: "the email addresses the Project's Sessions notify; empty = the Operator's address",
+    }),
+    allowlist: Type.Array(Type.String(), {
+      description:
+        "the GitHub users whose comments this Project accepts as commands and trusted messages (ticket 31/34 read it; ticket 30 stores it)",
+    }),
+    options: Type.Record(Type.String({ minLength: 1, maxLength: 64 }), Type.Boolean(), {
+      description: "default Workflow options for the Project's Sessions, by name",
+    }),
+    limits: SessionLimitsRequest,
+    tokenBudget: Type.Union([Type.Integer({ minimum: MIN_TOKEN_BUDGET, maximum: MAX_TOKEN_BUDGET }), Type.Null()], {
+      description: "the token budget the Project's Sessions default to; null = none",
+    }),
+    createdAt: Type.String({ format: "date-time" }),
+    updatedAt: Type.String({ format: "date-time" }),
+  },
+  { $id: "Project", additionalProperties: false },
+);
+export type Project = Static<typeof Project>;
+
+/** `GET /api/projects`: every Project, oldest first. */
+export const ProjectListResponse = Type.Object(
+  { projects: Type.Array(Project) },
+  { $id: "ProjectListResponse", additionalProperties: false },
+);
+export type ProjectListResponse = Static<typeof ProjectListResponse>;
+
+/**
+ * `POST /api/projects`: register a Project. Everything but the repository is
+ * optional; every record it names (Environment, Workflow, skills, Secrets,
+ * identity, Agent definitions in the bindings, the model) is validated here.
+ */
+export const CreateProjectRequest = Type.Object(
+  {
+    id: Type.Optional(ProjectId),
+    name: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
+    repo: Type.Object(
+      {
+        url: Type.String({ minLength: 1, maxLength: 2000 }),
+        branch: Type.Optional(Type.Union([Type.String({ minLength: 1, maxLength: 200 }), Type.Null()])),
+      },
+      { additionalProperties: false },
+    ),
+    environment: Type.Optional(Type.Union([Type.String({ minLength: 1, maxLength: 100 }), Type.Null()])),
+    workflow: Type.Optional(Type.Union([WorkflowName, Type.Null()])),
+    model: Type.Optional(Type.Union([Type.String({ minLength: 1, maxLength: 200 }), Type.Null()])),
+    bindings: Type.Optional(SlotBindings),
+    skills: Type.Optional(Type.Array(SkillName, { maxItems: 50 })),
+    secrets: Type.Optional(Type.Array(SecretName, { maxItems: 50 })),
+    identity: Type.Optional(
+      Type.Union([GitIdentityId, Type.Null()], {
+        description:
+          "the Git identity the Session's Agents act as (ticket 30); `null` means no identity even when the " +
+          "Project names one, absent means the Project's default",
+      }),
+    ),
+    recipients: Type.Optional(Type.Array(Type.String({ maxLength: 320 }), { maxItems: 20 })),
+    allowlist: Type.Optional(Type.Array(Type.String({ maxLength: 100 }), { maxItems: 200 })),
+    options: Type.Optional(Type.Record(Type.String({ minLength: 1, maxLength: 64 }), Type.Boolean())),
+    limits: Type.Optional(SessionLimitsRequest),
+    tokenBudget: Type.Optional(
+      Type.Union([Type.Integer({ minimum: MIN_TOKEN_BUDGET, maximum: MAX_TOKEN_BUDGET }), Type.Null()]),
+    ),
+  },
+  { $id: "CreateProjectRequest", additionalProperties: false },
+);
+export type CreateProjectRequest = Static<typeof CreateProjectRequest>;
+
+/** `PUT /api/projects/{id}`: change a Project. A field left out keeps its value. */
+export const UpdateProjectRequest = Type.Object(
+  {
+    name: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
+    repo: Type.Optional(
+      Type.Object(
+        {
+          url: Type.String({ minLength: 1, maxLength: 2000 }),
+          branch: Type.Optional(Type.Union([Type.String({ minLength: 1, maxLength: 200 }), Type.Null()])),
+        },
+        { additionalProperties: false },
+      ),
+    ),
+    environment: Type.Optional(Type.Union([Type.String({ minLength: 1, maxLength: 100 }), Type.Null()])),
+    workflow: Type.Optional(Type.Union([WorkflowName, Type.Null()])),
+    model: Type.Optional(Type.Union([Type.String({ minLength: 1, maxLength: 200 }), Type.Null()])),
+    bindings: Type.Optional(SlotBindings),
+    skills: Type.Optional(Type.Array(SkillName, { maxItems: 50 })),
+    secrets: Type.Optional(Type.Array(SecretName, { maxItems: 50 })),
+    identity: Type.Optional(Type.Union([GitIdentityId, Type.Null()])),
+    recipients: Type.Optional(Type.Array(Type.String({ maxLength: 320 }), { maxItems: 20 })),
+    allowlist: Type.Optional(Type.Array(Type.String({ maxLength: 100 }), { maxItems: 200 })),
+    options: Type.Optional(Type.Record(Type.String({ minLength: 1, maxLength: 64 }), Type.Boolean())),
+    limits: Type.Optional(SessionLimitsRequest),
+    tokenBudget: Type.Optional(
+      Type.Union([Type.Integer({ minimum: MIN_TOKEN_BUDGET, maximum: MAX_TOKEN_BUDGET }), Type.Null()]),
+    ),
+  },
+  { $id: "UpdateProjectRequest", additionalProperties: false },
+);
+export type UpdateProjectRequest = Static<typeof UpdateProjectRequest>;
 
 // ---------------------------------------------------------------------------
 // Skills (ticket 10)
@@ -1369,11 +1644,29 @@ export const SandboxSourceSpec = Type.Union(
 );
 export type SandboxSourceSpec = Static<typeof SandboxSourceSpec>;
 
-/** `POST /api/sessions`: launch a Session. */
+/**
+ * `POST /api/sessions`: launch a Session.
+ *
+ * `project` names a Project (ticket 30): its defaults fill every field the
+ * launch leaves out — the repository as a `clone` source, the Environment, the
+ * Workflow, the model, the per-Slot bindings, the skills, the Secrets granted,
+ * the Git identity, the recipients, the Workflow options, the tree limits and
+ * the token budget. What the launch names itself wins. `identity` names the
+ * Git identity directly (it wins over the Project's), and `model` may be left
+ * out when the Project names one.
+ */
 export const LaunchSessionRequest = Type.Object(
   {
     prompt: Type.String({ minLength: 1, description: "the task to carry out" }),
-    model: Type.String({ minLength: 1, description: "model string, `<provider>/<model>`" }),
+    model: Type.Optional(
+      Type.String({
+        minLength: 1,
+        description:
+          "model string, `<provider>/<model>`; may be left out when the Project the launch names has a default",
+      }),
+    ),
+    project: Type.Optional(ProjectId),
+    identity: Type.Optional(Type.Union([GitIdentityId, Type.Null()])),
     workflow: Type.Optional(WorkflowName),
     bindings: Type.Optional(
       SlotBindings,

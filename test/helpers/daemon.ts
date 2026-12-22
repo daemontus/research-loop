@@ -90,6 +90,10 @@ function baseEnv(): NodeJS.ProcessEnv {
   // The mail transport is chosen per test (ticket 15): a value in the runner's
   // own environment must never leak into a daemon the test did not ask for it.
   delete env.PAT_A_MAT_MAIL_TRANSPORT;
+  // The GitHub API's base URL is pointed at a loopback fake per test (ticket
+  // 30): a value in the runner's environment must never make a test daemon
+  // reach the real API.
+  delete env.PAT_A_MAT_GITHUB_API_URL;
   return env;
 }
 

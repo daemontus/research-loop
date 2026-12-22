@@ -113,7 +113,7 @@ import {
   type FreeSpaceProbe,
 } from "../storage/disk.ts";
 import { StorageService } from "../storage/service.ts";
-import { SkillsService, sessionSkillsDir, sweepSessionSkillDirs } from "../skills/service.ts";
+import { GITHUB_SKILL_NAME, SkillsService, sessionSkillsDir, sweepSessionSkillDirs } from "../skills/service.ts";
 import { sessionCachesRoot } from "./caches.ts";
 import { isValidSkillName, type SkillListing } from "../skills/skill-files.ts";
 import { UploadStore } from "../uploads.ts";
@@ -146,6 +146,7 @@ import {
   type Session,
   type SessionLimits,
   type SlotBinding,
+  type SlotBindings,
   type SessionStatus,
   type Subagent,
   type Tier,
@@ -225,6 +226,18 @@ import type { MailTransport } from "../notifications/mail.ts";
 import { normalizeEmailRecipients } from "../notifications/recipients.ts";
 import { IdleMonitor } from "./idle.ts";
 import { AgentDefinitionService } from "../agents/definitions.ts";
+import { GitIdentitiesService, type ResolvedGitIdentity } from "../github/identity.ts";
+import { ProjectsService } from "../projects/service.ts";
+import { cloneCredentialsFor } from "../github/credential-helper.ts";
+import {
+  GITHUB_API_URL_ENV,
+  GitHubApiClient,
+  GitHubApiError,
+  composeIssuePrompt,
+  parseIssueReference,
+  type GitHubIssue,
+  type IssueReference,
+} from "../github/api.ts";
 import {
   MAX_NUDGES,
   effectiveSlot,
@@ -390,6 +403,12 @@ interface RunningSession {
   caches: SessionCaches | null;
   /** The names of the Secrets granted to the Session (always names, never values). */
   grants: string[];
+  /**
+   * The Git identity the Session acts as (ticket 30), by id — read from the
+   * Session row when the run opens, so a recovered Session authenticates the
+   * same way; null when the Session has no identity.
+   */
+  identityId: string | null;
   /**
    * The runs of the Subagents this Session started in the background (ticket
    * 25: `propose_subagent` with `wait: false`). They are followed so that a
@@ -659,6 +678,12 @@ export interface FactoryOptions {
    * uses; it is not reachable from configuration, the API or a Session.
    */
   mailTransport?: MailTransport;
+  /**
+   * The GitHub API's base URL (ticket 30): `https://api.github.com` in
+   * production, and a loopback fake GitHub server in tests. Defaults to
+   * `PAT_A_MAT_GITHUB_API_URL` and then to the real API.
+   */
+  githubApiUrl?: string;
   log?: (line: string) => void;
 }
 
@@ -884,6 +909,8 @@ function toSession(
     workflow: row.workflow as WorkflowName,
     prompt: row.prompt,
     model: row.model,
+    project: row.project,
+    identity: row.identity,
     autoApproveFinal: row.autoApproveFinal,
     status: row.status as SessionStatus,
     paused: row.paused,
@@ -1265,6 +1292,12 @@ export class Factory {
   #secrets: SecretsService;
   #skills: SkillsService;
   #definitions: AgentDefinitionService;
+  /** The Git identities (ticket 30): the bot user plus the Secret its token lives in. */
+  #identities: GitIdentitiesService;
+  /** The Projects (ticket 30): repositories with the defaults a launch in them starts from. */
+  #projects: ProjectsService;
+  /** The GitHub REST client (ticket 30): the seam tickets 31–34 build on. */
+  #github: GitHubApiClient;
   #workflows: WorkflowRegistry;
   /** The Compaction strategies a Slot may name (ticket 26): `truncation`, plus any a test registered. */
   #compactionStrategies: CompactionRegistry;
@@ -1400,6 +1433,44 @@ export class Factory {
     // The Compaction strategies (ticket 26): v1's truncation heuristics, plus
     // any a test registered. A name nothing registered is refused at launch.
     this.#compactionStrategies = defaultCompactionRegistry(options.compactionStrategies ?? []);
+    // The Git identities (ticket 30): their records in SQLite, their tokens in
+    // the named Secrets of the secrets file.
+    this.#identities = new GitIdentitiesService({ store: this.#store, secrets: this.#secrets, log: this.#log });
+    // The Projects (ticket 30): a repository plus the defaults a launch in it
+    // starts from. Every record one names is checked when it is written.
+    this.#projects = new ProjectsService({
+      store: this.#store,
+      workflows: this.#workflows,
+      environments: this.#environments,
+      skills: this.#skills,
+      secrets: this.#secrets,
+      identities: this.#identities,
+      definitions: this.#definitions,
+      compactionStrategies: this.#compactionStrategies,
+      validateModel: (spec: string): void => {
+        // A Project's model is checked the way a Tier's is: the string must
+        // parse and a Provider other than the faux one must exist. It is not
+        // resolved through a Slot — a faux script names the Slots a Session
+        // actually has, and a Project is written before any Session exists.
+        const parsed = parseModelSpec(spec);
+        if (parsed === null) {
+          throw invalid(`invalid model string ${JSON.stringify(spec)}: it must look like \`<provider>/<model>\``);
+        }
+        if (parsed.provider !== "faux") this.#providers.endpoint(parsed.provider, parsed.modelId);
+      },
+      log: this.#log,
+    });
+    // The GitHub REST client (ticket 30): its base URL is the real API unless
+    // the environment (or a test) points it at a fake one. No request is made
+    // until a Session needs an issue fetched.
+    this.#github = new GitHubApiClient({
+      baseUrl: options.githubApiUrl ?? this.#env[GITHUB_API_URL_ENV] ?? undefined,
+      log: this.#log,
+    });
+    // The bundled skills (ticket 30): the Factory's own, seeded into the
+    // library with the source kind `bundled`. Idempotent: a missing one is
+    // installed, one whose bundled files changed is refreshed unless pinned.
+    this.#skills.ensureBundledSkills();
     // Background Jobs (ticket 24): one watcher for the Factory, which notices
     // from the exit file in the Agent's scratch space that a Job's command
     // ended, and — much more rarely — asks the runtime whether a Job's
@@ -1435,6 +1506,21 @@ export class Factory {
   /** The Skill library: installed skills, pins, and each Session's `/skills` view. */
   get skills(): SkillsService {
     return this.#skills;
+  }
+
+  /** The Git identities (ticket 30): the bot users and the Secrets their tokens live in. */
+  get gitIdentities(): GitIdentitiesService {
+    return this.#identities;
+  }
+
+  /** The Projects (ticket 30): repositories with the defaults a launch in them starts from. */
+  get projects(): ProjectsService {
+    return this.#projects;
+  }
+
+  /** The GitHub REST client (ticket 30): the seam tickets 31–34 extend. */
+  get github(): GitHubApiClient {
+    return this.#github;
   }
 
   /** The Environments: their Dockerfiles, descriptions, Cache paths and build state. */
@@ -2004,8 +2090,8 @@ export class Factory {
       workflow: row.workflow,
       model: row.model,
       title: sessionTitleOf(row.prompt),
-      // The Project a Session belongs to is ticket 30's; today there are none.
-      project: null,
+      // The Project the Session was launched in (ticket 30); null outside any.
+      project: row.project,
       createdAt: row.createdAt,
       finishedAt: row.finishedAt,
       archivedAt: row.archivedAt,
@@ -2990,7 +3076,29 @@ export class Factory {
           "when free space recovers, and Sessions you want to continue are resumed by the Operator",
       );
     }
-    const workflowName: string = request.workflow ?? ONE_SHOT_WORKFLOW;
+    // The Project this launch is in (ticket 30), when it names one: its
+    // defaults fill every field the launch leaves out. A Project's records
+    // were checked when it was written and are checked again here, so a Secret
+    // or a skill deleted since then is the same `400` any launch would give.
+    const project = request.project === undefined ? null : this.#projects.requireForLaunch(request.project);
+    // The Git identity the Session acts as (ticket 30): the launch's own
+    // (`null` meaning none even when the Project names one), else the
+    // Project's. Its token Secret is granted to the Session, so its value is on
+    // every tool exec and redacted everywhere, and the bundled `github` skill
+    // is attached.
+    const identityRef = request.identity !== undefined ? request.identity : (project?.identity ?? null);
+    const resolvedIdentity = identityRef === null ? null : this.#requireIdentity(identityRef);
+    const identity = resolvedIdentity === null ? null : resolvedIdentity.identity;
+    // The model: the launch's, else the Project's. Every Slot gets it unless
+    // its binding or its Agent definition names one.
+    const model = request.model ?? project?.model ?? null;
+    if (model === null) {
+      throw invalid(
+        "the launch names no model: give `model` (`<provider>/<model>`), or launch in a Project that has a default " +
+          "model",
+      );
+    }
+    const workflowName: string = request.workflow ?? (project?.workflow as string | null) ?? ONE_SHOT_WORKFLOW;
     const workflow = this.#workflows.get(workflowName);
     if (workflow === null) {
       throw invalid(
@@ -3001,13 +3109,21 @@ export class Factory {
 
     // The Secrets the Operator grants to this Session, checked before anything
     // is created: a name with no stored Secret is a 400 and leaves no Session
-    // and no Sandbox behind. Only the names are kept.
-    const grants = this.#secrets.requireGranted(request.secrets ?? []);
+    // and no Sandbox behind. Only the names are kept. A Project's grants come
+    // first (the union), then the launch's own, then the identity's token.
+    const grantNames = [
+      ...(project?.secrets ?? []),
+      ...(request.secrets ?? []),
+      ...(resolvedIdentity === null ? [] : [resolvedIdentity.tokenSecret]),
+    ];
+    const grants = this.#secrets.requireGranted(grantNames);
     // Who the Session's notifications are emailed to (ticket 15): the launch's
-    // list, or the Operator's own address when it names none. An address that
-    // is not a plain email address is `400 invalid_recipient` before anything
-    // is created; no Operator address and no list means no email at all.
-    const recipients = normalizeEmailRecipients(request.recipients, this.#settings.operatorEmail());
+    // list, else the Project's, else the Operator's own address. An address
+    // that is not a plain email address is `400 invalid_recipient` before
+    // anything is created; no Operator address and no list means no email.
+    const recipientsInput =
+      request.recipients ?? (project !== null && project.recipients.length > 0 ? project.recipients : undefined);
+    const recipients = normalizeEmailRecipients(recipientsInput, this.#settings.operatorEmail());
 
     // The per-Slot bindings (ticket 18), resolved and validated before anything
     // is created: every Slot bound to an Agent definition of the Role the Slot
@@ -3015,21 +3131,74 @@ export class Factory {
     // an unknown definition, a missing binding, an unknown skill, a model that
     // cannot be used or an unknown/unbuilt Environment is a 400 here, leaving
     // no Session, no Sandbox, no consumed upload and no Container behind.
-    const options = resolveWorkflowOptions(workflow, request.options);
+    //
+    // A Project's binding for a Slot applies to a Slot the launch does not bind
+    // itself (per Slot, the launch's binding replaces the Project's whole
+    // binding): the two binding sets merged, the Project's underneath.
+    const mergedBindings: SlotBindings = {
+      ...(project?.bindings ?? {}),
+      ...(request.bindings ?? {}),
+    };
+    // The skills: the union of the Project's, the launch's and each Slot's
+    // (binding or definition) — and the bundled `github` skill for a Session
+    // with a Git identity.
+    const mergedSkills: string[] = [];
+    for (const name of [
+      ...(project?.skills ?? []),
+      ...(request.skills ?? []),
+      ...(resolvedIdentity === null ? [] : [GITHUB_SKILL_NAME]),
+    ]) {
+      if (!mergedSkills.includes(name)) mergedSkills.push(name);
+    }
+    // The launch as the defaults leave it: everything below reads this, so the
+    // Slot bindings, the Environment, the skills and the model all see the
+    // Project's defaults under the launch's own values.
+    const effective: LaunchSessionRequest = {
+      ...request,
+      model,
+      bindings: mergedBindings,
+      skills: mergedSkills,
+      ...(request.environment === undefined && project?.environment !== null && project?.environment !== undefined
+        ? { environment: project.environment }
+        : {}),
+    };
+    const options = resolveWorkflowOptions(workflow, { ...(project?.options ?? {}), ...(request.options ?? {}) });
     // The tree limits and the token budget (ticket 22) are checked before
     // anything exists: a value that is not a positive whole number (or null for
     // unlimited) is a `400 invalid_request`, leaving no Session, no Sandbox and
-    // no consumed upload behind.
-    const limitsOutcome = resolveSessionLimits(request.limits);
+    // no consumed upload behind. A Project's limits apply field by field under
+    // the launch's own.
+    const limitsOutcome = resolveSessionLimits({ ...(project?.limits ?? {}), ...(request.limits ?? {}) });
     if (!limitsOutcome.ok) throw invalid(limitsOutcome.reason);
     const limits = limitsOutcome.limits;
-    const budgetOutcome = resolveTokenBudget(request.tokenBudget);
+    const budgetOutcome = resolveTokenBudget(
+      request.tokenBudget !== undefined ? request.tokenBudget : (project?.tokenBudget ?? null),
+    );
     if (!budgetOutcome.ok) throw invalid(budgetOutcome.reason);
     const tokenBudget = budgetOutcome.tokenBudget;
-    const { bindings, slots } = await this.#resolveBindings(workflow, request, options);
+    const { bindings, slots } = await this.#resolveBindings(workflow, effective, options, model);
     // The Tiers defined at launch (ticket 20): their names, binding keys and
     // what the bindings name are checked before anything is created too.
     const tiers = await this.#resolveTiers(request.tiers ?? []);
+
+    // The Sandbox source: the launch's own, else a clone of the Project's
+    // repository (with its base branch when it names one).
+    const source: SandboxSourceSpec | undefined =
+      request.source ??
+      (project === null
+        ? undefined
+        : { kind: "clone", url: project.repo.url, ...(project.repo.branch === null ? {} : { branch: project.repo.branch }) });
+
+    // An **issue URL as the prompt** (ticket 30): a prompt that is a GitHub
+    // issue reference is fetched through the GitHub API client — with the
+    // Session's identity token — and becomes the task prompt. A prompt that
+    // merely mentions an issue is a task, not a reference. A fetch that fails
+    // is an error here, before anything is created.
+    const issueReference = parseIssueReference(request.prompt, { repo: project?.repo ?? null });
+    let prompt = request.prompt;
+    if (issueReference !== null) {
+      prompt = composeIssuePrompt(await this.#fetchIssue(issueReference, resolvedIdentity));
+    }
 
     // The Session's `/skills` view holds every skill any Slot was given: the
     // launch's own skills and each Slot's definition defaults (or binding
@@ -3040,15 +3209,27 @@ export class Factory {
     const sessionId = newSessionId();
     const autoApproveFinal = request.autoApproveFinal === true;
     const status = workflow.initialState as SessionStatus;
-    const upload = request.source?.kind === "archive" ? request.source.upload : null;
+    const upload = source?.kind === "archive" ? source.upload : null;
     const sessionDir = path.join(this.#home, "sessions", sessionId);
     const primary = bindings[0] as ResolvedSlotBinding;
+    // A clone source of a Session with a Git identity authenticates as the
+    // bot: the credential helper and the token ride in the clone process's
+    // environment (ticket 07's `credentials` seam) and never on its argv.
+    const cloneCredentials =
+      resolvedIdentity === null || resolvedIdentity.token === null
+        ? undefined
+        : cloneCredentialsFor({
+            login: resolvedIdentity.login,
+            host: resolvedIdentity.host,
+            token: resolvedIdentity.token,
+          });
     try {
       createSandbox(
         {
           root: sandboxStoreRoot(this.#home, sessionId),
-          source: this.#sandboxSourceOf(request.source),
+          source: this.#sandboxSourceOf(source),
           importRoots: this.#settings.importRoots(),
+          ...(cloneCredentials === undefined ? {} : { credentials: cloneCredentials }),
         },
         { log: this.#log, derivedPaths: derivedPathsForSlots(slots) },
       );
@@ -3067,8 +3248,10 @@ export class Factory {
       this.#store.createSession({
         id: sessionId,
         workflow: workflow.name,
-        prompt: request.prompt,
-        model: request.model,
+        prompt,
+        model,
+        project: project?.id ?? null,
+        identity: identity?.id ?? null,
         autoApproveFinal,
         status,
         environment: primary.environment,
@@ -3100,9 +3283,12 @@ export class Factory {
       .map((binding) => `${binding.slot}=${binding.definition}[${binding.model}]`)
       .join(" ");
     this.#log(
-      `session ${sessionId}: launched (${workflow.name}, model ${request.model}, ` +
+      `session ${sessionId}: launched (${workflow.name}, model ${model}, ` +
         `environment ${primary.environment} [${primary.image}], ` +
-        `source ${request.source?.kind ?? "empty"}` +
+        `source ${source?.kind ?? "empty"}` +
+        `${project === null ? "" : `, project ${project.id}`}` +
+        `${identity === null ? "" : `, identity ${identity.id}`}` +
+        `${issueReference === null ? "" : `, prompt from ${issueReference.url}`}` +
         `${grants.length === 0 ? "" : `, Secrets granted: ${grants.join(", ")}`}` +
         `${verifiedSkills.length === 0 ? "" : `, skills: ${verifiedSkills.map((skill) => skill.name).join(", ")}`}` +
         `${autoApproveFinal ? ", final approval auto-approved" : ""}; slots ${bindingLog}` +
@@ -3132,6 +3318,7 @@ export class Factory {
     workflow: RegisteredWorkflow,
     request: LaunchSessionRequest,
     options: Readonly<Record<string, boolean>>,
+    launchModel: string,
   ): Promise<{ bindings: ResolvedSlotBinding[]; slots: Map<string, RunningSlot> }> {
     const requested = (request.bindings ?? {}) as Record<string, SlotBinding | undefined>;
     const slotIds = workflow.slots.map((slot) => slot.id);
@@ -3167,7 +3354,7 @@ export class Factory {
             `${JSON.stringify(slot.id)} of the ${workflow.name} Workflow requires a ${slot.role}`,
         );
       }
-      const model = binding?.model ?? definition.model ?? request.model;
+      const model = binding?.model ?? definition.model ?? launchModel;
       resolveModel(model, { slot: slot.id, env: this.#env, providers: this.#providers });
       const environmentRef = binding?.environment ?? definition.environment ?? request.environment;
       const cacheKey = environmentRef ?? "";
@@ -3320,6 +3507,76 @@ export class Factory {
   }
 
   /** Turn the API's source into the store's: an archive names an upload, the store a file. */
+  /**
+   * The Git identity a launch names, resolved with its token (ticket 30). An
+   * identity whose token Secret is gone cannot authenticate anything, so it is
+   * a `400 identity_without_token` before a Session exists.
+   */
+  #requireIdentity(id: string): ResolvedGitIdentity {
+    const identity = this.#identities.requireForLaunch(id);
+    const resolved = this.#identities.resolve(identity.id);
+    if (resolved === null) throw new FactoryError(400, "unknown_identity", `there is no Git identity named ${JSON.stringify(id)}`);
+    if (resolved.token === null) {
+      throw new FactoryError(
+        400,
+        "identity_without_token",
+        `the Git identity ${JSON.stringify(identity.id)} has no stored token: its Secret ` +
+          `(${identity.tokenSecret}) is gone. Set the identity's token again (PUT /api/git-identities/${identity.id})`,
+      );
+    }
+    return resolved;
+  }
+
+  /** The environment a Session's tool exec gets from its Git identity (ticket 30); null without one. */
+  #identityExecEnv(running: RunningSession): Record<string, string> | null {
+    if (running.identityId === null) return null;
+    const resolved = this.#identities.resolve(running.identityId);
+    if (resolved === null) return null;
+    return this.#identities.execEnv(resolved);
+  }
+
+  /**
+   * Fetch the GitHub issue an issue-URL prompt names (ticket 30), through the
+   * GitHub API client with the Session's identity token. A 404 is a
+   * `400 issue_not_found`; any other failure is a `502 github_api_error` —
+   * both before anything is created. The message never carries the token.
+   */
+  async #fetchIssue(
+    reference: IssueReference,
+    identity: ResolvedGitIdentity | null,
+  ): Promise<GitHubIssue> {
+    if (identity === null) {
+      throw new FactoryError(
+        400,
+        "issue_identity_required",
+        `the prompt is the GitHub issue ${reference.url}, so the Factory has to fetch it: launch in a Project with a ` +
+          "Git identity, or name one with `identity`",
+      );
+    }
+    try {
+      return await this.#github.getIssue(reference.owner, reference.repo, reference.number, {
+        token: identity.token,
+      });
+    } catch (error) {
+      if (error instanceof GitHubApiError) {
+        if (error.status === 404) {
+          throw new FactoryError(
+            400,
+            "issue_not_found",
+            `GitHub issue ${reference.url} was not found: the GitHub API answered 404 (check the repository and the ` +
+              "issue number, and that the identity's token can read it)",
+          );
+        }
+        throw new FactoryError(
+          502,
+          "github_api_error",
+          `the GitHub issue ${reference.url} could not be fetched: ${error.message}`,
+        );
+      }
+      throw error;
+    }
+  }
+
   #sandboxSourceOf(source: SandboxSourceSpec | undefined): SandboxSource {
     if (source === undefined) return { kind: "empty" };
     switch (source.kind) {
@@ -3833,6 +4090,7 @@ export class Factory {
       store: null,
       caches: null,
       grants: [...grants],
+      identityId: null,
       background: new Set(),
       stopping: false,
       done: Promise.resolve(),
@@ -3874,6 +4132,14 @@ export class Factory {
       );
     }
     running.subagents = row.subagents.map((subagent) => ({ ...subagent, agents: [] }));
+    // The Git identity the Session acts as (ticket 30): read from the row, so a
+    // recovered Session authenticates exactly as it did before the restart. A
+    // deleted identity leaves the Session as one without an identity.
+    running.identityId = row.identity;
+    if (row.identity !== null && this.#identities.find(row.identity) === null) {
+      this.#log(`session ${sessionId}: the Git identity ${row.identity} is gone; the Session runs without one`);
+      running.identityId = null;
+    }
     // The Workflow options the Session was launched with (ticket 21): the
     // effective set was stored on the Session, so a resumed Session runs with
     // the same options (the orchestrator's Overlay included).
@@ -5599,7 +5865,16 @@ export class Factory {
     // every tool exec, and nowhere else (never in the Container's own
     // environment). The values are looked up per exec, so a replaced value
     // applies to the next call and a deleted Secret stops being injected.
-    const agentToolsContainer = containerWithSecretEnv(container, () => secretEnvOf(grantedSecrets()));
+    // The environment of one tool exec: the granted Secrets, plus — for a
+    // Session with a Git identity (ticket 30) — `GH_TOKEN`, the git credential
+    // helper's configuration and the bot's git author. Read per exec, so a
+    // rotated token or a deleted Secret applies to the next call.
+    const execEnv = (): Record<string, string> => {
+      const base = secretEnvOf(grantedSecrets());
+      const identityEnv = this.#identityExecEnv(running);
+      return identityEnv === null ? base : { ...base, ...identityEnv };
+    };
+    const agentToolsContainer = containerWithSecretEnv(container, execEnv);
     // The Agent definition's allowed tools filter the generic tools; the
     // Workflow's control tools are always offered (an illegal one is refused
     // with a correction when it is called).

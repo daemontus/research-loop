@@ -10,7 +10,9 @@
 - Test against a fake GitHub: a scripted fake `gh` on the PATH in a test Environment that records invocations, plus a local bare repo for git.
 
 **Acceptance criteria**
-- [ ] End-to-end test: a Project launch clones with the identity from a local bare remote, the Agent pushes a branch through the credential helper, and the token is redacted everywhere.
-- [ ] The fake `gh` records the expected `pr create` call.
-- [ ] Test: an issue URL prompt is fetched through the (fake) API.
+- [x] End-to-end test: a Project launch clones with the identity from a local bare remote, the Agent pushes a branch through the credential helper, and the token is redacted everywhere.
+- [x] The fake `gh` records the expected `pr create` call.
+- [x] Test: an issue URL prompt is fetched through the (fake) API.
+
+**Done (ticket 30):** `test/github-e2e.test.ts` (the Project launch over an HTTP remote that demands Basic auth, the push through the credential helper, the fake `gh` recording, the token sweep, the issue-URL prompt), `test/github-unit.test.ts`, `test/git-identities-api.test.ts`, `test/projects-api.test.ts`, `test/dashboard-projects.test.ts`; `docs/v2/api.md` → "Git identities and Projects (ticket 30)"; ADR-0013.
 

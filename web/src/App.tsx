@@ -19,6 +19,8 @@ import { showBrowserNotification } from "./browser-notifications.ts";
 import { AgentsView } from "./views/AgentsView.tsx";
 import { InboxView } from "./views/InboxView.tsx";
 import { EnvironmentsView } from "./views/EnvironmentsView.tsx";
+import { IdentitiesView } from "./views/IdentitiesView.tsx";
+import { ProjectsView } from "./views/ProjectsView.tsx";
 import { ProvidersView } from "./views/ProvidersView.tsx";
 import { SecretsView } from "./views/SecretsView.tsx";
 import { SessionView } from "./views/SessionView.tsx";
@@ -41,7 +43,8 @@ import { UsageView } from "./views/UsageView.tsx";
  * The other pages stay reachable from the footer:
  *   #/inbox (ticket 15: the needs-you inbox — Final approvals and blocked Sessions),
  *   #/usage (ticket 13: what the model requests used and cost),
- *   #/agents (ticket 18: the Agent definitions), #/providers, #/secrets, #/environments, #/skills, #/settings
+ *   #/agents (ticket 18: the Agent definitions), #/providers, #/secrets, #/environments, #/skills, #/settings,
+ *   #/projects and #/identities (ticket 30: Projects and the Git identities Sessions act as)
  *
  * And #/setup is the first-run setup flow (ticket 17): a fresh data directory
  * has nothing configured, so the page goes there instead of the overview until
@@ -61,6 +64,8 @@ type Route =
   | { view: "secrets" }
   | { view: "environments" }
   | { view: "skills" }
+  | { view: "projects" }
+  | { view: "identities" }
   | { view: "settings" }
   | { view: "session"; sessionId: string }
   | { view: "transcript"; sessionId: string; slot: string };
@@ -74,6 +79,8 @@ function parseHash(hash: string): Route {
   if (parts[0] === "secrets") return { view: "secrets" };
   if (parts[0] === "environments") return { view: "environments" };
   if (parts[0] === "skills") return { view: "skills" };
+  if (parts[0] === "projects") return { view: "projects" };
+  if (parts[0] === "identities") return { view: "identities" };
   if (parts[0] === "settings") return { view: "settings" };
   if (parts[0] === "setup") return { view: "setup" };
   if (parts[0] === "sessions" && parts[1] !== undefined && parts[1] !== "") {
@@ -94,6 +101,8 @@ function routeHash(route: Route): string {
   if (route.view === "secrets") return "#/secrets";
   if (route.view === "environments") return "#/environments";
   if (route.view === "skills") return "#/skills";
+  if (route.view === "projects") return "#/projects";
+  if (route.view === "identities") return "#/identities";
   if (route.view === "settings") return "#/settings";
   if (route.view === "setup") return "#/setup";
   if (route.view === "session") return `#/sessions/${encodeURIComponent(route.sessionId)}`;
@@ -475,6 +484,10 @@ export function App(): JSX.Element {
           <EnvironmentsView token={token} />
         ) : route.view === "skills" ? (
           <SkillsView token={token} />
+        ) : route.view === "projects" ? (
+          <ProjectsView token={token} />
+        ) : route.view === "identities" ? (
+          <IdentitiesView token={token} />
         ) : route.view === "settings" ? (
           <SettingsView token={token} onOpenSetup={() => navigate({ view: "setup" })} />
         ) : route.view === "session" ? (
@@ -567,6 +580,22 @@ export function App(): JSX.Element {
               onClick={() => navigate({ view: "skills" })}
             >
               Skills
+            </button>
+            <button
+              type="button"
+              className="link"
+              data-testid="nav-projects"
+              onClick={() => navigate({ view: "projects" })}
+            >
+              Projects
+            </button>
+            <button
+              type="button"
+              className="link"
+              data-testid="nav-identities"
+              onClick={() => navigate({ view: "identities" })}
+            >
+              Git identities
             </button>
             <button
               type="button"

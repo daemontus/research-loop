@@ -79,6 +79,10 @@ function sessionOf(id: string, status = "worker_working"): Session {
     workflow: "one-shot",
     prompt: `prompt for ${id}`,
     model: "faux/m1",
+    // The Project and the Git identity are ticket 30's fields; the hub only
+    // carries them along.
+    project: null,
+    identity: null,
     autoApproveFinal: false,
     status: status as Session["status"],
     paused: false,

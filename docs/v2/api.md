@@ -4910,6 +4910,305 @@ sorted by option name; absent for `truncation`).
   `CompactionRunContext` and, for a `handoff` result, checks the Agent's own
   bootstrap. No schema migration: `SCHEMA_VERSION` stays 21.
 
+## Git identities and Projects (ticket 30)
+
+A **Git identity** is the GitHub bot user Agents act as; a **Project** is a
+repository registered with the Factory together with the defaults its Sessions
+start from and its **Allowlist**. A Session launched in a Project starts
+pre-filled, clones with the identity, and gets the bundled `github` skill.
+Nothing here contacts GitHub: the REST API client's base URL is injected
+(`PAT_A_MAT_GITHUB_API_URL`), and every test points it at a loopback fake.
+
+### The Git identity
+
+```json
+{
+  "id": "pat-a-mat-bot",
+  "login": "pat-a-mat-bot",
+  "name": "pat-a-mat-bot",
+  "email": "pat-a-mat-bot@users.noreply.github.com",
+  "host": "github.com",
+  "tokenSecret": "GH_TOKEN",
+  "hasToken": true,
+  "createdAt": "…",
+  "updatedAt": "…"
+}
+```
+
+- **The token is never part of the record and never returned** — not masked
+  either. `tokenSecret` is the **name** of the Secret that holds it (`GH_TOKEN`
+  unless the request names another), and `hasToken` says whether that Secret is
+  stored. The value lives in the owner-only secrets file (ticket 09) with the
+  Provider keys and named Secrets, and nowhere else.
+- `login` is a GitHub user account (letters, digits and single hyphens, at most
+  39 characters). `name` and `email` are the git commit author and committer
+  (defaults: the login and `<login>@users.noreply.github.com`); when the login
+  changes, a name or email that was still the default follows it.
+- `host` is what the credential helper answers for (`github.com` by default,
+  stored lower-cased). `GH_HOST` is set inside Containers only for a host other
+  than `github.com`.
+- `id` derives from the login (lower-cased, non-alphanumerics to dashes) when a
+  request names none.
+- **One identity per token Secret**: two identities may not name the same
+  `tokenSecret` (`409 already_exists`), because one Secret holds one value.
+
+| Route | Effect |
+| --- | --- |
+| `GET /api/git-identities` | `200 { identities: [GitIdentity] }`, oldest first |
+| `POST /api/git-identities` | `201 GitIdentity` from `{login, token, id?, name?, email?, host?, tokenSecret?}`; stores the token as the named Secret (replacing any value already there) |
+| `GET /api/git-identities/{id}` | `200 GitIdentity` |
+| `PUT /api/git-identities/{id}` | `200 GitIdentity` from `{login?, name?, email?, host?, token?}`; **`token` rotates** the Secret's value; `tokenSecret` is fixed once the identity exists (`400 invalid_request`) |
+| `DELETE /api/git-identities/{id}` | `204`; deletes the identity **and the Secret its token lived in** |
+
+Errors: `400 invalid_request` (login, host, email, id or Scope), `400
+invalid_secret` (a token that cannot be a Secret's value: fewer than 8
+characters, a control character), `404 not_found`, `409 already_exists` (the id
+is taken, or the `tokenSecret` is another identity's), `405 method_not_allowed`.
+
+**Rotation and deletion.** The token's value is read from the secrets file on
+every use — the host clone, each tool exec, each API call — so a `PUT` with a
+new `token` applies to a running Session's next tool call and to the next
+clone. Deleting an identity stops injecting the variable and stops redacting a
+value that no longer exists; a Session already launched keeps the Secret's
+**name** in its `secrets` and simply gets no value for it.
+
+### Inside a Container: the credential helper and `gh`
+
+A Session launched with an identity is **granted the identity's token Secret**
+like any other Secret (ticket 09): its value is on every tool exec of every
+Agent of the Session (`podman exec --env …`) and its literal value is redacted
+from tool output and transcripts (`[REDACTED:<NAME>]`). On top of that every
+tool exec gets this environment (`src/github/credential-helper.ts`):
+
+| Variable | Value |
+| --- | --- |
+| `GH_TOKEN` | the token — what `gh` reads, so `gh` needs no `auth login` |
+| `GH_HOST` | the identity's `host`, only when it is not `github.com` |
+| `GIT_CONFIG_COUNT` = `1`, `GIT_CONFIG_KEY_0` = `credential.helper`, `GIT_CONFIG_VALUE_0` = `!f() { … }` | the **git credential helper**, delivered as git configuration from the environment — no config file, no argv |
+| `GIT_AUTHOR_NAME`, `GIT_AUTHOR_EMAIL`, `GIT_COMMITTER_NAME`, `GIT_COMMITTER_EMAIL` | the bot, so a commit is attributed to it without touching the repository's config |
+
+The helper is a shell snippet git calls as `<snippet> <operation>` with the
+credential lines on stdin. On `get` it prints `username=<login>` and
+`password=$GH_TOKEN` **only when the request's `host` is the identity's host**
+(a `host:port` form compares its host alone); anything else prints nothing.
+`store` and `erase` read stdin and do nothing: the Factory is the credential
+store, and a value git wanted to `store` would be a new leak path
+(`.git-credentials`, `.git/config`).
+
+The token therefore never appears in an argv (`ps`, `/proc/<pid>/cmdline`), in
+the Container's own configuration (`podman inspect`'s `Config.Env`), in a config
+file or in git's output. It **does** live in the environment of the exec that
+needs it — that is the delivery mechanism, and it is the same one a granted
+Secret uses.
+
+**The Environment image must ship `git` (and `gh`).** The factory gives them
+the environment; it does not install them. The test Environment of
+`test/github-e2e.test.ts` builds on `localhost/pat-a-mat/git-base:1` (Debian
+with git) and installs a **scripted fake `gh`** on the PATH from its Dockerfile.
+
+**Not here:** the token is not written to any file inside the Container, and the
+Container's own environment (`podman run --env`) never holds it.
+
+### The host clone: `SourceOptions.credentials`
+
+A `clone` source of a Session with an identity clones as the bot, through
+ticket 07's seam: the Factory passes `credentials` with the helper's git
+configuration and `GH_TOKEN` in the **clone process's environment**. Nothing
+goes on the clone's argv — `git clone --config http.extraheader=…` would put the
+token in `ps` — and no temporary file is written.
+
+Credential evidence is only real over a transport that asks for credentials: a
+clone from a local **path** performs no HTTP authentication at all. The
+end-to-end test serves its bare repository over **`git http-backend`** with
+HTTP Basic auth, so the clone and the push are refused (`401`) without the
+bot's credentials and succeed with them (`test/helpers/github.ts`).
+
+### The bundled `github` skill
+
+`src/skills/bundled/github/` is the Factory's own skill: `SKILL.md` plus
+`branches.md`, `pull-requests.md`, `reviews.md`, `ci.md` and `issues.md` — `gh`
+recipes for branches, pull requests and draft PRs, reading reviews and inline
+comments, replying to threads, checking CI and reading failing logs, and linking
+issues, and the rules **never push to protected branches** and **never merge**.
+
+- It is **seeded into the Skill library on every start** with
+  `source: { kind: "bundled", ref: "pat-a-mat:github" }`, so `GET /api/skills`
+  shows it in a fresh Factory and a launch may name it like any skill.
+- Its files are refreshed when the bundled copy changes, **unless the Operator
+  pinned it**; a skill of the same name that came from skills.sh or a local
+  folder is left alone.
+- It is **auto-attached to every Session launched with a Git identity** — and
+  to no other: the Session's `skills` holds `{ name: "github", contentHash }`,
+  the file is in its `/skills/github` view and the system prompt's `## Skills`
+  section lists it. A session without an identity is unchanged.
+- It is editable like any other skill (the library copy is the Operator's) and
+  removable (`DELETE /api/skills/github`); a `github` the Operator installed
+  themselves is not overwritten by the bundle.
+
+### Projects
+
+```json
+{
+  "id": "widget-factory",
+  "name": "Widget factory",
+  "repo": { "url": "https://github.com/you/widget.git", "branch": "main" },
+  "environment": "default",
+  "workflow": "one-shot",
+  "model": "faux/m1",
+  "bindings": { "worker": { "definition": "worker" } },
+  "skills": ["reporting"],
+  "secrets": ["PROJECT_KEY"],
+  "identity": "pat-a-mat-bot",
+  "recipients": ["owner@example.com"],
+  "allowlist": ["octocat"],
+  "options": {},
+  "limits": { "maxDepth": 3 },
+  "tokenBudget": 100000,
+  "createdAt": "…",
+  "updatedAt": "…"
+}
+```
+
+| Route | Effect |
+| --- | --- |
+| `GET /api/projects` | `200 { projects: [Project] }`, oldest first |
+| `POST /api/projects` | `201 Project` (body `CreateProjectRequest`; `name` or `id` required) |
+| `GET /api/projects/{id}` | `200 Project` |
+| `PUT /api/projects/{id}` | `200 Project`; a field left out keeps its value, a list replaces its whole list, `null` clears a nullable field |
+| `DELETE /api/projects/{id}` | `204`; Sessions launched in it keep their `project` id |
+
+Every record a Project names is checked **when it is written** and again at
+launch: `400 unknown_environment`, `unknown_workflow` (no such Workflow: it is
+`invalid_request`), `unknown_skill`, `unknown_secret`, `unknown_identity`,
+`unknown_agent_definition`, `invalid_agent_definition`, `role_mismatch` (a
+binding's definition has another Role than the Slot), `unknown_compaction_strategy`,
+`invalid_source` (an unusable repository URL or branch), `invalid_recipient`,
+`invalid_request` (a bad name, id, Allowlist entry, option name, model string,
+limit or budget), `404 not_found`, `409 already_exists`.
+
+A Project's bindings, Slots and Workflow options are checked against **its
+Workflow** — the one-shot Workflow when it names none, because that is what a
+launch in it runs. A Project stores only the `limits` it names (a field left at
+the daemon's default is not the Project's opinion). `allowlist` holds GitHub
+logins (validated, deduplicated); ticket 30 stores it and tickets 31 and 34 read
+it. `options` holds Workflow options, checked against the Workflow's declared
+ones.
+
+### Launching in a Project: the merge rule of every field
+
+`POST /api/sessions` takes `project` (a Project id) and `identity` (a Git
+identity id, or `null` for none). **What the launch names wins**; a field the
+launch leaves out takes the Project's default:
+
+| Field | Rule |
+| --- | --- |
+| `model` | the launch's, else the Project's, else `400 invalid_request` (the launch may now leave `model` out) |
+| `workflow` | the launch's, else the Project's, else the one-shot Workflow |
+| `environment` | the launch's, else the Project's, else the built-in `default` (a Slot binding's or an Agent definition's own Environment still wins inside the Slot, as before) |
+| `bindings` | **per Slot**: the launch's binding for a Slot replaces the Project's whole binding for that Slot; every other Slot takes the Project's binding; then the Workflow's defaults |
+| `skills` | **the union**: the Project's, then the launch's, then each Slot's, then `github` when the Session has an identity (deduplicated) |
+| `secrets` (grants) | **the union**: the Project's, then the launch's, then the identity's `tokenSecret` (deduplicated) |
+| `identity` | the launch's — where `null` means **no identity even when the Project names one**; absent means the Project's |
+| `recipients` | **replaced**: the launch's list, else the Project's list, else the Operator's address (ticket 15's rule) |
+| `options` | merged by name: the Project's defaults under the launch's |
+| `limits` | merged field by field: the launch's value, else the Project's, else the daemon's default |
+| `tokenBudget` | the launch's value (including an explicit `null` = no budget), else the Project's, else none |
+| `source` | the launch's source, else **a `clone` of the Project's repository** (with its `branch` when it names one); an explicit `{ "kind": "empty" }` stays empty |
+
+A launch that cannot be used is refused **before anything is created**: `400
+unknown_project`, `unknown_identity`, `identity_without_token` (the identity's
+Secret is gone), and every error the fields' own rules give.
+
+The Session records `project` (id) and `identity` (id), and the **Tombstone** a
+delete keeps reports `project` (ticket 14's placeholder is filled).
+
+### An issue URL as the prompt
+
+If the **whole** prompt (trimmed) is a GitHub issue reference, the Factory
+fetches that issue and launches with a composed task prompt instead. Accepted:
+
+- `https://github.com/<owner>/<repo>/issues/<n>` (a trailing `/` is ignored);
+- `github.com/<owner>/<repo>/issues/<n>`;
+- `<owner>/<repo>#<n>`;
+- `#<n>`, resolved against the **Project's repository** when that is a
+  `https://github.com/<owner>/<repo>` URL.
+
+A prompt that merely mentions an issue (`Fix the bug in https://…`) is a task,
+not a reference: no request is made and the prompt is used as given.
+
+The fetch goes through the GitHub REST client (`src/github/api.ts`, the seam
+tickets 31–34 extend) with the Session's identity token as `Authorization:
+Bearer …` and `Accept: application/vnd.github+json`. **The base URL is
+injected**: `PAT_A_MAT_GITHUB_API_URL` (or `FactoryOptions.githubApiUrl`), and
+the default is the real API (`https://api.github.com`). No test code path falls
+back to it: every test points the variable at a loopback fake server.
+
+The composed prompt (`src/github/api.ts` `composeIssuePrompt`):
+
+```
+Work on GitHub issue #42 of example/project: Fix the widget
+https://github.com/example/project/issues/42
+Opened by: octocat
+Labels: bug, help wanted
+
+<the issue body, clipped at 20000 characters with a note>
+```
+
+(`Opened by: (unknown)` when the API gives no user, `Labels: (none)` when it has
+none, `(the issue has no description)` for an empty body.)
+
+Failures are errors **before anything is created** — there is no fallback to
+the raw prompt:
+
+| Situation | Answer |
+| --- | --- |
+| the prompt is an issue reference and the Session has no identity | `400 issue_identity_required` |
+| the API answers `404` | `400 issue_not_found` |
+| any other API failure (HTTP error, timeout, unreadable answer) | `502 github_api_error` |
+
+### Schema, store and the Dashboard
+
+- **`SCHEMA_VERSION` is 22.** Migration 22 adds `git_identities` (the token's
+  Secret **name**, never the token), `projects`, and `sessions.project` /
+  `sessions.identity`.
+- Session responses gained two required fields: `project` and `identity` (both
+  nullable).
+- Dashboard pages: `#/identities` (`nav-identities`; test ids `new-identity-login`,
+  `new-identity-name`, `new-identity-email`, `new-identity-host`,
+  `new-identity-token-secret`, `new-identity-token`, `create-identity`,
+  `identities-empty`, `identity` (`data-identity-id`), `identity-login`,
+  `identity-commit`, `identity-host-name`, `identity-token-secret-name`,
+  `identity-has-token` (`data-has-token`), `identity-replace-token`,
+  `rotate-identity-token`, `delete-identity`, `identities-error`,
+  `identities-notice`), `#/projects` (`nav-projects`; `project-form`,
+  `project-name`, `project-repo-url`, `project-repo-branch`,
+  `project-environment`, `project-workflow`, `project-model`, `project-identity`,
+  `project-slot-bindings`, `project-slot-<slot>` (`-definition`, `-model`,
+  `-environment`), `project-secrets` / `project-secret` (`data-secret-name`),
+  `project-skills`, `project-recipients`, `project-allowlist`,
+  `project-advanced`, `project-max-depth`, `project-max-active`,
+  `project-token-budget`, `save-project`, `cancel-edit-project`,
+  `projects-empty`, `projects-error`, `projects-notice`, `project`
+  (`data-project-id`), `project-id`, `project-name-label`,
+  `project-repo-label`, `edit-project`, `delete-project`).
+- The launch form gained the Project selector `launch-project` (choosing a
+  Project pre-fills the form: source, Environment, Workflow, Slot bindings,
+  model, identity, skills, Secrets, recipients, limits, budget) and
+  `launch-identity`; both value fields are **write-only** in the identity page.
+- The Session page shows `session-project` and `session-identity`.
+
+### Tests
+
+`test/github-unit.test.ts` (the helper, the env, the API client against the
+fake server, issue parsing, prompt composition, the bundled skill's content and
+the fake `gh` script), `test/git-identities-api.test.ts` (identity CRUD, the
+token's Secret, rotation, deletion, the refusal cases),
+`test/projects-api.test.ts` (Project CRUD and validation, the merge rules field
+by field, the bundled skill's auto-attach, issue-URL prompts),
+`test/github-e2e.test.ts` (the Project launch over HTTP with the credential
+helper, the fake `gh` `pr create` recording and the token sweep),
+`test/dashboard-projects.test.ts` (the two pages and the pre-filled launch).
+
 ## Deliberately not here yet
 
 - **Compaction of a handoff's fresh context**: the four SPEC strategies are all
@@ -4941,11 +5240,11 @@ sorted by option name; absent for `truncation`).
 - **An orchestrator that resolves a Conflict itself**: a Conflict on the
   orchestrator's own Checkpoint (`orchestratorWrites`) fails the Session; the
   orchestrator is not sent back to fix it.
-- **Clone credentials** (ticket 30): a `clone` source names a URL and a branch;
-  the Git identity that makes a private clone work is ticket 30's, plugged into
-  `SourceOptions.credentials` in `src/sandbox/sources.ts`.
-  The setup flow's `git-identity` step says so plainly: it is optional,
-  stores nothing and cannot be configured yet (ticket 17).
+- **Clone credentials from the launch form**: `SourceOptions.credentials` is
+  wired (ticket 30: a Session with a Git identity clones as the bot), but the
+  launch form's clone fields do not offer a `gh`-less credential of their own,
+  and the setup flow's `git-identity` step still only points at the identities
+  page (`#/identities`, ticket 30).
 - **A `source` on the Session record** and in `Session` responses: the Sandbox
   store holds the Layers a Session was created from, and the Session shape is
   unchanged by ticket 07.
@@ -4974,10 +5273,9 @@ sorted by option name; absent for `truncation`).
   so a planned Session gets the skills its launch and its Agent definitions
   give it and no others. Adding the state to the planned Workflow is a small
   change once a Workflow needs it.
-- **Bundled skills** (`source.kind: "bundled"`, ticket 30's `github` skill):
-  the library holds a `bundled` source kind already, but nothing installs or
-  attaches one yet. (Agent definitions have their default skills since ticket
-  18; a bundled skill would join that path with ticket 30.)
+- **More than one bundled skill**: the Factory seeds exactly one (`github`,
+  ticket 30) and `BUNDLED_SKILLS` in `src/skills/service.ts` is the list a
+  later ticket adds to.
 - **Projects, GitHub** and the rest of the Dashboard (tickets 16, 17, 30–34).
   Ticket 11's three levels (`#/`, `#/sessions/{id}`, `#/sessions/{id}/agents/{slot}`)
   and the configuration pages of Environments, Secrets (ticket 09), Skills
@@ -4986,9 +5284,9 @@ sorted by option name; absent for `truncation`).
   install and the GitHub integration are later tickets.
 - **A "PR ready for review" notification** (ticket 31): the kind
   (`pr_ready`) and the delivery path are in place; nothing raises one yet.
-- **Project-level recipient defaults** (ticket 30): a Session's recipients are
-  the launch's list or the Operator's address; a Project's defaults join in
-  front of that.
+- **A Project's Allowlist in use**: ticket 30 stores and validates it (GitHub
+  logins); tickets 31 and 34 are what read it — nothing treats a comment as a
+  command yet.
 - **PR links in the email**: the body carries the summary and the accepted
   result inline today; the pull request links join with tickets 30 and 31.
 - **A browser notification for a Session's pause by the Operator, or for a

@@ -169,13 +169,15 @@ test("the store records usage, keeps the rates applied and rolls totals up per A
   // per-Slot bindings on a Session. Migration 14 is ticket 19's: the Plan.
   // Migration 15 is ticket 20's: the Tiers, the Subagents and their Agents.
   // Migration 16 is ticket 21's: the Session's Workflow options. Migration 17 is
-  // ticket 22's: the tree limits and the token budget.
+  // ticket 22's: the tree limits and the token budget. Migration 22 is ticket
+  // 30's: Git identities and Projects, and the Project and identity on Session.
   assert.equal(
     SCHEMA_VERSION,
-    21,
+    22,
     "the usage records are migration 9; retention is 10, notices 11, notifications and recipients 12, " +
       "bindings 13, the Plan 14, Tiers and Subagents 15, Workflow options 16, limits and token budget 17, " +
-      "background Jobs 18, waits and wakes 19, the compaction log 20, the compaction options 21",
+      "background Jobs 18, waits and wakes 19, the compaction log 20, the compaction options 21, " +
+      "Git identities and Projects 22",
   );
   assert.deepEqual(store.usageTotals(), emptyUsageTotals(), "no requests yet");
 

@@ -26,7 +26,11 @@ import {
   CreateAgentDefinitionRequest,
   CreateEnvironmentRequest,
   CreateProviderRequest,
+  CreateGitIdentityRequest,
+  CreateProjectRequest,
   CreateSecretRequest,
+  UpdateGitIdentityRequest,
+  UpdateProjectRequest,
   EnvironmentBuildRequest,
   FinalApprovalRequest,
   HealthResponse,
@@ -98,6 +102,12 @@ export interface DaemonOptions {
    * **test-only** fake selected with `PAT_A_MAT_MAIL_TRANSPORT`.
    */
   mailTransport?: MailTransport;
+  /**
+   * The GitHub API's base URL (ticket 30): a loopback fake GitHub server in a
+   * test. The daemon passes nothing in production — the Factory then uses
+   * `PAT_A_MAT_GITHUB_API_URL` and, failing that, the real API.
+   */
+  githubApiUrl?: string;
 }
 
 /** A running daemon. */
@@ -546,6 +556,138 @@ async function handleSkills(
   sendApiError(res, 404, "not_found", `no API route ${method} ${pathname}`);
 }
 
+/**
+ * The Git identity routes (ticket 30): the bot accounts Agents act as on
+ * GitHub, each with its fine-grained token stored as a named Secret.
+ *
+ *   GET    /api/git-identities           -> 200 { identities: [GitIdentity] }
+ *   POST   /api/git-identities           -> 201 GitIdentity   (body CreateGitIdentityRequest)
+ *   GET    /api/git-identities/{id}      -> 200 GitIdentity
+ *   PUT    /api/git-identities/{id}      -> 200 GitIdentity   (body UpdateGitIdentityRequest)
+ *   DELETE /api/git-identities/{id}      -> 204
+ *
+ * No response ever carries a token: `tokenSecret` names the Secret it lives in
+ * and `hasToken` says whether it is there.
+ *
+ * Failures: `400 invalid_request` (a bad login, host, email or id, or a bad
+ * body), `400 invalid_secret` (a token that cannot be a Secret's value),
+ * `404 not_found` and `409 already_exists` (an id that is taken, or a
+ * `tokenSecret` another identity already uses).
+ */
+async function handleGitIdentities(
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  parts: string[],
+  factory: Factory,
+): Promise<void> {
+  const method = req.method ?? "GET";
+  const pathname = url.pathname;
+  const identities = factory.gitIdentities;
+
+  if (parts.length === 2) {
+    if (READ_METHODS.has(method)) {
+      sendJson(res, 200, { identities: identities.list() });
+      return;
+    }
+    if (method === "POST") {
+      const request = validateBody(CreateGitIdentityRequest, await readJsonBody(req));
+      const identity = identities.create(request);
+      sendJson(res, 201, identity, { Location: `/api/git-identities/${encodeURIComponent(identity.id)}` });
+      return;
+    }
+    return methodNotAllowed(res, req, pathname);
+  }
+
+  const id = decodeSegment(parts[2] ?? "");
+  if (parts.length === 3) {
+    if (READ_METHODS.has(method)) {
+      sendJson(res, 200, identities.get(id));
+      return;
+    }
+    if (method === "PUT") {
+      const request = validateBody(UpdateGitIdentityRequest, await readJsonBody(req));
+      sendJson(res, 200, identities.update(id, request));
+      return;
+    }
+    if (method === "DELETE") {
+      identities.delete(id);
+      res.writeHead(204, { "Cache-Control": "no-store" });
+      res.end();
+      return;
+    }
+    return methodNotAllowed(res, req, pathname);
+  }
+
+  sendApiError(res, 404, "not_found", `no API route ${method} ${pathname}`);
+}
+
+/**
+ * The Project routes (ticket 30): a repository registered with the Factory,
+ * the defaults a launch in it starts from and its Allowlist.
+ *
+ *   GET    /api/projects           -> 200 { projects: [Project] }
+ *   POST   /api/projects           -> 201 Project   (body CreateProjectRequest)
+ *   GET    /api/projects/{id}      -> 200 Project
+ *   PUT    /api/projects/{id}      -> 200 Project   (body UpdateProjectRequest)
+ *   DELETE /api/projects/{id}      -> 204
+ *
+ * Failures: `400 invalid_request` (a bad name, id, Allowlist entry or option),
+ * `400 invalid_source` (an unusable repository URL or branch), `400
+ * unknown_environment` / `unknown_workflow` / `unknown_skill` / `unknown_secret`
+ * / `unknown_identity` / `unknown_agent_definition` / `invalid_agent_definition`
+ * / `role_mismatch` / `unknown_compaction_strategy` (a record the Project names
+ * that does not exist), `400 invalid_recipient`, `404 not_found` and `409
+ * already_exists`.
+ */
+async function handleProjects(
+  req: IncomingMessage,
+  res: ServerResponse,
+  url: URL,
+  parts: string[],
+  factory: Factory,
+): Promise<void> {
+  const method = req.method ?? "GET";
+  const pathname = url.pathname;
+  const projects = factory.projects;
+
+  if (parts.length === 2) {
+    if (READ_METHODS.has(method)) {
+      sendJson(res, 200, { projects: projects.list() });
+      return;
+    }
+    if (method === "POST") {
+      const request = validateBody(CreateProjectRequest, await readJsonBody(req));
+      const project = projects.create(request);
+      sendJson(res, 201, project, { Location: `/api/projects/${encodeURIComponent(project.id)}` });
+      return;
+    }
+    return methodNotAllowed(res, req, pathname);
+  }
+
+  const id = decodeSegment(parts[2] ?? "");
+  if (parts.length === 3) {
+    if (READ_METHODS.has(method)) {
+      sendJson(res, 200, projects.get(id));
+      return;
+    }
+    if (method === "PUT") {
+      const request = validateBody(UpdateProjectRequest, await readJsonBody(req));
+      sendJson(res, 200, projects.update(id, request));
+      return;
+    }
+    if (method === "DELETE") {
+      projects.delete(id);
+      res.writeHead(204, { "Cache-Control": "no-store" });
+      res.end();
+      return;
+    }
+    return methodNotAllowed(res, req, pathname);
+  }
+
+  sendApiError(res, 404, "not_found", `no API route ${method} ${pathname}`);
+}
+
 /** Route one `/api/*` request. Every route here has already passed token auth. */
 async function handleApi(
   req: IncomingMessage,
@@ -768,6 +910,14 @@ async function handleApi(
 
   if (parts[1] === "skills") {
     return await handleSkills(req, res, url, parts, factory);
+  }
+
+  if (parts[1] === "git-identities") {
+    return await handleGitIdentities(req, res, url, parts, factory);
+  }
+
+  if (parts[1] === "projects") {
+    return await handleProjects(req, res, url, parts, factory);
   }
 
   if (parts[1] === "sessions") {
@@ -995,6 +1145,7 @@ export async function startDaemon(options: DaemonOptions): Promise<Daemon> {
     ...(options.freeSpace === undefined ? {} : { freeSpace: options.freeSpace }),
     ...(options.diskGuardIntervalMs === undefined ? {} : { diskGuardIntervalMs: options.diskGuardIntervalMs }),
     ...(options.mailTransport === undefined ? {} : { mailTransport: options.mailTransport }),
+    ...(options.githubApiUrl === undefined ? {} : { githubApiUrl: options.githubApiUrl }),
   });
   factoryRef = factory;
   redact = (text: string): string => factory.redactAll(text);

@@ -35,6 +35,8 @@ import {
   type Plan,
   type ResolvedSlotBinding,
   type SessionLimits,
+  type SessionLimitsRequest,
+  type SlotBinding,
   type Subagent,
   type Tier,
 } from "../schema.ts";
@@ -43,7 +45,7 @@ import { normalizeSessionLimits } from "../sessions/limits.ts";
 import { utcDayOf } from "../usage/cost.ts";
 
 /** Schema version written by this build. */
-export const SCHEMA_VERSION = 21;
+export const SCHEMA_VERSION = 22;
 
 const MIGRATIONS: string[] = [
   // 1: the configuration records and the Factory's own metadata.
@@ -432,10 +434,56 @@ const MIGRATIONS: string[] = [
   `
   SELECT 1;
   `,
+  // 22: Git identities and Projects (ticket 30). A Git identity is a GitHub
+  // bot user: its login, the git author name and email, the host its
+  // credential helper answers for, and the NAME of the Secret that holds its
+  // fine-grained token. The token's value is never in this database — it lives
+  // in the owner-only secrets file with the Provider keys and named Secrets.
+  // A Project is a repository plus the defaults a launch in it starts from;
+  // its lists (skills, Secrets, recipients, Allowlist) and its bindings are
+  // JSON. A Session records the Project and the identity it was launched with,
+  // and the Tombstone a delete keeps reports the Project (ticket 14's gap).
+  `
+  CREATE TABLE git_identities (
+    id TEXT PRIMARY KEY,
+    login TEXT NOT NULL,
+    name TEXT NOT NULL,
+    email TEXT NOT NULL,
+    host TEXT NOT NULL,
+    token_secret TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE projects (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    repo_url TEXT NOT NULL,
+    repo_branch TEXT,
+    environment TEXT,
+    workflow TEXT,
+    model TEXT,
+    bindings TEXT NOT NULL,
+    skills TEXT NOT NULL,
+    secrets TEXT NOT NULL,
+    identity TEXT,
+    recipients TEXT NOT NULL,
+    allowlist TEXT NOT NULL,
+    options TEXT NOT NULL,
+    limits TEXT NOT NULL,
+    token_budget INTEGER,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  ALTER TABLE sessions ADD COLUMN project TEXT;
+  ALTER TABLE sessions ADD COLUMN identity TEXT;
+  `,
 ];
 
 /** One Slot's resolved binding as stored on a Session (ticket 18). */
 export type ResolvedSlotBindingRow = ResolvedSlotBinding;
+
+/** One Slot's requested binding as a Project stores it (ticket 30). */
+export type SlotBindingRow = SlotBinding;
 
 /** A Session as stored. */
 export interface SessionRow {
@@ -443,6 +491,10 @@ export interface SessionRow {
   workflow: string;
   prompt: string;
   model: string;
+  /** The Project the Session was launched in (ticket 30); null when it was launched outside any. */
+  project: string | null;
+  /** The Git identity the Session acts as (ticket 30), by id; null when it has none. */
+  identity: string | null;
   autoApproveFinal: boolean;
   status: string;
   paused: boolean;
@@ -481,6 +533,106 @@ export interface SessionRow {
   finishedAt: string | null;
   createdAt: string;
   updatedAt: string;
+}
+
+/** A Git identity as stored (ticket 30): the token's Secret NAME, never the token. */
+export interface GitIdentityRow {
+  id: string;
+  login: string;
+  name: string;
+  email: string;
+  host: string;
+  tokenSecret: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface RawGitIdentity {
+  id: string;
+  login: string;
+  name: string;
+  email: string;
+  host: string;
+  token_secret: string;
+  created_at: string;
+  updated_at: string;
+}
+
+function toGitIdentityRow(row: RawGitIdentity): GitIdentityRow {
+  return {
+    id: row.id,
+    login: row.login,
+    name: row.name,
+    email: row.email,
+    host: row.host,
+    tokenSecret: row.token_secret,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+/** A Project as stored (ticket 30). */
+export interface ProjectRow {
+  id: string;
+  name: string;
+  repo: { url: string; branch: string | null };
+  environment: string | null;
+  workflow: string | null;
+  model: string | null;
+  bindings: Record<string, SlotBindingRow>;
+  skills: string[];
+  secrets: string[];
+  identity: string | null;
+  recipients: string[];
+  allowlist: string[];
+  options: Record<string, boolean>;
+  limits: SessionLimitsRequest;
+  tokenBudget: number | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+interface RawProject {
+  id: string;
+  name: string;
+  repo_url: string;
+  repo_branch: string | null;
+  environment: string | null;
+  workflow: string | null;
+  model: string | null;
+  bindings: string;
+  skills: string;
+  secrets: string;
+  identity: string | null;
+  recipients: string;
+  allowlist: string;
+  options: string;
+  limits: string;
+  token_budget: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+function toProjectRow(row: RawProject): ProjectRow {
+  return {
+    id: row.id,
+    name: row.name,
+    repo: { url: row.repo_url, branch: row.repo_branch ?? null },
+    environment: row.environment ?? null,
+    workflow: row.workflow ?? null,
+    model: row.model ?? null,
+    bindings: parseSlotBindings(row.bindings),
+    skills: parseSecretNames(row.skills),
+    secrets: parseSecretNames(row.secrets),
+    identity: row.identity ?? null,
+    recipients: parseRecipients(row.recipients ?? "[]"),
+    allowlist: parseSecretNames(row.allowlist),
+    options: parseOptions(row.options),
+    limits: parsePartialLimits(row.limits),
+    tokenBudget: row.token_budget === null || row.token_budget === undefined ? null : row.token_budget,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
 }
 
 /** A **Tombstone** as stored (ticket 14): what a deleted Session leaves behind. */
@@ -831,6 +983,10 @@ export interface NewSession {
   workflow: string;
   prompt: string;
   model: string;
+  /** The Project the Session is launched in (ticket 30); none when it is launched outside any. */
+  project?: string | null;
+  /** The Git identity the Session acts as (ticket 30); none when it has no identity. */
+  identity?: string | null;
   autoApproveFinal: boolean;
   status: string;
   /** A Session starts unpaused unless it says otherwise. */
@@ -881,6 +1037,8 @@ interface RawSession {
   workflow: string;
   prompt: string;
   model: string;
+  project: string | null;
+  identity: string | null;
   auto_approve_final: number;
   status: string;
   paused: number;
@@ -1192,7 +1350,10 @@ function toProviderModelRow(row: RawProviderModel): ProviderModelRow {
 }
 
 const SESSION_COLUMNS =
-  "SELECT id, workflow, prompt, model, auto_approve_final, status, paused, pause_reason, recipients, environment, image, secrets, skills, bindings, plan, tiers, subagents, options, limits, token_budget, error, archived, archived_at, finished_at, created_at, updated_at";
+  "SELECT id, workflow, prompt, model, project, identity, auto_approve_final, status, paused, pause_reason, recipients, environment, image, secrets, skills, bindings, plan, tiers, subagents, options, limits, token_budget, error, archived, archived_at, finished_at, created_at, updated_at";
+const GIT_IDENTITY_COLUMNS = "SELECT id, login, name, email, host, token_secret, created_at, updated_at";
+const PROJECT_COLUMNS =
+  "SELECT id, name, repo_url, repo_branch, environment, workflow, model, bindings, skills, secrets, identity, recipients, allowlist, options, limits, token_budget, created_at, updated_at";
 const TOMBSTONE_COLUMNS =
   "SELECT session_id, workflow, model, title, project, created_at, finished_at, archived_at, deleted_at, outcome_status, outcome_error, usage, pr_links";
 const NOTIFICATION_COLUMNS =
@@ -1241,6 +1402,25 @@ function plainNumberRecord(raw: unknown): Record<string, number> {
     if (typeof value === "number" && Number.isFinite(value)) out[key] = value;
   }
   return out;
+}
+
+/** Parse the per-Slot bindings a Project stores; anything unreadable is dropped rather than crashing the daemon. */
+function parseSlotBindings(raw: string | null | undefined): Record<string, SlotBindingRow> {
+  if (raw === null || raw === undefined || raw.trim() === "") return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return {};
+    const out: Record<string, SlotBindingRow> = {};
+    for (const [slot, value] of Object.entries(parsed as Record<string, unknown>)) {
+      if (typeof value !== "object" || value === null || Array.isArray(value)) continue;
+      const record = value as Record<string, unknown>;
+      if (typeof record.definition !== "string" || record.definition === "") continue;
+      out[slot] = record as unknown as SlotBindingRow;
+    }
+    return out;
+  } catch {
+    return {};
+  }
 }
 
 /** Parse the stored per-Slot bindings; anything unreadable is dropped rather than crashing the daemon. */
@@ -1350,6 +1530,24 @@ function parseOptions(raw: string | null | undefined): Record<string, boolean> {
 }
 
 /** Stored tree limits (ticket 22): a missing or unusable field reads back as the daemon's default. */
+/** Parse the limits a Project stores: only the fields it names, validated as a launch's are. */
+function parsePartialLimits(raw: string | null | undefined): SessionLimitsRequest {
+  if (raw === null || raw === undefined || raw.trim() === "") return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return {};
+  }
+  if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) return {};
+  const out: Record<string, number | null> = {};
+  for (const key of ["maxDepth", "maxConcurrentActiveAgents", "maxTotalSpawned", "maxReviewRejections"]) {
+    const value = (parsed as Record<string, unknown>)[key];
+    if (value === null || (typeof value === "number" && Number.isInteger(value))) out[key] = value as number | null;
+  }
+  return out as SessionLimitsRequest;
+}
+
 function parseSessionLimits(raw: string | null | undefined): SessionLimits {
   if (raw === null || raw === undefined || raw.trim() === "") return normalizeSessionLimits({});
   try {
@@ -1380,6 +1578,8 @@ function toSessionRow(row: RawSession): SessionRow {
     workflow: row.workflow,
     prompt: row.prompt,
     model: row.model,
+    project: row.project ?? null,
+    identity: row.identity ?? null,
     autoApproveFinal: row.auto_approve_final === 1,
     status: row.status,
     paused: row.paused === 1,
@@ -1794,6 +1994,129 @@ export class FactoryStore {
     this.#db.prepare("DELETE FROM secret_meta WHERE name = ?").run(name);
   }
 
+  // -- Git identities and Projects (ticket 30) ----------------------------
+
+  /**
+   * Insert or replace one Git identity. The row holds the NAME of the Secret
+   * its token lives in and never the token.
+   */
+  putGitIdentity(
+    record: Omit<GitIdentityRow, "createdAt" | "updatedAt">,
+    options: { create?: boolean } = {},
+  ): GitIdentityRow {
+    const now = new Date().toISOString();
+    const existing = this.getGitIdentity(record.id);
+    if (options.create === true && existing !== null) {
+      throw new Error(`the Git identity ${record.id} is already stored`);
+    }
+    const row: GitIdentityRow = {
+      id: record.id,
+      login: record.login,
+      name: record.name,
+      email: record.email,
+      host: record.host,
+      tokenSecret: record.tokenSecret,
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    };
+    this.#db
+      .prepare(
+        `INSERT INTO git_identities (id, login, name, email, host, token_secret, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET login = excluded.login, name = excluded.name, email = excluded.email,
+           host = excluded.host, token_secret = excluded.token_secret, updated_at = excluded.updated_at`,
+      )
+      .run(row.id, row.login, row.name, row.email, row.host, row.tokenSecret, row.createdAt, row.updatedAt);
+    const stored = this.getGitIdentity(row.id);
+    if (stored === null) throw new Error(`the Git identity ${row.id} was not stored`);
+    return stored;
+  }
+
+  /** One Git identity, or null. */
+  getGitIdentity(id: string): GitIdentityRow | null {
+    const row = this.#db.prepare(`${GIT_IDENTITY_COLUMNS} FROM git_identities WHERE id = ?`).get(id) as unknown as
+      | RawGitIdentity
+      | undefined;
+    return row === undefined ? null : toGitIdentityRow(row);
+  }
+
+  /** Every Git identity, oldest first. */
+  listGitIdentities(): GitIdentityRow[] {
+    const rows = this.#db
+      .prepare(`${GIT_IDENTITY_COLUMNS} FROM git_identities ORDER BY rowid`)
+      .all() as unknown as RawGitIdentity[];
+    return rows.map(toGitIdentityRow);
+  }
+
+  /** Delete a Git identity. The Secret its token lived in is the service's business. */
+  deleteGitIdentity(id: string): void {
+    this.#db.prepare("DELETE FROM git_identities WHERE id = ?").run(id);
+  }
+
+  /** Insert or replace one Project. */
+  putProject(record: Omit<ProjectRow, "createdAt" | "updatedAt">, options: { create?: boolean } = {}): ProjectRow {
+    const now = new Date().toISOString();
+    const existing = this.getProject(record.id);
+    if (options.create === true && existing !== null) {
+      throw new Error(`the Project ${record.id} is already stored`);
+    }
+    const row: ProjectRow = { ...record, createdAt: existing?.createdAt ?? now, updatedAt: now };
+    this.#db
+      .prepare(
+        `INSERT INTO projects (id, name, repo_url, repo_branch, environment, workflow, model, bindings, skills, secrets,
+            identity, recipients, allowlist, options, limits, token_budget, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(id) DO UPDATE SET name = excluded.name, repo_url = excluded.repo_url,
+           repo_branch = excluded.repo_branch, environment = excluded.environment, workflow = excluded.workflow,
+           model = excluded.model, bindings = excluded.bindings, skills = excluded.skills, secrets = excluded.secrets,
+           identity = excluded.identity, recipients = excluded.recipients, allowlist = excluded.allowlist,
+           options = excluded.options, limits = excluded.limits, token_budget = excluded.token_budget,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        row.id,
+        row.name,
+        row.repo.url,
+        row.repo.branch,
+        row.environment,
+        row.workflow,
+        row.model,
+        JSON.stringify(row.bindings),
+        JSON.stringify(row.skills),
+        JSON.stringify(row.secrets),
+        row.identity,
+        JSON.stringify(row.recipients),
+        JSON.stringify(row.allowlist),
+        JSON.stringify(row.options),
+        JSON.stringify(row.limits),
+        row.tokenBudget,
+        row.createdAt,
+        row.updatedAt,
+      );
+    const stored = this.getProject(row.id);
+    if (stored === null) throw new Error(`the Project ${row.id} was not stored`);
+    return stored;
+  }
+
+  /** One Project, or null. */
+  getProject(id: string): ProjectRow | null {
+    const row = this.#db.prepare(`${PROJECT_COLUMNS} FROM projects WHERE id = ?`).get(id) as unknown as
+      | RawProject
+      | undefined;
+    return row === undefined ? null : toProjectRow(row);
+  }
+
+  /** Every Project, oldest first. */
+  listProjects(): ProjectRow[] {
+    const rows = this.#db.prepare(`${PROJECT_COLUMNS} FROM projects ORDER BY rowid`).all() as unknown as RawProject[];
+    return rows.map(toProjectRow);
+  }
+
+  /** Delete a Project. */
+  deleteProject(id: string): void {
+    this.#db.prepare("DELETE FROM projects WHERE id = ?").run(id);
+  }
+
   // -- Sessions -----------------------------------------------------------
 
   /**
@@ -1807,16 +2130,18 @@ export class FactoryStore {
     this.#db
       .prepare(
         `INSERT INTO sessions
-           (id, workflow, prompt, model, auto_approve_final, status, paused, pause_reason, recipients, environment,
-            image, secrets, skills, bindings, tiers, subagents, options, limits, token_budget, error, archived,
-            archived_at, finished_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, NULL, 0, NULL, ?, ?, ?)`,
+           (id, workflow, prompt, model, project, identity, auto_approve_final, status, paused, pause_reason,
+            recipients, environment, image, secrets, skills, bindings, tiers, subagents, options, limits,
+            token_budget, error, archived, archived_at, finished_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, NULL, 0, NULL, ?, ?, ?)`,
       )
       .run(
         session.id,
         session.workflow,
         session.prompt,
         session.model,
+        session.project ?? null,
+        session.identity ?? null,
         session.autoApproveFinal ? 1 : 0,
         session.status,
         session.paused === true ? 1 : 0,

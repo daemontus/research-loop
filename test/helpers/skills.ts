@@ -7,6 +7,8 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import { getJson } from "./daemon.ts";
+
 /** Write a SKILL.md (frontmatter + body) into `dir`. */
 export function writeSkill(
   dir: string,
@@ -168,4 +170,17 @@ export function readFakeSkillsCalls(logFile: string): FakeSkillsCall[] {
     .split("\n")
     .filter((line) => line.trim() !== "")
     .map((line) => JSON.parse(line) as FakeSkillsCall);
+}
+
+/**
+ * The names in a daemon's Skill library right now, sorted. Since ticket 30 a
+ * fresh library is not empty: the bundled `github` skill is seeded on start,
+ * so tests that mean "no skill of the Operator's" check against this list
+ * rather than against `{ skills: [] }`.
+ */
+export async function librarySkillNames(daemon: { url: string; token: string }): Promise<string[]> {
+  const response = await getJson(`${daemon.url}/api/skills`, daemon.token);
+  if (response.status !== 200) throw new Error(`GET /api/skills answered ${response.status}`);
+  const body = response.body as { skills: Array<{ name: string }> };
+  return body.skills.map((skill) => skill.name).sort();
 }

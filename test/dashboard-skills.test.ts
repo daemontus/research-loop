@@ -54,20 +54,27 @@ test("the Dashboard adds, pins and removes a local skill, and launches a Session
   await page.getByRole("button", { name: "Unlock" }).click();
   await page.getByTestId("launch-prompt").waitFor({ timeout: 60_000 });
 
-  // With no skill installed the launch form says so.
-  await page.getByTestId("launch-skills-empty").waitFor({ timeout: 60_000 });
-  assert.equal(await page.getByTestId("launch-skills").count(), 0);
+  // Since ticket 30 a fresh library is not empty: it holds the Factory's own
+  // bundled `github` skill, so the launch form offers that one and no other.
+  await page.getByTestId("launch-skills").waitFor({ timeout: 60_000 });
+  assert.equal(await page.getByTestId("launch-skills-empty").count(), 0, "the launch form has a skill to offer");
+  const offered = await page.getByTestId("launch-skills").locator("option").allTextContents();
+  assert.equal(offered.length, 1, "the bundled skill is the only one in a fresh library");
+  assert.match(offered[0] ?? "", /^github — /, "and it is the bundled github skill");
 
-  // The Skill library page starts empty.
+  // The Skill library page starts with the bundled skill alone.
   await page.getByTestId("nav-skills").click();
-  await page.getByTestId("skills-empty").waitFor({ timeout: 60_000 });
+  await page.locator('[data-testid="skill"][data-skill-name="github"]').waitFor({ timeout: 60_000 });
+  assert.equal(await page.getByTestId("skills-empty").count(), 0, "the library is not empty: the bundled skill is there");
+  assert.equal(await page.locator('[data-testid="skill"]').count(), 1);
 
-  // A bad folder is refused with a clear error and leaves the library empty.
+  // A bad folder is refused with a clear error and leaves the library as it was.
   await page.getByTestId("skill-local-path").fill(path.join(dir, "not-a-folder"));
   await page.getByTestId("add-local-skill").click();
   await page.getByTestId("skills-error").waitFor({ timeout: 60_000 });
   assert.match((await page.getByTestId("skills-error").textContent()) ?? "", /there is no folder/);
-  assert.equal(await page.locator('[data-testid="skill"]').count(), 0);
+  assert.equal(await page.locator('[data-testid="skill"]').count(), 1, "nothing was added");
+  assert.equal(await page.locator('[data-testid="skill"][data-skill-name="demo-skill"]').count(), 0);
 
   // Add the local skill folder.
   await page.getByTestId("skill-local-path").fill(folder);
@@ -96,10 +103,17 @@ test("the Dashboard adds, pins and removes a local skill, and launches a Session
   await row.getByTestId("pin-skill").click();
   await row.getByTestId("skill-pinned").waitFor({ timeout: 60_000 });
 
-  // Remove it: the row goes and the page is empty again.
+  // Remove it: the row goes and only the bundled skill is left in the library.
   await row.getByTestId("remove-skill").click();
-  await page.getByTestId("skills-empty").waitFor({ timeout: 60_000 });
-  assert.deepEqual((await getJson(`${daemon.url}/api/skills`, daemon.token)).body, { skills: [] });
+  await waitFor("the skill to leave the page", async () => ((await row.count()) === 0 ? true : null), {
+    timeoutMs: 60_000,
+  });
+  assert.deepEqual(
+    ((await getJson(`${daemon.url}/api/skills`, daemon.token)).body as { skills: Array<{ name: string }> }).skills
+      .map((entry) => entry.name),
+    ["github"],
+  );
+  assert.equal(await page.getByTestId("skills-empty").count(), 0, "the bundled skill keeps the page from being empty");
 
   // Add it back (unpinned this time), then launch with it.
   await page.getByTestId("skill-local-path").fill(folder);

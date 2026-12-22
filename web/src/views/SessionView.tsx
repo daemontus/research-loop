@@ -225,6 +225,10 @@ export function SessionView({ token, sessionId, events, onOpenTranscript, onBack
               <dd>{session.model}</dd>
               <dt>Environment</dt>
               <dd>{session.environment}</dd>
+              <dt>Project</dt>
+              <dd data-testid="session-project">{session.project ?? "—"}</dd>
+              <dt>Git identity</dt>
+              <dd data-testid="session-identity">{session.identity ?? "—"}</dd>
               <dt>Launched</dt>
               <dd>{timeLabel(session.createdAt)}</dd>
               <dt>Final approval</dt>

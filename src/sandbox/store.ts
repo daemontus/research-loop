@@ -47,7 +47,7 @@ import {
   type LowerLayer,
 } from "./format.ts";
 import { emptyDir, isMounted, listMounts, mountView, removeTree, unmountView } from "./fuse.ts";
-import { applySandboxSource } from "./sources.ts";
+import { applySandboxSource, type CloneCredentials } from "./sources.ts";
 import { writeTarFile } from "./tar.ts";
 import {
   SandboxError,
@@ -210,6 +210,12 @@ export interface CreateSandboxOptions {
    * unless its directory is inside one of them. Read from settings at launch.
    */
   importRoots?: readonly string[];
+  /**
+   * Ticket 30's credential seam for a `clone` source: the git configuration
+   * and environment a clone of a Git identity's repository needs (the Factory
+   * passes the Session's identity). Unused by every other source.
+   */
+  credentials?: CloneCredentials;
 }
 
 export interface OpenSandboxOptions {
@@ -252,6 +258,8 @@ export interface SandboxStoreOptions {
   log?: (line: string) => void;
   /** The Operator's Import roots, for the `host-path` source (ticket 07). */
   importRoots?: readonly string[];
+  /** Ticket 30's credential seam for a `clone` source (see `CreateSandboxOptions.credentials`). */
+  credentials?: CloneCredentials;
   /**
    * The Environment's **Cache paths** (ticket 08), relative to the Sandbox
    * root, e.g. `target`. Nothing at or below one ever enters a Layer:
@@ -283,9 +291,11 @@ export function createSandbox(
   return SandboxStore.create(
     options.root,
     options.source ?? { kind: "empty" },
-    options.importRoots === undefined
-      ? storeOptions
-      : { ...storeOptions, importRoots: options.importRoots },
+    {
+      ...storeOptions,
+      ...(options.importRoots === undefined ? {} : { importRoots: options.importRoots }),
+      ...(options.credentials === undefined ? {} : { credentials: options.credentials }),
+    },
   );
 }
 
@@ -352,6 +362,7 @@ export class SandboxStore {
       applySandboxSource(source, tree, {
         ...(options.importRoots === undefined ? {} : { importRoots: options.importRoots }),
         ...(options.log === undefined ? {} : { log: options.log }),
+        ...(options.credentials === undefined ? {} : { credentials: options.credentials }),
       });
       const manifest = manifestOf(tree);
       base.manifestHash = manifest.hash;

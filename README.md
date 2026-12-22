@@ -218,6 +218,52 @@ needs only bash and coreutils. The built-in `default` **Environment** (a small D
 image) is built on the first launch that needs it and reused after that. See
 [`docs/v2/api.md`](docs/v2/api.md).
 
+### Git identities, Projects and the `github` skill
+
+Agents that work on GitHub act as a **Git identity**: a GitHub bot user plus a
+fine-grained token. The token is a **named Secret** (`GH_TOKEN` unless the
+identity names another) — it is never returned by the API and never stored in
+SQLite.
+
+```bash
+# Register the bot: the token is write-only.
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"login":"pat-a-mat-bot","token":"github_pat_…"}' \
+  http://127.0.0.1:8787/api/git-identities
+
+# A Project: a repository plus the defaults a launch in it starts from.
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"id":"widget","name":"Widget","repo":{"url":"https://github.com/you/widget.git","branch":"main"},
+       "model":"faux/m1","identity":"pat-a-mat-bot","allowlist":["your-github-login"]}' \
+  http://127.0.0.1:8787/api/projects
+
+# Launch in the Project: its defaults fill what the launch leaves out, the
+# Sandbox is cloned from the Project's repository with the identity, and an
+# issue URL can be the prompt.
+curl -s -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -d '{"project":"widget","prompt":"https://github.com/you/widget/issues/42"}' \
+  http://127.0.0.1:8787/api/sessions
+```
+
+Inside the Container a Session with an identity has `git` and `gh`
+authenticated: the token Secret is granted to the Session (its value is on every
+tool exec and redacted from all output), `GH_TOKEN` is set, a **git credential
+helper** answers `get` for the identity's host, and the commit author is the
+bot. The Environment image only has to ship `git` (and `gh` if the Agent should
+use it) — for example `RUN apt-get install -y git gh`. The bundled **`github`
+skill** (`src/skills/bundled/github/`) is attached to every Session with an
+identity: `gh` recipes for branches, pull requests and draft PRs, reviews and
+inline comments, replying to threads, CI logs and issue links, and the rules
+**never push to protected branches** and **never merge**.
+
+Two pages in the Dashboard do the same: **Git identities** (`#/identities`) and
+**Projects** (`#/projects`); choosing a Project in the launch form pre-fills it.
+
+**The GitHub API's base URL** is `PAT_A_MAT_GITHUB_API_URL` when set and the
+real `https://api.github.com` otherwise. Nothing in the test suite ever contacts
+GitHub: the tests point that variable at a loopback fake server and run a
+scripted fake `gh` inside a test Environment.
+
 ## The command line
 
 `pat-a-mat` is both the daemon and its client. `serve` starts the **Factory**; every

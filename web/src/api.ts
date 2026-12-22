@@ -213,6 +213,10 @@ export interface Session {
   workflow: string;
   prompt: string;
   model: string;
+  /** The Project the Session was launched in (ticket 30); null outside any. */
+  project: string | null;
+  /** The Git identity the Session's Agents act as (ticket 30); null when it has none. */
+  identity: string | null;
   autoApproveFinal: boolean;
   status: SessionStatus;
   /** True while the Session is paused: no new model requests until it is resumed. */
@@ -1258,7 +1262,12 @@ export async function launchSession(
   token: string,
   request_: {
     prompt: string;
-    model: string;
+    /** The model; may be left out when `project` names a Project with a default model (ticket 30). */
+    model?: string;
+    /** The Project whose defaults fill what the launch leaves out (ticket 30). */
+    project?: string;
+    /** The Git identity the Session acts as (ticket 30); `null` means none even when the Project names one. */
+    identity?: string | null;
     workflow?: string;
     /** One binding per Slot of the Workflow, keyed by Slot id (ticket 18). */
     bindings?: Record<string, SlotBindingRequest>;
@@ -1705,4 +1714,141 @@ export async function completeSetup(token: string, options: { skipped?: boolean 
 /** `POST /api/setup/check`: run the Podman check again. */
 export async function checkPodman(token: string): Promise<PodmanCheckReport> {
   return await request<PodmanCheckReport>(token, "/api/setup/check", { method: "POST", body: JSON.stringify({}) });
+}
+
+// ---------------------------------------------------------------------------
+// Git identities and Projects (ticket 30)
+// ---------------------------------------------------------------------------
+
+/**
+ * A Git identity: a GitHub bot user plus the fine-grained token stored as a
+ * named Secret. **The token is write-only** — no API response carries it;
+ * `tokenSecret` is the Secret it lives in and `hasToken` says whether it is
+ * stored.
+ */
+export interface GitIdentity {
+  id: string;
+  login: string;
+  name: string;
+  email: string;
+  host: string;
+  tokenSecret: string;
+  hasToken: boolean;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** `POST /api/git-identities`: the token is write-only. */
+export interface GitIdentityInput {
+  id?: string;
+  login: string;
+  name?: string;
+  email?: string;
+  host?: string;
+  tokenSecret?: string;
+  token: string;
+}
+
+/** `PUT /api/git-identities/{id}`: a `token` rotates the token. */
+export interface GitIdentityChange {
+  login?: string;
+  name?: string;
+  email?: string;
+  host?: string;
+  token?: string;
+}
+
+/** A Project: a repository plus the defaults a launch in it starts from and its Allowlist (ticket 30). */
+export interface Project {
+  id: string;
+  name: string;
+  repo: { url: string; branch: string | null };
+  environment: string | null;
+  workflow: string | null;
+  model: string | null;
+  bindings: Record<string, SlotBindingRequest>;
+  skills: string[];
+  secrets: string[];
+  identity: string | null;
+  recipients: string[];
+  allowlist: string[];
+  options: Record<string, boolean>;
+  limits: SessionLimitsRequest;
+  tokenBudget: number | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** `POST /api/projects`. */
+export interface ProjectInput {
+  id?: string;
+  name?: string;
+  repo: { url: string; branch?: string | null };
+  environment?: string | null;
+  workflow?: string | null;
+  model?: string | null;
+  bindings?: Record<string, SlotBindingRequest>;
+  skills?: string[];
+  secrets?: string[];
+  identity?: string | null;
+  recipients?: string[];
+  allowlist?: string[];
+  options?: Record<string, boolean>;
+  limits?: SessionLimitsRequest;
+  tokenBudget?: number | null;
+}
+
+/** `GET /api/git-identities`: every Git identity. Never a token. */
+export async function fetchGitIdentities(token: string, signal?: AbortSignal): Promise<GitIdentity[]> {
+  const body = await request<{ identities: GitIdentity[] }>(
+    token,
+    "/api/git-identities",
+    signal === undefined ? {} : { signal },
+  );
+  return body.identities;
+}
+
+/** `POST /api/git-identities`: register a Git identity (the token is write-only). */
+export async function createGitIdentity(token: string, input: GitIdentityInput): Promise<GitIdentity> {
+  return await request<GitIdentity>(token, "/api/git-identities", {
+    method: "POST",
+    body: JSON.stringify(input),
+  });
+}
+
+/** `PUT /api/git-identities/{id}`: change an identity; a `token` rotates it. */
+export async function updateGitIdentity(token: string, id: string, change: GitIdentityChange): Promise<GitIdentity> {
+  return await request<GitIdentity>(token, `/api/git-identities/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    body: JSON.stringify(change),
+  });
+}
+
+/** `DELETE /api/git-identities/{id}`: delete an identity and its token Secret. */
+export async function deleteGitIdentity(token: string, id: string): Promise<void> {
+  await request<null>(token, `/api/git-identities/${encodeURIComponent(id)}`, { method: "DELETE" });
+}
+
+/** `GET /api/projects`: every Project. */
+export async function fetchProjects(token: string, signal?: AbortSignal): Promise<Project[]> {
+  const body = await request<{ projects: Project[] }>(token, "/api/projects", signal === undefined ? {} : { signal });
+  return body.projects;
+}
+
+/** `POST /api/projects`: register a Project. */
+export async function createProject(token: string, input: ProjectInput): Promise<Project> {
+  return await request<Project>(token, "/api/projects", { method: "POST", body: JSON.stringify(input) });
+}
+
+/** `PUT /api/projects/{id}`: change a Project. */
+export async function updateProject(token: string, id: string, change: ProjectInput): Promise<Project> {
+  return await request<Project>(token, `/api/projects/${encodeURIComponent(id)}`, {
+    method: "PUT",
+    body: JSON.stringify(change),
+  });
+}
+
+/** `DELETE /api/projects/{id}`: delete a Project. */
+export async function deleteProject(token: string, id: string): Promise<void> {
+  await request<null>(token, `/api/projects/${encodeURIComponent(id)}`, { method: "DELETE" });
 }

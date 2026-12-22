@@ -28,6 +28,7 @@
  */
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 
 import type { FactoryStore, SessionSkillRow, SkillRow } from "../daemon/store.ts";
 import { FactoryError, notFound } from "../errors.ts";
@@ -59,6 +60,27 @@ export const SESSION_SKILLS_DIR = "skills";
 /** Longest accepted source ref or selector, matching the API schema. */
 export const MAX_SKILL_REF_LENGTH = 500;
 export const MAX_SKILL_SELECTOR_LENGTH = 100;
+
+/**
+ * The **bundled skills** this build ships (ticket 30): skill folders inside
+ * the bundle (`src/skills/bundled/<name>/`), seeded into the Skill library
+ * with the source kind `bundled` on every start. They are the Factory's own
+ * skills — the `github` one is attached to every Session with a Git identity.
+ *
+ * A bundled skill is refreshed when its files in the bundle change, unless
+ * the Operator pinned it; a skill of the same name installed from elsewhere
+ * (skills.sh or a local folder) is left alone — that install is the Operator's
+ * choice, and the bundle does not overwrite it.
+ */
+export const BUNDLED_SKILLS: readonly string[] = ["github"];
+
+/** The name of the bundled skill a Session with a Git identity always gets (ticket 30). */
+export const GITHUB_SKILL_NAME = "github";
+
+/** The folder a bundled skill's files ship in, beside this module. */
+export function bundledSkillSourceDir(name: string): string {
+  return path.dirname(fileURLToPath(new URL(`./bundled/${name}/${SKILL_FILE}`, import.meta.url)));
+}
 
 /** Where one Session's `/skills` view lives on the host. */
 export function sessionSkillsDir(home: string, sessionId: string): string {
@@ -445,6 +467,64 @@ export class SkillsService {
         `sha256 ${row.contentHash.slice(0, 12)}${pinned ? ", pinned" : ""}`,
     );
     return toSkill(row);
+  }
+
+  /**
+   * Seed the bundled skills into the library (ticket 30), idempotently: a
+   * missing one is installed with source kind `bundled`, one whose files in the
+   * bundle changed is replaced (unless the Operator pinned it), and a skill of
+   * the same name that came from somewhere else is left alone. Returns every
+   * bundled skill as the library holds it.
+   */
+  ensureBundledSkills(): Skill[] {
+    const out: Skill[] = [];
+    for (const name of BUNDLED_SKILLS) {
+      const source = bundledSkillSourceDir(name);
+      if (!fs.existsSync(path.join(source, SKILL_FILE))) continue;
+      let frontmatter: SkillFrontmatter;
+      let contentHash: string;
+      try {
+        frontmatter = readSkillFolder(source);
+        contentHash = hashSkillFolder(source);
+      } catch (error) {
+        this.#log(`skill library: the bundled skill ${name} cannot be read: ${String(error)}`);
+        continue;
+      }
+      const existing = this.#store.getSkill(name);
+      if (existing !== null) {
+        const ours = existing.sourceKind === "bundled";
+        if (!ours || existing.contentHash === contentHash || existing.pinned) {
+          out.push(toSkill(existing));
+          continue;
+        }
+      }
+      const root = skillLibraryRoot(this.#home);
+      fs.mkdirSync(root, { recursive: true, mode: 0o700 });
+      const staging = fs.mkdtempSync(path.join(root, ".tmp-"));
+      try {
+        const copied = path.join(staging, "skill");
+        copySkillFolder(source, copied);
+        out.push(
+          this.#commit({
+            name: frontmatter.name,
+            description: frontmatter.description,
+            sourceKind: "bundled",
+            sourceRef: `pat-a-mat:${name}`,
+            sourceSkill: null,
+            version: contentHash,
+            contentHash,
+            copiedDir: copied,
+            ...(existing === null || existing.sourceKind !== "bundled" ? {} : { repin: false }),
+          }),
+        );
+      } catch (error) {
+        this.#log(`skill library: the bundled skill ${name} could not be seeded: ${String(error)}`);
+        if (existing !== null) out.push(toSkill(existing));
+      } finally {
+        removeTree(staging);
+      }
+    }
+    return out;
   }
 
   /** Pin or unpin a skill. */

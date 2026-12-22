@@ -24,7 +24,7 @@ import { Value } from "typebox/value";
 
 import { ApiError, Skill as SkillSchema, type Skill } from "../src/schema.ts";
 import { getJson, postJson, putJson, sendMethod, startDaemonProcess } from "./helpers/daemon.ts";
-import { makeSkillFolder, readFakeSkillsCalls, writeFakeSkillsCli, writeSkill } from "./helpers/skills.ts";
+import { librarySkillNames, makeSkillFolder, readFakeSkillsCalls, writeFakeSkillsCli, writeSkill } from "./helpers/skills.ts";
 
 function tempDir(t: { after: (fn: () => void) => void }, prefix: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -79,7 +79,9 @@ test("a local skill is installed, listed, pinned, replaced only when repinned, u
     files: { "README.md": "Read me.\n", "docs/guide.md": "A guide.\n" },
   });
 
-  assert.deepEqual((await getJson(`${daemon.url}/api/skills`, daemon.token)).body, { skills: [] });
+  // A fresh library holds the Factory's own bundled skill (ticket 30) and no
+  // skill of the Operator's.
+  assert.deepEqual(await librarySkillNames(daemon), ["github"]);
 
   const installed = await postJson(`${daemon.url}/api/skills`, daemon.token, {
     source: { kind: "local", path: folder },
@@ -100,7 +102,11 @@ test("a local skill is installed, listed, pinned, replaced only when repinned, u
 
   const listed = await getJson(`${daemon.url}/api/skills`, daemon.token);
   assert.equal(listed.status, 200);
-  assert.deepEqual((listed.body as { skills: Skill[] }).skills, [skill]);
+  assert.deepEqual(
+    (listed.body as { skills: Skill[] }).skills.filter((entry) => entry.name !== "github"),
+    [skill],
+    "the library holds the new skill beside the Factory's bundled one",
+  );
   const one = await getJson(`${daemon.url}/api/skills/demo-skill`, daemon.token);
   assert.equal(one.status, 200);
   assert.deepEqual(skillOf(one.body), skill);
@@ -159,7 +165,7 @@ test("a local skill is installed, listed, pinned, replaced only when repinned, u
   assert.equal(fs.existsSync(library), false);
   await expectError(await getJson(`${daemon.url}/api/skills/demo-skill`, daemon.token), 404, "not_found");
   await expectError(await sendMethod(`${daemon.url}/api/skills/demo-skill`, daemon.token, "DELETE"), 404, "not_found");
-  assert.deepEqual((await getJson(`${daemon.url}/api/skills`, daemon.token)).body, { skills: [] });
+  assert.deepEqual(await librarySkillNames(daemon), ["github"], "only the bundled skill is left");
   // Wrong methods are 405s, not 404s.
   const patched = await sendMethod(`${daemon.url}/api/skills`, daemon.token, "PUT");
   assert.equal(patched.status, 405);
@@ -243,9 +249,9 @@ test("unusable skill folders are refused with invalid_skill and leave nothing be
     });
     const failure = await expectError(response, 400, "invalid_skill");
     assert.match(failure.message, item.pattern, item.label);
-    assert.deepEqual((await getJson(`${daemon.url}/api/skills`, daemon.token)).body, { skills: [] }, item.label);
+    assert.deepEqual(await librarySkillNames(daemon), ["github"], `${item.label}: only the bundled skill is there`);
     const leftovers = fs.existsSync(path.join(daemon.home, "skills"))
-      ? fs.readdirSync(path.join(daemon.home, "skills")).filter((name) => !name.startsWith("."))
+      ? fs.readdirSync(path.join(daemon.home, "skills")).filter((name) => !name.startsWith(".") && name !== "github")
       : [];
     assert.deepEqual(leftovers, [], `${item.label}: no library copy was left`);
   }
@@ -389,9 +395,10 @@ test("the skills CLI's failures, output and reported path are checked, and a mis
     "what the CLI installed is validated like any other skill",
   );
 
-  // Nothing failed left a library entry or a temp directory behind.
-  assert.deepEqual((await getJson(`${daemon.url}/api/skills`, daemon.token)).body, { skills: [] });
-  assert.deepEqual(fs.readdirSync(path.join(daemon.home, "skills")), []);
+  // Nothing failed left a library entry or a temp directory behind (the
+  // Factory's bundled skill is the only entry there).
+  assert.deepEqual(await librarySkillNames(daemon), ["github"]);
+  assert.deepEqual(fs.readdirSync(path.join(daemon.home, "skills")), ["github"]);
   assert.deepEqual(fs.readdirSync(path.join(daemon.home, "tmp")), []);
   assert.ok(readFakeSkillsCalls(logFile).length >= 5);
 
@@ -418,5 +425,5 @@ test("the skills CLI's failures, output and reported path are checked, and a mis
   });
   const unavailableBody = await expectError(unavailable, 503, "skills_cli_unavailable");
   assert.match(unavailableBody.message, /npm install -g skills/);
-  assert.deepEqual((await getJson(`${noCli.daemon.url}/api/skills`, noCli.daemon.token)).body, { skills: [] });
+  assert.deepEqual(await librarySkillNames(noCli.daemon), ["github"]);
 });

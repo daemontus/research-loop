@@ -27,6 +27,7 @@ import {
 } from "./helpers/podman.ts";
 import { containersWithLabel } from "./helpers/podman.ts";
 import { ensureHelloWorldTar, ensureNestedBaseImage } from "./helpers/nested.ts";
+import { ensureGitBaseImage } from "./helpers/github.ts";
 import { serviceDirsChangedSinceBaseline, writeServiceDirBaseline } from "./helpers/service-dirs.ts";
 
 let setupHome: string | null = null;
@@ -101,6 +102,10 @@ export async function globalSetup(): Promise<void> {
   // never touches the network.
   await ensureHelloWorldTar();
   await ensureNestedBaseImage();
+  // Ticket 30's test Environment builds on a Debian image with git in it (the
+  // fake `gh` is added by the test's own Dockerfile); the network is needed
+  // once, here, and never in a test.
+  await ensureGitBaseImage();
 }
 
 /** Run once after the last test file. */

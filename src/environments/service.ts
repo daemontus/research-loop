@@ -181,6 +181,12 @@ export class EnvironmentService {
     return this.#store.listEnvironments().map((row) => this.#toEnvironment(row));
   }
 
+  /** One Environment, or null when there is none with that id (a launch or a Project validating a reference). */
+  find(id: string): Environment | null {
+    const row = this.#store.getEnvironment(id);
+    return row === null ? null : this.#toEnvironment(row);
+  }
+
   /** One Environment. Throws a 404 `FactoryError` when there is none with that id. */
   get(id: string): Environment {
     return this.#toEnvironment(this.#require(id));
