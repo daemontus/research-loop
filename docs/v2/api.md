@@ -2301,8 +2301,11 @@ What stays is a **Tombstone**:
   whitespace squashed to one space, at most 120 characters (there is no title
   field on a Session yet; a prompt with no text at all reads `(no prompt)`);
   the full prompt is not kept — that is what "delete also removes" means.
-- `project` is `null` today: a Session belongs to no Project until tickets 30
-  and 31. `prLinks` is `[]` for the same reason.
+- `project` is the id of the Project the Session was launched in, or `null` when
+  it was launched outside any (ticket 30). `prLinks` lists the URLs of the
+  Session's pull request Bindings, open or finished (ticket 31) — the same list
+  an email's **Pull requests** section carries — and `[]` for a Session that
+  was never bound to a pull request.
 - `outcome` is the Session's final status and its `error` text (null unless it
   failed); `dates` are when it was launched, finished, archived (if it was) and
   deleted.
@@ -2453,7 +2456,7 @@ No response carries a Secret's value.
 | `final_approval_needed` | a Session enters `awaiting_final_approval` | the Session's `recipients` |
 | `session_finished` | a Session reaches `completed` (Final approval given, or auto-approved) | the Session's `recipients` |
 | `session_failed` | a Session reaches `failed` — a run error, or a Session that could not be resumed | the Session's `recipients` |
-| `session_blocked` | the Factory pauses a Session (today: the disk guard; ticket 22 adds the token budget) | the Session's `recipients`, **but the Owner only** when the disk guard caused the block |
+| `session_blocked` | the Factory pauses a Session: the disk guard (ticket 14), the token budget (ticket 22) or the review-rejection limit (ticket 22) | the Session's `recipients`, **but the Owner only** when the disk guard caused the block |
 | `disk_guard` | the disk guard crosses its threshold | the Owner only (`smtp.operatorEmail`) |
 | `crash` | the previous run of the daemon did not shut down cleanly | the Owner only |
 
@@ -2467,8 +2470,13 @@ No response carries a Secret's value.
 - **Deduplication.** Every notification has a `dedupeKey` with a unique index,
   and one notification per transition, ever:
   `final_approval_needed:<sessionId>`, `session_finished:<sessionId>`,
-  `session_failed:<sessionId>`, `session_blocked:<sessionId>:<reason>:<crossing>`,
-  `disk_guard:<crossing's activatedAt>`, `crash:<the previous run's startedAt>`.
+  `session_failed:<sessionId>`,
+  `session_blocked:<sessionId>:<reason>:<crossing>` (the crossings are
+  `disk_guard:<crossing>` (ticket 14), `token_budget:<budget>:<used>` and
+  `review_limit:<rejections>:<limit>` (ticket 22)),
+  `disk_guard:<crossing's activatedAt>`, `crash:<the previous run's startedAt>`
+  and, for a pull request ready for review, `pr_ready:<sessionId>:<pull request
+  number>` (ticket 31).
   A second notification with a key that is already stored is **not** stored and
   sends **no** email: a restart that replays a transition, a recovered Session
   that lands in `awaiting_final_approval` again, or a disk-guard check that
@@ -2579,11 +2587,12 @@ is **derived, never stored**:
 - `approval:<sessionId>` — a Session in `awaiting_final_approval`. The Dashboard
   offers **Give Final approval** right there.
 - `blocked:<sessionId>` — a **blocked Session**: one the Factory paused
-  (`Session.paused` with a `pauseReason` that is not `operator` — today
-  `disk_guard`, ticket 22 adds `token_budget`). A Session that is awaiting
+  (`Session.paused` with a `pauseReason` that is not `operator`: `disk_guard`,
+  `token_budget` or `review_limit`). A Session that is awaiting
   Final approval gets its Final approval item and no blocked item. An Operator's
-  own pause is not a block and is not in the inbox. Ticket 31 can add a
-  "waiting for a human" reason here.
+  own pause is not a block and is not in the inbox. GitHub has no inbox item of
+  its own: a waiting or watch-bound Agent is not a blocked Session (a `pr_ready`
+  notification is an email and a browser notification, not an inbox item).
 - `notice:<noticeId>` — an **owner notice** (the disk guard's, a crash's) until
   the Operator dismisses it. `dismissible: true`.
 
@@ -5040,11 +5049,17 @@ bot's credentials and succeed with them (`test/helpers/github.ts`).
 
 ### The bundled `github` skill
 
-`src/skills/bundled/github/` is the Factory's own skill: `SKILL.md` plus
-`branches.md`, `pull-requests.md`, `reviews.md`, `ci.md` and `issues.md` — `gh`
-recipes for branches, pull requests and draft PRs, reading reviews and inline
-comments, replying to threads, checking CI and reading failing logs, and linking
-issues, and the rules **never push to protected branches** and **never merge**.
+`src/skills/bundled/github/` is the Factory's own skill: `SKILL.md` plus nine
+recipe files — `branches.md`, `pull-requests.md`, `reviews.md`, `ci.md`,
+`issues.md`, `watching.md` (ticket 31), `issue-sets.md` and `running-an-epic.md`
+(tickets 32–33). Together they are `gh` recipes for branches, pull requests and
+draft PRs, reading reviews and inline comments, replying to threads, checking CI
+and reading failing logs, linking issues, binding to a pull request or issue
+with `watch` and waiting for it (with the untrusted-comment rule), creating an
+epic's issue set with `gh` (labels, issues and native `blocked_by` edges), and
+running one issue of an epic (one branch, one pull request, bound until the
+human merges it) — and the rules **never push to protected branches** and
+**never merge**.
 
 - It is **seeded into the Skill library on every start** with
   `source: { kind: "bundled", ref: "pat-a-mat:github" }`, so `GET /api/skills`
@@ -5279,8 +5294,10 @@ polls — unless the **test-only** `PAT_A_MAT_EVENT_SOURCE` names a fake
 start of every cycle. A cycle is:
 
 1. **One notifications call per identity token** (`GET /notifications?all=true&per_page=100`,
-   with `since` = the newest `updated_at` seen so far, so only what changed is
-   asked for; notifications are the authenticated user's own).
+   with `since` = the newest `updated_at` seen so far **for that token** — each
+   identity keeps its own cursor, so two identities polled by one Factory never
+   advance each other's — so only what changed is asked for; notifications are
+   the authenticated user's own).
 2. **Which Bindings to read**: one that has never been polled (its cursors
    have to be seeded) or one whose resource shows activity in the notifications
    API — its own thread, or for a pull request **any notification from its
@@ -5299,7 +5316,8 @@ start of every cycle. A cycle is:
    `merged` / `closed` (its event carries the time); the resource's own `state`
    and `merged` are the backstop for a timeline that does not name it yet. A
    merged pull request's timeline holds both `merged` and `closed`: it is **one**
-   `merged` event.
+   `merged` event, whatever order their event ids come in (a `closed` read
+   before the `merged` is replaced by it).
 
 **The first cycle of a Binding only seeds its cursors** and emits nothing: a
 Binding never wakes its Agent for what was already on the pull request before
@@ -6099,10 +6117,12 @@ are still open. Two consequences, both intended:
   whose blocker is open and outside the epic for ever; if the Operator merges
   that blocker later, the epic's graph is not re-read (a new Session reads it
   again).
-- **CLI flags for the limits and the budget**: `pat-a-mat launch` has no
-  `--max-depth`, `--max-active`, `--max-total`, `--max-review-rejections` or
-  `--token-budget` flag and no command to raise a budget; `POST /api/sessions`
-  and `PUT /api/sessions/{id}/budget` accept them today (ticket 16's table is
+- **CLI flags for the limits, the budget, the Project and the identity**:
+  `pat-a-mat launch` has no `--max-depth`, `--max-active`, `--max-total`,
+  `--max-review-rejections`, `--token-budget`, `--project` or `--identity`
+  flag, and no command to raise a budget; `POST /api/sessions`,
+  `PUT /api/sessions/{id}/budget` and the Dashboard's launch form
+  (`launch-project`, `launch-identity`) accept them today (ticket 16's table is
   the place: one `CliOption` each).
 - **Changing a Session's tree limits after launch**: only the token budget can
   be changed; a Session runs with the limits it was launched with, on every
