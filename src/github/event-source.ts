@@ -295,8 +295,12 @@ export class PollingEventSource implements EventSource {
   #sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   #log: (line: string) => void;
   #states = new Map<string, TargetState>();
-  /** The newest notification `updated_at` seen: the `since` of the next cycle. */
-  #since: string | null = null;
+  /**
+   * The newest notification `updated_at` seen **per identity token**: the
+   * `since` of that token's next notifications call. One map per token, so two
+   * identities polled by one Factory never advance each other's cursor.
+   */
+  #since = new Map<string, string>();
   /** The most restrictive rate-limit budget the current cycle has seen. */
   #lowest: GitHubRateLimit | null = null;
   #stopped = true;
@@ -382,7 +386,7 @@ export class PollingEventSource implements EventSource {
       let notifications: GitHubNotification[];
       try {
         notifications = await this.#github.listNotifications({
-          since: this.#since,
+          since: this.#since.get(token) ?? null,
           token,
           ...(this.#controller === null ? {} : { signal: this.#controller.signal }),
         });
@@ -404,11 +408,14 @@ export class PollingEventSource implements EventSource {
         );
         continue;
       }
+      const newest = this.#since.get(token) ?? null;
+      let seen = newest;
       for (const notification of notifications) {
-        if (notification.updatedAt !== null && (this.#since === null || notification.updatedAt > this.#since)) {
-          this.#since = notification.updatedAt;
+        if (notification.updatedAt !== null && (seen === null || notification.updatedAt > seen)) {
+          seen = notification.updatedAt;
         }
       }
+      if (seen !== null) this.#since.set(token, seen);
       for (const target of activeTargets(group, notifications, this.#states)) {
         try {
           events += await this.#pollTarget(target, token, listener);
@@ -490,6 +497,13 @@ export class PollingEventSource implements EventSource {
         state.lastEventId = event.id;
         if (!state.seeded) continue;
         if (event.event === "merged") {
+          // A merged pull request's timeline can hold both `merged` and
+          // `closed`, and their ids need not put `merged` first: a merge is
+          // **one** `merged` event whatever order they come in, so a pending
+          // `closed` is replaced rather than followed by a second event.
+          for (let index = pending.length - 1; index >= 0; index -= 1) {
+            if (pending[index]?.kind === "closed") pending.splice(index, 1);
+          }
           if (!pending.some((entry) => entry.kind === "merged")) {
             pending.push(this.#stateEvent(target, "merged", state, event.createdAt));
           }

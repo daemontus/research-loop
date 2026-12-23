@@ -3596,11 +3596,18 @@ export class Factory {
    * A `merged` or `closed` event **finishes the Binding** (state, finishedAt)
    * before the wake is recorded, so no further event is polled or delivered
    * for it; the wake message says the Binding is over and tells the Agent to
-   * hand its result back.
+   * hand its result back. A **finished Binding ignores every later event**
+   * (whatever an `EventSource` delivers for it): its state is final — a
+   * `merged` Binding never becomes `closed` — and nothing wakes its Agent for
+   * a pull request or issue whose life is over.
    */
   #onGitHubEvent(event: GitHubEvent): void {
     const binding = this.#store.getBinding(event.bindingId);
     if (binding === null) return;
+    // A finished Binding (merged or closed) is history: an event that arrives
+    // for it afterwards — a stray comment, or a second state change for the
+    // same pull request — neither changes it again nor wakes its Agent.
+    if (binding.state !== "open") return;
     const row = this.#store.getSession(binding.sessionId);
     if (row === null) return;
     const project = row.project === null ? null : this.#projects.find(row.project);
@@ -3611,7 +3618,6 @@ export class Factory {
     if (event.actor !== null && login !== null && event.actor.toLowerCase() === login.toLowerCase()) return;
     if (event.kind === "merged" || event.kind === "closed") {
       const next: BindingState = event.kind === "merged" ? "merged" : "closed";
-      if (binding.state === next) return;
       this.#store.updateBinding(binding.id, { state: next });
       this.#log(`session ${binding.sessionId}: the Binding ${binding.id} to ${binding.url} is finished (${next})`);
     }
@@ -5956,28 +5962,45 @@ export class Factory {
     // starts, through the one `#bindResource` path `watch` uses, so the store's
     // own keys stay the rule and a replay finds the Binding it already holds
     // without asking GitHub anything.
+    //
+    // A Binding that cannot be made (GitHub answered an error, or another
+    // Session bound the issue in the meantime) fails **this Subagent**: its
+    // record says `failed` with the reason, so the outcome reaches its parent
+    // as any failed child does (ticket 25's `child_finished`) instead of
+    // leaving an epic's orchestrator waiting for a Subagent that never
+    // started.
+    let bindingFailure: string | null = null;
     if (request.binding !== undefined) {
       const workerSlot = childWorkflow.slots.find((slot) => slot.role === "worker") ?? childWorkflow.slots[0];
       if (workerSlot === undefined) {
-        throw new Error(`the Subagent ${id} cannot be bound: the ${childWorkflow.name} Workflow declares no Slot`);
-      }
-      const agentKey = agentKeyOf(id, workerSlot.id);
-      const project = row.project === null ? null : this.#projects.find(row.project);
-      const parsed = parseWatchReference(request.binding.github, request.binding.ref, { repo: project?.repo ?? null });
-      if (!parsed.ok) throw new Error(`the Subagent ${id} could not be bound: ${parsed.reason}`);
-      const reference = parsed.reference;
-      const held = this.#store.getBindingForAgent(sessionId, agentKey, request.binding.github);
-      const same =
-        held !== null && held.owner === reference.owner && held.repo === reference.repo && held.number === reference.number;
-      if (!same) {
-        const outcome = await this.#bindResource(sessionId, agentKey, {
-          github: request.binding.github,
-          ref: reference.url,
+        bindingFailure = `the Subagent ${id} could not be bound: the ${childWorkflow.name} Workflow declares no worker Slot`;
+      } else {
+        const agentKey = agentKeyOf(id, workerSlot.id);
+        const project = row.project === null ? null : this.#projects.find(row.project);
+        const parsed = parseWatchReference(request.binding.github, request.binding.ref, {
+          repo: project?.repo ?? null,
         });
-        if (!outcome.ok) {
-          throw new Error(
-            `the Subagent ${id} could not be bound to the ${request.binding.github} ${reference.url}: ${outcome.message}`,
-          );
+        if (!parsed.ok) {
+          bindingFailure = `the Subagent ${id} could not be bound: ${parsed.reason}`;
+        } else {
+          const reference = parsed.reference;
+          const held = this.#store.getBindingForAgent(sessionId, agentKey, request.binding.github);
+          const same =
+            held !== null &&
+            held.owner === reference.owner &&
+            held.repo === reference.repo &&
+            held.number === reference.number;
+          if (!same) {
+            const outcome = await this.#bindResource(sessionId, agentKey, {
+              github: request.binding.github,
+              ref: reference.url,
+            });
+            if (!outcome.ok) {
+              bindingFailure =
+                `the Subagent ${id} could not be bound to the ${request.binding.github} ${reference.url}: ` +
+                `${outcome.message}`;
+            }
+          }
         }
       }
     }
@@ -6010,6 +6033,24 @@ export class Factory {
         `session ${sessionId}: Subagent ${id} (${childWorkflow.name}, depth ${record.depth}` +
           `${tierName === null ? "" : `, Tier ${tierName}`}) starts: ${brief}`,
       );
+    }
+    if (bindingFailure !== null) {
+      // An existing record that already finished (a replay) keeps its outcome;
+      // a new one, or one still running, fails with the reason.
+      const current = running.subagents.find((entry) => entry.id === id);
+      if (
+        current !== undefined &&
+        (current.status === "completed" || current.status === "failed" || current.status === "aborted")
+      ) {
+        this.#log(`session ${sessionId}: ${bindingFailure} (the Subagent already ended ${current.status})`);
+        return;
+      }
+      this.#updateSubagent(running, id, (record) => {
+        record.status = "failed";
+        record.error = this.#secrets.redactAll(bindingFailure);
+      });
+      this.#log(`session ${sessionId}: Subagent ${id} failed: ${bindingFailure}`);
+      return;
     }
     const scope = newRunScope(id, childWorkflow, slots, childWorkflow.initialData(), brief);
     running.scopes.set(id, scope);

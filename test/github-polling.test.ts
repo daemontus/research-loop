@@ -601,3 +601,126 @@ test("a Binding whose Session has no token is skipped, and no Binding means no r
   assert.equal(noToken.events, 0);
   assert.equal(fake.requests.length, 0, "a Binding with no token is skipped, not polled without one");
 });
+
+test("a merged pull request whose timeline names closed before merged is still one merged event", async () => {
+  // The first cycle seeds; afterwards the timeline lists a `closed` with a
+  // lower event id than the `merged`: the merge is what happened, so the
+  // poller delivers one `merged` event and never a `closed` before it.
+  let merged = false;
+  const fake = recordedGitHub((request) => {
+    if (request.path === "/notifications") return recorded(githubFixture("notifications-pull"));
+    if (request.path === "/repos/example/project/pulls/7") {
+      return recorded(githubFixture(merged ? "pull-merged" : "pull-open"));
+    }
+    if (request.path === "/repos/example/project/issues/7/events") {
+      if (!merged) return recorded(githubFixture("issue-events-labeled"));
+      return recorded([
+        { id: 9002, event: "closed", actor: { login: "octocat" }, created_at: "2026-02-01T12:00:00Z" },
+        { id: 9003, event: "merged", actor: { login: "octocat" }, created_at: "2026-02-01T12:00:00Z" },
+      ]);
+    }
+    if (request.path === "/repos/example/project/issues/7/comments") return recorded(githubFixture("issue-comments-first"));
+    if (request.path === "/repos/example/project/pulls/7/comments") return recorded(githubFixture("review-comments-none"));
+    if (request.path === "/repos/example/project/pulls/7/reviews") return recorded(githubFixture("reviews-none"));
+    if (request.path.endsWith("/check-runs")) return recorded(githubFixture("check-runs-pending"));
+    return null;
+  });
+  const client = new GitHubApiClient({ baseUrl: "http://127.0.0.1:9", fetch: fake.fetch, log: () => {} });
+  const source = new PollingEventSource({
+    targets: () => [PR_TARGET],
+    github: client,
+    tokenFor: () => TOKEN,
+    clock: () => Date.parse("2026-02-01T10:00:00Z"),
+    sleep: async () => {},
+    log: () => {},
+  });
+  assert.deepEqual(await cycle(source), [], "seeding");
+  merged = true;
+  const events = await cycle(source);
+  assert.deepEqual(
+    events.map((event) => `${event.kind} ${event.id}`),
+    ["merged merged"],
+    "a merge is one merged event whatever order the timeline's closed and merged ids come in",
+  );
+  assert.equal(events[0]?.at, "2026-02-01T12:00:00Z", "the merged event's own time");
+  assert.deepEqual(await cycle(source), [], "and nothing more after it");
+});
+
+test("two identities polled by one Factory keep their own notifications cursor", async () => {
+  // Two Agents of two Sessions, two Git identities (two tokens). The
+  // notifications API's `since` is per identity: what identity A has seen
+  // must not hide what identity B has not seen yet.
+  const TOKEN_A = TOKEN;
+  const TOKEN_B = "ghp_T31recordedTokenBBBBBBBBBBBBBBBBBBBBBBB";
+  const TARGET_A: WatchTarget = PR_TARGET;
+  const TARGET_B: WatchTarget = {
+    bindingId: "bnd_000000000002",
+    sessionId: "ses_000000000002",
+    agent: "worker",
+    owner: "example",
+    repo: "project",
+    kind: "pr",
+    number: 7,
+    url: PR_URL,
+  };
+  const notification = (id: string, updatedAt: string): Record<string, unknown> => ({
+    ...(githubFixture("notifications-pull") as Array<Record<string, unknown>>)[0],
+    id,
+    updated_at: updatedAt,
+  });
+  let aList: unknown[] = [notification("1", "2026-02-01T10:00:00Z")];
+  let bList: unknown[] = [];
+  let bComments: unknown = githubFixture("issue-comments-first");
+  const fake = recordedGitHub((request) => {
+    if (request.path === "/notifications") {
+      const since = request.query.get("since");
+      const list = (request.authorization === `Bearer ${TOKEN_A}` ? aList : bList) as Array<{ updated_at?: string }>;
+      return recorded(since === null ? list : list.filter((entry) => (entry.updated_at ?? "") > since));
+    }
+    if (request.path === "/repos/example/project/pulls/7") return recorded(githubFixture("pull-open"));
+    if (request.path === "/repos/example/project/issues/7/events") return recorded(githubFixture("issue-events-labeled"));
+    if (request.path === "/repos/example/project/issues/7/comments") {
+      return recorded(request.authorization === `Bearer ${TOKEN_B}` ? bComments : githubFixture("issue-comments-first"));
+    }
+    if (request.path === "/repos/example/project/pulls/7/comments") return recorded(githubFixture("review-comments-none"));
+    if (request.path === "/repos/example/project/pulls/7/reviews") return recorded(githubFixture("reviews-none"));
+    if (request.path.endsWith("/check-runs")) return recorded(githubFixture("check-runs-pending"));
+    return null;
+  });
+  const client = new GitHubApiClient({ baseUrl: "http://127.0.0.1:9", fetch: fake.fetch, log: () => {} });
+  const source = new PollingEventSource({
+    targets: () => [TARGET_A, TARGET_B],
+    github: client,
+    tokenFor: (target) => (target.bindingId === TARGET_A.bindingId ? TOKEN_A : TOKEN_B),
+    clock: () => Date.parse("2026-02-01T10:00:00Z"),
+    sleep: async () => {},
+    log: () => {},
+  });
+  // The seed cycle reads both identities; A has a notification, B none.
+  assert.deepEqual(await cycle(source), [], "seeding");
+  assert.equal(fake.requests.filter((request) => request.path === "/notifications").length, 2, "one call per token");
+
+  // Now identity A gets a newer notification at 11:00, and identity B gets one
+  // at 10:30 (older than A's, newer than B has seen) with a new comment on its
+  // pull request.
+  aList = [notification("2", "2026-02-01T11:00:00Z")];
+  bList = [notification("3", "2026-02-01T10:30:00Z")];
+  bComments = githubFixture("issue-comments-second");
+  const events = await cycle(source);
+  assert.deepEqual(
+    events.map((event) => `${event.kind} ${event.id} ${event.bindingId}`),
+    [`comment comment:1002 ${TARGET_B.bindingId}`],
+    "identity B's comment is delivered: A's newer notification did not advance B's cursor",
+  );
+  // The next cycle asks with each identity's own newest time: B's is 10:30,
+  // A's 11:00 — neither advanced the other's cursor.
+  assert.deepEqual(await cycle(source), [], "nothing new for either identity");
+  const bCalls = fake.requests.filter(
+    (request) => request.path === "/notifications" && request.authorization === `Bearer ${TOKEN_B}`,
+  );
+  assert.equal(bCalls.at(-1)?.query.get("since"), "2026-02-01T10:30:00Z", "B's cursor is B's own newest notification");
+  const aCalls = fake.requests.filter(
+    (request) => request.path === "/notifications" && request.authorization === `Bearer ${TOKEN_A}`,
+  );
+  assert.equal(aCalls.at(-1)?.query.get("since"), "2026-02-01T11:00:00Z", "A's cursor is A's own newest notification");
+});

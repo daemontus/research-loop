@@ -434,6 +434,70 @@ test("watch binds the Agent, a review comment wakes it as untrusted input, and t
   assert.equal(h.transcript(sessionId).length, before, "a finished Binding and a finished Session wake nothing");
 });
 
+test("a finished Binding ignores every later event: a merged Binding stays merged and a later comment wakes nothing", async (t) => {
+  const h = await harness(t);
+  // The worker keeps waiting after the merge instead of submitting, so the
+  // Session is still live when the stray events arrive below.
+  const sessionId = await h.launch("finished", [
+    { text: "Binding myself.", toolCalls: [{ name: "watch", arguments: { github: "pr", ref: PR_URL } }] },
+    {
+      text: "Waiting for the pull request to be merged.",
+      toolCalls: [{ name: "wait", arguments: { for: ["github_comment", "github_state"] } }],
+    },
+    {
+      text: "Waiting again.",
+      toolCalls: [{ name: "wait", arguments: { for: ["github_comment", "github_state"] } }],
+    },
+  ]);
+  await waitForWaiting(h, sessionId);
+  const binding = bindingOf(h, sessionId);
+  h.events.emit(
+    githubEvent({ kind: "merged", id: "merged", bindingId: binding.id, sessionId, agent: "worker", url: PR_URL }),
+  );
+  const finished = await waitFor(
+    "the Binding to be merged",
+    async () => {
+      const current = h.factory.bindings(sessionId)[0];
+      return current?.state === "merged" ? current : null;
+    },
+    { timeoutMs: 30_000, intervalMs: 20 },
+  );
+  const finishedAt = finished.finishedAt;
+  assert.notEqual(finishedAt, null);
+  // The merged wake reached the worker, which parked in its second wait.
+  await waitForWorkerText(h, sessionId, /was merged/, "the merged wake message");
+  await waitForWaiting(h, sessionId);
+  const wakesBefore = h.store.listWaitWakes(sessionId).length;
+  const entriesBefore = h.transcript(sessionId).length;
+
+  // The Session is still live: a second state change and a comment for the
+  // finished Binding neither touch it nor wake its Agent.
+  h.events.emit(
+    githubEvent({ kind: "closed", id: "closed", bindingId: binding.id, sessionId, agent: "worker", url: PR_URL }),
+  );
+  h.events.emit(
+    githubEvent({
+      kind: "comment",
+      id: "comment:7777",
+      bindingId: binding.id,
+      sessionId,
+      agent: "worker",
+      url: PR_URL,
+      actor: "octocat",
+      body: "one more thing",
+    }),
+  );
+  // No wait can prove a negative instant, so this is one poll of the
+  // conditions the two events would have changed had they been acted on.
+  await new Promise((resolve) => setTimeout(resolve, 200));
+  const after = h.factory.bindings(sessionId)[0];
+  assert.equal(after?.state, "merged", "a merged Binding never becomes closed");
+  assert.equal(after?.finishedAt, finishedAt, "a finished Binding's finishedAt is final");
+  assert.equal(h.store.listWaitWakes(sessionId).length, wakesBefore, "no wake row for a finished Binding");
+  assert.equal(h.transcript(sessionId).length, entriesBefore, "no entry for a finished Binding");
+  assert.equal(h.store.getAgent(sessionId, "worker")?.status, "waiting", "the worker is still waiting");
+});
+
 test("a comment from an allowlisted user is a trusted message and is not marked untrusted", async (t) => {
   const h = await harness(t, { allowlist: ["octocat", "Alice"] });
   const sessionId = await h.launch("trusted", [
@@ -665,7 +729,11 @@ test("a draft pull request is bound without a ready-for-review notification, and
   const watchResult = h
     .transcript(draft)
     .find((entry) => entry.role === "toolResult" && (entry.message as { toolName?: string }).toolName === "watch");
-  assert.match(textOf(watchResult as TranscriptEntry), /It is a draft, so it is not ready for review yet/);
+  const draftText = textOf(watchResult as TranscriptEntry);
+  assert.match(draftText, /It is a draft, so it is not ready for review yet/);
+  // The text never promises a notification nothing raises for a draft.
+  assert.match(draftText, /no `pr_ready` notification is raised for a draft/);
+  assert.equal(draftText.includes("the Operator is notified when it is ready"), false);
 
   // An issue: a Binding of kind issue, url and number from the reference.
   const issueSession = await h.launch("issue", [

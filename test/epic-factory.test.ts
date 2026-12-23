@@ -1000,3 +1000,114 @@ test("nothing in the code path merges a pull request: no client method, no merge
     "the merged state comes from the EventSource's merged event",
   );
 });
+
+test("an issue worker whose Binding cannot be made fails, and its outcome wakes the orchestrator", async (t) => {
+  const h = await harness(t);
+  // GitHub answers 500 for issue #3 alone: the epic's graph is read at launch
+  // through the list and the blockers endpoints, so this failure is the
+  // Subagent's own Binding read — and a background batch must not swallow it
+  // and leave the orchestrator waiting for a Subagent that never started.
+  h.api.errors.set("GET /repos/example/project/issues/3", 500);
+  const session = await h.launchEpic({
+    epic: "m3-github",
+    script: {
+      orchestrator: [
+        { toolCalls: [{ name: "start_issues", arguments: { issues: [1, 3], wait: false } }] },
+        waitForChild,
+        waitForChild,
+        {
+          toolCalls: [
+            {
+              name: "submit_result",
+              arguments: {
+                summary: "A's work was merged; C's issue could not be started",
+                report: "Issue #1 ran and its pull request was merged. Issue #3 could not be bound and its Subagent failed.",
+              },
+            },
+          ],
+        },
+      ],
+      reviewer: [reviewerAccepts()],
+      "sa-1.worker": [
+        accepted("Store the commits", "Store the commits on the issue's branch."),
+        watchPr(1),
+        waitForMerge,
+        finish("Store the commits merged", `Pull request ${prUrl(1)} was merged.`),
+      ],
+      "sa-1.reviewer": [reviewerAccepts()],
+    },
+  });
+  const failed = await waitForSubagent(
+    h,
+    session.id,
+    "sa-2",
+    (subagent) => subagent.status === "failed",
+    "the Subagent of issue #3 to fail",
+    30_000,
+  );
+  assert.match(
+    failed.error ?? "",
+    /^the Subagent sa-2 could not be bound to the issue https:\/\/github\.com\/example\/project\/issues\/3: /,
+  );
+  assert.match(failed.error ?? "", /the GitHub API answered 500/);
+  assert.equal(
+    h.bindings(session.id).some((binding) => binding.kind === "issue" && binding.number === 3),
+    false,
+    "no issue Binding was stored for issue #3",
+  );
+  assert.equal(
+    h.bindings(session.id).some((binding) => binding.agent === "sa-2.worker"),
+    false,
+    "and no pull request Binding either",
+  );
+  // The orchestrator was told, as a `child_finished` wake, long before A's
+  // pull request was merged: it does not sleep on a Subagent that never ran.
+  const wake = await waitFor(
+    "the orchestrator to be woken with sa-2's failed outcome",
+    async () => {
+      const entries = h.transcripts(session.id)["orchestrator"] ?? [];
+      return (
+        entries.find(
+          (entry) =>
+            entry.role === "user" &&
+            entry.purpose === "wait-wake" &&
+            textOf(entry).includes("Subagent sa-2 finished (failed)"),
+        ) ?? null
+      );
+    },
+    { timeoutMs: 30_000 },
+  );
+  assert.match(wake === null ? "" : textOf(wake), /Why it did not complete: the Subagent sa-2 could not be bound to the issue/);
+
+  // A's worker bound its own pull request and waits; the human merges it.
+  const prA = await waitFor(
+    "sa-1's pull request Binding",
+    async () => h.bindings(session.id).find((binding) => binding.kind === "pr" && binding.agent === "sa-1.worker") ?? null,
+    { timeoutMs: 30_000 },
+  );
+  await waitForWaiting(h, session.id, "sa-1.worker", 30_000);
+  h.events.emit(
+    githubEvent({
+      kind: "merged",
+      id: "merged",
+      bindingId: prA.id,
+      sessionId: session.id,
+      agent: "sa-1.worker",
+      url: prUrl(1),
+    }),
+  );
+  const done = await waitFor(
+    "the epic Session to complete",
+    async () => {
+      const current = h.factory.getSession(session.id);
+      return ["completed", "failed", "aborted"].includes(current.status) ? current : null;
+    },
+    { timeoutMs: 30_000 },
+  );
+  assert.equal(done.status, "completed", `the Session failed: ${String(done.error)}\n${h.logs.join("\n")}`);
+  assert.deepEqual(
+    done.subagents.map((subagent) => `${subagent.id}:${subagent.status}`),
+    ["sa-1:completed", "sa-2:failed"],
+    "one Subagent per issue: A completed, C's failed with the Binding reason",
+  );
+});

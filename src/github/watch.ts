@@ -106,7 +106,9 @@ export function watchAcceptedText(input: WatchAcceptedInput): string {
   } else if (input.draft) {
     lines.push(
       "",
-      "It is a draft, so it is not ready for review yet: the Operator is notified when it is ready.",
+      "It is a draft, so it is not ready for review yet: no `pr_ready` notification is raised for a draft, and " +
+        "nothing polls it for that change. Mark it ready yourself (`gh pr ready <number>`) once it is, and tell the " +
+        "Operator in your result that it is waiting for review.",
     );
   }
   lines.push(

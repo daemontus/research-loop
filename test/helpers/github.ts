@@ -525,6 +525,13 @@ export interface FakeGitHub {
   pulls: Map<string, FakePull>;
   /** Every request's query string as well, for the endpoints that take one. */
   queries: string[];
+  /**
+   * Injected failures, keyed `<METHOD> <path>`: a request the fake answers
+   * with that HTTP status instead of its canned answer. A test adds one to
+   * exercise how the Factory copes with a GitHub failure on one call while the
+   * rest of the API keeps working.
+   */
+  errors: Map<string, number>;
   /** The bearer token every request must carry; anything else is answered `401`. */
   token: string;
   close(): Promise<void>;
@@ -553,6 +560,7 @@ export async function startFakeGitHub(options: {
   const queries: string[] = [];
   const issues = new Map<string, FakeIssue>();
   const pulls = new Map<string, FakePull>();
+  const errors = new Map<string, number>();
   for (const issue of options.issues ?? []) {
     issues.set(`${issue.owner ?? "example"}/${issue.repo ?? "project"}#${issue.number}`, issue);
   }
@@ -576,6 +584,13 @@ export async function startFakeGitHub(options: {
     if (authorization !== `Bearer ${options.token}`) {
       res.writeHead(401, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ message: "Bad credentials" }));
+      return;
+    }
+    // An injected failure for this one call (a test says the API answered 500).
+    const failure = errors.get(`${req.method ?? "GET"} ${url.pathname}`);
+    if (failure !== undefined) {
+      res.writeHead(failure, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ message: "the fake GitHub API was asked to fail this call" }));
       return;
     }
     // GET /repos/<o>/<r>/pulls/<n>: a pull request (ticket 31).
@@ -697,6 +712,7 @@ export async function startFakeGitHub(options: {
     queries,
     issues,
     pulls,
+    errors,
     token: options.token,
     close: async () => {
       await new Promise<void>((resolve) => {
