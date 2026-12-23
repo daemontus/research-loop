@@ -6,9 +6,10 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
 
 | Section | What is in it |
 | --- | --- |
+| [Final report (R5)](#final-report-r5) | **start here**: what was built, deviations from the spec, open questions for the human, recommended next steps — a five-minute read |
 | [Tickets](#tickets) | the goal list and the ticket files, ticked |
 | [Notes for later tickets](#notes-for-later-tickets) | one entry per finished ticket: where the code is, the seams later tickets extend, gotchas, timings |
-| [Decisions for human review](#decisions-for-human-review) | every deviation from the spec, per ticket, oldest first; the acceptance demos of each ticket sit under it |
+| [Decisions for human review](#decisions-for-human-review) | every deviation from the spec, per ticket, oldest first; the acceptance demos of each ticket and R5's review findings and 109-story SPEC traceability sit under it |
 | [Milestone summaries](#milestone-summaries) | what a milestone delivers, its known gaps and the revisit list (M1, M2, M3 and M4 are there) |
 
 ## Tickets
@@ -51,9 +52,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
 - [x] R2: Milestone 2 review and hardening  (`R2-milestone-2-review-and-hardening.md`)
 - [x] R3: Milestone 4 review and hardening  (`R3-milestone-4-review-and-hardening.md`)
 - [x] R4: Milestone 3 review and hardening  (`R4-milestone-3-review-and-hardening.md`)
-- [ ] R5: Final review  (`R5-final-review.md`)
-
-## Notes for later tickets
+- [x] R5: Final review  (`R5-final-review.md`)
 
 ## Notes for later tickets
 
@@ -3022,6 +3021,189 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
   - **What R4/R5 should look at:** the M4 summary's revisit list (handoff-restart's untested child-Slot path, triage-walk's advisory cached prefix, no parallelism cap, compaction after a handoff, the split of the compaction model's price from the Agent's, the harness's synthetic default fixture, the log line the `removing` fix silences).
 
 ## Decisions for human review
+
+- **R5:** the final review. **No new feature; no new ADR; nothing in the Out of Scope list was built.** Decisions and findings:
+  - **The 109 spec stories, the Implementation Decisions, the Testing Decisions and the Out of Scope list were walked one by one** — the table is under "SPEC traceability (R5)" below: every story is delivered, named with its code and test, or is a gap listed here and in the Final report. Gaps: the setup flow's Git identity step links to `#/identities` instead of creating one inline (story 3); Tiers, Workflow options and the per-Slot advanced settings are launch-time API fields with no Dashboard or CLI control (story 46); the Dashboard launch form has no `autoApproveFinal` toggle and no timeout field (story 48); a Project holds one saved default set rather than several named launch configurations (story 49); `propose_skill_install` exists only in the one-shot Workflow (story 40); `Session.source` is not recorded (Implementation Decisions → Sources); only rootless Podman is implemented behind the `ContainerRuntime` seam; macOS is unproven (the overlay check script and seam 2 have never run there, and CI is Linux only); the smoke run uses the faux Provider, not a real model. `SPEC.md` was not edited.
+  - **Docs checked against the code, not just read.** A cross-check script compared: every `METHOD /api/...` the docs name (90) against a running daemon — all served, no 405, no "no API route" (the only two non-routes are the sentence saying there is no `GET /api/mentions` and a README prose colon); every backticked kebab-case token in `api.md`, `README.md`, `smoke-test.md`, `github-setup.md`, `workflows.md`, `compaction.md` and `sandbox-store.md` against `web/src` and `src` — all exist (save an image name, a sample id and a Subagent id in recordings); every `SessionStatus`, `AgentStatus`, `TranscriptPurpose`, `TranscriptSource`, `PauseReason`, `NotificationKind`, `WorkflowName`, `HumanMessageOrigin` value against the docs — all named; every field of every response schema against `api.md` — all present; every error code raised in `src` against the docs — all documented except `unknown_tier`, now named in the `propose_subagent` refusal paragraph; every route the server serves against `api.md` — all documented. The existing doc tests (`test/github-setup-guide.test.ts`, `test/glossary-check.test.ts`, `test/cli.test.ts`) stayed green and were not weakened.
+  - **Docs corrected (the mismatches the cross-check found):**
+    1. `src/cli/spec.ts`: `--workflow`'s help said "default: one-shot, the only one this build has" — it now names the five Workflows. (User-facing help text; no test changed.)
+    2. `README.md`: Requirements now name rootless Podman's prerequisites (`fuse-overlayfs`, `/dev/fuse`, `/etc/subuid` + `/etc/subgid`, a writable `$XDG_RUNTIME_DIR`) and the first-run network pulls; Install notes `npm ci`; the data-directory list gained `daemon.running` and `agent-definitions/`; the Dashboard paragraph names Workflow/Slot bindings, limits, budget, Project, and all pages (Agent definitions, Git identities, Projects included); the Test section says three images (default Environment, nested-Podman base, git base), the one-time `debian:stable-slim` + `hello-world` pulls, and that `TMPDIR` on a tmpfs makes the suite several times faster (292 s against 19m28s measured); the Layout block now lists every `src/` directory (22 were missing), the extra `scripts/v2/` files and `.github/workflows/ci.yml`.
+    3. `docs/v2/api.md`: the intro states `SCHEMA_VERSION` 26; the `LaunchSessionRequest` table is complete (18 fields: added `project`, `identity`, `epic`, `recipients`, `limits`, `tokenBudget`; `workflow` lists all five names; `model` is optional when the Project has one); the `Session` table is complete (`project`, `identity`, `pauseReason`, `recipients`, `archived`/`archivedAt`/`finishedAt`, `usage`, `bindings`, `options`, `limits`, `tokenBudget`, `plan`, `issueSet`, `epic`, `tiers`, `subagents`; the status row names the multi-task, epic and planner states) and the `AgentSummary` line gained `container`, `usage` and `waiting`; the `GET /api/workflows` example shows `options` and its shape, and the Workflow list is the five names; the recipients section now says the Project's `recipients` are used when the launch names none (ticket 30 is done, not "adds"); the `data-tier` claim (no such attribute) was corrected to the `subagent-tier` badge; `unknown_tier` is named; "Deliberately not here yet" lost a stale bullet ("Projects, GitHub and the rest of the Dashboard (tickets 16, 17, 30–34) … the CLI, the service install and the GitHub integration are later tickets") and gained one for the Dashboard launch form's missing final-approval toggle and timeout fields.
+    4. `docs/v2/workflows.md`: the built-ins importing the authoring API now include `planner.ts` and `epic-issue.ts`; `watch`'s Binding is one per kind per Agent; the Effects section now separates the Promise-returning effects (`checkpoint`, `integrate`, `deleteNotes`, `installSkill`, `savePlan`, `saveIssueSet`, `runSubagent`, `runSubagents`) from the synchronous checks/reads (`log`, `options`, `limits`, `epic.*`, `skillLookup`, `validateSkillProposal`, `validateSubagentProposal`, `startSubagents`, `subagentOutcomes`).
+    5. `docs/v2/sandbox-store.md`: the Cache paths / `.gitignore` Integration exclusions are described as delivered (ticket 08's derived paths + ticket 21's pure matcher, evaluated against the tree the Checkpoint would leave behind, dropped from the Layer); "What is complete, and who builds on it" (was "what later tickets extend") says the later tickets are delivered.
+    6. `docs/v2/github-setup.md`: the intro names `api.md`'s `@mention` commands section. `docs/v2/smoke-test.md` §4 step 4 describes the Git identity step as it works since ticket 30 (done once an identity exists, links to `#/identities`) instead of "nothing to fill in yet".
+    7. Wording of the per-kind Binding rule: `src/sessions/watch.ts`'s tool description, `src/skills/bundled/github/watching.md` and the `WorkflowHost` comment in `src/workflows/types.ts` said "one pull request or issue at a time"; they now say one Binding per kind (one pull request, one issue), matching ticket 33's change. (The client `watching.md` content hash changes, so the bundled skill refreshes on the next start, as designed.)
+  - **GLOSSARY and ADRs.** GLOSSARY's **Binding** entry now states the per-kind rule ("An Agent holds one Binding per kind: at most one to a pull request and at most one to an issue"), keeping the "single pull request or issue" phrase as the per-kind link so `api.md`'s quotation still matches. `docs/adr/0014-mention-commands-are-their-own-event-and-the-factory-decides.md` was corrected where it contradicted the code after the advisor's ticket-34 review: the sweep reads the conversation **and** a pull request's inline review comments (`commentKind`), and its first cycle seeds the **clock** (a comment written since the first cycle is a mention — the old "only seeds its comment cursor" was wrong). No other ADR contradicted a decision: 0004 (polling, never merge), 0007 (Workflows are code, Agent definitions are files), 0008/0009 (Subagents, Tiers, integration), 0010 (event bus), 0011 (compaction pure transform), 0012 (handoff replaces the conversation), 0013 (one API client, credentials by env) all match the code; ADR-0005's four views stand via ADR-0006. No new ADR was needed in R5 because no decision changed in R5. Deliberately left for the human: whether to promote the overlay mount mechanism (prototype findings, ticket 01) and the per-kind Binding widening (ticket 33, now in GLOSSARY + api.md) to ADRs. The `## Waiting` sentence in `src/sessions/environment-prompt.ts` ("an Agent is bound to one pull request or issue at a time") was left unchanged: it is ambiguous rather than false for a pull request or issue alone, and the exact system prompt length is what the tuned compaction-threshold fixtures depend on (open question 5 in the Final report).
+  - **Tickets 01 and 02's ticket-file boxes were unticked** although `PROGRESS.md` ticked the tickets long ago. Both files' acceptance boxes were confirmed against the artefacts (`scripts/v2/prototype-overlay.sh` + `docs/v2/prototypes/01-overlay.md` with its verdict and deviations; `scripts/v2/check-macos-overlay.sh` present and documented, never run; `v1/README.md` run-from-`v1` instructions, the root README links `v1/`, v1 229 tests, `pat-a-mat serve` health/token, the Dashboard shell) and ticked; R5's two boxes are ticked with this report.
+  - **TODO sweep.** No `TODO`, `FIXME`, `XXX` or `HACK` in `src`, `web/src`, `bin`, `scripts`, `test`, `docs` (PROGRESS included) or `README.md`. No test is skipped unconditionally: the `t.skip` calls are host guards (no non-loopback IPv4, missing `git`/`mkfifo`/`tar`/`python3`/`systemd-analyze`, or no fuse-overlayfs/Podman) and none fired in the green run. Every "not built yet"/"Deliberately not here yet" item is a documented gap (api.md, github-setup.md §9, the M1–M4 summaries, the Final report); the only "not built yet" prose left in `smoke-test.md` is inside the pre-ticket-30 recorded output, marked as such by the note above it. The `## Waiting` prompt ambiguity and the test-only environment knobs are recorded as open questions, not TODOs.
+  - **Repository sweep.** 520 tracked files, all text/JSON (no binary, no `.DS_Store`); `git log` on `v2`: every commit after the pre-v2 history starts `T<nn>: ` or `R<n>: ` (the 19 exceptions are v1's own history plus the initial `6030eab v2: add spec, glossary, ADRs, tickets and progress log`); `v1/` has one commit since the freeze (`80a41e6`, ticket 02's move); no real Secret or external call in the tree (test tokens are sentinels like `ghp_T34mentionFactoryToken…`; the real GitHub base URL appears only as the client's default, and tests assert no request leaves loopback; no provider API key or real model is called anywhere).
+  - **Two test races found by the fresh-clone run and fixed (tests only; no assertion weakened, no product code changed):** (1) `test/mention-factory.test.ts` read the mention record right after the log line — which is written before the abort and the reply — and saw `received` instead of `replied` on a slow host; it now waits for the record to say `replied` first. (2) `test/dashboard-parallel.test.ts` polled the Subagent tree until statuses were `completed` and then read `data-integration`, which is a store write after the child's Integration is applied (the R4 smoke-run race again); it now waits for the Integration too, and the same wait was added for `sa-1` in `test/dashboard-multi-task.test.ts`. The three files ran 16/16 green alone in 10.3 s and in the green full run.
+  - **Fresh-clone procedure (a real `git clone --branch v2` into a temp directory inside `.scratch/r5/`, following only the README, deleted afterwards):**
+    - **Clone 1** at `c49e90f` (the doc corrections, before the two test fixes): `npm install` (1.1 s, 119 packages, lockfile untouched), `npm run build` (0.3 s), `npm run typecheck` OK; then `npm test` **with the default environment** (no `TMPDIR`, as the README states) from an empty Podman store: **787/789 in 1175 s (19m35s), load 0.04 → 3.09** — the two failures were exactly the two races above. `/tmp` on disk made each Podman/Chromium test 3–10× slower than the tmpfs runs earlier sessions recorded. Cleanup was complete. (A later 3-file subset run without the global setup left `localhost/pat-a-mat/env:46c6b5910e80` and `debian:stable-slim` behind — the documented single-file gotcha; removed with `podman rmi -f`.)
+    - **Clone 2** at `aad919b` (after the two test fixes): `npm ci` (1 s, as CI does), `npm run build`, then `TMPDIR=/dev/shm/tmp npm test` from an empty image store: **789/789 in 292 s** (test time 291.4 s) at load 0.4–1.7. Then the **documented default environment** (no `TMPDIR`, from an empty image store again): **789/789 in 1168 s (19m28s)** at load 1.0–2.9 (`duration_ms` 1166450) — the acceptance criterion run on the disk-backed `/tmp`; the tmpfs run is the same suite four times faster. `cd v1 && npm install && npm test`: **229/229** (~2 s). `TMPDIR=/dev/shm/tmp node scripts/v2/smoke-run.mjs`: exit 0 in **36 s**. `npm run typecheck`, `tsc -p tsconfig.json --noEmit --noUnusedLocals`, `tsc -p web/tsconfig.json --noEmit --noUnusedLocals`, the export scan (only `globalSetup`/`globalTeardown`, the Node test hooks) and `bash scripts/v2/check-glossary.sh` (375 files) are clean. After every run `podman ps -a` and `podman images` are empty, no `pat-a-mat-*` directory is left in `/tmp` or `/dev/shm/tmp`, and no daemon or `fuse-overlayfs` process remains. `/` had 70–74 GiB free throughout.
+    - **What the docs lacked for a fresh machine (now fixed in the README):** the Podman prerequisites, the three test images the global setup builds and the one-time network pulls; the data directory's `agent-definitions/` and `daemon.running`.
+  - **For the record — the one documented gap the review deliberately does not fix:** the `## Waiting` prompt sentence (above).
+
+### SPEC traceability (R5)
+
+Every numbered user story of `docs/v2/SPEC.md` (1–109), each in one line with
+what delivers it (code, route or file) and the test that proves it. "✓" means
+delivered as the story asks; **gap** points at the entry in the Final report's
+open questions. `SPEC.md` itself is the snapshot and was not edited.
+
+**Factory and dashboard**
+
+1. One daemon per machine — `src/daemon/server.ts`, `src/cli.ts serve` · `test/daemon.test.ts` ✓
+2. systemd user unit / launchd agent — `src/service/{systemd,launchd,install}.ts`, `pat-a-mat install-service` · `test/service-unit.test.ts`, `test/service-install.test.ts` ✓ (launchd plist generated and parsed on Linux; never bootstrapped on a Mac)
+3. First-run setup (Podman check, first Provider, default Environment, optional Git identity) — `src/setup/{podman-check,service}.ts`, `GET /api/setup`, `#/setup` · `test/setup-api.test.ts`, `test/setup-browser.test.ts` — **gap**: the Git identity step links to `#/identities`, it does not create the identity inline
+4. Token auth, localhost default, opt-in bind — `src/daemon/token.ts`, `--host`/`PAT_A_MAT_BIND` · `test/daemon.test.ts` ✓
+5. Overview with status, progress, active Agents, cost, disk — `web/src/views/SessionsView.tsx` · `test/dashboard-lazy.test.ts`, `test/dashboard-usage.test.ts` ✓
+6. Session page: task tree, Plans, statuses, reviews, no transcript — `web/src/views/{SessionView,TaskTree,PlanView,IssueSetView,SubagentTree}.tsx` · `test/dashboard-session.test.ts`, `test/dashboard-multi-task.test.ts` ✓
+7. Agent transcript: windowed, paged by cursor, live — `web/src/views/TranscriptView.tsx`, `src/daemon/events.ts`, `src/transcripts/transcript.ts` · `test/transcript-paging.test.ts`, `test/dashboard-transcript-20k.test.ts`, `test/events-websocket.test.ts` ✓
+8. One-shot opens straight to the transcript — `web/src/format.ts` `skipsSessionPage` · `test/dashboard.test.ts`, `test/dashboard-lazy.test.ts` ✓
+9. Pause stops new model requests and slots — `src/sessions/gate.ts`, `POST /api/sessions/{id}/pause` · `test/session-control.test.ts`, `test/session-e2e.test.ts` ✓
+10. Resume exactly where it stopped — `POST .../resume`, `Factory.resume` · `test/session-control.test.ts`, `test/dashboard-control.test.ts` ✓
+11. Abort — `POST .../abort`, `Factory.abort` · `test/session-control.test.ts`, `test/session-e2e.test.ts` ✓
+12. Resume after daemon restart / reboot — `Factory.recover`, `test/recovery.test.ts`, `test/planned-one-shot-recovery.test.ts`, `test/usage-recovery.test.ts` ✓
+13. Message any Agent in the tree — `POST /api/sessions/{id}/agents/{slot}/messages` (nested keys), `#pendingHumanMessage` · `test/container-lifecycle.test.ts`, `test/mention-factory.test.ts`; Dashboard: `human-message-text` on the agent page ✓
+14. Needs-you inbox — `Factory.inbox`, `GET /api/inbox`, `#/inbox` · `test/notifications-inbox-api.test.ts`, `test/dashboard-notifications.test.ts` ✓
+15. Thin CLI (`launch`, `ls`, `pause`, `resume`, `abort`, `message`, `export`) — `src/cli/{spec,commands,client}.ts` · `test/cli.test.ts`, `test/cli-e2e.test.ts` ✓
+
+**Providers and limits**
+
+16. Providers from the pi-ai catalog with keys — `src/providers/{catalog,service}.ts`, `#/providers` · `test/providers-api.test.ts`, `test/dashboard-providers.test.ts` ✓ (43 catalog Providers; `google-ai-ultra` is left out because it needs an app-supplied Google client)
+17. Custom OpenAI-compatible endpoints — `src/providers/service.ts`, `src/providers/discovery.ts` · `test/providers-api.test.ts` ✓
+18. Model metadata discovered and editable — `PUT /api/providers/{id}/models/{model}`, `#/providers` · `test/providers-api.test.ts`, `test/dashboard-providers.test.ts` ✓
+19. Concurrent-request cap per Provider, per-model overrides — `src/providers/limits.ts` `Semaphore`/`ProviderLimiter` · `test/provider-limits.test.ts`, `test/provider-limits-logic.test.ts` ✓
+20. Optional request budget per time window — `src/providers/limits.ts` `RequestWindow`, `PUT /api/providers/{id}/limits` · `test/provider-limits.test.ts`, `test/providers-api.test.ts` ✓
+21. Adaptive backoff on 429/usage limits + v1 outage retry — `src/providers/limits.ts` `classifyFailure`/`backoffDelay`/retry loop · `test/provider-limits-logic.test.ts`, `test/provider-limits.test.ts` ✓
+22. Waiting Agents marked `queued` — `AgentStatus.queued`, `#agentHooks`, badge · `test/provider-limits.test.ts`, `test/dashboard-providers.test.ts` ✓
+
+**Secrets, identities, notifications**
+
+23. Named Secrets + per-Session grants — `src/secrets/service.ts`, `/api/secrets`, `Session.secrets` · `test/secrets-api.test.ts`, `test/secrets-e2e.test.ts`, `test/dashboard-secrets.test.ts` ✓
+24. Clear warning when granting a Secret — `secrets-warning`, `launch-secrets-warning` · `test/dashboard-secrets.test.ts` ✓
+25. Secret values removed from tool output before the LLM/transcript/UI — `src/secrets/redact.ts`, `containerWithSecretEnv`, `TranscriptWriter` redaction · `test/secrets-redact.test.ts`, `test/secrets-e2e.test.ts` ✓ (residual channels documented in api.md → Secrets)
+26. GitHub bot identity (dedicated account + fine-grained token) — `GitIdentity`, `src/github/identity.ts`, `/api/git-identities`, `#/identities` · `test/git-identities-api.test.ts`, `test/dashboard-projects.test.ts` ✓
+27. Git credential helper tied to the Session identity — `src/github/credential-helper.ts`, `gitIdentityEnv` · `test/github-e2e.test.ts`, `test/github-unit.test.ts` ✓
+28. SMTP configured once (Gmail preset, app password as a Secret) — `src/notifications/mail.ts`, `SettingsService.smtp`, `#/settings` · `test/notifications-value.test.ts`, `test/notifications-e2e.test.ts`, `test/dashboard-notifications.test.ts` ✓
+29. Recipients per Session, default the Operator's, pre-filled from the Project — `normalizeEmailRecipients`, `Project.recipients`, `launch-recipients` · `test/notifications-value.test.ts`, `test/projects-api.test.ts`, `test/dashboard-notifications.test.ts` ✓
+30. Emails for final approval, blocked, PR ready, finished/failed, with summary and PR links — `src/notifications/service.ts`, `content.ts` `emailText` (summary + `prLinks` pull-request section) · `test/notifications-value.test.ts`, `test/notifications-e2e.test.ts` ✓
+31. Browser notifications for the same events — `web/src/browser-notifications.ts` · `test/dashboard-notifications.test.ts` ✓
+
+**Environments and skills**
+
+32. Create/edit/delete Dockerfiles in the Dashboard, build with visible log — `src/environments/service.ts`, `/api/environments`, `#/environments` · `test/environments-api.test.ts`, `test/dashboard-environments.test.ts` ✓
+33. Content-hash tags, rebuild on change or request — `dockerfileHash`/`builtHash`, `POST .../build {force}` · `test/environments-api.test.ts` ✓
+34. Any bash+coreutils image works; harness helpers mounted — `src/environments/harness-helpers.ts`, `containerMounts` · `test/environments-session.test.ts`, `test/tools.test.ts` ✓
+35. Agent-facing Environment description in the system prompt — `src/sessions/environment-prompt.ts` · `test/environments-session.test.ts`, `test/agent-definitions.test.ts` ✓
+36. Cache paths per Environment — `src/sessions/caches.ts`, `isDerivedPath`, cache views · `test/environments-cache.test.ts`, `test/gitignore.test.ts` ✓
+37. Nested rootless Podman per Environment, off by default — `nestedPodman`, `NESTED_PODMAN_ARGS`, `nestedPodmanConfigFile` · `test/nested-podman.test.ts` ✓
+38. Skill library: install from skills.sh, add local, pin — `src/skills/service.ts`, `/api/skills`, `#/skills` · `test/skills-api.test.ts`, `test/skills-unit.test.ts`, `test/dashboard-skills.test.ts` ✓
+39. Skills per Session or per Slot at launch — `LaunchSessionRequest.skills`, `SlotBinding.skills` · `test/skills-e2e.test.ts`, `test/slot-bindings-e2e.test.ts` ✓
+40. Runtime `propose_skill_install` with reviewer approval — one-shot states `reviewer_skill_review`, `approve_skill_install`/`reject_skill_install` · `test/session-e2e.test.ts`, `test/workflow-engine.test.ts` — **gap**: only the one-shot Workflow has the skill-review state (planned-one-shot does not)
+
+**Launching sessions**
+
+41. Prompt or prompt file — `--prompt-file` (CLI), `launch-prompt-file` (Dashboard), `prompt` field · `test/cli-e2e.test.ts`, `test/dashboard-sources.test.ts` ✓
+42. Sandbox from empty, clone (branch, identity), host path, uploaded archive — `src/sandbox/sources.ts`, `src/uploads.ts`, `POST /api/uploads`, `SandboxSourceSpec` · `test/sandbox-sources.test.ts`, `test/sandbox-sources-api.test.ts`, `test/dashboard-sources.test.ts` ✓
+43. Host-path imports limited to Import roots — `validateImportRoots`, `settings.importRoots` · `test/sandbox-sources.test.ts`, `test/sandbox-sources-api.test.ts` ✓
+44. GitHub issue as the Session prompt — `parseIssueReference`, `composeIssuePrompt`, `#fetchIssue` · `test/projects-api.test.ts`, `test/github-unit.test.ts`, `test/github-e2e.test.ts` ✓
+45. Choose a Workflow and bind each Slot to an Agent definition — `LaunchSessionRequest.workflow`/`bindings`, `SlotBinding`, `#resolveBindings` · `test/slot-bindings-e2e.test.ts`, `test/dashboard-agents.test.ts`, `test/workflow-engine.test.ts` ✓
+46. Per-Slot model and Tiers — `SlotBinding.model`, `Session.tiers`, `#childBindings` · `test/multi-task-tiers.test.ts`, `test/multi-task.test.ts` — **gap**: Tiers and per-Slot models are API-level; the Dashboard has per-Slot model fields but no Tier editor and the CLI has no `--tier`
+47. Per-Slot Environment — `SlotBinding.environment`, `#childBindings` · `test/slot-bindings-e2e.test.ts`, `test/environments-session.test.ts` ✓
+48. Advanced options with sensible defaults in a collapsed panel (tree limits, token budget, compaction strategy/model, timeouts, final-approval toggle) — `launch-advanced` (limits + budget), per-Slot compaction controls, `autoApproveFinal` in the API, `--auto-approve` in the CLI · `test/dashboard-limits.test.ts`, `test/dashboard-compaction.test.ts`, `test/cli-e2e.test.ts` — **gap**: the Dashboard's panel has limits and budget only; there is no final-approval toggle or per-Session timeout field there
+49. Save launch configurations inside Projects — `Project` record (`src/projects/service.ts`, `/api/projects`, `#/projects`) holds one default set a launch inherits · `test/projects-api.test.ts`, `test/dashboard-projects.test.ts` ✓ (one saved configuration per Project, not several named presets)
+
+**Agents and workflows**
+
+50. Agent definitions (prompt, role, default skills, allowed tools, model, environment) editable in the Dashboard — `src/agents/definitions.ts` + `bundled.ts`, `#/agents` · `test/agent-definitions.test.ts`, `test/dashboard-agents.test.ts` ✓
+51. Workflows in TypeScript with typed Slots and a declared state machine — `src/workflows/{types,engine,index}.ts` · `test/workflow-engine.test.ts`, `test/workflow-author-api.test.ts` ✓
+52. One-shot Workflow — `src/workflows/one-shot.ts` · `test/session-e2e.test.ts`, `test/workflow-engine.test.ts` ✓
+53. Planned one-shot Workflow — `src/workflows/planned-one-shot.ts`, `src/workflows/plan.ts` · `test/planned-one-shot.test.ts`, `test/planned-one-shot-e2e.test.ts`, `test/dashboard-planned.test.ts` ✓
+54. Plan in chunks (`begin_plan`, `add_plan_tasks`, `submit_plan`) — same · `test/planned-one-shot.test.ts` ✓
+55. Amendments with reviewer approval — `propose_plan_amendment`, `approve_amendment`/`reject_amendment`, `applyAmendment` · `test/planned-one-shot.test.ts`, `test/planned-one-shot-e2e.test.ts` ✓
+56. Multi-task Workflow: read-only orchestrator proposes Subagents (one-shot, planned or multi-task, with a Tier) — `src/workflows/multi-task.ts` · `test/multi-task.test.ts`, `test/multi-task-e2e.test.ts`, `test/multi-task-tiers.test.ts` ✓
+57. Propose several Subagents at once, in parallel, up to limits — `propose_subagent {subagents}`, `host.runSubagents`, `MAX_SUBAGENTS_PER_BATCH` · `test/parallel-subagents.test.ts`, `test/parallel-subagents-e2e.test.ts`, `test/tree-limits.test.ts` ✓
+58. Option for the orchestrator to write through its own Overlay — `options.orchestratorWrites`, `overlayWhen` · `test/multi-task-e2e.test.ts`, `test/workflow-engine.test.ts` ✓
+59. Every tree limit optional with defaults (6, 16, unlimited) — `src/sessions/limits.ts`, `DEFAULT_SESSION_LIMITS` · `test/tree-limits.test.ts`, `test/tree-limits-e2e.test.ts` ✓
+60. Optional token budget pauses the Session and asks the Operator — `#checkTokenBudget`, `PUT /api/sessions/{id}/budget`, `PauseReason token_budget` · `test/tree-limits.test.ts`, `test/tree-limits-e2e.test.ts`, `test/dashboard-limits.test.ts` ✓
+61. Handoffs are explicit control tools validated by the state machine, with a `Correction:` — `src/sessions/control-tools.ts`, `src/workflows/engine.ts` · `test/workflow-engine.test.ts`, `test/session-e2e.test.ts` ✓
+62. Local Sessions end with Final approval, on by default, can be turned off — `awaiting_final_approval`, `autoApproveFinal`, `--auto-approve` · `test/session-e2e.test.ts`, `test/cli-e2e.test.ts` ✓ (API/CLI; not a Dashboard form control — see 48)
+
+**Sandboxes, review, integration, disk**
+
+63. One Sandbox per Session, a stack of immutable Layers — `src/sandbox/store.ts`, `src/sessions/manager.ts` · `test/sandbox-store.test.ts`, `test/session-e2e.test.ts` ✓
+64. Own copy-on-write Overlay per worker — `openOverlay` + host `fuse-overlayfs` views (`src/sandbox/fuse.ts`) · `test/sandbox-store.test.ts`, `test/parallel-subagents-e2e.test.ts` ✓
+65. Fresh Review view on the Checkpoint + persistent Notes per round — `openReviewView`, `openNotes` · `test/sandbox-store.test.ts`, `test/session-e2e.test.ts` ✓
+66. Reviewer Notes deleted when the Subagent is accepted — `host.deleteNotes("reviewer")` · `test/session-e2e.test.ts`, `test/multi-task-e2e.test.ts` ✓
+67. Fast-forward Integration of a finished worker when no path moved — `integrate`, `#applyPendingIntegrations` · `test/sandbox-store.test.ts`, `test/parallel-subagents.test.ts`, `test/multi-task-e2e.test.ts` ✓
+68. Orchestrator receives both versions on overlap and can spawn an integration worker — Conflict report + `subagent-result` opening, bundled `integration-worker`, `Tier integration` · `test/multi-task-conflict.test.ts`, `test/multi-task-e2e.test.ts`, `test/multi-task-factory.test.ts` ✓
+69. Cache paths and gitignored files excluded from Integration — `#integrationExclude`, `ignoreRulesOfLayers` (`src/sandbox/gitignore.ts`) · `test/gitignore.test.ts`, `test/environments-cache.test.ts`, `test/parallel-subagents.test.ts` ✓
+70. Several repositories or none in one Sandbox — `src/sandbox/store.ts` (no repository assumption), `scanGitHazards` walks every repo · `test/sandbox-store.test.ts`, `test/retention.test.ts` ✓
+71. Free space and usage per Session and per Layer, completed Sessions included — `src/storage/service.ts`, `GET /api/storage`, `#/` and Session page · `test/retention-api.test.ts`, `test/dashboard-retention.test.ts` ✓
+72. Disk guard pauses all Sessions below a threshold (default 10 GB) — `storage` guard loop, `startDiskGuard`, `Settings.diskGuardFreeBytes` · `test/disk-guard.test.ts`, `test/disk-guard-e2e.test.ts` ✓ (GiB = 10 × 1024³, documented)
+73. Archive (Layers, caches, scratch gone; records kept) — `Factory.archiveSession`, `POST .../archive` · `test/retention.test.ts`, `test/retention-api.test.ts`, `test/dashboard-retention.test.ts` ✓
+74. Delete keeps a Tombstone (title, dates, cost, outcome, PR links) — `deleteSession`, `GET /api/tombstones`, `Tombstone` schema · `test/retention.test.ts`, `test/retention-api.test.ts` ✓
+75. Purge removes everything — `purgeSession`, `POST .../purge` · `test/retention.test.ts`, `test/retention-api.test.ts` ✓
+76. Warning about unpushed commits, local-only branches, stashes, uncommitted changes before archive or delete — `scanGitHazards`, `GET /api/sessions/{id}/hazards`, `src/sandbox/orphans.ts` hardening · `test/retention.test.ts`, `test/dashboard-retention.test.ts` ✓
+77. Export the Sandbox as an archive download — `exportSession`, `GET /api/sessions/{id}/export`, `pat-a-mat export` · `test/sandbox-sources-api.test.ts`, `test/cli-e2e.test.ts`, `test/dashboard-sources.test.ts` ✓
+
+**Tools, jobs, waiting**
+
+78. `bash` runs each command fresh in a remembered working directory — `src/tools/generic.ts`, `bash` tool · `test/tools.test.ts`, `test/parallel-tools.test.ts` ✓
+79. Several tool calls per turn run in parallel — `toolExecution: "parallel"`, `PiAgentRuntime` · `test/parallel-tools.test.ts`, `test/parallel-tools-e2e.test.ts` ✓
+80. `bash {background: true}` + job status/output/kill — `src/jobs/*`, `src/tools/jobs.ts` · `test/jobs-unit.test.ts`, `test/jobs-e2e.test.ts` ✓
+81. A completion message always arrives at the next turn boundary — `#pendingJobNotice`, `job-completed` purpose · `test/jobs-e2e.test.ts`, `test/wait-e2e.test.ts` ✓ (not at a phase opening or while paused — documented)
+82. `wait(for, timeout?)` control tool — `src/sessions/wait.ts`, `src/sessions/bus.ts` · `test/wait-factory.test.ts`, `test/wait-e2e.test.ts`, `test/wait-container-e2e.test.ts` ✓
+83. Waiting uses no tokens/slots; Container stops after the idle grace once no Job runs — `src/sessions/idle.ts`, `#hasLiveJobs` · `test/wait-container-e2e.test.ts`, `test/idle-monitor.test.ts`, `test/container-lifecycle.test.ts` ✓
+84. Stopped Agents restart with their files intact — `ManagedContainer` / `PodmanContainer`, recovery keeps mounts · `test/wait-container-e2e.test.ts`, `test/container-lifecycle.test.ts`, `test/recovery.test.ts` ✓
+
+**Context compaction**
+
+85. Per-Slot strategy: truncation, threshold-summary, triage-walk, handoff-restart — `src/compaction/{registry,truncate,threshold-summary,triage-walk,handoff-restart}.ts`, `SlotBinding.compaction` · `test/compaction-truncation.test.ts`, `test/compaction-threshold-summary.test.ts`, `test/compaction-triage-walk.test.ts`, `test/compaction-handoff-restart.test.ts`, `test/compaction-e2e.test.ts` ✓
+86. Separate compaction model on any Provider — `createCompactionProvider`, `#resolveCompaction` · `test/compaction-factory.test.ts`, `test/compaction-provider.test.ts` ✓
+87. Triage walk gives the compaction model the whole session as a cached prefix, decisions per window — `src/compaction/triage-walk.ts` (`TRIAGE_WALK_PROMPT`, one byte-identical prefix + window question) · `test/compaction-triage-walk.test.ts`, `test/compaction-triage-walk-factory.test.ts` ✓ (the cache is advisory: nothing verifies a Provider's prompt cache)
+88. Every compaction logged with token counts before/after and cost — `compactions` table, `GET /api/sessions/{id}/agents/{slot}/compactions`, Compaction panel, comparison harness · `test/compaction-factory.test.ts`, `test/dashboard-compaction.test.ts`, `test/compare-compaction.test.ts` ✓
+
+**GitHub**
+
+89. Projects (repo + defaults for environment, workflow, bindings, skills, secrets, identity, recipients, allowlist) — `src/projects/service.ts`, `/api/projects`, `#/projects` · `test/projects-api.test.ts`, `test/dashboard-projects.test.ts` ✓
+90. Bundled `github` skill and repo rules — `src/skills/bundled/github/*.md`, `ensureBundledSkills`, auto-attach in `Factory.launch` · `test/github-unit.test.ts`, `test/github-e2e.test.ts` ✓
+91. `watch` a PR or issue; wake on comments, reviews, CI, merge/close — `src/sessions/watch.ts`, `src/github/{watch,event-source}.ts`, `wait { for: ["github_*"] }` · `test/github-polling.test.ts`, `test/github-watch-factory.test.ts`, `test/github-watch-e2e.test.ts` ✓
+92. A PR-bound Agent stays bound until merged or closed — `Binding.state`, `#onGitHubEvent`, wake texts · `test/github-watch-factory.test.ts`, `test/github-watch-e2e.test.ts` ✓
+93. Only one Agent bound to a PR at a time — `bindings_resource` unique key, `409 already_bound` · `test/github-watch-factory.test.ts`, `test/epic-factory.test.ts` ✓
+94. Allowlisted `@bot <workflow> "<instructions>"` on an issue starts a Session bound to it — `src/github/mention.ts`, `#handleMention`, `#startMentionSession` · `test/mention-parser.test.ts`, `test/mention-polling.test.ts`, `test/mention-factory.test.ts`, `test/mention-e2e.test.ts` ✓
+95. A mention on an issue or PR that has an Agent is passed to it as a message — `#routeMentionToAgent`, `sendHumanMessage(..., {origin: "github"})` · `test/mention-factory.test.ts`, `test/mention-e2e.test.ts` ✓
+96. Mentions from non-allowlisted users or non-Project repositories are never commands — `isAllowlisted`, `#mentionSources`, `replyToMentions` · `test/mention-factory.test.ts`, `test/mention-e2e.test.ts` ✓
+97. Non-allowlisted comments reach Agents marked untrusted (reply or report only) — `githubWakeText`, `## Waiting` prompt section, bundled `github` skill · `test/github-watch-factory.test.ts`, `test/github-watch-e2e.test.ts`, `test/wait-factory.test.ts` ✓
+98. Agents never merge into protected branches — no merge path in `src/` or the bundled skill; `--request-changes`/comment reviews only · `test/github-watch-e2e.test.ts`, `test/github-setup-guide.test.ts`, `docs/v2/github-setup.md` §5 ✓
+99. Planner Workflow turns a goal into GitHub issues with dependencies under an epic label — `src/workflows/{planner,issue-set}.ts`, `Session.issueSet`, `IssueSetView` · `test/planner-workflow.test.ts`, `test/planner-factory.test.ts`, `test/planner-e2e.test.ts`, `test/dashboard-issue-set.test.ts` ✓
+100. Launch a multi-task Session on an epic: one Subagent per issue, one PR each — `LaunchSessionRequest.epic`, `#readEpic`, `start_issues`, `src/workflows/epic-issue.ts`, `src/epic/graph.ts` · `test/epic-graph.test.ts`, `test/epic-issue-workflow.test.ts`, `test/epic-factory.test.ts`, `test/epic-e2e.test.ts` ✓
+101. A dependent issue starts only after its blocker's PR is merged, from updated main — `start_issues` validation + `issueBranchOfPrompt`/`epic-issue` branch from `origin/main` · `test/epic-factory.test.ts`, `test/epic-e2e.test.ts` ✓
+102. Agent PR reviews posted as comment or request-changes reviews — bundled skill recipes (`reviews.md`), guide §1 · `test/github-unit.test.ts`, `test/github-setup-guide.test.ts` ✓
+
+**Cost and history**
+
+103. Token usage (in, out, cache read, cache write) and estimated cost, rolled up per Agent, Session, Provider and UTC day — `src/usage/cost.ts`, `recordUsage`, `GET /api/usage`, `#/usage` · `test/usage-cost.test.ts`, `test/usage-e2e.test.ts`, `test/dashboard-usage.test.ts` ✓
+104. Usage history survives deleting a Session — `usage_records` has no FK to `sessions`, Tombstone + usage kept on delete · `test/retention.test.ts`, `test/usage-cost.test.ts`, `test/retention-api.test.ts` ✓
+
+**Implementation Decisions, briefly**
+
+- **Codebase/runtime**: fresh v2 code, `v1/` frozen and runnable; v1's outage retry, grep (`src/tools/grep.ts`), malformed-JSON tool arguments (`src/tools/json-args.ts`), truncation heuristics, reviewer doctrine and faux-Provider end-to-end tests are ported; strict TypeScript run by Node, typebox schemas; pi-ai + pi-agent-core behind `AgentRuntime` (`src/runtime/pi-agent-runtime.ts`; the gate/compaction/handoff live in `streamFn` and `prepareRequest`, parallel tool execution on, state rehydrated from transcripts; message injection is the Factory's `AgentConversation.send`/`continue` seam). ✓
+- **Process model**: one daemon runs every loop; API keys stay on the host (per-exec `--env` only); one Container per active Agent with `podman exec` per call; idle Containers stopped after the grace (default 600 s) and restarted with the same mounts; conversations durable (JSONL + resume + interrupted tool calls reported); `serve`, systemd/launchd, data directory env/flag, token auth, localhost default. ✓
+- **Storage**: SQLite (schema 26) for state/usage/tombstones, Dockerfiles and Agent definitions as plain files, secrets in an owner-only file, transcripts as append-only JSONL. (Workflows are TypeScript code, per Out of Scope, not plain files; see deviations.) ✓
+- **Daemon API**: typed REST plus one WebSocket per client with per-view subscriptions (four views: overview, session, transcript, inbox — ADR-0006), cursor-paged transcripts, the CLI on the same API. ✓
+- **Frontend**: React + Vite, TanStack Virtual, three levels, one-shot skips the Session level. ✓
+- **Container runtime / sandboxes**: Podman primary behind `ContainerRuntime` (no Docker backend yet); nested rootless Podman per Environment, off by default; the layered store with Overlays, Checkpoints, fresh Review views, Notes, fast-forward-only Integration, Cache paths and `.gitignore` exclusions, flatten at safe points, the ten interface methods, the four sources, the git hazard scan, macOS sandbox on the VM disk (unproven there). ✓
+- **Environments / Providers / Agent definitions & Workflows / Tools / Compaction / GitHub / Notifications / Disk and retention**: implemented as their sections describe (ties, tiers, Subagents, limits and the token budget; generic tools + Jobs + `wait` + `watch` + skill proposals + redaction; four strategies with per-Slot selection, a compaction model on any Provider and a durable log; bot identity, polling `EventSource`, Projects, `@mention` commands, untrusted comments, Binding, reviews, running an epic, the bundled skill; five notification events and channels + recipients with PR links; storage, disk guard, retention, tombstones and usage history). ✓ with the deviations recorded above.
+
+**Testing Decisions**
+
+- **Seam 1** (real daemon + rootless Podman + faux Provider; fake GitHub API, fake `gh`, fake `EventSource`; fake mail transport and free-space probe) ✓; **Seam 2** (sandbox store directly) ✓; **Seam 3** (compaction strategies as pure transforms with `FauxCompactionModel`) ✓.
+- **CI** runs all seams on Linux (`.github/workflows/ci.yml`: `npm ci`, typecheck, `npm test`, `cd v1 && npm ci && npm test`); **macOS seam 2 is not in CI and has never been run** — gap; the **manual smoke run** exists as `scripts/v2/smoke-run.mjs` + `docs/v2/smoke-test.md` but uses the faux Provider, not a real model — gap (open question 3).
+
+**Out of Scope** — nothing from the list is built: no multi-machine/multi-user, Windows, v1 migration, subscription/OAuth logins, GitHub App or webhook intake, second-bot approvals, agents merging, stacked PRs, per-step human approvals, automatic content merging, per-Session disk quotas, persistent interactive shell, Dashboard-defined Workflows, per-Environment network restrictions, or the deferred Workflows (best-of-N, test-first adversary, research survey, issue triage).
 
 - **34:** `@mention` commands — an allowlisted user's `@<bot> <workflow> "<instructions>"` on an unbound issue of a Project starts a Session bound to that issue, a mention on an issue or pull request that already has a bound Agent is passed to it as a message, and mentions from anyone else or on any other repository are never commands. **ADR added:** `docs/adr/0014-mention-commands-are-their-own-event-and-the-factory-decides.md` (a mention is its own event kind; where mentions come from; the Factory decides with ticket 31's one trust rule; the durable claim on the comment's id; replies opt-in per Project). ADR-0004, 0007, 0010 and 0013 are unchanged (polling, Workflows unaware of GitHub, the bus's mechanism, the one API client). Choices for review:
   - **A mention is a new event kind, not a Binding event.** `GitHubEvent` is a discriminated union: `BindingGitHubEvent` (ticket 31's six kinds, untouched) and `MentionGitHubEvent` (`kind: "mention"`, `id: mention:<comment id>`, `owner`, `repo`, `number`, `url`, `actor`, `body`, `at`, `commentId`, `resourceKind`). A mention on an unbound issue has no `bindingId`, `sessionId` or `agent`; filling those in with something invented would have been a lie, and the routing code would have had to special-case them anyway. Both fakes carry it (`mentionEvent(fields)`; the file fake needs no change), `#onGitHubEvent` narrows on `kind === "mention"` in its first line, and `githubWakeText` now takes a `BindingGitHubEvent`.
@@ -8495,3 +8677,227 @@ found stale. No real LLM, no GitHub, no SMTP; the faux Provider scripts every fl
    the `inbox` view; test-only env knobs; prose acceptance demos; a Plan per scope;
    per-Slot Secrets/skills; `Session.source`; Tier/options UI and CLI; `savePlan`;
    built-in message builders; token budget as a per-Session value) stand unchanged.
+
+## Final report (R5)
+
+**pat-a-mat v2 is delivered**: one long-running Factory daemon per machine runs
+every Agent Session in layered Sandboxes and serves one Dashboard. It was built
+in tickets 01–34 and reviewed at every milestone boundary (R1–R4); this final
+review (R5) checked the docs and vocabulary against the code, walked the 109
+spec stories, and ran both suites from a fresh clone. Everything below is the
+five-minute version; each item's full entry is under
+[Decisions for human review](#decisions-for-human-review) and
+[Milestone summaries](#milestone-summaries).
+
+### What was built
+
+- **One Factory** (`pat-a-mat serve`, `src/daemon/`): SQLite store (schema 26),
+  token auth on every API request, loopback bind by default with `--host`
+  opt-in, first-run setup (Podman check, first Provider, default Environment,
+  Git-identity pointer), per-user service install (systemd unit / launchd
+  agent), crash notice via a running marker, one WebSocket per Dashboard client
+  with four view subscriptions (overview, session, transcript, inbox) and
+  cursor-paged transcripts.
+- **One Dashboard** (`web/`, React + Vite; 14 pages): the factory overview
+  (status, progress, active Agents, cost, disk, disk guard), the Session page
+  (task tree, Plan, issue set, reviews, usage, per-Layer disk, retention with
+  the git-hazard warning — no transcripts), the agent transcript (windowed,
+  paged, live), and Inbox, Usage, Agent definitions, Providers, Secrets,
+  Environments, Skills, Projects, Git identities, Settings and setup.
+- **Workflows as TypeScript** (`src/workflows/`, generic engine + five
+  built-ins): `one-shot`, `planned-one-shot` (a Plan, approved amendments,
+  per-task Checkpoints), `multi-task` (read-only orchestrator, parallel
+  Subagents, Tiers, an integration worker, the `orchestratorWrites` option),
+  `planner` (a goal → GitHub issue set with native `blocked_by` edges) and
+  `epic-issue` (one issue → one pull request, bound until merged). Agent
+  definitions are Markdown files (five bundled, editable in the Dashboard);
+  tree limits and a per-Session token budget pause the Session when crossed.
+- **Layered Sandboxes** (`src/sandbox/`): one Sandbox per Session as a stack of
+  immutable Layers; a copy-on-write Overlay per Agent; Checkpoints frozen at
+  submission; fresh Review views with persistent Notes; fast-forward-only
+  Integration that returns Conflicts (never a content merge) and drops Cache
+  paths and `.gitignore`d files; flatten; per-Layer usage; export;
+  hardened git hazard scan; archive / delete / purge with Tombstones; four
+  sources (empty, clone as the identity, host path inside Import roots, archive).
+- **Tools and waiting** (`src/tools/`, `src/jobs/`, `src/sessions/`): rootless
+  Podman Container per active Agent (idle Containers stopped after a grace and
+  restarted with their files), the generic tools with parallel tool calls,
+  Background Jobs with an exactly-once completion message, a `wait` control
+  tool on a Factory event bus, `watch` + Bindings to GitHub resources,
+  per-exec Secret injection with literal redaction, harness helpers, Cache
+  paths, nested rootless Podman.
+- **Providers, usage, disk, retention, notifications**: the pi-ai catalog (43
+  Providers) plus custom OpenAI-compatible endpoints, editable model metadata
+  and prices, per-Provider concurrency and request-window limits with
+  per-model overrides and adaptive backoff, the faux Provider for tests and
+  demos; usage records per finalized response with estimated cost rolled up by
+  Agent, Session, Provider and UTC day; the disk guard (default 10 GiB),
+  `GET /api/storage`; SMTP (Gmail preset, app password as a Secret), browser
+  notifications and the derived needs-you inbox.
+- **Compaction** (`src/compaction/`, ADR-0011/0012): a pure-transform strategy
+  run at most once per over-budget request, chosen per Slot at launch —
+  `truncation` (default), `threshold-summary`, `triage-walk`, `handoff-restart`
+  (which replaces the Agent's conversation from a handoff note) — with an
+  optional compaction model on any Provider, a durable compaction log and a
+  comparison harness (`scripts/v2/compare-compaction.ts`).
+- **GitHub** (`src/github/`): Git identities (bot user + fine-grained token as
+  a named Secret; the credential helper lives in the environment only),
+  Projects with defaults, Allowlist, recipients and opt-in `@mention` replies,
+  issue-URL prompts, a polling `EventSource`, `watch` / Bindings with the
+  untrusted-comment fence, `pr_ready`, the planner Workflow, running an epic,
+  `@mention` commands (their own event kind, a durable per-comment claim,
+  replies off by default), and the bundled `github` skill. **Nothing in
+  pat-a-mat ever merges a pull request.**
+- **CLI** (`pat-a-mat serve|launch|ls|pause|resume|abort|message|export|
+  install-service|help`, `--json`, exit codes 0/1/2; the token never in argv).
+- **Tests and docs**: 789 root tests + 229 frozen v1 tests, all against real
+  rootless Podman end to end, the faux Provider, a loopback fake GitHub API, a
+  scripted fake `gh` and a fake `EventSource`; **no real LLM, GitHub or SMTP
+  call anywhere**. README, `docs/v2/{SPEC,api,workflows,github-setup,
+  smoke-test,compaction,sandbox-store,PROGRESS}.md`, 14 ADRs and `GLOSSARY.md`.
+
+### How to run it
+
+```bash
+npm install && npm run build && npm test     # 789 tests (TMPDIR on a tmpfs is ~4x faster)
+cd v1 && npm install && npm test             # frozen v1: 229 tests
+node scripts/v2/smoke-run.mjs                # the manual Dashboard smoke run, ~35 s, cleans up
+pat-a-mat serve                              # then open http://127.0.0.1:8787/
+```
+
+The fresh-clone check in R5 (a real `git clone --branch v2`, following only the
+README) ran **789/789 in 292 s** at load 0.4–1.7 with `TMPDIR` on a tmpfs and
+again **789/789 in 19m28s** with the documented default environment (the
+Podman store empty before and after both); the first, disk-backed run exposed
+two test races, which are fixed. Details are in the R5 decisions entry.
+
+### Deviations from the spec (the headline ones)
+
+Each is a deliberate decision recorded per ticket under
+[Decisions for human review](#decisions-for-human-review):
+
+1. **Overlays are host `fuse-overlayfs` views** bound into Containers (kernel
+   overlayfs inside a Container only as the ticket-01 prototype fallback;
+   ADR-0003 stands, the constraints are in `docs/v2/prototypes/01-overlay.md`).
+   Checkpoints are kernel-format delta Layers.
+2. **Workflows are TypeScript code in the bundle**, never Dashboard data (the
+   SPEC's Out of Scope agrees; the Storage line's "custom workflow files" is
+   not built). Agent definitions are the editable files.
+3. **Compaction runs in the runtime's `streamFn`** (after the pause gate), not
+   in pi's `transformContext`; and **`handoff-restart` is a runtime decision**
+   (ADR-0012) that replaces the Agent's conversation rather than a pure
+   request transform.
+4. **A fourth WebSocket view, `inbox`** (ADR-0006), carries notifications and
+   owner notices; a **per-kind Binding** (GLOSSARY) allows an Agent one pull
+   request and one issue Binding (ticket 33 widened ticket 31's rule).
+5. **API-only launch controls today**: Tiers, Workflow options, per-Slot
+   compaction and the tree limits are accepted by `POST /api/sessions`; the
+   Dashboard launch form offers per-Slot bindings/compaction, limits and the
+   budget but no Tier/option control, no `autoApproveFinal` toggle and no
+   timeout field; the CLI has none of `--project`, `--identity`, `--tier`,
+   `--options`, `--max-*` or `--token-budget` — so `--epic` exists but cannot
+   name the Project an epic needs (launch an epic through the API).
+6. **Mentions and trust are textual**: the Allowlist decides how a comment is
+   framed in the prompt (trusted vs `UNTRUSTED`, reply-or-report only); there
+   is no enforcement beyond the prompt. A mention written while the daemon is
+   down is not a command (the notification cursors live in memory). Replies
+   are opt-in per Project and never posted on non-Project repositories.
+7. **Retention and disk**: unused uploads are kept, Environment images are
+   never removed and are not measured by `GET /api/storage`, `Session.source`
+   is not recorded, the disk guard threshold is GiB (10 × 1024³), the token
+   budget can overshoot by one response, and the tree limits default to
+   unlimited (`null`, not v1's `0`).
+8. **Smaller ones**: only rootless Podman is implemented behind
+   `ContainerRuntime` (no Docker backend); `google-ai-ultra` is not offered
+   (it needs an app-supplied client); compaction is per Slot at launch only;
+   the skill-proposal state exists only in the one-shot Workflow; a planned
+   one-shot Session gets no skill review; an epic's issue workers never
+   integrate (their Checkpoints stay unreferenced until flatten); a Session
+   that completes stops its background Subagents and leaves their Bindings
+   open; a finished Binding is final; a draft PR raises no `pr_ready` and is
+   not re-observed; CI is Linux-only (no macOS job) and the manual smoke run
+   uses the faux Provider, not a real model.
+
+### Open questions for the human
+
+1. **Dashboard/CLI parity for launch fields** (stories 46/48): should Tiers,
+   Workflow options, an `autoApproveFinal` toggle and per-Session timeouts
+   reach the Dashboard, and should the CLI gain `--project`, `--identity`,
+   `--tier`, `--options`, `--max-*`, `--token-budget` (which would also make
+   `--epic` usable)? Today they are API-level only.
+2. **First-run setup's Git identity step** (story 3) only reports and links to
+   `#/identities`; is that enough, or should the wizard create the identity?
+3. **Real-model verification**: nothing has ever called a real model, GitHub
+   or an SMTP server. The guide's fine-grained token permission names for
+   **Notifications** and the issue-**dependencies** endpoints are derived from
+   the endpoints only (marked "confirm in GitHub's UI") — please confirm them
+   with a real token, and decide whether a manual smoke run with a real model
+   should be recorded as a checklist.
+4. **macOS**: `scripts/v2/check-macos-overlay.sh` and seam 2 have never been
+   run inside a `podman machine`, and CI has no macOS job (the Testing
+   Decisions expected one).
+5. **One prompt sentence**: `src/sessions/environment-prompt.ts`'s
+   `## Waiting` section says "an Agent is bound to one pull request or issue
+   at a time"; with per-kind Bindings an epic's issue worker holds an issue
+   Binding and a pull-request Binding. R5 left the sentence as written because
+   the tuned compaction-threshold fixtures depend on the exact system-prompt
+   length — fix the wording (and re-tune the fixtures) only if you want it.
+6. **ADRs for two decisions that live elsewhere**: the overlay mount mechanism
+   (prototype findings) and the per-kind Binding rule (GLOSSARY + api.md) are
+   recorded but have no ADR. Should they be promoted?
+7. **Trust by prompt only**: is the textual Allowlist rule enough, or do you
+   want an enforced path (for example a read-only identity for planning, or
+   an audit of what Agents posted)?
+8. **Durability gaps to decide on**: a mention or GitHub notification written
+   while the daemon is down is missed after a restart (in-memory cursors);
+   should the notification cursor be persisted?
+9. **Retention policy**: should unused uploads be pruned, Environment images
+   garbage-collected and measured, and should the overview's cost read
+   `GET /api/usage` (today it sums the Sessions it lists)?
+10. **Project configuration**: one saved default set per Project today; do you
+    want several named launch configurations?
+11. **Skill proposals in the planned one-shot** (and children): add the
+    `reviewer_skill_review` state there or keep it one-shot-only?
+12. **Test-suite shape**: the suite is load-sensitive (the documented flaky
+    files are listed in the M4 summary; each is green alone at low load); R5
+    fixed two real races it exposed. Do you want the remaining timing waits
+    converted or budgets shortened so failures surface sooner?
+
+### Recommended next steps
+
+1. **CLI and Dashboard parity** for the launch fields (question 1) — the
+   single most-requested missing surface; it also unlocks `launch --epic`.
+2. **Verify on macOS** (question 4): run the overlay check and seam 2 inside a
+   `podman machine`, then add the macOS CI job.
+3. **Verify on real GitHub and with a real model** (question 3): confirm the
+   fine-grained token's permission names, follow `docs/v2/github-setup.md`
+   with a real bot account and branch protection, and record one real-model
+   smoke test as the checklist the Testing Decisions asked for.
+4. **Dashboard follow-through**: an epic field and epic panel on the Session
+   page, a Bindings page, `github.*` live events, a mention-handling log page,
+   a Tiers/options editor in the launch form.
+5. **Retention follow-ups**: prune unused uploads, an Environment-image
+   garbage collection and storage measurement, and the overview-cost decision
+   (question 9).
+6. **Harden the remaining residuals**: a durable mention/notification cursor,
+   a per-turn tool-call concurrency cap, a budget check before the response
+   instead of after, a test for `handoff-restart` inherited by a child Slot
+   and for compaction after a handoff within one request.
+7. **Housekeeping**: decide ADRs for the overlay mechanism and the per-kind
+   Binding (question 6); fix the `## Waiting` sentence with its fixture
+   re-tuning (question 5); consider scripting the acceptance demos (R1's
+   revisit item) on the pattern of `scripts/v2/smoke-run.mjs`.
+
+### Where the detail is
+
+- per-ticket findings, decisions and gotchas: [Decisions for human
+  review](#decisions-for-human-review) and [Notes for later
+  tickets](#notes-for-later-tickets);
+- the 109-story walk with code and test for each: R5's `SPEC traceability
+  (R5)` table under Decisions for human review;
+- known gaps and per-milestone revisit lists: [Milestone
+  summaries](#milestone-summaries) (M1–M4; M5 is ticket 34 + R5, whose gaps are
+  this report's);
+- how to run and verify: `README.md`, `docs/v2/smoke-test.md`,
+  `docs/v2/github-setup.md`, `docs/v2/api.md`.
+

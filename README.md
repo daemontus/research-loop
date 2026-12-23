@@ -454,7 +454,9 @@ a real service unit (`pat-a-mat install-service` is always pointed at a temporar
 directory).
 
 The temporary data directories go under the system temp folder (`os.tmpdir()`, which
-honours `TMPDIR`). The free space of that filesystem is the host's business, not the
+honours `TMPDIR`; pointing `TMPDIR` at a tmpfs makes the suite several times faster on
+a slow disk — 292 s at `/dev/shm` against 19m28s on the disk on this host, both green).
+The free space of that filesystem is the host's business, not the
 suite's: a test daemon is started with the test-only
 `PAT_A_MAT_TEST_DISK_GUARD_FREE_BYTES` cap (1 MiB, set by `test/helpers/daemon.ts`), so
 its **disk guard** cannot pause everything and refuse launches just because the temp

@@ -12,5 +12,5 @@
 - Write the final report in `PROGRESS.md`: what was built, deviations from the spec, open questions for the human, and a recommended next step list.
 
 **Acceptance criteria**
-- [ ] All tests pass from a fresh clone with documented setup steps.
-- [ ] `PROGRESS.md` has a final report that the human can read in five minutes.
+- [x] All tests pass from a fresh clone with documented setup steps.
+- [x] `PROGRESS.md` has a final report that the human can read in five minutes.
