@@ -20,12 +20,21 @@ who decides whether it is a command, and what a comment can cause at most once.
   Bindings for Binding events, and adds a **mention sweep**: the notifications
   API's own subjects whose repository a Project names (`MentionSource`: the
   repository, the login of the Git identity the Project names — the handle a
-  mention has to name — and that identity's token), whose issue comments are
-  read for comments naming that login. This is what lets an **unbound** issue's
-  mention in at all: a Binding target list can never name it. Like a Binding,
-  the first sweep of a resource only seeds its comment cursor. The same comment
-  can therefore arrive twice on a bound resource (the Binding's `comment` event
-  and the `mention` event); the Factory delivers it once (below).
+  mention has to name — and that identity's token), whose comments are read
+  for comments naming that login — the issue's or pull request's conversation
+  (`commentKind: "issue"`) and, for a pull request, its inline review comments
+  (`commentKind: "review"`; GitHub's issue and review comments share one id
+  space, so one cursor covers both). This is what lets an **unbound** issue's
+  mention in at all: a Binding target list can never name it. **What the first
+  sweep of a resource skips is bounded by the sweep's own first cycle** (the
+  clock at the first poll, not "the first time we look at the resource"): a
+  comment written before it was there before the Factory looked for mentions
+  and is not one; a comment written since is one — including the mention
+  whose notification brought the resource in. After that the cursor is the
+  comment id, as for a Binding. The same comment can therefore arrive twice on
+  a bound resource (the Binding's `comment` or `review_comment` event and the
+  `mention` event); the Factory skips the Binding event whose body names the
+  Project's bot handle and delivers it once (below).
 - **The bot handle is the Project's identity login.** A mention has to name the
   login of the Git identity the Project names — never some other stored
   identity — case-insensitively. A Project with no identity has no handle, so

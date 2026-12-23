@@ -7,7 +7,8 @@ launches in. Nothing here needs a GitHub App, a webhook or a phone call to
 GitHub support, and nothing in this guide was run against real GitHub: the code
 paths it describes are the ones `docs/v2/api.md` → "Git identities and Projects
 (ticket 30)", "Watching GitHub and the Binding (ticket 31)", "The planner
-Workflow (ticket 32)" and "Running an epic (ticket 33)" document, and the tests
+Workflow (ticket 32)", "Running an epic (ticket 33)" and "`@mention` commands
+(ticket 34)" document, and the tests
 prove them against the fakes this repository ships (section 8).
 
 ## 1. What pat-a-mat does on GitHub — and what it never does

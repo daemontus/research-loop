@@ -121,7 +121,7 @@ export const COMMANDS: readonly CliCommandSpec[] = [
         value: "<provider/model>",
         description: "the model every Agent of the Session runs on, e.g. faux/m1 (required)",
       },
-      { flag: "--workflow", value: "<name>", description: "the Workflow to run (default: one-shot, the only one this build has)" },
+      { flag: "--workflow", value: "<name>", description: "the Workflow to run (default: one-shot; this build also has planned-one-shot, multi-task, planner and epic-issue)" },
       { flag: "--environment", value: "<id>", description: "the id of the Environment to run in (default: the built-in `default`)" },
       {
         flag: "--source",

@@ -11,11 +11,12 @@ watch { "github": "pr", "ref": "https://github.com/<owner>/<repo>/pull/<n>" }
 ```
 
 `watch` is a control tool: call it as the only tool call in its turn. It does
-not end your turn and does not move the Session on — it binds you (the
-**Binding**) to the one pull request or issue you are responsible for, and the
-Factory watches it for you from then on. At most one Agent is bound to a pull
-request, so a pull request that already has an Agent is refused: report that
-instead of working on it.
+not end your turn and does not move the Session on — it binds you (a
+**Binding**) to the pull request or issue you name, and the Factory watches it
+for you from then on. An Agent holds one Binding per kind (at most one pull
+request and one issue), and at most one Agent is bound to a pull request or
+issue, so a resource that already has an Agent is refused: report that instead
+of working on it.
 
 ## Wait for what happens there
 

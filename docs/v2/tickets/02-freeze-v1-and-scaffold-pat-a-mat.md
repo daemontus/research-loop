@@ -16,9 +16,9 @@
 - Add a minimal CI workflow (GitHub Actions, Linux) that runs both the v2 tests and the v1 tests. It cannot run here; just make it correct.
 
 **Acceptance criteria**
-- [ ] The v1 tests pass from `v1/`, and the v1 README states the new invocation path.
-- [ ] `pat-a-mat serve` starts, refuses requests without the token, and answers the health check with the token.
-- [ ] The dashboard shell loads in a browser via the daemon.
-- [ ] Both test suites pass with one command each.
-- [ ] The root README briefly describes pat-a-mat and links to `v1/`.
+- [x] The v1 tests pass from `v1/`, and the v1 README states the new invocation path.
+- [x] `pat-a-mat serve` starts, refuses requests without the token, and answers the health check with the token.
+- [x] The dashboard shell loads in a browser via the daemon.
+- [x] Both test suites pass with one command each.
+- [x] The root README briefly describes pat-a-mat and links to `v1/`.
 

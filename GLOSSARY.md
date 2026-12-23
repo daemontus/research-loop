@@ -145,7 +145,7 @@ An **Agent**'s subscription to a GitHub pull request or issue.
 _Avoid_: monitor, follow
 
 **Binding**:
-The link between an **Agent** and the single pull request or issue it is responsible for.
+The link between an **Agent** and the single pull request or issue it is responsible for. An **Agent** holds one **Binding** per kind: at most one to a pull request and at most one to an issue.
 _Avoid_: attachment, ownership
 
 **Allowlist**:

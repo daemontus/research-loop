@@ -271,10 +271,14 @@ export interface EpicHost {
  * froze, `integrate` of an integrated Checkpoint changes nothing, installing a
  * Session skill that is already there is a no-op).
  *
- * Every member that does something to the Session returns a Promise and should
- * be awaited in a transition; `log` is the one synchronous call (a daemon log
- * line, not an effect). `validateSkillProposal` and `validateSubagentProposal`
- * take the raw arguments of the control tool call, as the model passed them.
+ * Every member that changes the Session returns a Promise and should be
+ * awaited in a transition (`checkpoint`, `integrate`, `deleteNotes`,
+ * `installSkill`, `savePlan`, `saveIssueSet`, `runSubagent`, `runSubagents`);
+ * the checks, the reads and starting background children are synchronous
+ * (`log`, `options`, `limits`, `epic`, `skillLookup`, `validateSkillProposal`,
+ * `validateSubagentProposal`, `startSubagents`, `subagentOutcomes`).
+ * `validateSkillProposal` and `validateSubagentProposal` take the raw
+ * arguments of the control tool call, as the model passed them.
  */
 export interface WorkflowHost {
   /**

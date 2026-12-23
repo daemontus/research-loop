@@ -26,7 +26,8 @@ one file.
 
 Everything a Workflow imports is exported by `src/workflows/index.ts`. The
 table names every export and where this guide explains it; the built-ins
-(`one-shot.ts`, `planned-one-shot.ts`, `multi-task.ts`) import from it too.
+(`one-shot.ts`, `planned-one-shot.ts`, `multi-task.ts`, `planner.ts`,
+`epic-issue.ts`) import from it too.
 
 | Export | What it is |
 | --- | --- |
@@ -302,9 +303,13 @@ transcripts.
 
 Everything that touches the Sandbox store or the Skill library goes through
 `host` (the `WorkflowHost` in `src/workflows/types.ts`, re-exported from
-`src/workflows/index.ts`). **Every effect returns a Promise — await it in the
-transition** — except `log`, which is a synchronous daemon log line and not an
-effect:
+`src/workflows/index.ts`). **What changes the Session returns a Promise —
+await it in the transition:** `checkpoint`, `integrate`, `deleteNotes`,
+`installSkill`, `savePlan`, `saveIssueSet`, `runSubagent` and `runSubagents`.
+The checks, the reads and starting background children are synchronous:
+`host.log`, `host.options`, `host.limits`, `host.epic.*`, `skillLookup`,
+`validateSkillProposal`, `validateSubagentProposal`, `startSubagents` and
+`subagentOutcomes`.
 
 | Effect | What it does |
 | --- | --- |
@@ -395,9 +400,10 @@ Every Agent also has the **`watch` control tool**
 - **It is legal in every state, for every Role**, and it is the only tool call
   in its turn — the same alone-in-turn rule as any control tool.
 - **It hands nothing over and it does not end the turn.** The Factory reads the
-  reference, stores the **Binding** (one per Agent, at most one Agent per pull
-  request or issue) and returns the tool result; the Agent goes on in the same
-  turn, normally with `wait { "for": ["github_comment", "github_review",
+  reference, stores the **Binding** (one Binding per kind per Agent — at most
+  one pull request Binding and one issue Binding — and at most one Agent per
+  pull request or issue) and returns the tool result; the Agent goes on in the
+  same turn, normally with `wait { "for": ["github_comment", "github_review",
   "github_ci", "github_state"] }`. A Workflow's `validate` and `transition` are
   never called for it.
 - **Its refusals are `Correction:`s** — no Git identity, a malformed reference,

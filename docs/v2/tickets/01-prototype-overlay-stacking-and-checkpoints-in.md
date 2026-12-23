@@ -22,9 +22,9 @@ Record findings in `docs/v2/prototypes/01-overlay.md`. Cover:
 Also write `scripts/v2/check-macos-overlay.sh`, which the human will run inside a macOS `podman machine` to repeat the key checks there. It is not run in this session.
 
 **Acceptance criteria**
-- [ ] The prototype runs end to end on this host under rootless Podman, and its steps can be re-run with one command.
-- [ ] Each mechanism listed above is demonstrated with observable output (file contents seen from inside containers).
-- [ ] `docs/v2/prototypes/01-overlay.md` contains a verdict and every deviation from ADR-0003 the later tickets must respect.
-- [ ] The macOS check script exists and is documented, but is not run here.
-- [ ] If rootless Podman is not usable on the host, the goal is aborted and the reason is reported, because nearly every later ticket depends on it.
+- [x] The prototype runs end to end on this host under rootless Podman, and its steps can be re-run with one command.
+- [x] Each mechanism listed above is demonstrated with observable output (file contents seen from inside containers).
+- [x] `docs/v2/prototypes/01-overlay.md` contains a verdict and every deviation from ADR-0003 the later tickets must respect.
+- [x] The macOS check script exists and is documented, but is not run here.
+- [x] If rootless Podman is not usable on the host, the goal is aborted and the reason is reported, because nearly every later ticket depends on it.
 

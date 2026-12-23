@@ -32,8 +32,9 @@ export function watchControlTool(): ControlToolSpec {
     description:
       "Bind yourself to the GitHub pull request or issue you are responsible for. Give the kind (`pr` or `issue`) " +
       "and a reference: the whole URL (https://github.com/<owner>/<repo>/pull/<n> or .../issues/<n>), " +
-      "`<owner>/<repo>#<n>`, or `#<n>` inside a Project. An Agent is bound to one pull request or issue at a time, " +
-      "and at most one Agent to a pull request. Once you are bound, the Factory watches it for you: comments, " +
+      "`<owner>/<repo>#<n>`, or `#<n>` inside a Project. An Agent holds one Binding per kind — at most one pull " +
+      "request and at most one issue at a time — and at most one Agent is bound to a pull request or issue. Once " +
+      "you are bound, the Factory watches it for you: comments, " +
       "reviews, CI results and its being merged or closed reach you as wake messages when you `wait` for the " +
       "`github_*` event kinds. Never poll GitHub in a loop of `bash` calls. Watching changes nothing of the " +
       "Session's state and does not end your turn: you go on, normally with `wait`. It must be the only tool call " +

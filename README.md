@@ -37,13 +37,20 @@ repository root.
 - **Node.js 22.18 or newer** (developed and tested on Node 26). The daemon is strict
   TypeScript that Node runs directly by stripping types — there is no build step and no
   bundler for it.
-- **rootless Podman** for the **Container** each **Agent**'s tools run in (the end-to-end tests
-  build one small Debian **Environment** image and start real Containers).
+- **rootless Podman** for the **Container** each **Agent**'s tools run in. It needs
+  `fuse-overlayfs` and `/dev/fuse`, a subordinate uid/gid range in `/etc/subuid` and
+  `/etc/subgid`, and a writable runtime directory (`$XDG_RUNTIME_DIR` or one passed
+  explicitly). The Dashboard's first-run setup checks each of these and says how to fix
+  what is missing; `.github/workflows/ci.yml` has the exact Ubuntu commands
+  (`apt-get install -y podman fuse-overlayfs`, `usermod --add-subuids … --add-subgids …`,
+  a runtime directory). The end-to-end tests build small Debian images on the first run
+  (one pull of `debian:stable-slim` and `hello-world`, then no network) and start real
+  **Containers**.
 
 ## Install
 
 ```bash
-npm install
+npm install              # or `npm ci`, which installs the lockfile exactly as CI does
 npm run build            # builds the Dashboard into dist/web (npm test does this too)
 
 # optional: put `pat-a-mat` on your PATH
@@ -77,10 +84,11 @@ setup state and the service file `install-service` writes:
 3. `$XDG_DATA_HOME/pat-a-mat`;
 4. `~/.local/share/pat-a-mat`.
 
-The daemon writes only inside it: `factory.db`, `token` and `secrets.json` (both mode
-`0600`), `environments/`, `helpers/`, `sessions/`, `skills/`, `uploads/`, `exports/`,
-`logs/` and `tmp/`. The only things that live elsewhere are Podman's own storage and one
-short-lived build lock file in the system temp folder.
+The daemon writes only inside it: `factory.db` (and its `-wal`/`-shm` files), `token` and
+`secrets.json` (both mode `0600`), `daemon.running` (the running marker that lets the next
+start notice a crash), `agent-definitions/`, `environments/`, `helpers/`, `sessions/`,
+`skills/`, `uploads/`, `exports/`, `logs/` and `tmp/`. The only things that live elsewhere
+are Podman's own storage and one short-lived build lock file in the system temp folder.
 
 ### Install the service
 
@@ -172,11 +180,13 @@ page** (a windowed list loaded in pages by cursor, streaming live). A one-shot S
 opens straight to its Agent's transcript. Updates arrive over the page's one WebSocket,
 with a subscription per view. The shell also subscribes to the `inbox` view, so the
 needs-you badge, the owner-notice banner and browser notifications reach every page. It
-launches a Session with a prompt (typed, or loaded from a prompt file), a model, an
-**Environment**, **Skills**, **Secret** grants, recipients and a **Sandbox** source; it
-takes the **Final approval**, exports the **Sandbox** as a tar download, and has an
-**Inbox** page, a **Usage** page and **Providers**, **Secrets**, **Environments**,
-**Skills** and **Settings** pages.
+launches a Session with a prompt (typed, or loaded from a prompt file), a model, a
+**Workflow** with per-**Slot** **Agent definition**s, an **Environment**, **Skills**,
+**Secret** grants, recipients, tree limits, a token budget, a **Sandbox** source and a
+**Project**; it takes the **Final approval**, exports the **Sandbox** as a tar download,
+and has **Inbox**, **Usage**, **Agent definitions**, **Providers**, **Secrets**,
+**Environments**, **Skills**, **Projects**, **Git identities** and **Settings** pages
+(plus the first-run setup flow).
 
 A Session is not deleted for being old: the overview and the Session page offer the three
 retention actions — **archive** (free its Layers, keep the record), **delete** (drop the
@@ -430,11 +440,15 @@ cd v1 && npm install && npm test    # frozen v1: 229 tests
 `npm test` at the root runs Node's own test runner over the TypeScript tests. The
 end-to-end tests start a real `pat-a-mat serve` on a free port with a temporary data
 directory, run real rootless Podman **Containers**, and use pi-ai's faux provider — no
-real LLM, no API keys. The run's global setup (`test/global-setup.ts`) builds the two
-images a run needs — the default **Environment** image and the nested-Podman base image
-(Debian with Podman, plus the saved `hello-world` image the nested test loads offline) —
-and its teardown removes what the test run created, so Podman is left as it was found.
-The teardown also fails the run if the machine's real service directories
+real LLM, no API keys. The run's global setup (`test/global-setup.ts`) builds the three
+images a run needs — the default **Environment** image, the nested-Podman base image
+(`localhost/pat-a-mat/nested-base:1`: Debian with Podman, plus the saved `hello-world`
+image the nested test loads offline) and the GitHub tests' base image
+(`localhost/pat-a-mat/git-base:1`: Debian with `git`; the tests add their scripted fake
+`gh` on top) — and its teardown removes what the test run created, so Podman is left as
+it was found. The first run pulls `debian:stable-slim` and `hello-world` from the network
+once; after that the suite needs no network. The teardown also fails the run if the
+machine's real service directories
 (`~/.config/systemd/user`, `~/Library/LaunchAgents`) changed: no test installs or enables
 a real service unit (`pat-a-mat install-service` is always pointed at a temporary
 directory).
@@ -518,34 +532,55 @@ npm run dev:web          # Vite dev server for the Dashboard, proxying /api to p
 bin/pat-a-mat.ts         the pat-a-mat command (serve and the client commands)
 src/cli.ts               the command dispatch, help and serve
 src/cli/                 the command table (spec.ts), the parser and help (parse.ts), the API client
-                         (client.ts), the client commands (commands.ts) and their errors (errors.ts)
-src/schema.ts            shared typebox schemas (health, API errors, Sessions, Agents, transcripts)
+                         (client.ts), the client commands (commands.ts), install-service (service.ts)
+                         and the CLI's errors (errors.ts)
+src/schema.ts            shared typebox schemas (health, API errors, Sessions, Agents, transcripts, events)
 src/version.ts           package name and version
-src/daemon/              the Factory daemon: HTTP API, WebSocket events, token auth, SQLite store, static Dashboard
-src/sessions/            the Session manager, the control-tool binder, the pause gate, the idle monitor and
-                         the Cache path views
-src/workflows/           the Workflows: the generic engine, the registry, one-shot, planned one-shot
-                         and the Plan's model (src/workflows/plan.ts)
+src/errors.ts            FactoryError and the error codes every layer shares
+src/daemon/              the Factory daemon: HTTP API, WebSocket events, token auth, SQLite store
+                         (store.ts, migrations in order), static Dashboard, the running marker
+src/sessions/            the Session manager, the control-tool binder, the pause gate, the idle
+                         monitor, the human-message and wait/event-bus seams, the Cache path views,
+                         the handoff replay and the tree limits
+src/workflows/           the Workflows: the generic engine, the authoring API (index.ts), the registry,
+                         one-shot, planned one-shot with the Plan model (plan.ts), multi-task with
+                         Subagents (multi-task.ts), planner with the issue-set model (issue-set.ts)
+                         and epic-issue (one issue of an epic)
+src/agents/              Agent definitions: the Markdown files, their parser and the bundled ones
 src/runtime/             the AgentRuntime seam and its pi-agent-core implementation
 src/models/              model strings, the faux Provider and its scripted turns
 src/providers/           Provider catalog, records, model discovery and Provider limits
-src/secrets/             the owner-only secrets file (mode 0600)
-src/sandbox/             the layered Sandbox store, its sources and the deterministic tar
+src/secrets/             the owner-only secrets file (mode 0600), redaction and per-exec env injection
+src/sandbox/             the layered Sandbox store, its sources, the deterministic tar, the .gitignore
+                         matcher, the git hazard scan and crash cleanup
 src/settings.ts          the Operator's settings (the Import roots, the idle grace, the disk guard, SMTP)
-src/service/             the service file: the systemd user unit, the launchd agent and install-service's install step
+src/storage/             disk measurement (GET /api/storage) and the disk guard
+src/service/             the service file: the systemd user unit, the launchd agent and install-service's step
 src/setup/               the first-run setup: the Podman check and what a fresh data directory still needs
 src/uploads.ts           uploaded archives waiting for the launch that consumes them
 src/container/           the ContainerRuntime seam and its rootless Podman implementation
 src/environments/        Environments: records, image builds, harness helpers, the default Environment
-src/tools/               the generic tools (bash, read_file, list_dir, grep, write_file, edit_file, read_image)
-src/transcripts/         append-only JSONL transcripts per Agent
+src/skills/              the Skill library, the skills.sh CLI seam and the bundled `github` skill
+src/compaction/          the Compaction framework and its four strategies (truncation, threshold-summary,
+                         triage-walk, handoff-restart)
+src/github/              the GitHub API client, the credential helper, polling and fake EventSources,
+                         `watch`'s texts and the `@mention` parser
+src/projects/            Projects and their defaults
+src/notifications/       notification records and text, recipients, the SMTP/JSONL mail transports
+src/usage/               token counts, the estimated cost and the usage rollups
+src/jobs/                Background Jobs: the runner script, the log caps and the watcher
+src/epic/                an epic's issue graph: the label, the blocked_by edges and the startable waves
+src/tools/               the generic tools (bash, read_file, list_dir, grep, write_file, edit_file,
+                         read_image) and the Job tools (job_status, job_output, job_kill)
+src/transcripts/         append-only JSONL transcripts per Agent and the page index
 src/util/                small shared helpers (child processes)
 web/                     the Dashboard (React + Vite), built to dist/web
-test/                    node --test suites over TypeScript
+test/                    node --test suites over TypeScript, its helpers and the global setup/teardown
 scripts/v2/              v2 tooling: the ticket 01 Overlay prototype, the glossary check, the smoke run,
                          the compaction comparison harness (compare-compaction.ts) and its fixture
 docs/                    specification, ADRs, the API reference, protocol, tickets, progress log
 v1/                      frozen previous implementation
+.github/workflows/ci.yml Linux CI: install, build, typecheck, both test suites
 ```
 
 ## Continuous integration

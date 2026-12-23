@@ -24,6 +24,10 @@ starts again, and pause, resume and abort are part of the API. Read
 [Durable conversations and restarts](#durable-conversations-and-restarts)
 before working on anything that touches them.
 
+The store's schema version is **`SCHEMA_VERSION` 26** (`src/daemon/store.ts`):
+migrations run forward automatically when a daemon opens a data directory, and
+the later sections of this page name the migration each ticket added.
+
 ## Auth
 
 Every `/api/*` request — the health check included — needs the Factory's token
@@ -111,18 +115,26 @@ Body `LaunchSessionRequest`:
 | Field | Type | Notes |
 | --- | --- | --- |
 | `prompt` | string, min length 1 | the task to carry out (a prompt file is just text: the launch form reads it into this field) |
-| `model` | string, min length 1 | `<provider>/<model>`, e.g. `faux/m1` |
-| `workflow` | `"one-shot"` (optional) | the Workflow to run (`one-shot`, `planned-one-shot`, `multi-task`); `GET /api/workflows` lists the built-ins |
+| `model` | string, min length 1 (optional in a Project with a default) | `<provider>/<model>`, e.g. `faux/m1`; may be left out when the launch names a Project whose `model` is set (ticket 30) |
+| `workflow` | `WorkflowName` (optional) | the Workflow to run — `one-shot` (the default), `planned-one-shot`, `multi-task`, `planner` or `epic-issue`; `GET /api/workflows` lists the built-ins |
 | `bindings` | object, one `SlotBinding` per Slot (optional) | which Agent definition fills each Slot, with optional per-Slot `model`, `environment` and `skills` (ticket 18, below). A Slot without a binding falls back to the Workflow's `defaultBindings`; a Slot with neither is `400 missing_slot_binding` |
 | `tiers` | array of `Tier` (optional, max 20) | named alternative Slot binding sets (ticket 20, below): `{ name, bindings: { <slotId>: { definition?, model?, environment?, skills? } } }` an orchestrator picks by name for a Subagent |
 | `options` | object, `{ <name>: boolean }` (optional) | **Workflow options** (ticket 21): a named switch the chosen Workflow declares (`GET /api/workflows` lists them; the multi-task Workflow's is `orchestratorWrites`). An option the Workflow does not declare, a value that is not a boolean, or any option on a Workflow that declares none is `400 invalid_request` before anything is created. `Session.options` holds the effective set (declared defaults with the launch's values applied) |
+| `project` | string, a Project id (optional) | the **Project** the Session launches in (ticket 30, below): its defaults fill what the launch leaves out, and an issue as the whole prompt is read against it |
+| `identity` | string (a Git identity id) or `null` (optional) | the **Git identity** the Session's Agents act as (ticket 30); `null` means no identity even when the Project names one |
+| `epic` | string (optional) | an **epic**'s slug or its whole `epic/<slug>` GitHub label (ticket 33, below): a `multi-task` launch that reads the epic's open issues and their `blocked_by` graph from GitHub; refused on any other Workflow |
 | `autoApproveFinal` | boolean (optional, default `false`) | `true` skips waiting for Final approval |
 | `source` | `SandboxSourceSpec` (optional, default `{ "kind": "empty" }`) | where the new Sandbox's bottom Layer comes from (below) |
 | `environment` | string (optional, default `"default"`) | the id of the **Environment** the Session runs in when a Slot binding and its definition name none (ticket 08; per-Slot since ticket 18, below) |
 | `secrets` | string[] (optional, default `[]`) | the **names** of the **Secrets** granted to the Session (ticket 09, below) |
 | `skills` | string[] (optional, default `[]`) | the **names** of the **Skills** installed into the Session's `/skills` view before its Agents start (ticket 10); they apply to every Slot (ticket 18) |
+| `recipients` | string[] (optional, max 20) | the email addresses the Session's notifications go to (ticket 15, below) |
+| `limits` | `SessionLimitsRequest` (optional) | the tree limits (ticket 22, below): `maxDepth`, `maxConcurrentActiveAgents`, `maxTotalSpawned`, `maxReviewRejections`; `null` = unlimited, absent = the daemon's default |
+| `tokenBudget` | integer ≥ 1 or `null` (optional) | the token budget (ticket 22, below); absent or `null` = none |
 
-Unknown fields are rejected (`invalid_request`).
+Unknown fields are rejected (`invalid_request`). The six later fields above
+(`project`, `identity`, `epic`, `recipients`, `limits`, `tokenBudget`) have
+their own sections below, under the ticket that added them.
 
 `201` `Session`, with `Location: /api/sessions/{id}`. The Session is stored and
 returned at once; its Workflow then runs in the daemon and the `status` moves
@@ -349,28 +361,43 @@ content byte for byte.
 | Field | Type | Notes |
 | --- | --- | --- |
 | `id` | string | `ses_` + 12 hex characters |
-| `workflow` | `"one-shot"` or `"planned-one-shot"` | the Workflow the Session runs (ticket 18; the planned one is ticket 19) |
-| `prompt` | string | what the Operator asked for |
-| `model` | string | the model every Agent of the Session runs on |
+| `workflow` | `WorkflowName` | `one-shot`, `planned-one-shot`, `multi-task`, `planner` or `epic-issue` (tickets 18, 19, 20, 32, 33) |
+| `prompt` | string | what the Operator asked for (or the composed text of an issue-URL prompt, ticket 30) |
+| `model` | string | the launch's model; each Agent's own `model` is its Slot's effective model (ticket 18) |
+| `project` | string or null | the id of the Project the Session was launched in (ticket 30) |
+| `identity` | string or null | the id of the Git identity the Session's Agents act as (ticket 30) |
 | `autoApproveFinal` | boolean | |
-| `status` | `SessionStatus` | `worker_working`, `reviewer_reviewing`, `reviewer_skill_review`, `awaiting_final_approval`, `completed`, `failed`, `aborted`; a planned one-shot Session adds `worker_planning`, `reviewer_plan_review`, `worker_task`, `reviewer_task_review` and `reviewer_amendment_review` (ticket 19) |
+| `status` | `SessionStatus` | the current Workflow state — one-shot: `worker_working`, `reviewer_reviewing`, `reviewer_skill_review`; planned one-shot: `worker_planning`, `reviewer_plan_review`, `worker_task`, `reviewer_task_review`, `reviewer_amendment_review`; multi-task: `orchestrator_working` (and its reviewer's `reviewer_reviewing`); an epic's issue workers: `issue_working`, `issue_reviewing`, `issue_pull_request`; planner: `planner_planning`, `reviewer_issue_review`, `planner_creating`; then `awaiting_final_approval`, `completed`, `failed`, `aborted` (complete list in `SessionStatus`, `src/schema.ts`) |
 | `paused` | boolean | `true` while the Session is paused: no Agent of it starts a new model request |
-| `environment` | string | the id of the Environment the Session runs in (ticket 08) |
+| `pauseReason` | `operator` \| `disk_guard` \| `token_budget` \| `review_limit` \| null | why it is paused (ticket 15; the last two are ticket 22's) |
+| `recipients` | string[] | the email addresses its notifications go to (ticket 15) |
+| `archived`, `archivedAt` | boolean, date-time or null | the Session was archived and when (ticket 14) |
+| `finishedAt` | date-time or null | when it first reached a terminal status (ticket 14) |
+| `environment` | string | the id of the Environment the Session runs in — the first Slot's (ticket 08, per-Slot since ticket 18) |
 | `image` | string or null | the Environment image reference the Session ran in (`null` only for a Session recorded before ticket 08) |
 | `secrets` | string[] | the names of the Secrets granted to the Session (ticket 09) |
 | `skills` | `SessionSkill[]` | the skills installed into the Session's `/skills` view, `{ name, contentHash }` each (ticket 10) |
-| `plan` | `Plan` or null | the Plan of a planned one-shot Session, with a status per task (ticket 19); `null` for a Workflow with no Plan and until the worker's first `begin_plan` |
 | `error` | string or null | why the Session failed |
+| `usage` | `UsageTotals` | requests, unpriced requests, tokens and estimated cost (ticket 13) |
 | `createdAt`, `updatedAt` | date-time | |
-| `agents` | `AgentSummary[]` | in Slot order |
+| `bindings` | `ResolvedSlotBinding[]` | the resolved Slot bindings, in Slot order (ticket 18; per-Slot `compaction` since ticket 26) |
+| `options` | `Record<string, boolean>` | the Workflow options in effect (ticket 21) |
+| `limits` | `SessionLimits` | the effective tree limits (ticket 22) |
+| `tokenBudget` | integer or null | the token budget (ticket 22) |
+| `plan` | `Plan` or null | the Plan of a planned one-shot Session (ticket 19) |
+| `issueSet` | `IssueSet` or null | the issue set of a planner Session (ticket 32) |
+| `epic` | `Epic` or null | the epic graph an epic run read at launch (ticket 33) |
+| `tiers` | `Tier[]` | the Tiers defined at launch (ticket 20) |
+| `subagents` | `Subagent[]` | every Subagent of the tree (ticket 20; the record's fields are in "Multi-task, Subagents and Tiers") |
+| `agents` | `AgentSummary[]` | the Session's own Agents, in Slot order (a Subagent's Agents are on `Subagent.agents`) |
 
-(Later tickets added more Session fields, documented in their own sections:
-`usage` (ticket 13), `archived` / `archivedAt` / `finishedAt` (ticket 14),
-`pauseReason` / `recipients` (ticket 15) and `bindings` (ticket 18).)
-
-`AgentSummary`: `id` (`agt_` + 8 hex), `sessionId`, `slot` (`worker`,
-`reviewer`), `role` (`worker`, `reviewer`), `model`, `status` (`idle`,
-`queued`, `working`, `done`, `failed`), `createdAt`, `updatedAt`.
+`AgentSummary`: `id` (`agt_` + 8 hex), `sessionId`, `slot` (the Slot id —
+`worker`, `reviewer`, `orchestrator`, `planner`, …), `role` (`worker`,
+`reviewer`, `orchestrator`, `planner`), `model`, `status` (`idle`, `queued`,
+`waiting`, `working`, `done`, `failed`), `container` (`running` or `stopped`,
+ticket 12), `usage` (`UsageTotals`, ticket 13), `createdAt`, `updatedAt`.
+A nested Agent's `id` is deterministic from the Session id and its key
+(`<subagentId>.<slot>` is its key, ticket 20).
 
 `queued` is ticket 05's visible wait: the Agent wants to make a model request
 and a **Provider limit** holds it back — the concurrency semaphore of its
@@ -616,8 +643,9 @@ notifications are emailed to.
   returned by `GET /api/sessions`, `GET /api/sessions/{id}` and every `session`
   event, so recovery keeps exactly the recipients the Session was launched
   with. Emails go to **exactly** those addresses.
-- Ticket 30 adds Project defaults in front of this; nothing else pre-fills it
-  today.
+- Since ticket 30 a Project's `recipients` are used when the launch names none
+  (the launch's list wins, then the Project's, then the Operator's address);
+  nothing else pre-fills it.
 
 `Session` also gained `pauseReason` (ticket 15): `operator` when the Operator
 paused it, `disk_guard` when the disk guard did, `token_budget` when ticket 22
@@ -2848,7 +2876,8 @@ and default bindings:
         { "id": "worker", "role": "worker", "name": "Worker" },
         { "id": "reviewer", "role": "reviewer", "name": "Reviewer" }
       ],
-      "defaultBindings": { "worker": "worker", "reviewer": "reviewer" }
+      "defaultBindings": { "worker": "worker", "reviewer": "reviewer" },
+      "options": []
     },
     {
       "name": "planned-one-shot",
@@ -2857,7 +2886,8 @@ and default bindings:
         { "id": "worker", "role": "worker", "name": "Worker" },
         { "id": "reviewer", "role": "reviewer", "name": "Reviewer" }
       ],
-      "defaultBindings": { "worker": "worker", "reviewer": "reviewer" }
+      "defaultBindings": { "worker": "worker", "reviewer": "reviewer" },
+      "options": []
     }
   ]
 }
@@ -2866,7 +2896,12 @@ and default bindings:
 There is no route to create or edit a Workflow: workflows are code. This
 build ships five — `one-shot`, `planned-one-shot`, `multi-task`, `planner` and
 `epic-issue` (ticket 33: one issue of an epic, one pull request) — and the
-response lists them in that order.
+response lists them in that order. Every `WorkflowInfo` also has `options`:
+an array (empty for the Workflows that declare none) of
+`{ name, type, default, description, slots }`, where `slots` names the Slots
+whose overlay the option changes — `multi-task`'s is
+`{ "name": "orchestratorWrites", "type": "boolean", "default": false, "description": "…", "slots": ["orchestrator"] }`
+(ticket 21).
 
 ### Agent definitions
 
@@ -3104,7 +3139,9 @@ nothing enters the Sandbox. The reviewer gets a fresh read-only view of the
 current stack beside its Notes.
 
 **Refusals** are `Correction:` tool results and change nothing: an unknown
-child Workflow, a blank `brief`, a Tier this Session does not define, a child
+child Workflow, a blank `brief`, a Tier this Session does not define (the
+Factory's tier resolution raises `unknown_tier` for it, which the proposal
+check turns into the `Correction:`), a child
 Slot whose definition cannot be resolved or has the wrong Role, an Environment
 without an image, an unknown skill, a malformed model, a blank `summary` or
 `report`, the wrong Role, a tool not legal in the state, or a control tool
@@ -3431,9 +3468,10 @@ what the combined result is.
   and `purge` remove it with the Session's directory.
 - New `Session` field: `options`. New `WorkflowInfo` field: `options`. New
   `SubagentOutcome` field: `conflictReport`.
-- The Dashboard's Subagent tree (ticket 20) shows siblings as they are: nodes
-  with the same `parent` (`""` for the orchestrator's children), each with its
-  `data-status`, `data-tier`, `data-integration` and conflict paths, live over
+- The Dashboard's Subagent tree (tickets 20/21) shows siblings as they are:
+  nodes with the same `parent` (`""` for the orchestrator's children), each
+  carrying its `data-status`, `data-integration` (the integration cell lists
+  any conflict paths), and its Tier as the `subagent-tier` badge, live over
   the page's `session` events.
 
 ## Tree limits and the token budget (ticket 22)
@@ -5406,7 +5444,8 @@ watch { "github": "pr" | "issue", "ref": "<reference>" }
 | a Workflow declares it | no — a Workflow never sees it |
 
 An **accepted** call returns one text: what it is watching, that it is bound to
-it (one Binding per Agent, at most one Agent per pull request), that polling in
+it (an Agent is bound to one pull request — or one issue — at a time, and at
+most one Agent to a pull request or issue), that polling in
 `bash` is not the way, and the `wait { "for": ["github_comment", …] }` call to
 make. A draft pull request says it is not ready for review yet; an already
 merged or closed one says the Binding is already finished.
@@ -5446,10 +5485,10 @@ already existed, and the same error codes as the table above).
 
 - `(host, owner, repo, kind, number)` — **at most one Agent per pull request**
   (and per issue), across every Session. GLOSSARY defines a Binding as the link
-  to "the single pull request **or issue**", so the constraint covers an issue
-  as well as a pull request. A second Binding is `409 already_bound`. The rows
-  cascade with their Session, so a deleted Session frees its pull request again;
-  an archive keeps them;
+  to "the single pull request **or issue**" an Agent is responsible for, so the
+  constraint covers an issue as well as a pull request. A second Binding is
+  `409 already_bound`. The rows cascade with their Session, so a deleted
+  Session frees its pull request again; an archive keeps them;
 - `(sessionId, agent, kind)` — **one Binding per kind per Agent** (ticket 33):
   an Agent holds at most one pull request Binding and at most one issue
   Binding (`409 agent_already_bound` for a second one of the same kind). An
@@ -5590,7 +5629,7 @@ draft raises nothing: `watch`'s accepted text says so.
   the Agent submits, a **second Binding to the same pull request is rejected**
   (a `Correction:` in the tool and `409 already_bound` over `createBinding`), the
   refusals (no identity, malformed reference, wrong kind), one Binding per
-  Agent, and a draft pull request raising no `pr_ready`.
+  kind per Agent, and a draft pull request raising no `pr_ready`.
 - `test/github-watch-e2e.test.ts` — seam 1 end to end with a real daemon, real
   rootless Podman, the git HTTP remote and the scripted fake `gh`: the Agent
   opens a pull request, binds it, waits, is woken by an untrusted review
@@ -6383,13 +6422,14 @@ Project's identity neither gets a mention twice nor misses one.
   change once a Workflow needs it.
 - **More than one bundled skill**: the Factory seeds exactly one (`github`,
   ticket 30) and `BUNDLED_SKILLS` in `src/skills/service.ts` is the list a
-  later ticket adds to.
-- **Projects, GitHub** and the rest of the Dashboard (tickets 16, 17, 30–34).
-  Ticket 11's three levels (`#/`, `#/sessions/{id}`, `#/sessions/{id}/agents/{slot}`)
-  and the configuration pages of Environments, Secrets (ticket 09), Skills
-  (ticket 10), Providers, usage and cost (ticket 13), disk and retention
-  (ticket 14) and the needs-you inbox (ticket 15) are here; the CLI, the service
-  install and the GitHub integration are later tickets.
+  later change adds to.
+- **A final-approval toggle and timeouts in the Dashboard launch form**: the
+  form's collapsed **Advanced options** panel holds the tree limits and the
+  token budget (ticket 22), and each Slot's compaction strategy, model and
+  options sit in the Slot binding section (ticket 26); there is no
+  `autoApproveFinal` checkbox (the API's `autoApproveFinal` and the CLI's
+  `--auto-approve` set it), and no per-Session timeout field — a `wait` takes
+  its own `timeout` per call and the idle grace is a Factory Setting.
 - **An API route or a Dashboard page for handled mentions**: every mention is a
   row in the store (`mention_commands`: the comment's id, what came of it, the
   Session it started or was routed to and the reply posted) and a line in the

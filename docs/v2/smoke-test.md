@@ -184,9 +184,12 @@ The page lists four steps, and the ones you can do here are done in order:
    Success: "An Environment is built: Sessions can run in it." This is the
    first pull of `debian:stable-slim` (a few seconds, the only network access
    in the whole smoke run).
-4. **Add a Git identity (optional)** — there is nothing to fill in yet: the
-   step says the Git identity arrives with the GitHub integration and Projects
-   (ticket 30).
+4. **Add a Git identity (optional)** — the step is **done** as soon as one
+   exists, and its panel links to the **Git identities** page (`#/identities`),
+   where the first one is made: a bot login, its token Secret and the token
+   itself (write-only). A Factory runs Sessions fine without one, so the step
+   never holds the flow back — press **Finish setup** and add it when you need
+   GitHub (`docs/v2/github-setup.md`).
 
 Press **Finish setup**. Success: the page lands on the overview (`#/`) with
 the launch form and "No Sessions yet. Launch one above."

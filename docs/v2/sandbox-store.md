@@ -236,11 +236,20 @@ paths. Integrating a Checkpoint that is already in the stack is `applied` and
 changes nothing.
 
 **Cache paths and `.gitignore`** (ADR-0003: they never take part in
-Integration): ticket 08 owns Cache paths and ticket 21 owns `.gitignore`
-handling. The store provides the hook — `exclude: (path) => boolean` keeps
-paths out of the Conflict check — and ticket 06 uses none. Dropping gitignored
-files at integration, and reading Cache paths from the Environment, are ticket
-08/21 work; `integrate` does not yet do either.
+Integration): the store provides the hook — `exclude: (path) => boolean` keeps
+paths out of the Conflict check **and** out of the Layer an Integration adds —
+and the Factory passes one (`#integrationExclude` in `src/sessions/manager.ts`):
+the Session's **Cache paths** (`isDerivedPath(path, derived)`, ticket 08) and
+every file matched by a `.gitignore` of the Sandbox's Layers
+(`ignoreRulesOfLayers` in `src/sandbox/gitignore.ts`, ticket 21 — a pure
+matcher over the Layers' `.gitignore` files, no git binary on Sandbox
+content). The rules are read from the tree the Checkpoint would leave behind
+(the stack with the Checkpoint on top), so a `.gitignore` the Checkpoint
+itself adds, changes or deletes counts in that same Integration. Excluded
+paths are dropped from the Checkpoint being integrated; a Checkpoint whose
+changes are all excluded adds no Layer, and a dropped deletion never removes a
+file. The Checkpoint itself is never filtered, and a Review view of it still
+shows everything its Agent produced.
 
 ## Cache paths: derived paths that are never in a Layer (ticket 08)
 
@@ -443,23 +452,24 @@ How the seam-2 suite (`test/sandbox-store.test.ts`) relates:
   discarded Review view, flatten, plus Integration/Conflicts, usage, export,
   the git hazard scan and archive.
 
-## What is complete, and what later tickets extend
+## What is complete, and who builds on it
 
-The nine interface methods are implemented and tested; these parts are
-deliberate baselines:
+The nine interface methods are implemented and tested. The right-hand column
+names the ticket that builds on each part; every one of them is delivered in
+v2.
 
-| Method | Now | Later ticket |
+| Method | What the store does | Built on by |
 | --- | --- | --- |
-| `create(source)` | all four sources (empty, clone, host-path inside Import roots, uploaded archive) | 30 plugs credentials into `SourceOptions.credentials`; 20/21 children share the parent's Sandbox (they do not re-create it) |
-| `openOverlay(base?)` | full; ids make Overlays resumable | 20/21 open one Overlay per Subagent, with `orchestratorWrites` |
-| `checkpoint(overlay)` | full, delta-only, idempotent keys, canonical format | 19/20/21 use keys per submission |
-| `openReviewView(checkpoint)` | full, fresh view + persistent Notes | 20/21 use one Notes name per subagent reviewer |
-| `integrate(checkpoint)` | fast-forward + Conflicts (same/ancestor path), `exclude` hook, idempotent, stale base refused | 08 passes Cache paths; 21 passes `.gitignore` matching and drops gitignored files |
-| `flatten()` | full, safe point enforced, replaced Layers dropped | 12/14 flatten at other safe points |
-| `usage()` | per-Layer/stack/checkpoint/Overlay/view/Notes/exports, apparent and allocated bytes; ticket 14 reports it per Session and per Layer in `GET /api/storage` | 14's storage service adds the directories outside the store (transcripts, caches, scratch, skills) and free space |
+| `create(source)` | all four sources (empty, clone, host-path inside Import roots, uploaded archive) | ticket 30 plugs credentials into `SourceOptions.credentials`; tickets 20/21 do not re-create the Sandbox for a child |
+| `openOverlay(base?)` | full; ids make Overlays resumable | tickets 20/21 open one Overlay per Subagent, with `orchestratorWrites` |
+| `checkpoint(overlay)` | full, delta-only, idempotent keys, canonical format | tickets 19/20/21 use keys per submission |
+| `openReviewView(checkpoint)` | full, fresh view + persistent Notes | tickets 20/21 use one Notes name per Subagent reviewer |
+| `integrate(checkpoint)` | fast-forward + Conflicts (same/ancestor path), `exclude` hook, idempotent, stale base refused | ticket 08 passes Cache paths; ticket 21 passes `.gitignore` matching and drops gitignored files |
+| `flatten()` | full, safe point enforced, replaced Layers dropped | tickets 12/14 flatten at other safe points |
+| `usage()` | per-Layer/stack/checkpoint/Overlay/view/Notes/exports, apparent and allocated bytes; ticket 14 reports it per Session and per Layer in `GET /api/storage` | ticket 14's storage service adds the directories outside the store (transcripts, caches, scratch, skills) and free space |
 | `export()` | deterministic tar under `exports/`; same content → same SHA-256; PAX for long names; the REST download is `GET /api/sessions/{id}/export` and the archive is a Sandbox source | each download still writes a new file; **ticket 14 removes `exports/` with the Layers** on an archive, delete or purge, so nothing removes them earlier than that |
-| `scanGitHazards()` | every repo, sorted by path: porcelain status, unpushed commits (`--branches --tags --not --remotes`, so stash internals are not reported as commits), local-only branches, stashes; **ticket 14 hardened every host `git` call** (see below) and refuses a `.git` file whose gitdir is outside the view | 14 shows the scan as a warning before archive/delete (`GET /api/sessions/{id}/hazards`) |
-| `archive()` | **ticket 14**: removes Layers, Overlays, views, Notes, `exports/` and `tmp/`; keeps `store.json` with an `archived` record (when, which Layers, bytes freed) and reports `alreadyArchived` on a second call; leaves everything outside the store (transcripts, Plans) alone | 14's Factory adds delete, purge, Tombstones, caches, scratch, the `/skills` view and usage history around it |
+| `scanGitHazards()` | every repo, sorted by path: porcelain status, unpushed commits (`--branches --tags --not --remotes`, so stash internals are not reported as commits), local-only branches, stashes; **ticket 14 hardened every host `git` call** (see below) and refuses a `.git` file whose gitdir is outside the view | ticket 14 shows the scan as a warning before archive/delete (`GET /api/sessions/{id}/hazards`) |
+| `archive()` | **ticket 14**: removes Layers, Overlays, views, Notes, `exports/` and `tmp/`; keeps `store.json` with an `archived` record (when, which Layers, bytes freed) and reports `alreadyArchived` on a second call; leaves everything outside the store (transcripts, Plans) alone | ticket 14's Factory adds delete, purge, Tombstones, caches, scratch, the `/skills` view and usage history around it |
 
 ### Ticket 14's two changes to the store
 
