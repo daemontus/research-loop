@@ -49,7 +49,9 @@ PATTERNS=(
   "blacklist(ed|s)?@Allowlist"
   "todo[ -]list@Plan"
   "roadmap@Plan"
-  "persona(s)?@Agent definition"
+  # `\b` so GitHub's own "Personal access tokens" is not a hit: the avoided
+  # word is "persona" / "personas", not any word starting with it.
+  "\\bpersona(s)?\\b@Agent definition"
   "agent[ -]type(s)?@Agent definition"
   "base agent@Agent definition"
   "child[ -]session(s)?@Subagent"
@@ -79,6 +81,7 @@ SCAN_PATHS=(
   "docs/v2/workflows.md"
   "docs/v2/smoke-test.md"
   "docs/v2/compaction.md"
+  "docs/v2/github-setup.md"
   "docs/v2/sandbox-store.md"
   "docs/v2/prototypes/01-overlay.md"
   "docs/adr"

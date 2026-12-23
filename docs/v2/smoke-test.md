@@ -927,7 +927,9 @@ Session's Containers.
   looks like: configure a Git identity and a Project, run a `planner` Session to
   create the epic's issues, then launch the `multi-task` Session on that epic;
   the Dashboard has no epic launch field yet (listed under "Deliberately not
-  here yet").
+  here yet"). `docs/v2/github-setup.md` is the human setup that comes before
+  any of that: the bot account, the fine-grained token and its permissions,
+  branch protection, the identity and the Project with its Allowlist.
 
 ## The run recorded for ticket 26
 

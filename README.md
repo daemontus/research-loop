@@ -260,6 +260,13 @@ inline comments, replying to threads, CI logs and issue links, and the rules
 Two pages in the Dashboard do the same: **Git identities** (`#/identities`) and
 **Projects** (`#/projects`); choosing a Project in the launch form pre-fills it.
 
+`docs/v2/github-setup.md` is the step-by-step guide for a real repository:
+creating the bot account and its fine-grained token (with the permissions the
+code actually needs, derived from the REST calls and `gh` commands), the
+recommended branch protection, registering the identity, and configuring a
+Project and its Allowlist — plus what is not built yet and how the path is
+verified without contacting GitHub.
+
 **The GitHub API's base URL** is `PAT_A_MAT_GITHUB_API_URL` when set and the
 real `https://api.github.com` otherwise. Nothing in the test suite ever contacts
 GitHub: the tests point that variable at a loopback fake server and run a
