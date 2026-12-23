@@ -729,13 +729,21 @@ async function main() {
         integration: await node.getAttribute("data-integration", { timeout: 1000 }).catch(() => null),
       };
     };
-    await until("the two parallel Subagents and the integration worker to complete", async () => {
-      const nodes = [await nodeState("sa-1"), await nodeState("sa-2"), await nodeState("sa-3")];
-      return nodes.every((node) => node.count === 1 && node.status === "completed") ? true : null;
-    });
-    const sa1 = await nodeState("sa-1");
-    const sa2 = await nodeState("sa-2");
-    const sa3 = await nodeState("sa-3");
+    const [sa1, sa2, sa3] = await until(
+      "the two parallel Subagents and the integration worker to complete and report their Integrations",
+      async () => {
+        const nodes = [await nodeState("sa-1"), await nodeState("sa-2"), await nodeState("sa-3")];
+        const completed = nodes.every((node) => node.count === 1 && node.status === "completed");
+        // A Subagent's record becomes `completed` when its own Workflow accepts
+        // the work; the batch's Integration is recorded a moment later (a
+        // separate write and a separate session event), so `data-integration`
+        // is still its initial `none` for a moment. Wait for the condition the
+        // assertions below read — every node completed **and** its Integration
+        // outcome reported — rather than for the status alone.
+        const reported = nodes.every((node) => node.integration !== null && node.integration !== "none");
+        return completed && reported ? nodes : null;
+      },
+    );
     if (sa1.integration !== "applied") throw new Error(`sa-1 should have integrated: ${JSON.stringify(sa1)}`);
     if (sa2.integration !== "conflict") throw new Error(`sa-2 should have conflicted: ${JSON.stringify(sa2)}`);
     if (sa3.integration !== "applied") throw new Error(`sa-3 should have integrated: ${JSON.stringify(sa3)}`);
