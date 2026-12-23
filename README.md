@@ -17,6 +17,9 @@ to issue-to-PR work on GitHub.
   edited in the **Dashboard**.
 - **GitHub integration** through a bot identity: agents push branches, open pull requests,
   watch them and react to review comments and CI.
+- **`@mention` commands**: an allowlisted user writes `@<bot> <workflow> "<instructions>"`
+  on an issue of a **Project** and a Session starts, bound to that issue; a mention on an
+  issue or pull request that already has a bound Agent reaches that Agent as a message.
 
 The domain vocabulary is [`GLOSSARY.md`](GLOSSARY.md); the binding decisions are in
 [`docs/adr/`](docs/adr/); the specification is [`docs/v2/SPEC.md`](docs/v2/SPEC.md); the
