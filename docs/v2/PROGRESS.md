@@ -7061,6 +7061,8 @@ $ reference scan (ad-hoc, not in the repo)              # exported names occurri
 
 $ TMPDIR=/dev/shm/tmp npm test                          # 759 tests in 135 files, 286.7 s (4m48s)
                                                         # at load 0.45 → 1.52; 759 pass, 0 fail
+                                                        # again on the submitted tree (31687b2):
+                                                        # 759/759 in 486.9 s at load 2.4–3.7
 $ cd v1 && npm test                                     # 229 pass, 0 fail (1.9 s)
 
 $ node scripts/v2/smoke-run.mjs                         # pre-R4 tree (b9a72d2, 32.5 s):
@@ -7995,10 +7997,11 @@ Environment image, recorded API responses and a fake `EventSource` stand in.
   create` numbering, the fake `WorkflowHost`s' `epic`/`saveIssueSet`, the
   workflow select and the compaction-threshold padding); no assertion was
   weakened.
-- **R4's run** (`TMPDIR=/dev/shm/tmp`, `--test-concurrency=2`, from an empty
-  image store, on commit `f0dc350` with a clean tree): **759/759 in 286.7 s
-  (4m48s) at load 0.45 → 1.52**. The host was quiet this session (load
-  0.45–2.4); no pre-existing load-sensitive test fired. The M3 tickets' records
+- **R4's runs** (`TMPDIR=/dev/shm/tmp`, `--test-concurrency=2`, from an empty
+  image store, clean trees): on `f0dc350` **759/759 in 286.7 s (4m48s) at load
+  0.45 → 1.52**, and on the submitted tree `31687b2` (docs-only difference)
+  **759/759 in 486.9 s (8m07s) at load 2.4–3.7**. No pre-existing
+  load-sensitive test fired in either run. The M3 tickets' records
   are harsher and stand: the suite ran 274–650 s at load 0.2–5.4 and up to
   1107 s at load 8–17, and the failures were always the
   pre-existing load-sensitive group (`parallel-tools-e2e` spans,
