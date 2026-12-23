@@ -119,7 +119,10 @@ test("the Dashboard shows two sibling Subagents of one proposal at once, live, w
       const live = nodes.filter((node) => node.status !== "completed" && node.status !== "failed" && node.status !== "aborted");
       if (live.length === 2) bothAtOnce = true;
       if (nodes.length !== 2) return null;
-      return nodes.every((node) => node.status === "completed") ? nodes : null;
+      // A sibling's own integration reads `none` until the whole batch is over
+      // and the Factory has applied its Integration: wait for that too, or a
+      // slow host can read `data-integration` between the two store writes.
+      return nodes.every((node) => node.status === "completed" && node.integration !== "none") ? nodes : null;
     },
     { timeoutMs: 90_000, intervalMs: 50 },
   );

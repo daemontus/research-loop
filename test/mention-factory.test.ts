@@ -1009,15 +1009,20 @@ test("a Session that was launched but cannot be bound to its issue is aborted ra
   assert.match(line, /was launched and could not be bound to https:\/\/github\.com\/example\/project\/issues\/12/);
   assert.match(line, /the GitHub API answered 500/);
   assert.match(line, /the Session is aborted/);
+  // The log line is written before the abort and the reply: wait for the
+  // refusal to be recorded (the reply is posted before the row says `replied`),
+  // so a slow host cannot see the row mid-way.
+  await waitFor(
+    "the mention record to say it was replied to",
+    async () => (h.store.getMentionCommand(1500)?.action === "replied" ? true : null),
+    { timeoutMs: 30_000, intervalMs: 20 },
+  );
   const sessions = h.sessions();
   assert.equal(sessions.length, 1, "the Session was launched");
   assert.equal(sessions[0]?.status, "aborted", "and then aborted: it is not left running unattached");
   assert.equal(h.store.listBindings().length, 0, "no Binding was made");
   assert.equal(h.store.getMentionCommand(1500)?.action, "replied");
-  await waitFor("the polite reply", async () => (h.api.comments.length === 1 ? true : null), {
-    timeoutMs: 30_000,
-    intervalMs: 20,
-  });
+  assert.equal(h.api.comments.length, 1, "one polite reply");
   assert.match(
     h.api.comments[0]?.body ?? "",
     /The command was read, and I could not start a Session for it: the Session .* was launched and could not be bound/,

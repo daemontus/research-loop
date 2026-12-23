@@ -105,6 +105,7 @@ test("the Dashboard shows a multi-task Session's Subagent tree, live, and opens 
           id: element.getAttribute("data-subagent-id") ?? "",
           status: element.getAttribute("data-status") ?? "",
           parent: element.getAttribute("data-parent") ?? "",
+          integration: element.getAttribute("data-integration") ?? "",
         })),
       );
       observedCounts.push(nodes.length);
@@ -114,7 +115,15 @@ test("the Dashboard shows a multi-task Session's Subagent tree, live, and opens 
         seen.set(node.id, set);
       }
       if (nodes.length !== 3) return null;
-      return nodes.every((node) => node.status === "completed") ? nodes : null;
+      // sa-1 is a batch of one: it integrates before its outcome comes back,
+      // and its own batch's Integration is a store write after its status is
+      // `completed`. Wait for that write too so a slow host cannot read
+      // `data-integration` in between.
+      return nodes.every(
+        (node) => node.status === "completed" && (node.id !== "sa-1" || node.integration !== "none"),
+      )
+        ? nodes
+        : null;
     },
     { timeoutMs: 60_000, intervalMs: 50 },
   );
