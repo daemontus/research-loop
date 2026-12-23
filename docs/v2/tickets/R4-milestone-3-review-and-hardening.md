@@ -8,7 +8,7 @@
 - Update `PROGRESS.md`.
 
 **Acceptance criteria**
-- [ ] All tests pass.
-- [ ] The setup guide is complete enough for the human to follow without other context.
-- [ ] `PROGRESS.md` has an M3 summary.
+- [x] All tests pass.
+- [x] The setup guide is complete enough for the human to follow without other context.
+- [x] `PROGRESS.md` has an M3 summary.
 
