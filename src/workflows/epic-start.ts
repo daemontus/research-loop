@@ -32,7 +32,7 @@ export const START_ISSUES = "start_issues";
 export const MAX_ISSUES_PER_START = 8;
 
 /** What a `start_issues` call asked for. */
-export interface IssueStartRequest {
+interface IssueStartRequest {
   /** The GitHub issue numbers to start, in the order given (no duplicates). */
   issues: number[];
   /** True (the default) when the orchestrator's turn waits for the Subagents; false starts them in the background. */
@@ -40,7 +40,7 @@ export interface IssueStartRequest {
 }
 
 /** What a `start_issues` call's arguments came to, or why the call cannot be read. */
-export type IssueStartParse = { ok: true; request: IssueStartRequest } | { ok: false; reason: string };
+type IssueStartParse = { ok: true; request: IssueStartRequest } | { ok: false; reason: string };
 
 /**
  * Read the arguments of a `start_issues` call: `{ issues: [<number>, …], wait? }`.
