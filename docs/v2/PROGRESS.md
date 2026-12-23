@@ -3041,6 +3041,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
   - **Fresh-clone procedure (a real `git clone --branch v2` into a temp directory inside `.scratch/r5/`, following only the README, deleted afterwards):**
     - **Clone 1** at `c49e90f` (the doc corrections, before the two test fixes): `npm install` (1.1 s, 119 packages, lockfile untouched), `npm run build` (0.3 s), `npm run typecheck` OK; then `npm test` **with the default environment** (no `TMPDIR`, as the README states) from an empty Podman store: **787/789 in 1175 s (19m35s), load 0.04 → 3.09** — the two failures were exactly the two races above. `/tmp` on disk made each Podman/Chromium test 3–10× slower than the tmpfs runs earlier sessions recorded. Cleanup was complete. (A later 3-file subset run without the global setup left `localhost/pat-a-mat/env:46c6b5910e80` and `debian:stable-slim` behind — the documented single-file gotcha; removed with `podman rmi -f`.)
     - **Clone 2** at `aad919b` (after the two test fixes): `npm ci` (1 s, as CI does), `npm run build`, then `TMPDIR=/dev/shm/tmp npm test` from an empty image store: **789/789 in 292 s** (test time 291.4 s) at load 0.4–1.7. Then the **documented default environment** (no `TMPDIR`, from an empty image store again): **789/789 in 1168 s (19m28s)** at load 1.0–2.9 (`duration_ms` 1166450) — the acceptance criterion run on the disk-backed `/tmp`; the tmpfs run is the same suite four times faster. `cd v1 && npm install && npm test`: **229/229** (~2 s). `TMPDIR=/dev/shm/tmp node scripts/v2/smoke-run.mjs`: exit 0 in **36 s**. `npm run typecheck`, `tsc -p tsconfig.json --noEmit --noUnusedLocals`, `tsc -p web/tsconfig.json --noEmit --noUnusedLocals`, the export scan (only `globalSetup`/`globalTeardown`, the Node test hooks) and `bash scripts/v2/check-glossary.sh` (375 files) are clean. After every run `podman ps -a` and `podman images` are empty, no `pat-a-mat-*` directory is left in `/tmp` or `/dev/shm/tmp`, and no daemon or `fuse-overlayfs` process remains. `/` had 70–74 GiB free throughout.
+    - **The submitted tree (`6aa0aee`)**: a fresh clone, `npm ci`, `npm run build`, `TMPDIR=/dev/shm/tmp npm test` from an empty image store — **789/789 in 479 s** (test time 475.2 s) at load 1.5–2.0; `cd v1 && npm install && npm test` **229/229**; `node scripts/v2/smoke-run.mjs` exit 0 in **32 s**; `npm run typecheck`, both `tsc --noEmit --noUnusedLocals` runs, the export scan (again only `globalSetup`/`globalTeardown`) and `bash scripts/v2/check-glossary.sh` (375 files) clean; Podman store empty, no `pat-a-mat-*` temp dir, no daemon or `fuse-overlayfs` process afterwards. (The commit that records this line changes only `docs/v2/PROGRESS.md`.)
     - **What the docs lacked for a fresh machine (now fixed in the README):** the Podman prerequisites, the three test images the global setup builds and the one-time network pulls; the data directory's `agent-definitions/` and `daemon.running`.
   - **For the record — the one documented gap the review deliberately does not fix:** the `## Waiting` prompt sentence (above).
 
@@ -8767,9 +8768,10 @@ pat-a-mat serve                              # then open http://127.0.0.1:8787/
 
 The fresh-clone check in R5 (a real `git clone --branch v2`, following only the
 README) ran **789/789 in 292 s** at load 0.4–1.7 with `TMPDIR` on a tmpfs and
-again **789/789 in 19m28s** with the documented default environment (the
-Podman store empty before and after both); the first, disk-backed run exposed
-two test races, which are fixed. Details are in the R5 decisions entry.
+again **789/789 in 19m28s** with the documented default environment, and
+**789/789 in 479 s** at load ~1.5–2.0 on the submitted tree (the Podman store
+empty before and after each); the first, disk-backed run exposed two test
+races, which are fixed. Details are in the R5 decisions entry.
 
 ### Deviations from the spec (the headline ones)
 
