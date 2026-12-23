@@ -515,9 +515,15 @@ export class PollingEventSource implements EventSource {
       }
       // The resource's own state is the backstop for a state change the
       // timeline events do not name (an API that has not written the event
-      // yet).
+      // yet). The resource decides, so a pending state event of the other
+      // kind is replaced rather than followed: a merged pull whose timeline
+      // names only `closed` is still **one** `merged` event.
       if (next === "open") state.state = "open";
       else if (state.seeded && next !== state.state) {
+        for (let index = pending.length - 1; index >= 0; index -= 1) {
+          const entry = pending[index];
+          if (entry !== undefined && (entry.kind === "merged" || entry.kind === "closed")) pending.splice(index, 1);
+        }
         pending.push(this.#stateEvent(target, next, state, pull.mergedAt ?? null));
       }
 

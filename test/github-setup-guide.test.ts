@@ -32,6 +32,7 @@ import path from "node:path";
 import { test } from "node:test";
 import { Value } from "typebox/value";
 
+import { findCommand, optionsOf } from "../src/cli/spec.ts";
 import {
   CreateGitIdentityRequest,
   CreateProjectRequest,
@@ -386,6 +387,41 @@ test("every GitHub REST path and gh command in the guide is one the code or the 
       bundled.includes(command) || workflows.includes(command),
       `the gh command "${command}" is one the bundled skill or a Workflow's recipe runs`,
     );
+  }
+});
+
+test("every pat-a-mat command and flag the guide prints is one the CLI declares", () => {
+  // An invocation is a piece of inline code or a line of a fenced block that
+  // names `pat-a-mat <command>`; the `--flags` written in that same piece or
+  // line belong to it. A flag named in prose of another piece ("no `--project`
+  // flag yet") is not attached to any command and cannot satisfy the check.
+  const pieces: string[] = [];
+  for (const block of GUIDE.matchAll(/```[a-z]*\n([\s\S]*?)```/g)) {
+    for (const line of (block[1] as string).split("\n")) pieces.push(line);
+  }
+  for (const token of backticked(INLINE)) pieces.push(token);
+  const invocations: Array<{ command: string; flags: string[] }> = [];
+  for (const piece of pieces) {
+    for (const match of piece.matchAll(/\bpat-a-mat ([a-z][a-z-]*)\b/g)) {
+      const rest = piece.slice((match.index ?? 0) + match[0].length).split(/&&|;|\|/)[0] as string;
+      const flags = [...rest.matchAll(/(?:^|\s)(--[a-z][a-z-]*)/g)].map((flag) => flag[1] as string);
+      invocations.push({ command: match[1] as string, flags });
+    }
+  }
+  assert.ok(invocations.length >= 1, "the guide prints at least one pat-a-mat command");
+  for (const invocation of invocations) {
+    const spec = findCommand(invocation.command);
+    assert.ok(
+      spec !== undefined,
+      `pat-a-mat ${invocation.command} is a command the CLI has (src/cli/spec.ts)`,
+    );
+    const declared = new Set(optionsOf(spec).map((option) => option.flag));
+    for (const flag of invocation.flags) {
+      assert.ok(
+        declared.has(flag),
+        `pat-a-mat ${invocation.command} declares ${flag} (it declares ${[...declared].sort().join(", ")})`,
+      );
+    }
   }
 });
 

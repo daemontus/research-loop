@@ -370,7 +370,9 @@ exported /home/me/sandbox.tar: 20480 bytes, sha256 9f2c...
   `--archive`, repeatable `--skill`, `--secret` and `--recipient`, `--epic <slug>` (run the
   open issues of the GitHub label `epic/<slug>`: the `multi-task` Workflow reads the issues
   and their `blocked_by` graph from GitHub, runs one Subagent per issue, one pull request
-  each, and never merges one itself) and `--auto-approve`.
+  each, and never merges one itself — an epic also needs a Project with a GitHub repository
+  and a Git identity, and `launch` has no `--project`/`--identity` flag yet, so launch one
+  through `POST /api/sessions`) and `--auto-approve`.
   The archive of an `--archive` launch is uploaded through `POST /api/uploads` first, and
   the CLI reports the upload id on stderr.
 - **`ls`** prints a table; a cost reads `-` for no requests, `unpriced` when the model has

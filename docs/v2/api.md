@@ -5049,7 +5049,7 @@ bot's credentials and succeed with them (`test/helpers/github.ts`).
 
 ### The bundled `github` skill
 
-`src/skills/bundled/github/` is the Factory's own skill: `SKILL.md` plus nine
+`src/skills/bundled/github/` is the Factory's own skill: `SKILL.md` plus eight
 recipe files — `branches.md`, `pull-requests.md`, `reviews.md`, `ci.md`,
 `issues.md`, `watching.md` (ticket 31), `issue-sets.md` and `running-an-epic.md`
 (tickets 32–33). Together they are `gh` recipes for branches, pull requests and
@@ -6108,8 +6108,10 @@ are still open. Two consequences, both intended:
 - **An epic in the Dashboard**: the launch form has no `epic` field and the
   Session page has no epic panel showing the issues and which of them are
   merged yet (`Session.epic` and the Subagents' Bindings hold everything a
-  panel needs); `pat-a-mat launch --epic <slug>` and `POST /api/sessions` are
-  the launch surfaces today.
+  panel needs); `POST /api/sessions` is the launch surface today —
+  `pat-a-mat launch` declares `--epic` but has no `--project`/`--identity`
+  flag, and an epic needs a Project (its GitHub repository and identity), so
+  the CLI cannot launch one yet.
 - **A planner that starts its own epic**: a planner Session ends with its
   issues created; nothing chains it to the multi-task Session that runs them
   (`epic` is a launch field, so it is two launches).
@@ -6123,7 +6125,8 @@ are still open. Two consequences, both intended:
   flag, and no command to raise a budget; `POST /api/sessions`,
   `PUT /api/sessions/{id}/budget` and the Dashboard's launch form
   (`launch-project`, `launch-identity`) accept them today (ticket 16's table is
-  the place: one `CliOption` each).
+  the place: one `CliOption` each). Because an epic needs a Project, `--epic`
+  cannot be used from the CLI until `--project`/`--identity` exist.
 - **Changing a Session's tree limits after launch**: only the token budget can
   be changed; a Session runs with the limits it was launched with, on every
   resume.

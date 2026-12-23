@@ -917,9 +917,11 @@ Session's Containers.
 - **Nested rootless Podman** — an Environment with the nested-Podman flag set,
   exercised by `test/nested-podman.test.ts` (it needs the nested base image).
 - **An epic run** — an epic needs a **Git identity** and a Project whose
-  repository is a GitHub URL, and `POST /api/sessions { "workflow":
-  "multi-task", "epic": "<slug>" }` (or `pat-a-mat launch --epic <slug>`) reads
-  the epic's issues and their `blocked_by` edges from GitHub. It is not part of
+  repository is a GitHub URL, and `POST /api/sessions { "project": "<id>",
+  "workflow": "multi-task", "epic": "<slug>" }` reads the epic's issues and
+  their `blocked_by` edges from GitHub. (`pat-a-mat launch --epic <slug>` exists
+  but has no `--project` or `--identity` flag to name the Project an epic
+  needs, so the API is the CLI-less path today.) It is not part of
   the scripted run because nothing in it may contact GitHub: the whole path is
   exercised against the loopback fake GitHub API and the fake `EventSource` by
   `test/epic-factory.test.ts` and `test/epic-e2e.test.ts` (see `docs/v2/api.md`

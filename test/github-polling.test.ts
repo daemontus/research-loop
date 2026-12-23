@@ -646,6 +646,47 @@ test("a merged pull request whose timeline names closed before merged is still o
   assert.deepEqual(await cycle(source), [], "and nothing more after it");
 });
 
+test("a merged pull request whose timeline names only closed still wakes one merged event", async () => {
+  // The resource's own state is the backstop: the timeline names `closed`
+  // only, the pull request is merged. The pending close is replaced by the
+  // merge — one `merged` event, never a `closed` before it.
+  let merged = false;
+  const fake = recordedGitHub((request) => {
+    if (request.path === "/notifications") return recorded(githubFixture("notifications-pull"));
+    if (request.path === "/repos/example/project/pulls/7") {
+      return recorded(githubFixture(merged ? "pull-merged" : "pull-open"));
+    }
+    if (request.path === "/repos/example/project/issues/7/events") {
+      if (!merged) return recorded(githubFixture("issue-events-labeled"));
+      return recorded([{ id: 9002, event: "closed", actor: { login: "octocat" }, created_at: "2026-02-01T12:00:00Z" }]);
+    }
+    if (request.path === "/repos/example/project/issues/7/comments") return recorded(githubFixture("issue-comments-first"));
+    if (request.path === "/repos/example/project/pulls/7/comments") return recorded(githubFixture("review-comments-none"));
+    if (request.path === "/repos/example/project/pulls/7/reviews") return recorded(githubFixture("reviews-none"));
+    if (request.path.endsWith("/check-runs")) return recorded(githubFixture("check-runs-pending"));
+    return null;
+  });
+  const client = new GitHubApiClient({ baseUrl: "http://127.0.0.1:9", fetch: fake.fetch, log: () => {} });
+  const source = new PollingEventSource({
+    targets: () => [PR_TARGET],
+    github: client,
+    tokenFor: () => TOKEN,
+    clock: () => Date.parse("2026-02-01T10:00:00Z"),
+    sleep: async () => {},
+    log: () => {},
+  });
+  assert.deepEqual(await cycle(source), [], "seeding");
+  merged = true;
+  const events = await cycle(source);
+  assert.deepEqual(
+    events.map((event) => `${event.kind} ${event.id}`),
+    ["merged merged"],
+    "the pull request's own merged state decides: no closed event before the merge",
+  );
+  assert.equal(events[0]?.at, "2026-02-01T12:00:00Z");
+  assert.deepEqual(await cycle(source), [], "and nothing more after it");
+});
+
 test("two identities polled by one Factory keep their own notifications cursor", async () => {
   // Two Agents of two Sessions, two Git identities (two tokens). The
   // notifications API's `since` is per identity: what identity A has seen

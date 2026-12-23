@@ -489,7 +489,8 @@ the issues with `gh` in its Container. (If your Data directory predates ticket
 `bash`: reset it with `POST /api/agent-definitions/planner/reset`, or press
 **Reset** (`reset-agent-definition`) on its panel of the `#/agents` page.)
 
-**Running an epic** — a `multi-task` Session launched with `"epic"`:
+**Running an epic** — a `multi-task` Session launched with `"epic"` through
+`POST /api/sessions`:
 
 ```json
 {
@@ -500,19 +501,27 @@ the issues with `gh` in its Container. (If your Data directory predates ticket
 }
 ```
 
+```bash
+curl -s -X POST -H "Authorization: Bearer $PAT_A_MAT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"project":"pat-a-mat","workflow":"multi-task","epic":"m3-github","prompt":"Run the m3-github epic."}' \
+  http://127.0.0.1:8787/api/sessions
+```
+
 `epic` is the slug (`m3-github`) or the whole label (`epic/m3-github`). The
 Factory reads the epic's open issues and their `blocked_by` edges from the
 GitHub API at launch (before anything is created: a label with no open issue is
 `400 epic_not_found`) and stores the graph on the Session (`Session.epic`). The
 orchestrator starts one `epic-issue` Subagent per issue, and an issue starts
-only when its blockers' pull requests are merged. From the command line:
-`pat-a-mat launch --epic m3-github --workflow multi-task --project pat-a-mat
---prompt "Run the m3-github epic."` — note that `--epic` needs the Project (for
-its GitHub repository) and that `pat-a-mat launch` has no `--project` flag yet:
-use `POST /api/sessions` or the Dashboard's launch form (`launch-project`),
-which does not have an epic field either (section 9). By hand the sequence is
-two launches through the API: a `planner` Session that creates the issues, then
-the `multi-task` Session with `epic`.
+only when its blockers' pull requests are merged.
+
+Do **not** try to launch an epic with `pat-a-mat launch`: the command does
+declare an epic option (`--epic <slug>`), but an epic needs a Project (for its
+GitHub repository and identity) and the CLI has no `--project` or `--identity`
+flag yet, so that option cannot name the Project an epic requires and the
+daemon refuses the launch. Use `POST /api/sessions` (above) — the Dashboard's
+launch form has no epic field either (section 9). By hand the sequence is two
+launches through the API: a `planner` Session that creates the issues, then the
+`multi-task` Session with `epic`.
 
 An epic Session's outcome does **not** wait for the merges: the orchestrator
 calls `submit_result` when it judges the epic done (every issue has a finished
@@ -604,11 +613,12 @@ their schemas.
   flow.
 - **An epic field in the Dashboard**: the launch form has `launch-project` and
   `launch-identity` but no epic field, and the Session page has no epic panel —
-  launch an epic with `POST /api/sessions` (or `pat-a-mat launch --epic`).
+  launch an epic with `POST /api/sessions`.
 - **`--project` and `--identity` flags on `pat-a-mat launch`**: the CLI takes
   `--workflow`, `--environment`, `--skill`, `--secret`, `--recipient`,
   `--epic` and the source flags; name the Project through the API or the
-  Dashboard.
+  Dashboard. Until it has those flags, `--epic` cannot name the Project an epic
+  needs, so an epic cannot be launched from `pat-a-mat launch` today.
 - **A pull request that becomes ready after being watched as a draft**: a draft
   raises no `pr_ready` notification and nothing re-observes the draft flag on
   an existing Binding — `watch`'s answer tells the Agent to mark it ready
