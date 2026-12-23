@@ -3,8 +3,8 @@
 `src/sandbox/` implements the layered Sandbox of ADR-0003, adjusted by the
 ticket 01 findings in `docs/v2/prototypes/01-overlay.md`. This page describes
 the on-disk layout, the mechanism, Layer and Overlay formats, the Conflict
-rules, limits, crash cleanup, what is a baseline for later tickets, and how
-the seam-2 tests relate to the macOS check script.
+rules, limits, crash cleanup, what a baseline is, and how the seam-2 tests
+relate to the macOS check script.
 
 ADR-0003's decisions stand (immutable Layers, copy-on-write Overlays,
 fast-forward-only Integration, no automatic content combining) and ticket 01

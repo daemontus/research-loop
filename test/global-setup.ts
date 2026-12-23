@@ -2,10 +2,11 @@
  * The test run's global setup and teardown (`node --test --test-global-setup`).
  *
  * Before any test file starts, it records what Podman already has and makes
- * sure the two images a test run needs exist — the default Environment image
- * and the nested-Podman base image (Debian with Podman in it, plus the saved
- * `hello-world` image the nested test loads offline) — so the parallel test
- * files share them instead of racing to build them.
+ * sure the three images a test run needs exist — the default Environment
+ * image, the nested-Podman base image (Debian with Podman in it, plus the
+ * saved `hello-world` image the nested test loads offline) and the GitHub
+ * tests' git base image (Debian with `git`) — so the parallel test files
+ * share them instead of racing to build them.
  *
  * After the last test file, it removes what the run created — containers
  * carrying the Factory's label, and images that were not there before — and

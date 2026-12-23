@@ -9,7 +9,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
 | [Final report (R5)](#final-report-r5) | **start here**: what was built, deviations from the spec, open questions for the human, recommended next steps — a five-minute read |
 | [Tickets](#tickets) | the goal list and the ticket files, ticked |
 | [Notes for later tickets](#notes-for-later-tickets) | one entry per finished ticket: where the code is, the seams later tickets extend, gotchas, timings |
-| [Decisions for human review](#decisions-for-human-review) | every deviation from the spec, per ticket, oldest first; the acceptance demos of each ticket and R5's review findings and 109-story SPEC traceability sit under it |
+| [Decisions for human review](#decisions-for-human-review) | every deviation from the spec, per ticket, oldest first; the acceptance demos of each ticket and R5's review findings and 104-story SPEC traceability sit under it |
 | [Milestone summaries](#milestone-summaries) | what a milestone delivers, its known gaps and the revisit list (M1, M2, M3 and M4 are there) |
 
 ## Tickets
@@ -3023,7 +3023,7 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
 ## Decisions for human review
 
 - **R5:** the final review. **No new feature; no new ADR; nothing in the Out of Scope list was built.** Decisions and findings:
-  - **The 109 spec stories, the Implementation Decisions, the Testing Decisions and the Out of Scope list were walked one by one** — the table is under "SPEC traceability (R5)" below: every story is delivered, named with its code and test, or is a gap listed here and in the Final report. Gaps: the setup flow's Git identity step links to `#/identities` instead of creating one inline (story 3); Tiers, Workflow options and the per-Slot advanced settings are launch-time API fields with no Dashboard or CLI control (story 46); the Dashboard launch form has no `autoApproveFinal` toggle and no timeout field (story 48); a Project holds one saved default set rather than several named launch configurations (story 49); `propose_skill_install` exists only in the one-shot Workflow (story 40); `Session.source` is not recorded (Implementation Decisions → Sources); only rootless Podman is implemented behind the `ContainerRuntime` seam; macOS is unproven (the overlay check script and seam 2 have never run there, and CI is Linux only); the smoke run uses the faux Provider, not a real model. `SPEC.md` was not edited.
+  - **The 104 numbered spec stories, plus the Implementation Decisions, the Testing Decisions and the Out of Scope list, were walked one by one** — the table is under "SPEC traceability (R5)" below: every story is delivered, named with its code and test, or is a gap listed here and in the Final report. Gaps: the setup flow's Git identity step links to `#/identities` instead of creating one inline (story 3); Tiers, Workflow options and the per-Slot advanced settings are launch-time API fields with no Dashboard or CLI control (story 46); the Dashboard launch form has no `autoApproveFinal` toggle and no timeout field (story 48); a Project holds one saved default set rather than several named launch configurations (story 49); `propose_skill_install` exists only in the one-shot Workflow (story 40); `Session.source` is not recorded (Implementation Decisions → Sources); only rootless Podman is implemented behind the `ContainerRuntime` seam; macOS is unproven (the overlay check script and seam 2 have never run there, and CI is Linux only); the smoke run uses the faux Provider, not a real model. `SPEC.md` was not edited.
   - **Docs checked against the code, not just read.** A cross-check script compared: every `METHOD /api/...` the docs name (90) against a running daemon — all served, no 405, no "no API route" (the only two non-routes are the sentence saying there is no `GET /api/mentions` and a README prose colon); every backticked kebab-case token in `api.md`, `README.md`, `smoke-test.md`, `github-setup.md`, `workflows.md`, `compaction.md` and `sandbox-store.md` against `web/src` and `src` — all exist (save an image name, a sample id and a Subagent id in recordings); every `SessionStatus`, `AgentStatus`, `TranscriptPurpose`, `TranscriptSource`, `PauseReason`, `NotificationKind`, `WorkflowName`, `HumanMessageOrigin` value against the docs — all named; every field of every response schema against `api.md` — all present; every error code raised in `src` against the docs — all documented except `unknown_tier`, now named in the `propose_subagent` refusal paragraph; every route the server serves against `api.md` — all documented. The existing doc tests (`test/github-setup-guide.test.ts`, `test/glossary-check.test.ts`, `test/cli.test.ts`) stayed green and were not weakened.
   - **Docs corrected (the mismatches the cross-check found):**
     1. `src/cli/spec.ts`: `--workflow`'s help said "default: one-shot, the only one this build has" — it now names the five Workflows. (User-facing help text; no test changed.)
@@ -3047,7 +3047,8 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
 
 ### SPEC traceability (R5)
 
-Every numbered user story of `docs/v2/SPEC.md` (1–109), each in one line with
+Every numbered user story of `docs/v2/SPEC.md` (stories 1–104; the five further
+numbered lines in the file are the M1–M5 milestones), each in one line with
 what delivers it (code, route or file) and the test that proves it. "✓" means
 delivered as the story asks; **gap** points at the entry in the Final report's
 open questions. `SPEC.md` itself is the snapshot and was not edited.
@@ -8684,8 +8685,8 @@ found stale. No real LLM, no GitHub, no SMTP; the faux Provider scripts every fl
 **pat-a-mat v2 is delivered**: one long-running Factory daemon per machine runs
 every Agent Session in layered Sandboxes and serves one Dashboard. It was built
 in tickets 01–34 and reviewed at every milestone boundary (R1–R4); this final
-review (R5) checked the docs and vocabulary against the code, walked the 109
-spec stories, and ran both suites from a fresh clone. Everything below is the
+review (R5) checked the docs and vocabulary against the code, walked the 104
+numbered spec stories, and ran both suites from a fresh clone. Everything below is the
 five-minute version; each item's full entry is under
 [Decisions for human review](#decisions-for-human-review) and
 [Milestone summaries](#milestone-summaries).
@@ -8895,7 +8896,7 @@ Each is a deliberate decision recorded per ticket under
 - per-ticket findings, decisions and gotchas: [Decisions for human
   review](#decisions-for-human-review) and [Notes for later
   tickets](#notes-for-later-tickets);
-- the 109-story walk with code and test for each: R5's `SPEC traceability
+- the 104-story walk with code and test for each: R5's `SPEC traceability
   (R5)` table under Decisions for human review;
 - known gaps and per-milestone revisit lists: [Milestone
   summaries](#milestone-summaries) (M1–M4; M5 is ticket 34 + R5, whose gaps are
