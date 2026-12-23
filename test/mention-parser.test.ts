@@ -289,6 +289,10 @@ test("a Project's repository is matched to a mention's owner/repo from a GitHub 
   assert.deepEqual(repoSlugOf("https://ghe.example.com/example/project"), { owner: "example", repo: "project" });
   assert.deepEqual(repoSlugOf("http://10.0.2.15:8080/example/project.git"), { owner: "example", repo: "project" });
   assert.deepEqual(repoSlugOf("/srv/git/example/project.git"), { owner: "example", repo: "project" });
+  // The SCP-like SSH form git accepts (what `validateCloneUrl` lets through too).
+  assert.deepEqual(repoSlugOf("git@github.com:example/project.git"), { owner: "example", repo: "project" });
+  assert.deepEqual(repoSlugOf("git@github.com:example/project"), { owner: "example", repo: "project" });
+  assert.equal(repoSlugOf("git@github.com:project.git"), null, "one segment after the colon names no repository");
   // A path with fewer than two segments names no repository.
   assert.equal(repoSlugOf("/repo.git"), null);
   assert.equal(repoSlugOf("project"), null);

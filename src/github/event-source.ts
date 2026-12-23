@@ -114,6 +114,14 @@ export interface MentionGitHubEvent {
   commentId: number;
   /** Whether the mentioned resource is an issue or a pull request. */
   resourceKind: "issue" | "pr";
+  /**
+   * Whether the mention is in the issue's (or pull request's) conversation —
+   * an issue comment — or in an **inline review comment** of a pull request.
+   * It is what keeps an inline review comment's own identity: an untrusted one
+   * reaches its Agent worded as an inline review comment and keyed by
+   * `review_comment:<id>`, exactly as ticket 31's Binding event would.
+   */
+  commentKind: "issue" | "review";
 }
 
 /** One GitHub event: a bound resource's activity, or a mention of the bot. */
@@ -158,10 +166,11 @@ export interface WatchTarget {
  * A mention on an issue with **no Binding** has nothing else to bring it in:
  * the poller's Binding targets are Bindings, and an unbound issue has none, so
  * mentions are read from the notifications API's own subjects (a comment that
- * mentions the bot notifies it) and their issue comments. A mention that does
- * name a bound resource arrives twice — as the Binding's `comment` event and as
- * a `mention` event — and the Factory's claim on the comment's id is what makes
- * that idempotent (`src/sessions/manager.ts`, `#onMentionEvent`).
+ * mentions the bot notifies it) and their issue comments (and, for a pull
+ * request, its inline review comments). A mention that does name a bound
+ * resource arrives twice — as the Binding's `comment` event and as a `mention`
+ * event — and the Factory's claim on the comment's id is what makes that
+ * idempotent (`src/sessions/manager.ts`, `#onMentionEvent`).
  */
 export interface MentionSource {
   owner: string;
@@ -370,6 +379,13 @@ export class PollingEventSource implements EventSource {
   #states = new Map<string, TargetState>();
   /** What the mention sweep remembers per mentioned resource: its newest comment id. */
   #mentionStates = new Map<string, { seeded: boolean; lastCommentId: number }>();
+  /**
+   * The clock reading of the mention sweep's **first** cycle (milliseconds):
+   * a comment written before it was there before the Factory looked for
+   * mentions, and is never a mention; a comment written after it is one — the
+   * comment whose `@mention` produced the notification included.
+   */
+  #mentionSince: number | null = null;
   /**
    * The newest notification `updated_at` seen **per identity token**: the
    * `since` of that token's next notifications call. One map per token, so two
@@ -751,9 +767,16 @@ export class PollingEventSource implements EventSource {
 
   /**
    * The **mention sweep** (ticket 34): the notification subjects of a Project's
-   * repositories, whose issue comments are read for comments that name the
-   * bot's login. One `mention` event per such comment, once: like a Binding,
-   * the first sweep of a resource only seeds its comment cursor.
+   * repositories, whose comments (the issue's or pull request's conversation,
+   * and a pull request's inline review comments) are read for comments that
+   * name the bot's login. One `mention` event per such comment, once.
+   *
+   * The first sweep of a resource is bounded by **the sweep's own start**: a
+   * comment written before the Factory looked for mentions is what was there
+   * before and is not a mention, while a comment written since is — the one
+   * whose `@mention` produced the notification that brought the resource in
+   * included. After that first sweep the cursor is the comment id, as for a
+   * Binding.
    */
   async #pollMentions(
     sources: readonly MentionSource[],
@@ -768,6 +791,15 @@ export class PollingEventSource implements EventSource {
       number: number;
       resourceKind: "issue" | "pr";
     }
+    // The boundary the first sweep of a resource is seeded by: comments older
+    // than the sweep's own start are what was there before the Factory looked,
+    // and everything newer is news — including the very comment whose `@mention`
+    // produced the notification that brought the resource in, which is the
+    // first mention on a fresh issue and must not be dropped.
+    if (this.#mentionSince === null) this.#mentionSince = this.#clock();
+    const since = this.#mentionSince;
+    const isNew = (at: string | null): boolean => at !== null && Date.parse(at) >= since;
+
     const wanted: MentionTarget[] = [];
     const seen = new Set<string>();
     for (const notification of notifications) {
@@ -792,13 +824,26 @@ export class PollingEventSource implements EventSource {
       const state = this.#mentionStates.get(key) ?? { seeded: false, lastCommentId: 0 };
       this.#mentionStates.set(key, state);
       const opts = { token, ...(this.#controller === null ? {} : { signal: this.#controller.signal }) };
-      const comments = await this.#github.listIssueComments(entry.owner, entry.repo, entry.number, opts);
+      const issueComments = await this.#github.listIssueComments(entry.owner, entry.repo, entry.number, opts);
       this.#track();
+      // A pull request's **inline review comments** too: a mention there is a
+      // mention like any other, and GitHub's issue and review comments share
+      // one id space, so the one cursor covers both.
+      const reviewComments =
+        entry.resourceKind === "pr"
+          ? await this.#github.listReviewComments(entry.owner, entry.repo, entry.number, opts)
+          : [];
+      if (entry.resourceKind === "pr") this.#track();
+      const comments = [
+        ...issueComments.map((comment) => ({ comment, commentKind: "issue" as const })),
+        ...reviewComments.map((comment) => ({ comment, commentKind: "review" as const })),
+      ].sort((a, b) => a.comment.id - b.comment.id);
       const pending: MentionGitHubEvent[] = [];
-      for (const comment of [...comments].sort((a, b) => a.id - b.id)) {
+      for (const { comment, commentKind } of comments) {
         if (comment.id <= state.lastCommentId) continue;
         state.lastCommentId = comment.id;
-        if (!state.seeded) continue;
+        const at = comment.createdAt ?? comment.updatedAt;
+        if (!state.seeded && !isNew(at)) continue;
         if (!mentionsBot(comment.body, entry.source.login)) continue;
         pending.push({
           kind: "mention",
@@ -812,9 +857,10 @@ export class PollingEventSource implements EventSource {
               : issueUrlOf(entry.owner, entry.repo, entry.number),
           actor: comment.author === "" ? null : comment.author,
           body: comment.body,
-          at: comment.createdAt ?? comment.updatedAt,
+          at,
           commentId: comment.id,
           resourceKind: entry.resourceKind,
+          commentKind,
         });
       }
       state.seeded = true;

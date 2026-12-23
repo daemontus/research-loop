@@ -50,7 +50,11 @@ export function repoSlugOf(repoUrl: string): RepoSlug | null {
   // path) name the same repository — a self-hosted mirror, or the local
   // remote a test clones from. Anything shorter names no repository.
   const trimmed = repoUrl.trim().replace(/[?#].*$/, "").replace(/\/+$/, "");
-  const parts = trimmed.split("/").filter((part) => part !== "");
+  // The SCP-like SSH form git also accepts (`git@github.com:owner/repo.git`):
+  // what follows the colon is the path.
+  const scp = trimmed.includes("://") ? null : /^(?:[^@/]+@)?[^:/]+:(.+)$/.exec(trimmed);
+  const path = scp === null ? trimmed : (scp[1] as string);
+  const parts = path.split("/").filter((part) => part !== "");
   if (parts.length < 2) return null;
   const repo = (parts[parts.length - 1] as string).replace(/\.git$/, "");
   const owner = parts[parts.length - 2] as string;

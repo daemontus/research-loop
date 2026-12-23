@@ -6229,21 +6229,43 @@ replies).
   or closed, each about one Binding (`bindingId`, `sessionId`, `agent`).
 - **`MentionGitHubEvent`** (`kind: "mention"`) — a comment that names the bot:
   `id` (`mention:<comment id>`), `owner`, `repo`, `number`, `url`, `actor`,
-  `body`, `at`, `commentId`, `resourceKind` (`issue` or `pr`). It carries **no**
-  Binding fields: a mention on an unbound issue has no Binding, no Session and no
-  Agent yet.
+  `body`, `at`, `commentId`, `resourceKind` (`issue` or `pr`) and `commentKind`
+  (`issue` — the issue's or pull request's conversation — or `review` — an inline
+  review comment of a pull request). It carries **no** Binding fields: a mention
+  on an unbound issue has no Binding, no Session and no Agent yet.
 
 The polling `EventSource` produces mention events in a **mention sweep** after
 its Binding targets: for each `MentionSource` (a Project's repository, the login
 of the identity it names and that identity's token) it reads the notifications
 API's own subjects on that repository — GitHub notifies an account that is
-`@mentioned` — and the issue comments of each subject, and emits one `mention`
-event per comment that names that login. Like a Binding, the **first** sweep of a
-resource only seeds its comment cursor: a comment that was there before the
-Factory started is not a mention. A mention on a **bound** resource therefore
-arrives twice (the Binding's `comment` event and the `mention` event); the
-Factory skips a comment event whose body names the bot — the mention path is its
-one delivery — and the claim makes the second `mention` event a no-op.
+`@mentioned` — and **the comments** of each subject: the issue's (or pull
+request's) conversation, and for a pull request its **inline review comments**
+(GitHub's issue and review comments share one id space, so one cursor covers
+both). Every comment that names that login is one `mention` event, with the
+comment's kind in `commentKind`.
+
+**What the first sweep of a resource skips is bounded by the mention sweep's
+first cycle** — the daemon's start; its first cycle runs at once — not by "the
+first time we look at the resource": a comment written before it was there
+before the Factory looked for mentions and is not a mention; a comment written
+since **is** one — the comment whose `@mention` produced the notification that
+brought the resource in included, which is the first mention on a fresh issue.
+After that first sweep the cursor is the comment id, as for a Binding. (So a
+mention written while the daemon was down is not a command after the restart,
+the same seeding property ticket 31's Binding cursors have: the notifications
+cursor is in memory.)
+
+A mention on a **bound** resource therefore arrives twice (the Binding's
+`comment` or `review_comment` event and the `mention` event); the Factory skips
+a Binding comment event whose body names the Project's bot handle — the mention
+path is its one delivery — and the claim makes the second `mention` event a
+no-op. Both kinds are covered: an inline review comment's mention keeps its own
+identity (`review_comment:<id>`, worded as an inline review comment by
+`githubWakeText`), so an untrusted one is ticket 31's wake unchanged and an
+allowlisted one is a human message like any other mention. The handle is the
+**Project's** identity login in both places (`#mentionHandleOf`), not the
+Session's own identity: a Session launched with an `identity` that overrides its
+Project's identity neither gets a mention twice nor misses one.
 
 ### Schema, store, Dashboard and tests (ticket 34)
 
@@ -6259,9 +6281,12 @@ one delivery — and the claim makes the second `mention` event a no-op.
   "mentions answered" on a Project's row.
 - `test/mention-parser.test.ts` is the pure parser (quoting, escapes, fences,
   malformed input, the unknown-Workflow reply, the reply texts, the repository
-  rule); `test/mention-polling.test.ts` the poller's mention sweep against
-  recorded responses (`test/fixtures/github/notifications-mention-*.json`,
-  `issue-comments-mention-*.json`, `notifications-other-repo.json`); the fake
+  rule, the SCP-like SSH form `git@github.com:owner/repo.git`); the poller's
+  mention sweep against recorded responses
+  (`test/fixtures/github/notifications-mention-*.json`,
+  `issue-comments-mention-*.json`, `issue-comments-mention-old.json`,
+  `review-comments-mention-pull.json`, `notifications-other-repo.json`) is
+  `test/mention-polling.test.ts`; the fake
   GitHub API accepts and records the reply's `POST`
   (`FakeGitHub.comments`, `FakeGitHubRequest.body`);
   `test/mention-factory.test.ts` the cases at the Factory seam (start, route,

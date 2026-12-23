@@ -599,9 +599,13 @@ function isBusyStatus(status: string): boolean {
  * is the same wake the Binding's comment event would have recorded.
  */
 function derivedCommentEvent(binding: BindingRow, event: MentionGitHubEvent): BindingGitHubEvent {
+  // An inline review comment keeps its own identity: `review_comment:<id>`,
+  // worded as an inline review comment by `githubWakeText` — exactly the wake
+  // ticket 31's own event would have recorded.
+  const kind = event.commentKind === "review" ? "review_comment" : "comment";
   return {
-    kind: "comment",
-    id: `comment:${String(event.commentId)}`,
+    kind,
+    id: `${kind}:${String(event.commentId)}`,
     bindingId: binding.id,
     sessionId: binding.sessionId,
     agent: binding.agent,
@@ -3679,14 +3683,18 @@ export class Factory {
       this.#store.updateBinding(binding.id, { state: next });
       this.#log(`session ${binding.sessionId}: the Binding ${binding.id} to ${binding.url} is finished (${next})`);
     }
-    // A comment that names the bot is delivered by the **mention** path
-    // (ticket 34), never twice: `@pat-a-mat …` is a command or a message for
-    // the Agent, not a plain comment wake. (A mention on a resource no longer
-    // watched has no Binding, so its event never reaches this line.)
+    // A comment that names the bot handle is delivered by the **mention**
+    // path (ticket 34), never twice: `@pat-a-mat …` is a command or a message
+    // for the Agent, not a plain comment wake. The handle is the Project's
+    // identity login — the one `#handleMention` reads — not the Session's own
+    // identity, so a Session launched with an `identity` of its own neither
+    // gets a mention twice nor misses one. A Session outside a Project, or in
+    // one with no identity, has no handle and skips nothing.
+    const handle = this.#mentionHandleOf(row.project);
     if (
-      login !== null &&
+      handle !== null &&
       (event.kind === "comment" || event.kind === "review_comment") &&
-      mentionsBot(event.body ?? "", login)
+      mentionsBot(event.body ?? "", handle)
     ) {
       return;
     }
@@ -3756,6 +3764,22 @@ export class Factory {
       sources.push({ owner: slug.owner, repo: slug.repo, login: identity.login, token: identity.token });
     }
     return sources;
+  }
+
+  /**
+   * The **bot handle** of a Project (ticket 34): the login of the Git identity
+   * the Project names — never some other stored identity — or null when the
+   * Project names none (or there is no Project). It is the one handle:
+   * `#handleMention` reads it to decide whether a comment names the bot, and
+   * `#onGitHubEvent` reads it to skip a Binding comment that the mention path
+   * delivers instead, so the two can never disagree.
+   */
+  #mentionHandleOf(projectId: string | null): string | null {
+    if (projectId === null) return null;
+    const project = this.#projects.find(projectId);
+    if (project === null || project.identity === null) return null;
+    const identity = this.#identities.resolve(project.identity);
+    return identity === null ? null : identity.login;
   }
 
   /**
@@ -3829,14 +3853,13 @@ export class Factory {
       this.#store.updateMentionCommand(event.commentId, { action: "ignored", detail });
       return;
     }
-    const identity = project.identity === null ? null : this.#identities.resolve(project.identity);
-    if (identity === null) {
+    const handle = this.#mentionHandleOf(project.id);
+    if (handle === null) {
       const detail = `the Project ${JSON.stringify(project.id)} names no Git identity, so it has no bot handle for a mention to name`;
       this.#log(`github mention ${event.id} on ${label} by ${named}: ${detail}; nothing was started or replied`);
       this.#store.updateMentionCommand(event.commentId, { action: "ignored", detail });
       return;
     }
-    const handle = identity.login;
     if (!mentionsBot(event.body, handle)) {
       const detail = `the comment does not name @${handle}, the bot handle of the Project ${JSON.stringify(project.id)}`;
       this.#log(`github mention ${event.id} on ${label} by ${named}: ${detail}; ignored`);

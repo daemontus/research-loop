@@ -97,6 +97,9 @@ test("the Dashboard registers a Git identity (token write-only), edits a Project
   await page.getByTestId("project-identity").selectOption("pat-a-mat-bot");
   await page.getByTestId("project-recipients").fill("project-owner@example.com");
   await page.getByTestId("project-allowlist").fill("octocat\nreviewer-one");
+  // Ticket 34: the reply switch is off unless the Operator ticks it.
+  assert.equal(await page.getByTestId("project-reply-to-mentions").isChecked(), false, "replies are off by default");
+  await page.getByTestId("project-reply-to-mentions").check();
   const workerSlot = page.getByTestId("project-slot-worker-definition");
   await workerSlot.waitFor({ timeout: 60_000 });
   await workerSlot.fill("worker");
@@ -109,6 +112,12 @@ test("the Dashboard registers a Git identity (token write-only), edits a Project
   assert.deepEqual(stored.allowlist, ["octocat", "reviewer-one"]);
   assert.deepEqual(stored.recipients, ["project-owner@example.com"]);
   assert.deepEqual(stored.bindings, { worker: { definition: "worker" } });
+  assert.equal(stored.replyToMentions, true, "the reply switch was saved with the Project");
+  assert.match(
+    (await projectRow.textContent()) ?? "",
+    /mentions answered/,
+    "the Project's row says its mentions are answered",
+  );
 
   // Edit it: the form is filled with what was stored, and the name changes.
   await projectRow.getByTestId("edit-project").click();
@@ -118,6 +127,12 @@ test("the Dashboard registers a Git identity (token write-only), edits a Project
     { timeoutMs: 60_000 },
   );
   assert.equal(await page.getByTestId("project-repo-url").inputValue(), repo.dir);
+  assert.equal(
+    await page.getByTestId("project-reply-to-mentions").isChecked(),
+    true,
+    "the edit form shows the stored reply switch",
+  );
+  await page.getByTestId("project-reply-to-mentions").uncheck();
   await page.getByTestId("project-name").fill("Widget factory 2");
   await page.getByTestId("save-project").click();
   await waitFor(
@@ -126,9 +141,13 @@ test("the Dashboard registers a Git identity (token write-only), edits a Project
       (((await projectRow.getByTestId("project-name-label").textContent()) ?? "") === "Widget factory 2" ? true : null),
     { timeoutMs: 60_000 },
   );
+  const edited = (await getJson(`${daemon.url}/api/projects/widget-factory`, daemon.token)).body as Project;
+  assert.equal(edited.name, "Widget factory 2");
+  assert.equal(edited.replyToMentions, false, "unticking the box turns the replies off again");
   assert.equal(
-    ((await getJson(`${daemon.url}/api/projects/widget-factory`, daemon.token)).body as Project).name,
-    "Widget factory 2",
+    /mentions answered/.test((await projectRow.textContent()) ?? ""),
+    false,
+    "and the row stops saying its mentions are answered",
   );
 
   // ---- the launch form: choosing the Project pre-fills it ----------------

@@ -9,8 +9,10 @@
  * - mentions are read even when there is **no Binding at all** — an unbound
  *   issue has no `WatchTarget`, so the notifications API's own subjects are
  *   what brings a mention in;
- * - the first sweep of a resource only seeds its comment cursor: a comment that
- *   was already there when the Factory started is not a mention event;
+ * - the first sweep of a resource is bounded by the sweep's own start: a comment
+ *   written before the Factory looked for mentions is not a mention, and the
+ *   comment whose `@mention` produced the notification **is** — the first
+ *   mention on a fresh issue must not be dropped;
  * - a comment that names the bot's login is **one** `mention` event, with the
  *   comment's own id, its author and its text; a comment that does not name it
  *   is nothing;
@@ -49,6 +51,7 @@ interface ApiState {
   notificationsError: { status: number; headers: Record<string, string> } | null;
   issueComments: string | null;
   pullComments: string | null;
+  reviewComments: string | null;
 }
 
 function newState(): ApiState {
@@ -57,6 +60,7 @@ function newState(): ApiState {
     notificationsError: null,
     issueComments: "issue-comments-mention-issue",
     pullComments: "issue-comments-mention-pull",
+    reviewComments: null,
   };
 }
 
@@ -78,6 +82,9 @@ function handlerFor(state: ApiState): (request: RecordedRequest) => RecordedResp
     }
     if (request.path === "/repos/example/project/issues/7/comments") {
       return state.pullComments === null ? recorded([]) : recorded(githubFixture(state.pullComments));
+    }
+    if (request.path === "/repos/example/project/pulls/7/comments") {
+      return state.reviewComments === null ? recorded([]) : recorded(githubFixture(state.reviewComments));
     }
     return null;
   };
@@ -130,13 +137,19 @@ async function mentionsOf(source: PollingEventSource): Promise<MentionGitHubEven
 
 // ---------------------------------------------------------------------------
 
-test("the mention sweep reads the notifications API's own subjects: an unbound issue's mention is one event, once", async () => {
+test("the first sweep delivers the comment whose mention brought the resource in, and nothing older than the sweep itself", async () => {
+  // The poller's clock starts at 2026-02-01T10:00:00Z: the sweep's own start.
+  // A mention from before that (the fixture's comment 1900, 31 January) was
+  // there before the Factory looked for mentions: it is not a mention.
   const state = newState();
+  state.issueComments = "issue-comments-mention-old";
   const p = poller(state);
-
-  // Seeding: the notification is read, the issue's comments are read, and no
-  // mention is delivered for what was there before the Factory started.
-  assert.deepEqual(await mentionsOf(p.source), [], "the first sweep only seeds the comment cursor");
+  assert.equal(
+    p.requests.length,
+    0,
+    "nothing is requested before the first cycle",
+  );
+  assert.deepEqual(await mentionsOf(p.source), [], "a comment from before the sweep started is not a mention");
   assert.deepEqual(
     p.requests.map((request) => `${request.method} ${request.path}`),
     ["GET /notifications", "GET /repos/example/project/issues/12/comments"],
@@ -144,45 +157,72 @@ test("the mention sweep reads the notifications API's own subjects: an unbound i
   );
   assert.equal(p.requests[0]?.authorization, `Bearer ${TOKEN}`, "the identity's token, and nothing else");
 
-  // A new comment that names the bot's login: one mention event.
-  state.issueComments = "issue-comments-mention-second";
+  // Now the recorded fixture: comment 2002 is the command at 10:04 that
+  // produced the notification itself (updated 10:05), and 2003 is the bot's
+  // own comment at 10:05 — both are newer than the sweep's start.
+  state.issueComments = "issue-comments-mention-issue";
   const events = await mentionsOf(p.source);
-  assert.equal(events.length, 1, `exactly one mention event: ${JSON.stringify(events)}`);
+  assert.deepEqual(
+    events.map((event) => `${event.id} ${event.actor ?? "none"}`),
+    ["mention:2002 octocat", "mention:2003 pat-a-mat-bot"],
+    "the coordinate comment and the bot's own are delivered; nothing older is",
+  );
   const mention = events[0] as MentionGitHubEvent;
   assert.deepEqual(mention, {
     kind: "mention",
-    id: "mention:2004",
+    id: "mention:2002",
     owner: "example",
     repo: "project",
     number: 12,
     url: "https://github.com/example/project/issues/12",
-    actor: "mallory",
-    body: "hey @pat-a-mat-bot, look at this",
-    at: "2026-02-01T10:20:00Z",
-    commentId: 2004,
+    actor: "octocat",
+    body: '@pat-a-mat-bot one-shot "Add the missing test"',
+    at: "2026-02-01T10:04:00Z",
+    commentId: 2002,
     resourceKind: "issue",
+    commentKind: "issue",
   });
-
   // The same comments again: nothing is delivered twice.
   assert.deepEqual(await mentionsOf(p.source), [], "a comment is one mention, once");
+
+  // A poller that starts now and reads this issue for the very first time:
+  // the comment that mentions the bot is delivered at once — the first mention
+  // on a fresh issue is the headline case, and it is not swallowed by a seed.
+  const fresh = poller(newState());
+  const first = await mentionsOf(fresh.source);
+  assert.deepEqual(
+    first.map((event) => event.id),
+    ["mention:2002", "mention:2003"],
+    "the first sweep of a fresh issue delivers the trigger mention",
+  );
 });
 
-test("a comment that does not name the bot is no mention, and a pull request's mention carries its own URL", async () => {
+test("a pull request's mention carries its own URL — from its conversation and from an inline review comment", async () => {
   const state = newState();
   state.notifications = "notifications-mention-pull";
-  // Seed on a pull request with no comment yet, then the mention arrives.
+  // A pull request's conversation is its issue comments; its inline review
+  // comments are read too, and GitHub's issue and review comments share one id
+  // space, so the one cursor covers both.
   state.pullComments = null;
   const p = poller(state);
-  assert.deepEqual(await mentionsOf(p.source), [], "seeding");
+  assert.deepEqual(await mentionsOf(p.source), [], "no comment yet");
   assert.deepEqual(
     p.requests.map((request) => request.path),
-    ["/notifications", "/repos/example/project/issues/7/comments"],
-    "the pull request's conversation comments are read (its conversation is the issue's comments)",
+    [
+      "/notifications",
+      "/repos/example/project/issues/7/comments",
+      "/repos/example/project/pulls/7/comments",
+    ],
+    "the pull request's conversation comments and its inline review comments are read",
   );
   state.pullComments = "issue-comments-mention-pull";
+  state.reviewComments = "review-comments-mention-pull";
   const events = await mentionsOf(p.source);
-  assert.equal(events.length, 1);
-  assert.equal(events[0]?.kind, "mention");
+  assert.deepEqual(
+    events.map((event) => `${event.id} ${event.commentKind}`),
+    ["mention:2101 issue", "mention:3001 review"],
+    "one mention per comment, in id order, each with the kind of comment it is",
+  );
   assert.deepEqual(events[0], {
     kind: "mention",
     id: "mention:2101",
@@ -195,7 +235,25 @@ test("a comment that does not name the bot is no mention, and a pull request's m
     at: "2026-02-01T10:04:00Z",
     commentId: 2101,
     resourceKind: "pr",
+    commentKind: "issue",
   });
+  const inline = events[1] as MentionGitHubEvent;
+  assert.equal(inline.commentId, 3001);
+  assert.equal(inline.commentKind, "review", "an inline review comment keeps its own kind: review_comment:<id>");
+  assert.equal(inline.resourceKind, "pr");
+  assert.equal(inline.url, "https://github.com/example/project/pull/7");
+  assert.equal(inline.actor, "octocat");
+  assert.equal(inline.body, "@pat-a-mat-bot please fix this line");
+  assert.equal(inline.at, "2026-02-01T10:06:00Z");
+  assert.deepEqual(await mentionsOf(p.source), [], "a comment is one mention, once");
+
+  // An issue's sweep never reads review comments (an issue has none).
+  const issue = poller({ ...newState(), issueComments: null });
+  assert.deepEqual(await mentionsOf(issue.source), []);
+  assert.deepEqual(
+    issue.requests.map((request) => request.path),
+    ["/notifications", "/repos/example/project/issues/12/comments"],
+  );
 });
 
 test("every comment that names the login is one mention event — the bot's own included", async () => {
@@ -259,15 +317,16 @@ test("a rate-limited notifications call backs the mention sweep off and loses no
   assert.deepEqual(p.requests.map((request) => request.path), ["/notifications"], "no comment read while limited");
   assert.match(p.logs.join("\n"), /rate limited; waiting \d+ ms before the next poll/);
 
-  // The limit clears: the next cycle seeds and then delivers.
+  // The limit clears: the next cycle reads the resource for the first time, and
+  // the mention that came in with the notification is delivered — nothing was
+  // lost by the backoff.
   state.notificationsError = null;
-  assert.deepEqual(await mentionsOf(p.source), [], "seeding after the backoff");
-  state.issueComments = "issue-comments-mention-second";
   const events = await mentionsOf(p.source);
   assert.deepEqual(
     events.map((event) => event.id),
-    ["mention:2004"],
-    "nothing was lost by the backoff",
+    ["mention:2002", "mention:2003"],
+    "nothing was lost by the backoff: the first successful sweep delivers the trigger mention",
   );
+  assert.deepEqual(await mentionsOf(p.source), [], "and then nothing twice");
   assert.ok(MIN_POLL_INTERVAL_MS <= POLL_INTERVAL_MS);
 });

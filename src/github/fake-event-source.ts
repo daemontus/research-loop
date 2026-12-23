@@ -108,6 +108,8 @@ export interface MentionEventFields {
   body?: string;
   at?: string | null;
   resourceKind?: "issue" | "pr";
+  /** `issue` (the issue's or pull request's conversation) by default, or `review` (an inline review comment). */
+  commentKind?: "issue" | "review";
   id?: string;
   url?: string;
 }
@@ -137,6 +139,7 @@ export function mentionEvent(fields: MentionEventFields): MentionGitHubEvent {
     at: fields.at === undefined ? new Date().toISOString() : fields.at,
     commentId: fields.commentId,
     resourceKind,
+    commentKind: fields.commentKind ?? "issue",
   };
 }
 
