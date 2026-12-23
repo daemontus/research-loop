@@ -4134,7 +4134,9 @@ export class Factory {
         } catch (abortError) {
           this.#log(`session ${session.id}: the abort after a failed mention Binding failed: ${errorMessage(abortError)}`);
         }
-        await this.#refuseMention(event, project, handle, "failed", detail, { kind: "launch-failed", reason });
+        // The reply says what happened in full: the Session ran, could not be
+        // bound to the issue, and was aborted.
+        await this.#refuseMention(event, project, handle, "failed", detail, { kind: "launch-failed", reason: detail });
       }
     } finally {
       this.#mentionLaunches.delete(resourceKey);

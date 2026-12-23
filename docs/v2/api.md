@@ -6195,7 +6195,7 @@ Project's identity token through the GitHub API client
 | a command that cannot be read | why, the syntax, and the Workflows that exist |
 | a mention on a pull request with no Binding | a command starts a Session from an issue; a pull request belongs to the Agent that opened it |
 | a finished Binding, or a Session that is over | there is nobody left to pass a message to, and how to start new work |
-| a launch that was refused | the reason the launch was refused (Secret values redacted) |
+| a launch that was refused, or a Session that was launched and could not be bound to its issue (it is aborted) | the reason it failed (Secret values redacted) |
 
 A mention on a repository that is **not a Project** is never replied to: there
 is no Project for that repository whose `replyToMentions` could ask for one.

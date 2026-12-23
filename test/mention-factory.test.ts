@@ -989,3 +989,37 @@ test("a refused launch leaves no Session, no Binding and no Sandbox, and the ref
   assert.equal(h.store.getMentionCommand(1400)?.action, "replied", "the refusal was answered politely");
   assert.match(h.api.comments[0]?.body ?? "", /The command was read, and I could not start a Session for it: the launch names no model/);
 });
+
+test("a Session that was launched but cannot be bound to its issue is aborted rather than left unattached", async (t) => {
+  const h = await harness(t, { replyToMentions: true });
+  h.setScript(writeQuickScript(h, "faux-mention-bind-fail.json"));
+  // GitHub answers 500 for the issue the Binding would read: the launch runs
+  // (the prompt is not an issue URL, so nothing asks GitHub before it) and the
+  // Binding is what fails.
+  h.api.errors.set("GET /repos/example/project/issues/12", 500);
+  emit(h, {
+    commentId: 1500,
+    owner: "example",
+    repo: "project",
+    number: 12,
+    actor: "octocat",
+    body: '@pat-a-mat-bot one-shot "Add the missing test"',
+  });
+  const line = await waitForLog(h, /mention:1500 .*could not be bound to/, "the binding-failure log line");
+  assert.match(line, /was launched and could not be bound to https:\/\/github\.com\/example\/project\/issues\/12/);
+  assert.match(line, /the GitHub API answered 500/);
+  assert.match(line, /the Session is aborted/);
+  const sessions = h.sessions();
+  assert.equal(sessions.length, 1, "the Session was launched");
+  assert.equal(sessions[0]?.status, "aborted", "and then aborted: it is not left running unattached");
+  assert.equal(h.store.listBindings().length, 0, "no Binding was made");
+  assert.equal(h.store.getMentionCommand(1500)?.action, "replied");
+  await waitFor("the polite reply", async () => (h.api.comments.length === 1 ? true : null), {
+    timeoutMs: 30_000,
+    intervalMs: 20,
+  });
+  assert.match(
+    h.api.comments[0]?.body ?? "",
+    /The command was read, and I could not start a Session for it: the Session .* was launched and could not be bound/,
+  );
+});
