@@ -42,6 +42,7 @@ import type { WorkflowRegistry } from "../workflows/registry.ts";
 import type { CompactionRegistry } from "../compaction/registry.ts";
 import type { GitIdentitiesService } from "../github/identity.ts";
 import { GITHUB_LOGIN_PATTERN } from "../github/identity.ts";
+import { repoSlugOf } from "../github/mention.ts";
 
 /** A Project id: a slug. */
 const PROJECT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
@@ -80,6 +81,7 @@ function toProject(row: ProjectRow): Project {
     identity: row.identity,
     recipients: row.recipients,
     allowlist: row.allowlist,
+    replyToMentions: row.replyToMentions,
     options: row.options,
     limits: partialLimitsOf(row.limits),
     tokenBudget: row.tokenBudget,
@@ -155,6 +157,27 @@ export class ProjectsService {
     return row === null ? null : toProject(row);
   }
 
+  /**
+   * The Project that is for the GitHub repository `<owner>/<repo>`, or null
+   * (ticket 34): what a `@mention` on that repository belongs to.
+   *
+   * A Project's repository is matched by the `<owner>/<repo>` its URL names —
+   * `https://github.com/<owner>/<repo>` (`parseGitHubRepo`), or the last two
+   * segments of any other URL or local path (a self-hosted mirror, or the local
+   * remote a test clones from). When no Project names it, a mention there is
+   * not a command. When **two** Projects name the same repository the answer is
+   * `{ ambiguous }`: a mention is only ever a command where it is unambiguous.
+   */
+  forRepository(owner: string, repo: string): { project: Project | null; ambiguous: string[] } {
+    const wanted = `${owner}/${repo}`.toLowerCase();
+    const matches = this.list().filter((project) => {
+      const slug = repoSlugOf(project.repo.url);
+      return slug !== null && `${slug.owner}/${slug.repo}`.toLowerCase() === wanted;
+    });
+    if (matches.length === 1) return { project: matches[0] as Project, ambiguous: [] };
+    return { project: null, ambiguous: matches.map((project) => project.id) };
+  }
+
   /** The Project a launch names, checked: `400 unknown_project` when there is none. */
   requireForLaunch(id: string): Project {
     const project = this.find(id);
@@ -194,6 +217,7 @@ export class ProjectsService {
       identity: request.identity ?? null,
       recipients: checkRecipients(request.recipients ?? []),
       allowlist: checkAllowlist(request.allowlist ?? []),
+      replyToMentions: request.replyToMentions === true,
       options: { ...(request.options ?? {}) },
       limits: partialLimitsOf(request.limits ?? {}),
       tokenBudget: request.tokenBudget ?? null,
@@ -230,6 +254,7 @@ export class ProjectsService {
       identity: request.identity === undefined ? existing.identity : request.identity,
       recipients: request.recipients === undefined ? existing.recipients : checkRecipients(request.recipients),
       allowlist: request.allowlist === undefined ? existing.allowlist : checkAllowlist(request.allowlist),
+      replyToMentions: request.replyToMentions === undefined ? existing.replyToMentions : request.replyToMentions,
       options: request.options === undefined ? existing.options : { ...request.options },
       limits: request.limits === undefined ? existing.limits : partialLimitsOf(request.limits),
       tokenBudget: request.tokenBudget === undefined ? existing.tokenBudget : request.tokenBudget,

@@ -20,14 +20,14 @@
  *    never merges (ADR-0004): the merge is the human's, and the Agent's last
  *    act is to hand its result back.
  */
-import type { GitHubEvent, GitHubEventKind } from "./event-source.ts";
+import type { BindingEventKind, BindingGitHubEvent } from "./event-source.ts";
 import type { WaitEventKind } from "../sessions/bus.ts";
 
 /** The name of the control tool that binds an Agent to a GitHub resource. */
 export const WATCH_TOOL_NAME = "watch";
 
 /** The bus event kind each GitHub event wakes a waiting Agent under. */
-export const GITHUB_EVENT_KINDS: Record<GitHubEventKind, WaitEventKind> = {
+export const GITHUB_EVENT_KINDS: Record<BindingEventKind, WaitEventKind> = {
   comment: "github_comment",
   review_comment: "github_comment",
   review: "github_review",
@@ -48,7 +48,7 @@ export const GITHUB_WAIT_EVENT_KINDS: readonly WaitEventKind[] = [
 export const MAX_WAKE_BODY_CHARS = 4_000;
 
 /** Which bus event kind one GitHub event wakes a waiting Agent under. */
-export function waitKindOfEvent(kind: GitHubEventKind): WaitEventKind {
+export function waitKindOfEvent(kind: BindingEventKind): WaitEventKind {
   return GITHUB_EVENT_KINDS[kind];
 }
 
@@ -137,7 +137,7 @@ export interface GitHubWakeContext {
  * fence around the text itself: an Agent must be able to tell, at a glance,
  * a comment it may act on from one it may only reply to or report.
  */
-export function githubWakeText(event: GitHubEvent, context: GitHubWakeContext): string {
+export function githubWakeText(event: BindingGitHubEvent, context: GitHubWakeContext): string {
   const kind = event.kind;
   const what = event.url.includes("/pull/") ? "pull request" : "issue";
   const label = event.url;

@@ -1,0 +1,15 @@
+[
+  {
+    "id": "1700000099",
+    "unread": true,
+    "reason": "mention",
+    "updated_at": "2026-02-01T10:05:00Z",
+    "last_read_at": "2026-01-01T00:00:00Z",
+    "subject": {
+      "title": "A stranger's issue",
+      "url": "https://api.github.com/repos/someone/other/issues/3",
+      "type": "Issue"
+    },
+    "repository": { "id": 2, "name": "other", "full_name": "someone/other" }
+  }
+]

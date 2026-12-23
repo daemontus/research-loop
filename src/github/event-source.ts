@@ -28,11 +28,14 @@
 import type { BindingKind, BindingState } from "../schema.ts";
 import {
   GitHubApiError,
+  issueUrlOf,
+  pullUrlOf,
   type GitHubApiClient,
   type GitHubComment,
   type GitHubNotification,
   type GitHubRateLimit,
 } from "./api.ts";
+import { mentionsBot } from "./mention.ts";
 
 /** The default poll interval: one cycle a minute (SPEC, GitHub: Events). */
 export const POLL_INTERVAL_MS = 60_000;
@@ -46,12 +49,19 @@ export const MAX_BACKOFF_MS = 60 * 60 * 1000;
 /** A little air after a rate-limit reset, so the first request is not early. */
 export const RATE_LIMIT_MARGIN_MS = 1_000;
 
-/** What happened on a watched resource. */
-export type GitHubEventKind = "comment" | "review_comment" | "review" | "ci" | "merged" | "closed";
+/** What happened on a **bound** pull request or issue (ticket 31). */
+export type BindingEventKind = "comment" | "review_comment" | "review" | "ci" | "merged" | "closed";
 
-/** One thing that happened on a watched pull request or issue (ticket 31). */
-export interface GitHubEvent {
-  kind: GitHubEventKind;
+/**
+ * What a GitHub event can be: something that happened on a **bound** resource
+ * (`BindingGitHubEvent`, ticket 31) or a **mention** of the bot
+ * (`MentionGitHubEvent`, ticket 34).
+ */
+export type GitHubEventKind = BindingEventKind | "mention";
+
+/** One thing that happened on a bound pull request or issue (ticket 31). */
+export interface BindingGitHubEvent {
+  kind: BindingEventKind;
   /**
    * The event's own identity, unique per thing that happened (`comment:123`,
    * `review:9`, `ci:<sha>:failure`, `merged`): a wake is deduplicated by it, so
@@ -81,6 +91,41 @@ export interface GitHubEvent {
   at: string | null;
 }
 
+/**
+ * A **mention** of the bot (ticket 34): a comment on an issue or pull request
+ * whose text names the bot's login.
+ *
+ * It is deliberately **not** shaped like a Binding event: a mention on an issue
+ * with no Binding has no Binding, no Session and no Agent yet, and filling
+ * those fields with something invented would be a lie. What it carries is what
+ * the comment is — the repository, the resource, the comment's own id (which is
+ * what makes a mention unique and a reply idempotent), who wrote it and its
+ * text — and what the Factory does with it is its own decision.
+ */
+export interface MentionGitHubEvent {
+  kind: "mention";
+  /** `mention:<comment id>`: unique per comment, so one comment is one mention. */
+  id: string;
+  owner: string;
+  repo: string;
+  number: number;
+  /** The issue's or pull request's web URL. */
+  url: string;
+  /** The GitHub login who wrote the comment; null when GitHub named none. */
+  actor: string | null;
+  /** The comment's text. */
+  body: string;
+  /** When GitHub says the comment was written (ISO), when it says. */
+  at: string | null;
+  /** The GitHub comment's id: the record a reply is deduplicated by. */
+  commentId: number;
+  /** Whether the mentioned resource is an issue or a pull request. */
+  resourceKind: "issue" | "pr";
+}
+
+/** One GitHub event: a bound resource's activity, or a mention of the bot. */
+export type GitHubEvent = BindingGitHubEvent | MentionGitHubEvent;
+
 /** A listener the events are delivered to; it must not throw. */
 export type GitHubEventListener = (event: GitHubEvent) => void;
 
@@ -108,6 +153,30 @@ export interface WatchTarget {
   kind: BindingKind;
   number: number;
   url: string;
+}
+
+/**
+ * A Project repository the poller reads for **mentions** of the bot (ticket
+ * 34): the repository, the bot's login for it (the login of the Git identity
+ * the Project names — that is the handle a mention has to name) and that
+ * identity's token, because the notifications API is the authenticated user's
+ * own.
+ *
+ * A mention on an issue with **no Binding** has nothing else to bring it in:
+ * the poller's Binding targets are Bindings, and an unbound issue has none, so
+ * mentions are read from the notifications API's own subjects (a comment that
+ * mentions the bot notifies it) and their issue comments. A mention that does
+ * name a bound resource arrives twice — as the Binding's `comment` event and as
+ * a `mention` event — and the Factory's claim on the comment's id is what makes
+ * that idempotent (`src/sessions/manager.ts`, `#onMentionEvent`).
+ */
+export interface MentionSource {
+  owner: string;
+  repo: string;
+  /** The bot's login for this repository: the Project's Git identity login, without the `@`. */
+  login: string;
+  /** That identity's token (the notifications API is the authenticated user's). */
+  token: string;
 }
 
 /** What one poll of a watched resource found. */
@@ -144,6 +213,12 @@ export interface PollingEventSourceOptions {
    * from it (ticket 31) and refreshes the Binding's title.
    */
   observe?: (target: WatchTarget, observation: WatchObservation) => void;
+  /**
+   * The Bot repositories whose mentions the poller reads (ticket 34): the
+   * Projects' repositories with the bot's login and token for each. Absent
+   * means no mention is ever read (a test that only drives Binding events).
+   */
+  mentions?: () => readonly MentionSource[];
   /** How often a cycle runs when nothing is rate-limited (default `POLL_INTERVAL_MS`). */
   intervalMs?: number;
   minIntervalMs?: number;
@@ -261,7 +336,11 @@ function notificationResource(
 }
 
 /** The comment event of one GitHub comment. */
-function commentEvent(target: WatchTarget, kind: "comment" | "review_comment", comment: GitHubComment): GitHubEvent {
+function commentEvent(
+  target: WatchTarget,
+  kind: "comment" | "review_comment",
+  comment: GitHubComment,
+): BindingGitHubEvent {
   return {
     kind,
     id: `${kind}:${comment.id}`,
@@ -288,6 +367,7 @@ export class PollingEventSource implements EventSource {
   #github: GitHubApiClient;
   #tokenFor: (target: WatchTarget) => string | null;
   #observe: ((target: WatchTarget, observation: WatchObservation) => void) | null;
+  #mentions: (() => readonly MentionSource[]) | null;
   #intervalMs: number;
   #minIntervalMs: number;
   #maxBackoffMs: number;
@@ -295,6 +375,8 @@ export class PollingEventSource implements EventSource {
   #sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   #log: (line: string) => void;
   #states = new Map<string, TargetState>();
+  /** What the mention sweep remembers per mentioned resource: its newest comment id. */
+  #mentionStates = new Map<string, { seeded: boolean; lastCommentId: number }>();
   /**
    * The newest notification `updated_at` seen **per identity token**: the
    * `since` of that token's next notifications call. One map per token, so two
@@ -312,6 +394,7 @@ export class PollingEventSource implements EventSource {
     this.#github = options.github;
     this.#tokenFor = options.tokenFor;
     this.#observe = options.observe ?? null;
+    this.#mentions = options.mentions ?? null;
     this.#intervalMs = options.intervalMs ?? POLL_INTERVAL_MS;
     this.#minIntervalMs = options.minIntervalMs ?? MIN_POLL_INTERVAL_MS;
     this.#maxBackoffMs = options.maxBackoffMs ?? MAX_BACKOFF_MS;
@@ -365,16 +448,25 @@ export class PollingEventSource implements EventSource {
    */
   async pollOnce(listener: GitHubEventListener): Promise<PollResult> {
     const targets = this.#targets();
-    if (targets.length === 0) return { delayMs: this.#intervalMs, events: 0, rateLimited: false };
     // One notifications call per identity token: notifications are the
-    // authenticated user's own.
-    const groups = new Map<string, WatchTarget[]>();
+    // authenticated user's own. A token may bring Binding targets, mention
+    // sources (ticket 34) or both.
+    const groups = new Map<string, { targets: WatchTarget[]; mentions: MentionSource[] }>();
+    const groupOf = (token: string): { targets: WatchTarget[]; mentions: MentionSource[] } => {
+      const existing = groups.get(token);
+      if (existing !== undefined) return existing;
+      const group = { targets: [] as WatchTarget[], mentions: [] as MentionSource[] };
+      groups.set(token, group);
+      return group;
+    };
     for (const target of targets) {
       const token = this.#tokenFor(target);
       if (token === null || token === "") continue;
-      const group = groups.get(token) ?? [];
-      group.push(target);
-      groups.set(token, group);
+      groupOf(token).targets.push(target);
+    }
+    for (const source of this.#mentions?.() ?? []) {
+      if (source.token === "") continue;
+      groupOf(source.token).mentions.push(source);
     }
     if (groups.size === 0) return { delayMs: this.#intervalMs, events: 0, rateLimited: false };
 
@@ -416,7 +508,7 @@ export class PollingEventSource implements EventSource {
         }
       }
       if (seen !== null) this.#since.set(token, seen);
-      for (const target of activeTargets(group, notifications, this.#states)) {
+      for (const target of activeTargets(group.targets, notifications, this.#states)) {
         try {
           events += await this.#pollTarget(target, token, listener);
         } catch (error) {
@@ -434,6 +526,28 @@ export class PollingEventSource implements EventSource {
             `github events: polling ${target.url} failed: ${error instanceof Error ? error.message : String(error)}`,
           );
           continue;
+        }
+      }
+      // Mentions (ticket 34): the issue comments of the notification subjects
+      // of a Project's repository, read for comments the bot's handle is named
+      // in. An issue with no Binding has nothing else to bring a mention in.
+      if (group.mentions.length > 0) {
+        try {
+          events += await this.#pollMentions(group.mentions, notifications, token, listener);
+        } catch (error) {
+          if (this.#controller?.signal.aborted === true) {
+            return { delayMs: this.#intervalMs, events, rateLimited };
+          }
+          const backoff = this.#backoffFor(error);
+          if (backoff !== null) {
+            rateLimited = true;
+            delayMs = Math.max(backoff, this.#lowest === null ? 0 : adaptiveDelayMs(this.#lowest, this.#clock(), 0));
+            this.#log(`github events: rate limited; waiting ${String(delayMs)} ms before the next poll`);
+            break;
+          }
+          this.#log(
+            `github events: the mention sweep failed: ${error instanceof Error ? error.message : String(error)}`,
+          );
         }
       }
     }
@@ -478,7 +592,7 @@ export class PollingEventSource implements EventSource {
     this.#states.set(target.bindingId, state);
     // The stop signal: a shutdown does not wait for a request that is in flight.
     const opts = { token, ...(this.#controller === null ? {} : { signal: this.#controller.signal }) };
-    const pending: GitHubEvent[] = [];
+    const pending: BindingGitHubEvent[] = [];
 
     if (target.kind === "pr") {
       const pull = await this.#github.getPull(target.owner, target.repo, target.number, opts);
@@ -626,21 +740,99 @@ export class PollingEventSource implements EventSource {
     }
 
     state.seeded = true;
-    for (const event of pending) {
-      try {
-        listener(event);
-      } catch (error) {
-        this.#log(
-          `github events: the listener for ${event.kind} ${event.id} failed: ` +
-            `${error instanceof Error ? error.message : String(error)}`,
-        );
-      }
-    }
+    for (const event of pending) this.#deliver(event, listener);
     return pending.length;
   }
 
+  /** Hand one event to the daemon's listener; a listener that throws is logged, not fatal. */
+  #deliver(event: GitHubEvent, listener: GitHubEventListener): void {
+    try {
+      listener(event);
+    } catch (error) {
+      this.#log(
+        `github events: the listener for ${event.kind} ${event.id} failed: ` +
+          `${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  /**
+   * The **mention sweep** (ticket 34): the notification subjects of a Project's
+   * repositories, whose issue comments are read for comments that name the
+   * bot's login. One `mention` event per such comment, once: like a Binding,
+   * the first sweep of a resource only seeds its comment cursor.
+   */
+  async #pollMentions(
+    sources: readonly MentionSource[],
+    notifications: readonly GitHubNotification[],
+    token: string,
+    listener: GitHubEventListener,
+  ): Promise<number> {
+    interface MentionTarget {
+      source: MentionSource;
+      owner: string;
+      repo: string;
+      number: number;
+      resourceKind: "issue" | "pr";
+    }
+    const wanted: MentionTarget[] = [];
+    const seen = new Set<string>();
+    for (const notification of notifications) {
+      const resource = notificationResource(notification);
+      if (resource === null) continue;
+      const source = sources.find((entry) => entry.owner === resource.owner && entry.repo === resource.repo);
+      if (source === undefined) continue;
+      const key = `${resource.owner}/${resource.repo}#${String(resource.number)}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      wanted.push({
+        source,
+        owner: resource.owner,
+        repo: resource.repo,
+        number: resource.number,
+        resourceKind: /\/pulls\//.test(notification.subjectUrl) ? "pr" : "issue",
+      });
+    }
+    let events = 0;
+    for (const entry of wanted) {
+      const key = `${entry.source.login.toLowerCase()}|${entry.owner}/${entry.repo}#${String(entry.number)}`;
+      const state = this.#mentionStates.get(key) ?? { seeded: false, lastCommentId: 0 };
+      this.#mentionStates.set(key, state);
+      const opts = { token, ...(this.#controller === null ? {} : { signal: this.#controller.signal }) };
+      const comments = await this.#github.listIssueComments(entry.owner, entry.repo, entry.number, opts);
+      this.#track();
+      const pending: MentionGitHubEvent[] = [];
+      for (const comment of [...comments].sort((a, b) => a.id - b.id)) {
+        if (comment.id <= state.lastCommentId) continue;
+        state.lastCommentId = comment.id;
+        if (!state.seeded) continue;
+        if (!mentionsBot(comment.body, entry.source.login)) continue;
+        pending.push({
+          kind: "mention",
+          id: `mention:${String(comment.id)}`,
+          owner: entry.owner,
+          repo: entry.repo,
+          number: entry.number,
+          url:
+            entry.resourceKind === "pr"
+              ? pullUrlOf(entry.owner, entry.repo, entry.number)
+              : issueUrlOf(entry.owner, entry.repo, entry.number),
+          actor: comment.author === "" ? null : comment.author,
+          body: comment.body,
+          at: comment.createdAt ?? comment.updatedAt,
+          commentId: comment.id,
+          resourceKind: entry.resourceKind,
+        });
+      }
+      state.seeded = true;
+      for (const event of pending) this.#deliver(event, listener);
+      events += pending.length;
+    }
+    return events;
+  }
+
   /** One merged/closed event, keyed by the Binding and the new state (so it fires once). */
-  #stateEvent(target: WatchTarget, kind: "merged" | "closed", state: TargetState, at: string | null): GitHubEvent {
+  #stateEvent(target: WatchTarget, kind: "merged" | "closed", state: TargetState, at: string | null): BindingGitHubEvent {
     state.state = kind;
     return {
       kind,

@@ -1579,7 +1579,13 @@ export const Project = Type.Object(
     allowlist: Type.Array(Type.String(), {
       description:
         "the GitHub users whose comments this Project accepts as commands and trusted messages: ticket 31's watch " +
-        "reads it to tell a trusted comment from an untrusted one, and ticket 34's `@mention` commands will",
+        "reads it to tell a trusted comment from an untrusted one, and ticket 34's `@mention` commands are read " +
+        "only from these logins (an empty Allowlist trusts nobody)",
+    }),
+    replyToMentions: Type.Boolean({
+      description:
+        "answer a mention that is not a command with one polite comment on the issue (ticket 34); false, the " +
+        "default, posts nothing on GitHub",
     }),
     options: Type.Record(Type.String({ minLength: 1, maxLength: 64 }), Type.Boolean(), {
       description: "default Workflow options for the Project's Sessions, by name",
@@ -1633,6 +1639,7 @@ export const CreateProjectRequest = Type.Object(
     ),
     recipients: Type.Optional(Type.Array(Type.String({ maxLength: 320 }), { maxItems: 20 })),
     allowlist: Type.Optional(Type.Array(Type.String({ maxLength: 100 }), { maxItems: 200 })),
+    replyToMentions: Type.Optional(Type.Boolean()),
     options: Type.Optional(Type.Record(Type.String({ minLength: 1, maxLength: 64 }), Type.Boolean())),
     limits: Type.Optional(SessionLimitsRequest),
     tokenBudget: Type.Optional(
@@ -1665,6 +1672,7 @@ export const UpdateProjectRequest = Type.Object(
     identity: Type.Optional(Type.Union([GitIdentityId, Type.Null()])),
     recipients: Type.Optional(Type.Array(Type.String({ maxLength: 320 }), { maxItems: 20 })),
     allowlist: Type.Optional(Type.Array(Type.String({ maxLength: 100 }), { maxItems: 200 })),
+    replyToMentions: Type.Optional(Type.Boolean()),
     options: Type.Optional(Type.Record(Type.String({ minLength: 1, maxLength: 64 }), Type.Boolean())),
     limits: Type.Optional(SessionLimitsRequest),
     tokenBudget: Type.Optional(
@@ -2352,12 +2360,19 @@ export type UpdateSettingsRequest = Static<typeof UpdateSettingsRequest>;
  * the API reports it. `deliveredAt` is null while the message is still
  * **pending** — stored durably and not yet recorded in the Agent's transcript.
  */
+/** Where a human message came from: the Operator, or a GitHub `@mention` (ticket 34). */
+export const HumanMessageOrigin = Type.Union([Type.Literal("operator"), Type.Literal("github")], {
+  $id: "HumanMessageOrigin",
+});
+export type HumanMessageOrigin = Static<typeof HumanMessageOrigin>;
+
 export const HumanMessage = Type.Object(
   {
     id: Type.String({ description: "`hmsg_` and twelve hex characters" }),
     sessionId: Type.String(),
     slot: Type.String(),
     text: Type.String(),
+    origin: HumanMessageOrigin,
     createdAt: Type.String({ format: "date-time" }),
     deliveredAt: Type.Union([Type.String({ format: "date-time" }), Type.Null()], {
       description: "when the message was recorded in the Agent's transcript; null while it is still pending",

@@ -19,7 +19,13 @@
  */
 import fs from "node:fs";
 
-import type { EventSource, GitHubEvent, GitHubEventListener } from "./event-source.ts";
+import type {
+  BindingGitHubEvent,
+  EventSource,
+  GitHubEvent,
+  GitHubEventListener,
+  MentionGitHubEvent,
+} from "./event-source.ts";
 
 /**
  * The **test-only** environment variable that selects a fake `EventSource` for
@@ -84,16 +90,65 @@ export class FakeEventSource implements EventSource {
   }
 }
 
-/** The fields a test names of a `GitHubEvent`; everything else has a neutral default. */
-export type GitHubEventFields = Pick<GitHubEvent, "kind" | "id" | "bindingId" | "sessionId" | "agent" | "url"> &
-  Partial<GitHubEvent>;
+/** The fields a test names of a Binding `GitHubEvent`; everything else has a neutral default. */
+export type BindingEventFields = Pick<
+  BindingGitHubEvent,
+  "kind" | "id" | "bindingId" | "sessionId" | "agent" | "url"
+> &
+  Partial<BindingGitHubEvent>;
+
+/** The fields a test names of a `mention` event (ticket 34); everything else has a neutral default. */
+export interface MentionEventFields {
+  /** The GitHub comment's id: the event's identity (`mention:<id>`) and the reply's dedupe key. */
+  commentId: number;
+  owner: string;
+  repo: string;
+  number: number;
+  actor?: string | null;
+  body?: string;
+  at?: string | null;
+  resourceKind?: "issue" | "pr";
+  id?: string;
+  url?: string;
+}
+
+/**
+ * Build one **mention** event as the poller would have built it (ticket 34),
+ * so a test says only what matters to it: `mentionEvent({ commentId: 77, owner:
+ * "example", repo: "project", number: 12, actor: "octocat", body: "@pat-a-mat
+ * one-shot \"…\"" })`.
+ */
+export function mentionEvent(fields: MentionEventFields): MentionGitHubEvent {
+  const resourceKind = fields.resourceKind ?? "issue";
+  const url =
+    fields.url ??
+    (resourceKind === "pr"
+      ? `https://github.com/${fields.owner}/${fields.repo}/pull/${String(fields.number)}`
+      : `https://github.com/${fields.owner}/${fields.repo}/issues/${String(fields.number)}`);
+  return {
+    kind: "mention",
+    id: fields.id ?? `mention:${String(fields.commentId)}`,
+    owner: fields.owner,
+    repo: fields.repo,
+    number: fields.number,
+    url,
+    actor: fields.actor ?? null,
+    body: fields.body ?? "",
+    at: fields.at === undefined ? new Date().toISOString() : fields.at,
+    commentId: fields.commentId,
+    resourceKind,
+  };
+}
 
 /**
  * Build one event as the poller would have built it, so a test can say only
- * what matters to it: `commentEvent({ kind: "comment", id: "comment:7", …,
- * actor: "alice", body: "please fix" })`.
+ * what matters to it: `githubEvent({ kind: "comment", id: "comment:7", …,
+ * actor: "alice", body: "please fix" })`, or `githubEvent(mentionEvent({ … }))`.
  */
-export function githubEvent(fields: GitHubEventFields): GitHubEvent {
+export function githubEvent(fields: MentionGitHubEvent): MentionGitHubEvent;
+export function githubEvent(fields: BindingEventFields): BindingGitHubEvent;
+export function githubEvent(fields: BindingEventFields | MentionGitHubEvent): GitHubEvent {
+  if (fields.kind === "mention") return fields;
   const match = /^https:\/\/github\.com\/([^/]+)\/([^/]+)\/(?:pull|issues)\/(\d+)/.exec(fields.url);
   return {
     owner: fields.owner ?? match?.[1] ?? "",

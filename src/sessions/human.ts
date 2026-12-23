@@ -9,14 +9,29 @@
  * entry and marking the row delivered never delivers the same message twice.
  */
 import type { HumanMessageRow } from "../daemon/store.ts";
-import type { HumanMessage } from "../schema.ts";
+import type { HumanMessage, HumanMessageOrigin } from "../schema.ts";
 
 /**
  * How a human message is worded to the Agent it wakes. It says who it is from
  * and that it is not a Workflow control message, so the Agent does not mistake
  * it for the task, a review request or a correction.
+ *
+ * A message the Factory routed from a GitHub `@mention` (ticket 34) is a
+ * message from an allowlisted user of the Session's Project, not from the
+ * Operator: `origin` says which, and the heading says so.
  */
-export function humanMessageText(text: string): string {
+export function humanMessageText(text: string, origin: HumanMessageOrigin = "operator"): string {
+  if (origin === "github") {
+    return [
+      "## Message from GitHub",
+      "",
+      text,
+      "",
+      "This message came from an allowlisted user of the Project, as a GitHub `@mention` on the issue or pull " +
+        "request this Session is bound to. Its arrival does not change the Session's state: deal with the message " +
+        "in this turn, then end your turn as you normally would.",
+    ].join("\n");
+  }
   return [
     "## Message from the Operator",
     "",
@@ -34,6 +49,7 @@ export function toHumanMessage(row: HumanMessageRow): HumanMessage {
     sessionId: row.sessionId,
     slot: row.slot,
     text: row.text,
+    origin: row.origin,
     createdAt: row.createdAt,
     deliveredAt: row.deliveredAt,
   };

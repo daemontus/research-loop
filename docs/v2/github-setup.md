@@ -30,7 +30,7 @@ A Session launched with an identity:
   draft pull requests, reviews and inline comments, CI logs, issue links,
   creating an epic's issues and running one issue of an epic).
 
-With that, the four GitHub things pat-a-mat does today are:
+With that, the five GitHub things pat-a-mat does today are:
 
 1. **An issue URL as the prompt** — a launch whose whole prompt is a GitHub
    issue reference fetches that issue and composes the task from its title,
@@ -50,6 +50,10 @@ With that, the four GitHub things pat-a-mat does today are:
    from `origin/main`, each opening **one** pull request), starts the
    independent issues in parallel, and starts a dependent issue only after its
    blocker's pull request is **merged**.
+5. **`@mention` commands** — an allowlisted user writes `@pat-a-mat <workflow>
+   "<instructions>"` on an issue of a Project with no Binding and a Session
+   starts, bound to that issue; a mention on an issue or pull request that
+   already has a bound Agent is passed to that Agent as a message (section 6.3).
 
 What pat-a-mat **never** does:
 
@@ -66,9 +70,10 @@ What pat-a-mat **never** does:
   `EventSource` asks the notifications API and the REST API every 60 seconds
   (adapting to GitHub's rate-limit headers). A webhook source is a later
   implementation of the same `EventSource` interface (`docs/adr/0004`).
-- **it does not start a Session from an `@mention`** yet: the Allowlist
-  decides who is a trusted commenter (section 6), and `@mention` commands are
-  the next ticket's work (section 9).
+- **it never treats a mention as a command from anyone but an allowlisted
+  user on a Project's issue**, and it never starts a Session from a pull
+  request: a mention on a repository that is not a Project, from a user not on
+  the Allowlist, or naming another bot's login does nothing (section 6.3).
 
 ## 2. Create the bot user
 
@@ -339,6 +344,7 @@ On the page, fill the **Add a Project** form (`project-form`) and fill:
 | Secrets | `project-secrets` | Secrets to grant every Session of the Project (`project-secret` lists each choice) |
 | Recipients | `project-recipients` | email addresses to notify, one per line; empty = the Operator's address |
 | Allowlist | `project-allowlist` | GitHub logins, one per line (section 6.2) |
+| Reply to mentions | `project-reply-to-mentions` | tick it to answer a mention that is not a command with one polite reply; off by default (section 6.3) |
 | Advanced | `project-advanced` | `project-max-depth`, `project-max-active`, `project-token-budget` |
 
 Press **Create Project** (`save-project`; the same button reads **Save
@@ -360,6 +366,7 @@ example that `test/github-setup-guide.test.ts` checks against
   "secrets": [],
   "recipients": [],
   "allowlist": ["your-github-login"],
+  "replyToMentions": false,
   "options": {},
   "limits": { "maxDepth": 4, "maxConcurrentActiveAgents": 8 },
   "tokenBudget": null
@@ -391,7 +398,8 @@ curl -s -X POST \
 | `secrets` | Secrets every Session of the Project is granted, by name |
 | `identity` | the Git identity the Project's Sessions act as; null = none |
 | `recipients` | email addresses the Project's Sessions notify; empty = the Operator's address |
-| `allowlist` | the GitHub logins the Project accepts as trusted commenters (section 6.2) |
+| `allowlist` | the GitHub logins the Project accepts as trusted commenters and as `@mention` commanders (sections 6.2 and 6.3) |
+| `replyToMentions` | whether a mention that is not a command gets one polite reply (section 6.3); false, the default, posts nothing on GitHub |
 | `options` | default Workflow options for the Project's Sessions, by name (e.g. `orchestratorWrites` for `multi-task`) |
 | `limits` | tree limits for the Project's Sessions; only the fields the Project names are stored |
 | `tokenBudget` | the token budget the Project's Sessions default to; null = none |
@@ -458,9 +466,59 @@ a watching Agent is marked.
   Project's Allowlist is read when the event arrives.
 - The bot's own comments and reviews never wake it (`actor` equals the
   identity's `login`).
-- The Allowlist is **not** a command gate yet: no comment starts a Session or
-  changes a Session's configuration today (section 9). It only tells a watching
-  Agent which text it may treat as a message from you.
+- The Allowlist is also the **command gate** for `@mention` commands (section
+  6.3): only an allowlisted login's mention can start a Session, and an empty
+  Allowlist starts nothing from you either.
+
+### 6.3 `@mention` commands
+
+The **bot handle** is the login of the Git identity the Project names
+(`identity`); a Project with no identity has no handle, so no mention is ever a
+command there. A mention has to name **that** login (`@pat-a-mat-bot`), in any
+case, and a comment that names another login is ignored in silence — it may be
+a conversation between humans.
+
+The command is
+
+```
+@<bot> <workflow> "<instructions>"
+```
+
+written **on an issue** of a Project, by a user on the Allowlist, when the issue
+has **no Binding**:
+
+| What the comment is | What the Factory does |
+| --- | --- |
+| `@<bot> <workflow> "<instructions>"` on an unbound issue of a Project, from an allowlisted user, with a Workflow this build runs | starts a Session through the same launch the API uses (the Project's defaults, the named Workflow, the instructions as its prompt) and **binds the Session's first Agent to the issue** — `worker` for the `one-shot`, `planned-one-shot` and `epic-issue` Workflows, `orchestrator` for `multi-task`, `planner` for `planner` |
+| a mention on an issue or pull request that **has a Binding**, from an allowlisted user | **passed to the bound Agent as a message** (a human message, so it wakes a waiting Agent and reaches a working one at its next turn boundary) — never a second Session, whatever the comment says |
+| a mention on a bound resource, from someone **not** on the Allowlist | ticket 31's untrusted-comment rule is unchanged: the wake marks it `UNTRUSTED`, fenced, and not a command |
+| a mention from someone not on the Allowlist, on an **unbound** issue | never a command: nothing is started |
+| a Workflow name that does not exist, or a command that cannot be read | never a command: nothing is started |
+| a mention on a **pull request** with no Binding | never a command: a pull request belongs to the Agent that opened it |
+| a mention on a repository that is **not** a Project (or named by two Projects) | never a command, and **no reply** — there is no Project whose `replyToMentions` could ask for one |
+| the bot's own comment | never a command (and never read as a comment by a watching Agent) |
+
+The instructions are double- or single-quoted (`"`, `\'`, `\\`, `\n` and `\t`
+are escapes and the quoted text may span lines), or a fenced block of three or
+more backticks after the Workflow name, or the rest of that one line.
+
+**Replies.** A Project's `replyToMentions` is **off by default**: nothing is ever
+posted on GitHub. When it is on, a mention that is not a command gets **one
+polite comment** back, saying why nothing happened — for a user not on the
+Allowlist, for an unknown Workflow (naming the Workflows that exist and the
+syntax), for a command that cannot be read, for a mention on a pull request, and
+for a mention on an issue whose Session or Binding is over. The reply is
+deduplicated by the **comment's own id**: a re-poll, a restart that replays the
+event file, or two readers of the same comment can never post a second one.
+
+**What is durable.** Each mention is a row keyed by the GitHub comment's id:
+what the Factory did with it (`started`, `routed`, `replied`, `refused`,
+`ignored`, `failed`), the Session it started or was passed to, and the reply it
+posted. Two mentions of one unbound issue that arrive together cannot start two
+Sessions: the first holds the issue while it launches and the store's unique
+Binding key is the backstop. A Session that cannot be bound to its issue is
+aborted rather than left running unattached, and a launch that is refused leaves
+no Session, no Binding and no Sandbox behind.
 
 ## 7. Launch on the Project
 
@@ -584,6 +642,13 @@ without a real token doing anything:
      the poller against the recorded responses and `watch`/Binding/wake in a
      Factory with the fake `EventSource`; `test/github-watch-e2e.test.ts` the
      same end to end;
+   - `test/mention-parser.test.ts` — the command parser: quoting, unknown
+     Workflows and the helpful reply; `test/mention-polling.test.ts` the
+     poller's mention sweep against recorded responses;
+     `test/mention-factory.test.ts` the four cases at the Factory seam, the
+     replies and the duplicate-mention rules; `test/mention-e2e.test.ts` the
+     same end to end with a real daemon, real rootless Podman, the git HTTP
+     remote and the fake `EventSource`;
    - `test/planner-workflow.test.ts`, `test/planner-factory.test.ts` and
      `test/planner-e2e.test.ts` — the planner's states, the issue set and the
      `gh` recipe, and nothing created before the approval;
@@ -602,11 +667,11 @@ their schemas.
 
 ## 9. What is not built yet
 
-- **`@mention` commands**: an allowlisted user writing `@pat-a-mat <workflow>
-  "<instructions>"` on an issue to start a Session, and a mention on a bound
-  issue or pull request reaching the bound Agent as a message, is the next
-  ticket. Nothing reads mentions today; a mention is just a comment (and an
-  untrusted one unless its author is on the Allowlist).
+- **A mention on a pull request that has no Binding**: a command on a pull
+  request does nothing (section 6.3); only an issue starts a Session.
+- **A Dashboard page for mentions**: `replyToMentions` is on the Projects
+  page, but there is no page listing the mentions the Factory handled (the
+  daemon log and the stored records have them) and no API route for them.
 - **Webhooks and the GitHub App**: v2 polls the notifications and REST APIs
   every 60 seconds; `EventSource` is the seam a webhook source or a GitHub App
   would implement. There is no webhook route, no App id and no installation

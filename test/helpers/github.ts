@@ -475,6 +475,17 @@ export interface FakeGitHubRequest {
   path: string;
   authorization: string | null;
   accept: string | null;
+  /** The request's body, when it sent one (a POST: ticket 34's polite reply). */
+  body: string | null;
+}
+
+/** One comment the fake GitHub API was asked to post (ticket 34). */
+export interface FakeGitHubComment {
+  id: number;
+  owner: string;
+  repo: string;
+  number: number;
+  body: string;
 }
 
 /** A canned issue the fake GitHub API serves. */
@@ -525,6 +536,8 @@ export interface FakeGitHub {
   pulls: Map<string, FakePull>;
   /** Every request's query string as well, for the endpoints that take one. */
   queries: string[];
+  /** Every comment the fake was asked to post (`POST /repos/<o>/<r>/issues/<n>/comments`, ticket 34). */
+  comments: FakeGitHubComment[];
   /**
    * Injected failures, keyed `<METHOD> <path>`: a request the fake answers
    * with that HTTP status instead of its canned answer. A test adds one to
@@ -572,13 +585,25 @@ export async function startFakeGitHub(options: {
     res.end(JSON.stringify({ message: "Not Found" }));
   };
   const server = http.createServer((req, res) => {
+    // A body (a POST: ticket 34's reply) is read whole before the route runs.
+    const chunks: Buffer[] = [];
+    req.on("data", (chunk: Buffer) => chunks.push(chunk));
+    req.on("end", () => {
+      handle(req, res, Buffer.concat(chunks).toString("utf8"));
+    });
+  });
+  const comments: FakeGitHubComment[] = [];
+  let nextCommentId = 9000;
+  const handle = (req: http.IncomingMessage, res: http.ServerResponse, rawBody: string): void => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     const authorization = req.headers.authorization ?? null;
+    const method = req.method ?? "GET";
     requests.push({
-      method: req.method ?? "GET",
+      method,
       path: url.pathname,
       authorization,
       accept: (req.headers.accept as string | undefined) ?? null,
+      body: rawBody === "" ? null : rawBody,
     });
     queries.push(url.search);
     if (authorization !== `Bearer ${options.token}`) {
@@ -587,10 +612,48 @@ export async function startFakeGitHub(options: {
       return;
     }
     // An injected failure for this one call (a test says the API answered 500).
-    const failure = errors.get(`${req.method ?? "GET"} ${url.pathname}`);
+    const failure = errors.get(`${method} ${url.pathname}`);
     if (failure !== undefined) {
       res.writeHead(failure, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ message: "the fake GitHub API was asked to fail this call" }));
+      return;
+    }
+    // POST /repos/<o>/<r>/issues/<n>/comments: a comment is posted (ticket 34).
+    // It is recorded — body and all — and answered with the comment GitHub
+    // would answer with, so a test can read the reply the Factory posted.
+    const postComment = /^\/repos\/([^/]+)\/([^/]+)\/issues\/(\d+)\/comments$/.exec(url.pathname);
+    if (postComment !== null && method === "POST") {
+      let body = "";
+      try {
+        const parsed = JSON.parse(rawBody) as { body?: unknown };
+        body = typeof parsed.body === "string" ? parsed.body : "";
+      } catch {
+        res.writeHead(400, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ message: "Problems parsing JSON" }));
+        return;
+      }
+      const owner = postComment[1] as string;
+      const repo = postComment[2] as string;
+      const number = Number(postComment[3]);
+      const key = `${owner}/${repo}#${String(number)}`;
+      if (!issues.has(key) && !pulls.has(key)) {
+        notFound(res);
+        return;
+      }
+      nextCommentId += 1;
+      const comment: FakeGitHubComment = { id: nextCommentId, owner, repo, number, body };
+      comments.push(comment);
+      res.writeHead(201, { "Content-Type": "application/json" });
+      res.end(
+        JSON.stringify({
+          id: comment.id,
+          body,
+          user: { login: "pat-a-mat-bot" },
+          created_at: new Date().toISOString(),
+          updated_at: new Date().toISOString(),
+          html_url: `https://github.com/${owner}/${repo}/issues/${String(number)}#issuecomment-${String(comment.id)}`,
+        }),
+      );
       return;
     }
     // GET /repos/<o>/<r>/pulls/<n>: a pull request (ticket 31).
@@ -697,7 +760,7 @@ export async function startFakeGitHub(options: {
     }
     res.writeHead(200, { "Content-Type": "application/json" });
     res.end(JSON.stringify(issueJson(issue, match[1] as string, match[2] as string)));
-  });
+  };
   const port = await new Promise<number>((resolve, reject) => {
     server.once("error", reject);
     server.listen(0, "127.0.0.1", () => {
@@ -710,6 +773,7 @@ export async function startFakeGitHub(options: {
     port,
     requests,
     queries,
+    comments,
     issues,
     pulls,
     errors,

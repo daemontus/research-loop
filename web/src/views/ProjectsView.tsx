@@ -40,6 +40,8 @@ interface ProjectDraft {
   secrets: string[];
   recipients: string;
   allowlist: string;
+  /** Answer a mention that is not a command with one polite reply (ticket 34). */
+  replyToMentions: boolean;
   /** Per-Slot bindings of the chosen Workflow: definition, model and Environment ("" = none). */
   slots: Record<string, { definition: string; model: string; environment: string }>;
   maxDepth: string;
@@ -61,6 +63,7 @@ const EMPTY_DRAFT: ProjectDraft = {
   secrets: [],
   recipients: "",
   allowlist: "",
+  replyToMentions: false,
   slots: {},
   maxDepth: "",
   maxActive: "",
@@ -92,6 +95,7 @@ function draftOf(project: Project): ProjectDraft {
     secrets: [...project.secrets],
     recipients: project.recipients.join("\n"),
     allowlist: project.allowlist.join("\n"),
+    replyToMentions: project.replyToMentions,
     slots,
     maxDepth: limit(project.limits.maxDepth),
     maxActive: limit(project.limits.maxConcurrentActiveAgents),
@@ -147,6 +151,7 @@ function requestOf(draft: ProjectDraft): ProjectInput {
     secrets: draft.secrets,
     recipients: lines(draft.recipients),
     allowlist: lines(draft.allowlist),
+    replyToMentions: draft.replyToMentions,
     bindings,
     options: {},
     limits,
@@ -527,6 +532,17 @@ export function ProjectsView({ token }: Props): JSX.Element {
             value={draft.allowlist}
             onChange={(event) => setDraft((current) => ({ ...current, allowlist: event.target.value }))}
           />
+          <label className="checkbox" htmlFor="project-reply-to-mentions">
+            <input
+              id="project-reply-to-mentions"
+              data-testid="project-reply-to-mentions"
+              name="projectReplyToMentions"
+              type="checkbox"
+              checked={draft.replyToMentions}
+              onChange={(event) => setDraft((current) => ({ ...current, replyToMentions: event.target.checked }))}
+            />{" "}
+            Reply politely to a mention that is not a command (off = post nothing on GitHub)
+          </label>
           <details className="advanced-options" data-testid="project-advanced">
             <summary>Tree limits and token budget</summary>
             <label htmlFor="project-max-depth">Maximum depth</label>
@@ -613,6 +629,7 @@ export function ProjectsView({ token }: Props): JSX.Element {
                     · environment {project.environment ?? "default"} · workflow {project.workflow ?? "one-shot"} ·
                     identity {project.identity ?? "none"}
                     {project.allowlist.length === 0 ? "" : ` · Allowlist ${project.allowlist.join(", ")}`}
+                    {project.replyToMentions ? " · mentions answered" : ""}
                     {project.updatedAt === "" ? "" : ` · ${timeLabel(project.updatedAt)}`}
                   </span>
                 </div>

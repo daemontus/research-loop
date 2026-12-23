@@ -1081,6 +1081,8 @@ export interface HumanMessage {
   sessionId: string;
   slot: string;
   text: string;
+  /** `operator` (the Operator) or `github` (an `@mention` routed to a bound Agent, ticket 34). */
+  origin: "operator" | "github";
   createdAt: string;
   /** When the message reached the Agent's transcript; null while it is still pending. */
   deliveredAt: string | null;
@@ -1852,6 +1854,8 @@ export interface Project {
   identity: string | null;
   recipients: string[];
   allowlist: string[];
+  /** Whether a mention that is not a command gets one polite reply (ticket 34). */
+  replyToMentions: boolean;
   options: Record<string, boolean>;
   limits: SessionLimitsRequest;
   tokenBudget: number | null;
@@ -1873,6 +1877,7 @@ export interface ProjectInput {
   identity?: string | null;
   recipients?: string[];
   allowlist?: string[];
+  replyToMentions?: boolean;
   options?: Record<string, boolean>;
   limits?: SessionLimitsRequest;
   tokenBudget?: number | null;

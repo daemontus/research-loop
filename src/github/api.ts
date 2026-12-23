@@ -197,6 +197,8 @@ export interface GitHubRequestOptions {
   signal?: AbortSignal;
   /** Query parameters, appended in order (an undefined value is left out). */
   query?: Record<string, string | number | boolean | undefined>;
+  /** The JSON body of a POST (ticket 34: the one write the client makes so far). */
+  body?: unknown;
 }
 
 /** One answer, with the rate-limit headers that came with it. */
@@ -392,6 +394,32 @@ export class GitHubApiClient {
     return out;
   }
 
+  /**
+   * Post a comment on an issue or pull request (ticket 34): the one write the
+   * Factory makes on GitHub so far, and the only way it answers a mention —
+   * the polite reply of a Project whose `replyToMentions` is on.
+   *
+   * The comment's author is whoever the token belongs to (the Project's Git
+   * identity), so a reply is a comment by the bot: the Factory never sees its
+   * own comment as an event.
+   */
+  async createIssueComment(
+    owner: string,
+    repo: string,
+    number: number,
+    body: string,
+    options: GitHubRequestOptions = {},
+  ): Promise<GitHubComment> {
+    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${number}/comments`;
+    const data = await this.#request("POST", path, { ...options, body: { body } });
+    const parsed = commentsOf(Array.isArray(data.data) ? data.data : [data.data], path);
+    const created = parsed[0];
+    if (created === undefined) {
+      throw new GitHubApiError(200, `the GitHub API answer for ${path} is not a comment`, JSON.stringify(data.data).slice(0, 500));
+    }
+    return created;
+  }
+
   /** The issue comments of an issue or pull request (the PR's conversation, ticket 31). */
   async listIssueComments(
     owner: string,
@@ -527,12 +555,22 @@ export class GitHubApiClient {
       "X-GitHub-Api-Version": "2022-11-28",
     };
     if (token !== null && token !== "") headers.Authorization = `Bearer ${token}`;
+    let payload: string | undefined;
+    if (options.body !== undefined) {
+      headers["Content-Type"] = "application/json";
+      payload = JSON.stringify(options.body);
+    }
     const timeout = AbortSignal.timeout(this.#timeoutMs);
     const combined = options.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout]);
     this.#log(`github: ${method} ${url}${token === null ? " (no token)" : ""}`);
     let response: Response;
     try {
-      response = await this.#fetch(url, { method, headers, signal: combined });
+      response = await this.#fetch(url, {
+        method,
+        headers,
+        signal: combined,
+        ...(payload === undefined ? {} : { body: payload }),
+      });
     } catch (error) {
       throw new GitHubApiError(0, `the GitHub API request ${method} ${url} failed: ${errorMessage(error)}`);
     }
@@ -675,7 +713,7 @@ function asRecord(raw: unknown, path: string): Record<string, unknown> {
 }
 
 /** The web URL of an issue on github.com. */
-function issueUrlOf(owner: string, repo: string, number: number): string {
+export function issueUrlOf(owner: string, repo: string, number: number): string {
   return `https://github.com/${owner}/${repo}/issues/${number}`;
 }
 

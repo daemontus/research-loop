@@ -24,6 +24,7 @@ import {
   UsageReport as UsageReportSchema,
   type BindingKind,
   type BindingState,
+  type HumanMessageOrigin,
   type JobStatus,
   type ModelPricing,
   type UsageAgentTotal,
@@ -51,7 +52,7 @@ import { normalizeSessionLimits } from "../sessions/limits.ts";
 import { utcDayOf } from "../usage/cost.ts";
 
 /** Schema version written by this build. */
-export const SCHEMA_VERSION = 25;
+export const SCHEMA_VERSION = 26;
 
 const MIGRATIONS: string[] = [
   // 1: the configuration records and the Factory's own metadata.
@@ -538,6 +539,44 @@ const MIGRATIONS: string[] = [
   DROP INDEX bindings_agent;
   CREATE UNIQUE INDEX bindings_agent ON bindings(session_id, agent, kind);
   `,
+  // 26: `@mention` commands (ticket 34). Three things:
+  //
+  // - a Project's `reply_to_mentions` (default 0): whether a mention that is not
+  //   a command gets one polite comment back. Off by default, so a Factory posts
+  //   nothing on GitHub unless the Operator asks it to.
+  // - `mention_commands`: **one row per GitHub comment that named the bot**,
+  //   keyed by the comment's own id. That key is the rule: a comment is handled
+  //   once — a second delivery of the same mention (a re-poll, a restart that
+  //   replays the event file, two readers of the same comment) neither starts a
+  //   second Session nor posts a second reply. `action` says what the mention
+  //   came to (`started`, `routed`, `replied`, `refused`, `ignored`), `session_id`
+  //   the Session it started or was routed to, and `reply_comment_id` the reply
+  //   the Factory posted, if any. Rows are not tied to a Session (an ignored
+  //   mention has none) and are kept: the record is what makes a reply happen at
+  //   most once.
+  // - `human_messages.origin` says where a human message came from: the Operator
+  //   (`operator`, the default) or a GitHub `@mention` routed to a bound Agent
+  //   (`github`), so the Agent is told which.
+  `
+  ALTER TABLE projects ADD COLUMN reply_to_mentions INTEGER NOT NULL DEFAULT 0;
+  ALTER TABLE human_messages ADD COLUMN origin TEXT NOT NULL DEFAULT 'operator';
+  CREATE TABLE mention_commands (
+    comment_id INTEGER PRIMARY KEY,
+    mention_id TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    resource_kind TEXT NOT NULL,
+    actor TEXT,
+    action TEXT NOT NULL,
+    session_id TEXT,
+    detail TEXT,
+    reply_comment_id INTEGER,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX mention_commands_session ON mention_commands(session_id);
+  `,
 ];
 
 /** One Slot's resolved binding as stored on a Session (ticket 18). */
@@ -650,6 +689,8 @@ export interface ProjectRow {
   identity: string | null;
   recipients: string[];
   allowlist: string[];
+  /** Whether a mention that is not a command gets one polite comment back (ticket 34). */
+  replyToMentions: boolean;
   options: Record<string, boolean>;
   limits: SessionLimitsRequest;
   tokenBudget: number | null;
@@ -671,6 +712,7 @@ interface RawProject {
   identity: string | null;
   recipients: string;
   allowlist: string;
+  reply_to_mentions: number | null;
   options: string;
   limits: string;
   token_budget: number | null;
@@ -692,6 +734,7 @@ function toProjectRow(row: RawProject): ProjectRow {
     identity: row.identity ?? null,
     recipients: parseRecipients(row.recipients ?? "[]"),
     allowlist: parseSecretNames(row.allowlist),
+    replyToMentions: Number(row.reply_to_mentions ?? 0) === 1,
     options: parseOptions(row.options),
     limits: parsePartialLimits(row.limits),
     tokenBudget: row.token_budget === null || row.token_budget === undefined ? null : row.token_budget,
@@ -770,6 +813,82 @@ function toBindingRow(row: RawBinding): BindingRow {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     finishedAt: row.finished_at ?? null,
+  };
+}
+
+/** What one `@mention` command came to (ticket 34). */
+export type MentionAction = "received" | "started" | "routed" | "replied" | "refused" | "ignored" | "failed";
+
+/** One GitHub comment that named the bot, as stored (ticket 34). */
+export interface MentionCommandRow {
+  /** The GitHub comment's id: the record's key and the reply's dedupe key. */
+  commentId: number;
+  mentionId: string;
+  owner: string;
+  repo: string;
+  number: number;
+  resourceKind: "issue" | "pr";
+  actor: string | null;
+  action: MentionAction;
+  /** The Session the mention started or was routed to, when it named one. */
+  sessionId: string | null;
+  /** What happened, in a sentence for the log and the record. */
+  detail: string | null;
+  /** The comment the Factory posted in reply, when it posted one. */
+  replyCommentId: number | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+/** What is needed to claim one mention (its action and times are filled in). */
+export interface NewMentionCommand {
+  commentId: number;
+  mentionId: string;
+  owner: string;
+  repo: string;
+  number: number;
+  resourceKind: "issue" | "pr";
+  actor: string | null;
+}
+
+/** One mention row as SQLite returns it (ticket 34). */
+interface RawMentionCommand {
+  comment_id: number;
+  mention_id: string;
+  owner: string;
+  repo: string;
+  number: number;
+  resource_kind: string;
+  actor: string | null;
+  action: string;
+  session_id: string | null;
+  detail: string | null;
+  reply_comment_id: number | null;
+  created_at: string;
+  updated_at: string;
+}
+
+const MENTION_COLUMNS =
+  "SELECT comment_id, mention_id, owner, repo, number, resource_kind, actor, action, session_id, detail, reply_comment_id, created_at, updated_at";
+
+const MENTION_ACTIONS: readonly MentionAction[] = ["received", "started", "routed", "replied", "refused", "ignored", "failed"];
+
+function toMentionCommandRow(row: RawMentionCommand): MentionCommandRow {
+  const action = MENTION_ACTIONS.includes(row.action as MentionAction) ? (row.action as MentionAction) : "received";
+  return {
+    commentId: Number(row.comment_id),
+    mentionId: row.mention_id,
+    owner: row.owner,
+    repo: row.repo,
+    number: Number(row.number),
+    resourceKind: row.resource_kind === "pr" ? "pr" : "issue",
+    actor: row.actor ?? null,
+    action,
+    sessionId: row.session_id ?? null,
+    detail: row.detail ?? null,
+    replyCommentId: row.reply_comment_id === null ? null : Number(row.reply_comment_id),
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
   };
 }
 
@@ -960,6 +1079,8 @@ export interface HumanMessageRow {
   sessionId: string;
   slot: string;
   text: string;
+  /** Where the message came from: the Operator, or a GitHub `@mention` (ticket 34). */
+  origin: HumanMessageOrigin;
   createdAt: string;
   deliveredAt: string | null;
 }
@@ -969,6 +1090,8 @@ export interface NewHumanMessage {
   sessionId: string;
   slot: string;
   text: string;
+  /** Default `operator`; `github` for a message routed from an `@mention` (ticket 34). */
+  origin?: HumanMessageOrigin;
 }
 
 /**
@@ -1283,6 +1406,7 @@ interface RawHumanMessage {
   session_id: string;
   slot: string;
   text: string;
+  origin: string | null;
   created_at: string;
   delivered_at: string | null;
 }
@@ -1495,7 +1619,7 @@ const SESSION_COLUMNS =
   "SELECT id, workflow, prompt, model, project, identity, auto_approve_final, status, paused, pause_reason, recipients, environment, image, secrets, skills, bindings, plan, issue_set, epic, tiers, subagents, options, limits, token_budget, error, archived, archived_at, finished_at, created_at, updated_at";
 const GIT_IDENTITY_COLUMNS = "SELECT id, login, name, email, host, token_secret, created_at, updated_at";
 const PROJECT_COLUMNS =
-  "SELECT id, name, repo_url, repo_branch, environment, workflow, model, bindings, skills, secrets, identity, recipients, allowlist, options, limits, token_budget, created_at, updated_at";
+  "SELECT id, name, repo_url, repo_branch, environment, workflow, model, bindings, skills, secrets, identity, recipients, allowlist, reply_to_mentions, options, limits, token_budget, created_at, updated_at";
 const TOMBSTONE_COLUMNS =
   "SELECT session_id, workflow, model, title, project, created_at, finished_at, archived_at, deleted_at, outcome_status, outcome_error, usage, pr_links";
 const NOTIFICATION_COLUMNS =
@@ -1867,6 +1991,7 @@ function toHumanMessageRow(row: RawHumanMessage): HumanMessageRow {
     sessionId: row.session_id,
     slot: row.slot,
     text: row.text,
+    origin: row.origin === "github" ? "github" : "operator",
     createdAt: row.created_at,
     deliveredAt: row.delivered_at,
   };
@@ -2240,12 +2365,13 @@ export class FactoryStore {
     this.#db
       .prepare(
         `INSERT INTO projects (id, name, repo_url, repo_branch, environment, workflow, model, bindings, skills, secrets,
-            identity, recipients, allowlist, options, limits, token_budget, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            identity, recipients, allowlist, reply_to_mentions, options, limits, token_budget, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(id) DO UPDATE SET name = excluded.name, repo_url = excluded.repo_url,
            repo_branch = excluded.repo_branch, environment = excluded.environment, workflow = excluded.workflow,
            model = excluded.model, bindings = excluded.bindings, skills = excluded.skills, secrets = excluded.secrets,
            identity = excluded.identity, recipients = excluded.recipients, allowlist = excluded.allowlist,
+           reply_to_mentions = excluded.reply_to_mentions,
            options = excluded.options, limits = excluded.limits, token_budget = excluded.token_budget,
            updated_at = excluded.updated_at`,
       )
@@ -2263,6 +2389,7 @@ export class FactoryStore {
         row.identity,
         JSON.stringify(row.recipients),
         JSON.stringify(row.allowlist),
+        row.replyToMentions ? 1 : 0,
         JSON.stringify(row.options),
         JSON.stringify(row.limits),
         row.tokenBudget,
@@ -2408,6 +2535,75 @@ export class FactoryStore {
       )
       .run(state, title, url, finishedAt, now, id);
     return this.getBinding(id);
+  }
+
+  // -- Mention commands (ticket 34) -----------------------------------------
+
+  /**
+   * Claim one GitHub comment that named the bot. `INSERT OR IGNORE` on the
+   * comment's own id, so **exactly one** caller ever gets `true` for a comment:
+   * that is the durable rule that a mention is handled once — across a re-poll,
+   * a restart that replays the event file, and two readers of the same comment.
+   */
+  claimMentionCommand(mention: NewMentionCommand): boolean {
+    const now = new Date().toISOString();
+    const result = this.#db
+      .prepare(
+        `INSERT OR IGNORE INTO mention_commands (comment_id, mention_id, owner, repo, number, resource_kind, actor,
+            action, session_id, detail, reply_comment_id, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'received', NULL, NULL, NULL, ?, ?)`,
+      )
+      .run(
+        mention.commentId,
+        mention.mentionId,
+        mention.owner,
+        mention.repo,
+        mention.number,
+        mention.resourceKind,
+        mention.actor,
+        now,
+        now,
+      );
+    return Number(result.changes) > 0;
+  }
+
+  /** Record what a claimed mention came to: its action, Session, detail and the reply posted. */
+  updateMentionCommand(
+    commentId: number,
+    changes: { action?: MentionAction; sessionId?: string | null; detail?: string | null; replyCommentId?: number | null },
+  ): MentionCommandRow | null {
+    const existing = this.getMentionCommand(commentId);
+    if (existing === null) return null;
+    this.#db
+      .prepare(
+        `UPDATE mention_commands SET action = ?, session_id = ?, detail = ?, reply_comment_id = ?, updated_at = ?
+         WHERE comment_id = ?`,
+      )
+      .run(
+        changes.action ?? existing.action,
+        changes.sessionId === undefined ? existing.sessionId : changes.sessionId,
+        changes.detail === undefined ? existing.detail : changes.detail,
+        changes.replyCommentId === undefined ? existing.replyCommentId : changes.replyCommentId,
+        new Date().toISOString(),
+        commentId,
+      );
+    return this.getMentionCommand(commentId);
+  }
+
+  /** One mention record by the GitHub comment's id, or null. */
+  getMentionCommand(commentId: number): MentionCommandRow | null {
+    const row = this.#db
+      .prepare(`${MENTION_COLUMNS} FROM mention_commands WHERE comment_id = ?`)
+      .get(commentId) as unknown as RawMentionCommand | undefined;
+    return row === undefined ? null : toMentionCommandRow(row);
+  }
+
+  /** Every mention record, oldest first. */
+  listMentionCommands(): MentionCommandRow[] {
+    const rows = this.#db
+      .prepare(`${MENTION_COLUMNS} FROM mention_commands ORDER BY created_at, rowid`)
+      .all() as unknown as RawMentionCommand[];
+    return rows.map(toMentionCommandRow);
   }
 
   // -- Sessions -----------------------------------------------------------
@@ -2809,10 +3005,10 @@ export class FactoryStore {
     const createdAt = new Date().toISOString();
     this.#db
       .prepare(
-        `INSERT INTO human_messages (id, session_id, slot, text, created_at, delivered_at)
-         VALUES (?, ?, ?, ?, ?, NULL)`,
+        `INSERT INTO human_messages (id, session_id, slot, text, origin, created_at, delivered_at)
+         VALUES (?, ?, ?, ?, ?, ?, NULL)`,
       )
-      .run(id, message.sessionId, message.slot, message.text, createdAt);
+      .run(id, message.sessionId, message.slot, message.text, message.origin ?? "operator", createdAt);
     const row = this.getHumanMessage(id);
     if (row === null) throw new Error(`the human message ${id} was not stored`);
     return row;
@@ -2822,7 +3018,7 @@ export class FactoryStore {
   getHumanMessage(id: string): HumanMessageRow | null {
     const row = this.#db
       .prepare(
-        "SELECT id, session_id, slot, text, created_at, delivered_at FROM human_messages WHERE id = ?",
+        "SELECT id, session_id, slot, text, origin, created_at, delivered_at FROM human_messages WHERE id = ?",
       )
       .get(id) as unknown as RawHumanMessage | undefined;
     return row === undefined ? null : toHumanMessageRow(row);
@@ -2832,7 +3028,7 @@ export class FactoryStore {
   listHumanMessages(sessionId: string): HumanMessageRow[] {
     const rows = this.#db
       .prepare(
-        `SELECT id, session_id, slot, text, created_at, delivered_at FROM human_messages
+        `SELECT id, session_id, slot, text, origin, created_at, delivered_at FROM human_messages
          WHERE session_id = ? ORDER BY rowid`,
       )
       .all(sessionId) as unknown as RawHumanMessage[];
@@ -2843,7 +3039,7 @@ export class FactoryStore {
   pendingHumanMessages(sessionId: string): HumanMessageRow[] {
     const rows = this.#db
       .prepare(
-        `SELECT id, session_id, slot, text, created_at, delivered_at FROM human_messages
+        `SELECT id, session_id, slot, text, origin, created_at, delivered_at FROM human_messages
          WHERE session_id = ? AND delivered_at IS NULL ORDER BY rowid`,
       )
       .all(sessionId) as unknown as RawHumanMessage[];
