@@ -719,10 +719,15 @@ or `aborted`) takes no message: `409 invalid_state`.
   "sessionId": "ses_ab12",
   "slot": "worker",
   "text": "Please also check the tests.",
+  "origin": "operator",
   "createdAt": "2026-12-20T10:41:02.113Z",
   "deliveredAt": null
 }
 ```
+
+`origin` says where the message came from: `operator` (this route) or `github`
+— a mention on the issue or pull request the Agent is bound to, passed to it as
+a message instead of starting a Session (ticket 34, "`@mention` commands").
 
 **The message is stored first and delivered when the Agent can take it.**
 `deliveredAt` is `null` while the message is **pending**; it becomes the time
@@ -777,8 +782,11 @@ The Operator sent you this message while the Session was waiting. Its arrival do
 ```
 
 so the Agent can tell it apart from the task, a review request or a correction.
-The message is recorded verbatim in the Agent's transcript (with Secret values
-redacted, like every other entry).
+A message whose `origin` is `github` is worded for what it is instead: its
+heading is `## Message from GitHub` and the paragraph under it says the message
+came from an allowlisted user of the Project as a GitHub `@mention` on the issue
+or pull request the Session is bound to. The message is recorded verbatim in the
+Agent's transcript (with Secret values redacted, like every other entry).
 
 ### `GET /api/sessions/{id}/agents/{slot}/messages` — the messages sent to one Agent
 
@@ -5091,6 +5099,7 @@ human merges it) — and the rules **never push to protected branches** and
   "identity": "pat-a-mat-bot",
   "recipients": ["owner@example.com"],
   "allowlist": ["octocat"],
+  "replyToMentions": false,
   "options": {},
   "limits": { "maxDepth": 3 },
   "tokenBudget": 100000,
@@ -5120,9 +5129,12 @@ A Project's bindings, Slots and Workflow options are checked against **its
 Workflow** — the one-shot Workflow when it names none, because that is what a
 launch in it runs. A Project stores only the `limits` it names (a field left at
 the daemon's default is not the Project's opinion). `allowlist` holds GitHub
-logins (validated, deduplicated); ticket 30 stores it and tickets 31 and 34 read
-it. `options` holds Workflow options, checked against the Workflow's declared
-ones.
+logins (validated, deduplicated): it is the **Allowlist** that tells a watched
+comment a trusted one from an untrusted one (ticket 31) and the one that gates
+`@mention` commands (ticket 34) — an empty Allowlist trusts nobody.
+`replyToMentions` (a boolean, off by default) is whether a mention that is not a
+command gets one polite reply on GitHub; off, the Factory posts nothing there.
+`options` holds Workflow options, checked against the Workflow's declared ones.
 
 ### Launching in a Project: the merge rule of every field
 
@@ -5198,9 +5210,9 @@ the raw prompt:
 
 ### Schema, store and the Dashboard
 
-- **`SCHEMA_VERSION` is 22.** Migration 22 adds `git_identities` (the token's
-  Secret **name**, never the token), `projects`, and `sessions.project` /
-  `sessions.identity`.
+- **`SCHEMA_VERSION` is 26** (22 was ticket 30's: `git_identities` — the
+  token's Secret **name**, never the token — `projects`, and `sessions.project`
+  / `sessions.identity`; 23–25 are tickets 31–33; 26 is ticket 34's).
 - Session responses gained two required fields: `project` and `identity` (both
   nullable).
 - Dashboard pages: `#/identities` (`nav-identities`; test ids `new-identity-login`,
@@ -6099,6 +6111,169 @@ are still open. Two consequences, both intended:
   `issue_pull_request`); a dedicated epic panel is listed under "Deliberately
   not here yet".
 
+## `@mention` commands (ticket 34)
+
+An allowlisted user writes a command on an issue of a **Project** and a Session
+starts, bound to that issue; a mention on an issue or pull request that already
+has a bound Agent is **passed to that Agent as a message**. Mentions on
+repositories that are not Projects, or from users not on the Allowlist, are
+never commands. The decision is `docs/adr/0014`.
+
+```
+@<bot> <workflow> "<instructions>"
+```
+
+### The bot handle
+
+`<bot>` is the **login of the Git identity the Project names**
+(`Project.identity`) — never some other stored identity — and it is
+case-insensitive (GitHub logins are). A Project with **no identity** has no
+handle, so no mention there is ever a command. A comment that names another
+login, and the bot's own comment, are ignored in silence: a mention of somebody
+else may be a conversation between humans, and answering it would be noise.
+
+### The command
+
+- the **mention** must be a whole mention: `@pat-a-mat` is one, `x@pat-a-mat` and
+  `@pat-a-master` are not;
+- the **Workflow** name follows it, and has to be one this build runs
+  (`GET /api/workflows` → `WorkflowName`: `one-shot`, `planned-one-shot`,
+  `multi-task`, `planner`, `epic-issue`);
+- the **instructions** are double-quoted or single-quoted (`\"`, `\'`, `\\`,
+  `\n` and `\t` are escapes, any other backslash is kept as written, and the
+  quoted text may span lines), or a fenced block of three or more backticks
+  after the Workflow name, or the rest of that one line.
+
+Text before the mention and after the instructions is ignored: the command is
+read from the **first** mention of the bot in the comment. A mention with no
+Workflow name, an unknown Workflow, no instructions, an unclosed quote or an
+unclosed fence is **not a command** — nothing is started.
+
+### What a mention comes to
+
+| The comment | What the Factory does |
+| --- | --- |
+| a command on an issue of a Project with **no Binding**, from an allowlisted user | starts a Session through `Factory.launch` — the Project's defaults, the named Workflow, the instructions as the prompt, Final approval still the Operator's — and binds the Session's **first Slot** to the issue (`worker` for `one-shot`, `planned-one-shot` and `epic-issue`; `orchestrator` for `multi-task`; `planner` for `planner`) |
+| a mention on an issue or pull request that **has a Binding**, from an allowlisted user | passed to the bound Agent as a **human message** (`origin: "github"`): it wakes a waiting Agent, reaches a working one at its next turn boundary and wakes one parked at Final approval — never a second Session, whatever the comment says |
+| a mention on a bound resource, from someone **not** on the Allowlist | ticket 31's untrusted-comment rule, unchanged: the wake marks it `UNTRUSTED` and fences it |
+| a mention from someone not on the Allowlist (or under an **empty** Allowlist) on an unbound resource | never a command: nothing is started, passed on or replied to |
+| an unknown Workflow, or a command that cannot be read | never a command: nothing is started |
+| a command on a **pull request** with no Binding | never a command (only an issue starts a Session) |
+| a mention on a repository that is **not a Project**, or one two Projects both name | never a command, and **no reply** |
+| the bot's own comment | never a command |
+
+A Session started by a mention records `project` and `identity` like any launch
+in a Project; its Sandbox is the `clone` of the Project's repository with the
+identity's credentials. The **Binding to the issue** is made through
+`Factory.createBinding` (the same path `watch` and `POST /api/bindings` take), so
+`GET /api/bindings` lists it and the store's unique keys still hold: at most one
+Agent per issue, one Binding per kind per Agent. A Session whose issue Binding
+cannot be made is **aborted** rather than left running unattached.
+
+A mention on an issue an epic run owns finds that issue Binding and passes the
+message to its worker: the Binding's `agent` is the nested key (`sa-1.worker`),
+and `POST /api/sessions/{id}/agents/sa-1.worker/messages` accepts it.
+
+A Binding that is **finished** (merged or closed) or a Session that is **over**
+(terminal or archived) takes no message: that is refused and logged — never
+silent — and, when the Project asks for replies, answered with one polite
+comment.
+
+### Replies: `Project.replyToMentions`
+
+`replyToMentions` is a boolean on the Project, **off by default**: nothing is
+ever posted on GitHub. Turned on (`POST /api/projects` or `PUT
+/api/projects/{id}`, or the `project-reply-to-mentions` box on `#/projects`), a
+mention that is not a command gets **one polite comment** back, posted with the
+Project's identity token through the GitHub API client
+(`POST /repos/{owner}/{repo}/issues/{number}/comments`):
+
+| Why nothing happened | What the reply says |
+| --- | --- |
+| the author is not on the Allowlist | only users on the Allowlist can start a Session |
+| an unknown Workflow | there is no Workflow called `…`, the syntax, and the Workflows that exist |
+| a command that cannot be read | why, the syntax, and the Workflows that exist |
+| a mention on a pull request with no Binding | a command starts a Session from an issue; a pull request belongs to the Agent that opened it |
+| a finished Binding, or a Session that is over | there is nobody left to pass a message to, and how to start new work |
+| a launch that was refused | the reason the launch was refused (Secret values redacted) |
+
+A mention on a repository that is **not a Project** is never replied to: there
+is no Project for that repository whose `replyToMentions` could ask for one.
+
+### One comment, one handling: the durable claim
+
+The GitHub **comment's own id** is the key. `mention_commands` has one row per
+comment (`comment_id` is its primary key) and the Factory **claims** it with
+`INSERT OR IGNORE` before it does anything: a second delivery of the same
+comment — a re-poll, a restart whose `EventSource` reads its event file again,
+the two readers of a bound resource's comment — changes nothing and **never**
+starts a Session, passes a message or posts a reply twice. The row records what
+came of the mention (`started`, `routed`, `replied`, `refused`, `ignored`,
+`failed`), the Session it named, the reason in a sentence and the id of the
+reply it posted.
+
+Two mentions of one unbound issue cannot start two Sessions either: the first
+mention holds the issue while it launches (its comment is being routed on) and
+the store's unique `bindings_resource` is the backstop. A launch that is refused
+leaves **no Session, no Binding and no Sandbox** behind, because it went through
+`Factory.launch` (a refused launch is nothing more than a `400` — here it is the
+daemon log, the mention record, and one polite reply when the Project asks for
+replies).
+
+### The `mention` event, and where mentions come from
+
+`GitHubEvent` is a discriminated union (`src/github/event-source.ts`):
+
+- **`BindingGitHubEvent`** — ticket 31's six kinds, unchanged: a comment, an
+  inline review comment, a review, a CI result, or the pull request being merged
+  or closed, each about one Binding (`bindingId`, `sessionId`, `agent`).
+- **`MentionGitHubEvent`** (`kind: "mention"`) — a comment that names the bot:
+  `id` (`mention:<comment id>`), `owner`, `repo`, `number`, `url`, `actor`,
+  `body`, `at`, `commentId`, `resourceKind` (`issue` or `pr`). It carries **no**
+  Binding fields: a mention on an unbound issue has no Binding, no Session and no
+  Agent yet.
+
+The polling `EventSource` produces mention events in a **mention sweep** after
+its Binding targets: for each `MentionSource` (a Project's repository, the login
+of the identity it names and that identity's token) it reads the notifications
+API's own subjects on that repository — GitHub notifies an account that is
+`@mentioned` — and the issue comments of each subject, and emits one `mention`
+event per comment that names that login. Like a Binding, the **first** sweep of a
+resource only seeds its comment cursor: a comment that was there before the
+Factory started is not a mention. A mention on a **bound** resource therefore
+arrives twice (the Binding's `comment` event and the `mention` event); the
+Factory skips a comment event whose body names the bot — the mention path is its
+one delivery — and the claim makes the second `mention` event a no-op.
+
+### Schema, store, Dashboard and tests (ticket 34)
+
+- **`SCHEMA_VERSION` is 26.** Migration 26 adds `projects.reply_to_mentions`
+  (default 0), `human_messages.origin` (default `operator`) and the
+  `mention_commands` table (the comment's id as the primary key).
+- `Project.replyToMentions` (required, boolean) and `HumanMessage.origin`
+  (required, `operator` | `github`) are new fields of the API shapes;
+  `CreateProjectRequest` and `UpdateProjectRequest` take `replyToMentions`
+  optionally. There are no new error codes and no new routes.
+- The Dashboard's Projects page gained the checkbox
+  `project-reply-to-mentions` (in the add/edit form) and the summary fragment
+  "mentions answered" on a Project's row.
+- `test/mention-parser.test.ts` is the pure parser (quoting, escapes, fences,
+  malformed input, the unknown-Workflow reply, the reply texts, the repository
+  rule); `test/mention-polling.test.ts` the poller's mention sweep against
+  recorded responses (`test/fixtures/github/notifications-mention-*.json`,
+  `issue-comments-mention-*.json`, `notifications-other-repo.json`); the fake
+  GitHub API accepts and records the reply's `POST`
+  (`FakeGitHub.comments`, `FakeGitHubRequest.body`);
+  `test/mention-factory.test.ts` the cases at the Factory seam (start, route,
+  nested `sa-1.worker`, not a Project, not on the Allowlist, empty Allowlist, the
+  bot's own comment, an unknown Workflow, the replies, one reply per comment
+  across a restart, a finished Binding, a Session that is over, an untrusted
+  mention on a bound resource, a refused launch leaving nothing behind);
+  `test/mention-e2e.test.ts` the same four cases end to end with a spawned
+  daemon, real rootless Podman, the git HTTP remote, the loopback fake GitHub API
+  and the file fake `EventSource` — including a daemon restart that replays the
+  whole event file.
+
 ## Deliberately not here yet
 
 - **Compaction of a handoff's fresh context**: the four SPEC strategies are all
@@ -6190,10 +6365,14 @@ are still open. Two consequences, both intended:
   (ticket 10), Providers, usage and cost (ticket 13), disk and retention
   (ticket 14) and the needs-you inbox (ticket 15) are here; the CLI, the service
   install and the GitHub integration are later tickets.
-- **A `@mention` command, and the Allowlist as a command gate**: ticket 31 reads
-  the Project's Allowlist to tell a trusted comment from an untrusted one, and
-  ticket 34 turns an allowlisted `@pat-a-mat …` mention into a Session or a
-  message; no comment starts anything by itself yet.
+- **An API route or a Dashboard page for handled mentions**: every mention is a
+  row in the store (`mention_commands`: the comment's id, what came of it, the
+  Session it started or was routed to and the reply posted) and a line in the
+  daemon log; there is no `GET /api/mentions` and no page that lists them.
+- **A mention command on a pull request**: a mention command starts a Session
+  from an **issue**; on a pull request with no Binding it does nothing (a
+  mention on a pull request that *has* a Binding reaches its Agent as a
+  message).
 - **A draft pull request becoming ready**: `pr_ready` is raised when the
   Binding or a poll **observes** the pull request open and not a draft; a
   `watch` made while it was a draft raises nothing until then, and nothing today

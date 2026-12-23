@@ -52,13 +52,6 @@ export const RATE_LIMIT_MARGIN_MS = 1_000;
 /** What happened on a **bound** pull request or issue (ticket 31). */
 export type BindingEventKind = "comment" | "review_comment" | "review" | "ci" | "merged" | "closed";
 
-/**
- * What a GitHub event can be: something that happened on a **bound** resource
- * (`BindingGitHubEvent`, ticket 31) or a **mention** of the bot
- * (`MentionGitHubEvent`, ticket 34).
- */
-export type GitHubEventKind = BindingEventKind | "mention";
-
 /** One thing that happened on a bound pull request or issue (ticket 31). */
 export interface BindingGitHubEvent {
   kind: BindingEventKind;

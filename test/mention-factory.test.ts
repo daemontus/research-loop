@@ -51,7 +51,6 @@ import { writeScript } from "./helpers/session.ts";
 const TOKEN = "ghp_T34mentionFactoryToken0123456789abcdef";
 const LOGIN = "pat-a-mat-bot";
 const ISSUE_URL = "https://github.com/example/project/issues/12";
-const ISSUE_OTHER_URL = "https://github.com/example/project/issues/14";
 const PR_URL = "https://github.com/example/project/pull/1";
 
 /** A Container runtime that never starts a Container: every turn calls control tools only. */

@@ -8,6 +8,6 @@
 - Mentions on repos that are not Projects, or from users not on the Allowlist, are never commands. Optionally they get a polite reply, configurable per Project, default off.
 
 **Acceptance criteria**
-- [ ] End-to-end tests with the fake EventSource for all four cases: start, route, a repo that is not a Project, a user not on the Allowlist.
-- [ ] Test: the command parser handles quoting and unknown workflows with a helpful reply.
+- [x] End-to-end tests with the fake EventSource for all four cases: start, route, a repo that is not a Project, a user not on the Allowlist.
+- [x] Test: the command parser handles quoting and unknown workflows with a helpful reply.
 
