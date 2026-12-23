@@ -58,14 +58,14 @@ Every goal updates this file when it finishes. Newest entries go at the bottom o
 ## Notes for later tickets
 
 - **R4 (read before R5, 34 and anything that touches the GitHub integration, `docs/v2/github-setup.md`, `docs/v2/smoke-test.md` or `scripts/v2/smoke-run.mjs`):**
-  - **What R4 changed, commit by commit (branch `v2`, all `R4:`).** `481fde1` five seam fixes + their regression tests (`src/github/event-source.ts`, `src/github/watch.ts`, `src/sessions/manager.ts`, `test/helpers/github.ts`, `test/github-polling.test.ts`, `test/github-watch-factory.test.ts`, `test/epic-factory.test.ts`); `e44d686` the smoke run's multi-task wait (`scripts/v2/smoke-run.mjs`); `2ff26a8` the setup guide `docs/v2/github-setup.md`, `test/github-setup-guide.test.ts`, the README / smoke-test links and the glossary scan (`scripts/v2/check-glossary.sh`); `f0dc350` the stale M3 paragraphs of `docs/v2/api.md`; then the PROGRESS commits.
+  - **What R4 changed, commit by commit (branch `v2`, all `R4:`).** `481fde1` five seam fixes + their regression tests (`src/github/event-source.ts`, `src/github/watch.ts`, `src/sessions/manager.ts`, `test/helpers/github.ts`, `test/github-polling.test.ts`, `test/github-watch-factory.test.ts`, `test/epic-factory.test.ts`); `e44d686` the smoke run's multi-task wait (`scripts/v2/smoke-run.mjs`); `2ff26a8` the setup guide `docs/v2/github-setup.md`, `test/github-setup-guide.test.ts`, the README / smoke-test links and the glossary scan (`scripts/v2/check-glossary.sh`); `f0dc350` the stale M3 paragraphs of `docs/v2/api.md`; then the PROGRESS commits; and after the advisor's review `4f5171e`: the guide's §7 no longer prints a `pat-a-mat launch … --project` command (`--project` is not a launch option; an epic needs a Project, so the CLI cannot launch one — §7 gives the `POST /api/sessions` JSON + curl instead, and §9, the smoke-test doc, README and api.md say so), api.md's bundled-skill count is eight, `test/github-setup-guide.test.ts` gained a ninth test that every `pat-a-mat <command> … --<flag>` the guide prints has the command and every flag declared in `src/cli/spec.ts` (prose naming a missing flag in another code span is not attached; `--project` put back in §7 fails it), and the poller's state backstop now replaces a pending `closed` when the resource itself is merged (a merged pull whose timeline names only `closed` is one `merged` event; new poller test).
   - **The five seam fixes, each with a test that fails without it** (verified by stashing `src/` only and running the three files: 4 tests failed, the fifth — the poller's closed-before-merged — failed once the fixture's `closed` id was above the seeding cycle's `lastEventId`, which is the real case): (1) `#onGitHubEvent` returns at once when the Binding is not `open`, so a finished Binding ignores every later event: a merged Binding no longer becomes `closed` on a later `closed` event, and a comment arriving after the merge wakes nothing (the old code checked only `binding.state === next` for a state event and recorded wakes for any comment); (2) the poller replaces a pending `closed` with `merged` when a timeline lists `closed` with a lower id than `merged` (one `merged` event either way; previously two events); (3) `PollingEventSource` keeps the notifications `since` cursor **per identity token** (`#since` is a `Map`), so identity A's newer notification no longer hides identity B's older one (the old single `#since` silently skipped B's activity); (4) `#runOneSubagent` turns a failed Binding (GitHub 500/404 or a second Session taking the issue between validation and bind) into a **failed Subagent record** with the reason instead of a rejection that skipped `#childFinished` — a background epic batch previously left the orchestrator sleeping in `wait { for: ["child_finished"] }` with nothing to wake it; (5) `watchAcceptedText` no longer says "the Operator is notified when it is ready" for a draft (nothing raises `pr_ready` for a draft or re-observes the flag): it says no `pr_ready` notification is raised for a draft and to mark it ready with `gh pr ready <number>`.
   - **The smoke-run race.** `scripts/v2/smoke-run.mjs` polled the Session page until every Subagent node was `completed` and then read `data-integration` — but a Subagent's record is `completed` when its own Workflow accepts the work and the batch's Integration is a separate store write a moment later. Before evidence on the pre-R4 tree `b9a72d2`: `node scripts/v2/smoke-run.mjs` exited 1 in 32.5 s with `sa-3 should have integrated: {"count":1,"status":"completed","integration":"none"}` (the daemon log shows `Subagent sa-3 completed: sa-3 ok` then `integrated Checkpoint L0004`). After: the `until` condition requires every node completed **and** its Integration reported (`integration !== "none"`), and the assertions read that snapshot; exit 0 in 28.7 s at load 1.3–2.4 (and 32.8 s before the commits). No assertion was weakened and the cleanup is untouched.
-  - **The setup guide and its guard.** `docs/v2/github-setup.md` (11 sections): what pat-a-mat does on GitHub and never does (no merge, no approval, no webhook, no GitHub App, no `@mention` yet); the bot account (separate, Write collaborator); the fine-grained token with a permission table whose every "what calls for it" cell is a REST path or `gh` command the code makes — Issues, Pull requests, Contents (read/write), Checks, Actions, Commit statuses, Metadata, and **Notifications** plus the **`dependencies/blocked_by`** rows marked **confirm in GitHub's UI** (their fine-grained permission names cannot be verified from this sandbox, and the guide says so); registering the identity (`#/identities` or `POST /api/git-identities`), its fields, `host` (`github.com`), `tokenSecret` (`GH_TOKEN`), rotation and deletion, the Environment image needing `git` + `gh`, and what the Session's execs carry; recommended branch protection (pull request required, review required, no bypass, only the human pushes to `main`, GitHub's Allow auto-merge off; the bot cannot approve its own pull request; the human approves and merges and what happens on the merge); a Project (`#/projects` or `POST /api/projects`, fields table, merge rules, the Allowlist: trusted vs `UNTRUSTED` fence and empty = trusts nobody today); launches (issue URL, planner, epic); how to verify without touching GitHub (setup step, fake API / fake `gh` / recorded fixtures / fake EventSource, the test files); what is not built yet; the error codes; a checklist. `test/github-setup-guide.test.ts` (8 tests, no Podman; one spawned daemon for the route check) parses the guide and checks: README + smoke-test link and the glossary scan; every `METHOD /api/...` it names answers from a fresh daemon (not "no API route", not 405); every `#/...` fragment and every kebab token / table test id is in `web/src`; the "Fields of a Project" and "Fields of a Git identity" tables equal the schemas' property sets and its three JSON examples pass `Value.Check` against `CreateGitIdentityRequest`, `CreateProjectRequest` and `LaunchSessionRequest`; every error code in its table exists in `src/` and the 25 codes the flows can return are in the table; every REST path and `gh` command it names is one `src/github/api.ts`, the bundled skill or a Workflow recipe makes (paths compared by normalised shape); the permission rows exist and carry the two "confirm in GitHub's UI" notes; the environment variables and `.md` files it names exist.
+  - **The setup guide and its guard.** `docs/v2/github-setup.md` (11 sections; the epic launch in §7 is the `POST /api/sessions` JSON + curl, with a paragraph saying why `pat-a-mat launch` cannot do it yet): what pat-a-mat does on GitHub and never does (no merge, no approval, no webhook, no GitHub App, no `@mention` yet); the bot account (separate, Write collaborator); the fine-grained token with a permission table whose every "what calls for it" cell is a REST path or `gh` command the code makes — Issues, Pull requests, Contents (read/write), Checks, Actions, Commit statuses, Metadata, and **Notifications** plus the **`dependencies/blocked_by`** rows marked **confirm in GitHub's UI** (their fine-grained permission names cannot be verified from this sandbox, and the guide says so); registering the identity (`#/identities` or `POST /api/git-identities`), its fields, `host` (`github.com`), `tokenSecret` (`GH_TOKEN`), rotation and deletion, the Environment image needing `git` + `gh`, and what the Session's execs carry; recommended branch protection (pull request required, review required, no bypass, only the human pushes to `main`, GitHub's Allow auto-merge off; the bot cannot approve its own pull request; the human approves and merges and what happens on the merge); a Project (`#/projects` or `POST /api/projects`, fields table, merge rules, the Allowlist: trusted vs `UNTRUSTED` fence and empty = trusts nobody today); launches (issue URL, planner, epic); how to verify without touching GitHub (setup step, fake API / fake `gh` / recorded fixtures / fake EventSource, the test files); what is not built yet; the error codes; a checklist. `test/github-setup-guide.test.ts` (9 tests, no Podman; one spawned daemon for the route check) parses the guide and checks: README + smoke-test link and the glossary scan; every `METHOD /api/...` it names answers from a fresh daemon (not "no API route", not 405); every `#/...` fragment and every kebab token / table test id is in `web/src`; the "Fields of a Project" and "Fields of a Git identity" tables equal the schemas' property sets and its three JSON examples pass `Value.Check` against `CreateGitIdentityRequest`, `CreateProjectRequest` and `LaunchSessionRequest`; every error code in its table exists in `src/` and the 25 codes the flows can return are in the table; every REST path and `gh` command it names is one `src/github/api.ts`, the bundled skill or a Workflow recipe makes (paths compared by normalised shape); every `pat-a-mat <command> … --<flag>` invocation it prints names a command of `src/cli/spec.ts` and flags that command declares; the permission rows exist and carry the two "confirm in GitHub's UI" notes; the environment variables and `.md` files it names exist.
   - **Docs corrected (R4's review findings).** `docs/v2/api.md`: the bundled `github` skill's file list (only five files, missing `watching.md`, `issue-sets.md`, `running-an-epic.md`); the Tombstone's `project` and `prLinks` still said "null today / [] for the same reason" (tickets 30 and 31 filled them); the notifications table's `session_blocked` row still named only the disk guard and "ticket 22 adds the token budget" (now the three blocking reasons); the dedupe-key list lacked `pr_ready:<sessionId>:<number>` and the token-budget/review-limit crossings; the inbox's `blocked:` bullet listed only `disk_guard` and a future "ticket 31 can add a waiting-for-human reason" (none exists); the polling section's `since` is per token and the merged/closed order; "Deliberately not here yet" now lists the CLI's missing `--project` and `--identity`. `scripts/v2/check-glossary.sh` gained `docs/v2/github-setup.md` and a word boundary on the avoided Agent-definition word's pattern — GitHub's own "Personal access tokens" matched it as a prefix (a false positive); the avoided word and its plural are still reported.
   - **What R4 deliberately did not change** (the gaps stay, listed in the M3 summary and its revisit list): no `@mention` command (ticket 34), no webhook `EventSource`, no GitHub App, no Dashboard epic field or Bindings page, no `--project`/`--identity` CLI flags, no draft→ready re-observation, no automatic refresh of a data directory's older bundled `planner.md` (the guide says to `POST /api/agent-definitions/planner/reset`), no write through the GitHub API client (the planner still creates issues with `gh`), and no merge path of any kind.
   - **For 34 (`@mention` commands).** Read `src/github/event-source.ts`: the poller only polls `Binding`s (`#watchTargets` → `listOpenBindings`), while a mention on an **unbound** issue has no Binding at all, so 34 needs its own source of mention observations (the notifications API's issue subjects or a Projects × repo watch) and an allowlist check (`isAllowlisted`) before anything is created; for a mention on a **bound** issue or pull request the event already arrives as a comment wake (`#onGitHubEvent`), so 34 routes that one through the Binding's `agent`. Route a mention on an issue an epic run owns: `getBindingByResource(host, owner, repo, "issue", number)` → `binding.agent` (`sa-N.worker`), then `factory.sendHumanMessage(sessionId, "sa-N.worker", text)` (a nested Agent key is accepted). Start a Session bound to its issue with `factory.createBinding(sessionId, agent, { github: "issue", ref })` so the unique keys hold. The Project's Allowlist is already read per event (`#onGitHubEvent`) and an empty Allowlist trusts nobody; "users not allowlisted / repos without a Project are ignored as commands" is 34's rule to enforce.
-  - **For R5.** The full suite is 759 tests (747 + 4 seam tests + 8 guide tests); R4's full run was green on the first try (759/759 in 286.7 s at load 0.45→1.52, `TMPDIR=/dev/shm/tmp`, `--test-concurrency=2`, from an empty image store, clean afterwards). The pre-existing load-sensitive list (parallel-tools-e2e spans, parallel-subagents-e2e, jobs-e2e, provider-limits, session-e2e's 240 s wait, secrets-e2e, sandbox-sources-api, usage-recovery, multi-task-conflict) did not fire on this quiet host; re-run a failing file alone at low load before concluding. `scripts/v2/check-glossary.sh` now prints 361 files (the guide is included). `node scripts/v2/smoke-run.mjs` is ~29 s.
+  - **For R5.** The full suite is 761 tests (747 + 4+1 seam/poller tests + 9 guide tests); R4's first two full runs were green (759/759: 286.7 s at load 0.45→1.52 on `f0dc350` and 486.9 s at load 2.4–3.7 on `31687b2`, `TMPDIR=/dev/shm/tmp`, `--test-concurrency=2`, empty image store, clean afterwards); after the advisor's follow-up (761 tests) a full run at load 7.8–12.6 was **759/761** in 12m25s with only the two pre-existing load-sensitive tests (`multi-task-e2e`'s read-only orchestrator reporting `could not write hack.txt: exit code 1` instead of `/Read-only file system/`, and `provider-limits`' queued wait timing out at 120 s) — both files 15/15 green alone in 4m09s at load 5.4–9.3. The other pre-existing load-sensitive tests (parallel-tools-e2e spans, parallel-subagents-e2e, jobs-e2e, session-e2e's 240 s wait, secrets-e2e, sandbox-sources-api, usage-recovery, multi-task-conflict) did not fire in the two quiet full runs; re-run a failing file alone at low load before concluding anything (as above for the two that did fire under load 8–12). `scripts/v2/check-glossary.sh` now prints 361 files (the guide is included). `node scripts/v2/smoke-run.mjs` is ~29 s.
   - **Gotchas.** (1) `test/github-setup-guide.test.ts` reads the guide's Markdown: a heading is a `#` line **outside a fenced block**; inline code wraps across lines; the tables must keep the `| Field | Test id | ... |` header for the test-id checks and the exact heading texts "Fields of a Project", "Fields of a Git identity", "4. Register the Git identity", "6. Configure a Project", "7. Launch on the Project", "3. Create the fine-grained token", "10. Error codes you may see". (2) The JSON blocks in sections 4, 6 and 7 must stay valid against the three request schemas (e.g. a Project example's `identity` must be a slug, `launch` needs a `prompt`). (3) The guide names GitHub's "Personal access tokens" UI path: the avoided Agent-definition word's glossary pattern is word-bounded for that reason — do not remove the `\b`. (4) `test/helpers/github.ts`'s `FakeGitHub.errors` (`"GET /repos/example/project/issues/3" → 500`) is how a test makes one GitHub call fail while the rest of the fake keeps answering; it is checked after auth. (5) A test that wants to observe a *live* Session after a merge must keep its scripted Agent waiting (a second `wait`) — a worker that submits after the merged wake completes the Session, and a terminal Session's events are ignored before the finish guard is even reached. (6) The smoke run's multi-task wait reads `data-integration`, which stays `none` until the batch is over — poll for the value the assertion reads, not for `data-status`.
 - **33 (for 34, R4, R5, 14, 16, 11; read `docs/v2/api.md` → "Running an epic (ticket 33)" and `docs/v2/workflows.md` → "The epic run, annotated (ticket 33)" in full):**
   - **Where the code is.** `src/epic/graph.ts` (`parseEpicLabel`, `epicLabelOf`, `buildEpic`, `epicIssueOf`, `epicWaves`, `canNeverStart`, `EPIC_LABEL`, `EPIC_LABEL_PREFIX`), `src/workflows/epic-issue.ts` (the `epic-issue` Workflow: `EPIC_ISSUE_WORKFLOW`, `EPIC_ISSUE_CONTROL_TOOLS` — `submit_result`, `accept_result`, `request_result_changes`, `finish_issue` — `issueBranchName`, `issueTaskMessage`, `issueChangesRequestedMessage`, `issueReviewerMessage`, `issuePullRequestMessage`, `issueBranchOfPrompt`, `MAX_ISSUE_ROUNDS` 25), `src/workflows/epic-start.ts` (`START_ISSUES` = `start_issues`, `MAX_ISSUES_PER_START` 8, `parseIssueStarts`, `startIssuesTool`, `issueWorkerBrief`, `issueStartRequests`, `epicOpeningSection`, `issuesStartedMessage`), `src/workflows/multi-task.ts` (epic mode: `start_issues` legal in `orchestrator_working` beside `propose_subagent` and `submit_result`; `MultiTaskData.spawnedIssues` and `issueWorkers`; the `issues-started` opening; `orchestratorTaskMessage(prompt, writes, epic)`), `src/workflows/types.ts` (`EpicHost` — `graph()`, `validateStart(params)`, `bindingOf(slot, kind)` — `WorkflowBinding`, `WorkflowHost.epic`, `SubagentRequest.binding`), `src/github/api.ts` (`listIssues`, `listBlockedBy`, `parseGitHubRepo`, the shared `issueOf`/`issueListOf` parsers), `src/sessions/manager.ts` (`#readEpic` in `launch`; `#epicHost`, `#validateIssueStart`, the issue Binding in `#runOneSubagent`, `toWorkflowBinding`; `getBindingForAgent(sessionId, agent, kind)` in `#bindResource`), `src/daemon/store.ts` (migration **25**, `SCHEMA_VERSION` **25**: `sessions.epic` + `bindings_agent` widened to `(session_id, agent, kind)`; `listBindingsForAgent`), `src/notifications/content.ts` (`finish_issue` in `ACCEPTED_RESULT_TOOLS`), `src/skills/bundled/github/running-an-epic.md` + `SKILL.md`, `src/cli/spec.ts` + `src/cli/commands.ts` (`launch --epic <slug>`), `web/src/format.ts` (the three new statuses).
@@ -7010,6 +7010,29 @@ fixture, the docs corrections) plus the M4 summary's revisit list below.
     issue-dependencies endpoints) cannot be verified from this sandbox and must
     be confirmed in GitHub's UI — no invented certainty. The guide is linked
     from README and `docs/v2/smoke-test.md` and scanned by the glossary check.
+  - **The advisor's follow-up (after R4's first submission).** Two real
+    findings, both fixed with a failing-first test where a test could hold
+    them: (a) the guide's §7 printed `pat-a-mat launch --epic … --project
+    pat-a-mat …` and then said the CLI has no `--project` flag — `--project`
+    is not a launch option (exit 2, `unknown option for launch: --project`),
+    and because an epic needs a Project (its GitHub repository and identity)
+    the CLI cannot launch one at all today. §7 now gives the `POST
+    /api/sessions` JSON and curl for an epic launch plus a paragraph saying
+    why `pat-a-mat launch` cannot do it yet; §9, `docs/v2/smoke-test.md`,
+    README and the M3 summary say the same, and api.md's ticket-33 record and
+    "Deliberately not here yet" say the `--epic` option is unreachable until
+    the CLI has `--project`/`--identity`. `test/github-setup-guide.test.ts`
+    gained a ninth test: every `pat-a-mat <command> … --<flag>` the guide
+    prints must name a command of `src/cli/spec.ts` with every flag declared
+    for it (a flag named in another code span's prose is not attached; putting
+    `--project` back into §7 fails it: "pat-a-mat launch declares --project (it
+    declares …)"). (b) The poller's resource-state backstop could leave a
+    pending `closed` before a `merged` when a merged pull's timeline named only
+    `closed` — with the finished-Binding guard the Binding would then stay
+    `closed`; the backstop now replaces a pending state event of the other
+    kind (one `merged` event), with a new poller test that fails without it.
+    Also `api.md`'s bundled-skill count is **eight** recipe files (R4 had
+    written "nine" while listing eight; the folder holds eight).
   - **The docs corrections**: `api.md`'s bundled-skill file list (it still
     named five files), the Tombstone's `project`/`prLinks` ("null today"),
     the notifications table's `session_blocked` row, the dedupe-key list, the
@@ -7026,7 +7049,8 @@ fixture, the docs corrections) plus the M4 summary's revisit list below.
     token); `test/github-watch-factory.test.ts` gained one test and two
     assertions in the draft test; `test/github-polling.test.ts` gained two
     tests; `test/epic-factory.test.ts` gained one test; the new
-    `test/github-setup-guide.test.ts` (8 tests). No existing test file's
+    `test/github-setup-guide.test.ts` (9 tests, the ninth added after the
+    advisor's follow-up). No existing test file's
     expectations changed.
   - **What R4 did not change:** any feature, the workflow engine, the poller's
     60 s default, the Allowlist's meaning (trust only; no command gate), the
@@ -7061,8 +7085,12 @@ $ reference scan (ad-hoc, not in the repo)              # exported names occurri
 
 $ TMPDIR=/dev/shm/tmp npm test                          # 759 tests in 135 files, 286.7 s (4m48s)
                                                         # at load 0.45 → 1.52; 759 pass, 0 fail
-                                                        # again on the submitted tree (31687b2):
-                                                        # 759/759 in 486.9 s at load 2.4–3.7
+                                                        # again on 31687b2: 759/759 in 486.9 s at load 2.4–3.7
+                                                        # after the follow-up (761 tests) at load 7.8–12.6:
+                                                        # 759/761 in 12m25s — the two failures are the
+                                                        # pre-existing load-sensitive multi-task-e2e read-only
+                                                        # orchestrator and provider-limits queued wait; both
+                                                        # files 15/15 green alone in 4m09s at load 5.4–9.3
 $ cd v1 && npm test                                     # 229 pass, 0 fail (1.9 s)
 
 $ node scripts/v2/smoke-run.mjs                         # pre-R4 tree (b9a72d2, 32.5 s):
@@ -7077,14 +7105,15 @@ after every run: podman ps -a / podman images empty, no pat-a-mat-* temp directo
 left, no daemon process, git status clean
 ```
 
-**New tests (12; suite 759 = 747 + 12):**
+**New tests (14; suite 761 = 747 + 14; the first two full runs below were on
+759, before the advisor's follow-up added the CLI check and the poller edge):**
 
 | File | Added | What it pins |
 | --- | --- | --- |
 | `test/github-watch-factory.test.ts` | 1 test + 2 assertions | a merged Binding stays merged and wakes nothing on a later `closed`/comment while the Session is live; `watch`'s draft answer raises no false promise |
-| `test/github-polling.test.ts` | 2 tests | one `merged` event when the timeline lists `closed` below `merged`; two identities keep their own notifications cursor |
+| `test/github-polling.test.ts` | 3 tests | one `merged` event when the timeline lists `closed` below `merged`, and one when a merged pull's timeline names only `closed` (the backstop replaces the pending close); two identities keep their own notifications cursor |
 | `test/epic-factory.test.ts` | 1 test | an issue worker whose Binding cannot be made fails and its outcome wakes the orchestrator |
-| `test/github-setup-guide.test.ts` | 8 tests | the setup guide against the code (routes, fragments, test ids, field tables, JSON examples, error codes, REST paths, `gh` commands, permissions, env vars, skill files, links) |
+| `test/github-setup-guide.test.ts` | 9 tests | the setup guide against the code (routes, fragments, test ids, field tables, JSON examples, error codes, REST paths, `gh` commands, CLI commands and flags, permissions, env vars, skill files, links) |
 
 **Before/after evidence for the five seam fixes** (`src/` stashed, the new test
 files kept): `test/github-polling.test.ts` + `test/github-watch-factory.test.ts`
@@ -7864,7 +7893,9 @@ Environment image, recorded API responses and a fake `EventSource` stand in.
   real (`setup-git-identity-step` with `data-done`, `setup-git-identity-note`,
   `setup-git-identity-link`). CLI: `launch --epic <slug>`; `--workflow
   planner` / `epic-issue` work with no CLI change; `--json` prints `project`,
-  `identity`, `issueSet`, `epic`.
+  `identity`, `issueSet`, `epic` (the `--epic` option exists, but the CLI
+  cannot name a Project yet, so an epic is launched through `POST
+  /api/sessions` today — see Known gaps).
 
 #### Known gaps (deliberately deferred)
 
@@ -7881,8 +7912,14 @@ Environment image, recorded API responses and a fake `EventSource` stand in.
 - **No Dashboard page for Bindings and no `github.*` live event kind**:
   `GET /api/bindings` is the read; a Waiting Agent shows only as `waiting`.
 - **No epic field in the Dashboard launch form and no epic panel** on the
-  Session page: launch an epic through `POST /api/sessions` or `pat-a-mat
-  launch --epic`; the Session page shows its Subagents in the task tree.
+  Session page: launch an epic through `POST /api/sessions`; the Session page
+  shows its Subagents in the task tree. **The CLI's `--epic` is unreachable
+  today**: `pat-a-mat launch` declares `--epic <slug>` but has no `--project`
+  or `--identity` flag, and an epic needs a Project (its GitHub repository and
+  identity), so the command cannot name what an epic requires and the daemon
+  refuses the launch (`invalid_request`). It becomes usable when the CLI gains
+  `--project`/`--identity` — until then an epic is launched through `POST
+  /api/sessions` (or the Dashboard's launch form once it has an epic field).
 - **CLI**: no `--project`, `--identity`, `--max-*`, `--token-budget`,
   `--tier` or `--options` flags (the API and the Dashboard have them).
 - **The planner trusts what `gh` did**: `issues_created` reports the numbers
@@ -7980,9 +8017,10 @@ Environment image, recorded API responses and a fake `EventSource` stand in.
 
 - **Suite**: `npm test` = `pretest` (Vite build of the Dashboard) + `node
   --test --test-concurrency=2 --test-global-setup=test/global-setup.ts
-  test/*.test.ts`. **759 tests in 135 files** at the end of R4 (ticket 30:
-  689, +23; 31: 709, +20; 32: 726, +17; 33: 747, +21; R4: +12). `cd v1 && npm
-  test` stays **229**.
+  test/*.test.ts`. **761 tests in 135 files** at the end of R4 (ticket 30:
+  689, +23; 31: 709, +20; 32: 726, +17; 33: 747, +21; R4: +14 — four seam
+  tests, three poller tests, one epic binding-failure test and nine guide
+  tests). `cd v1 && npm test` stays **229**.
 - **The M3 tickets' own additions**: 30 — `github-unit` (11),
   `git-identities-api` (4), `projects-api` (4), `github-e2e` (2),
   `dashboard-projects` (1), `setup-api` (+1); 31 — `github-polling` (13),
@@ -7990,7 +8028,7 @@ Environment image, recorded API responses and a fake `EventSource` stand in.
   `planner-workflow` (13), `planner-factory` (2), `planner-e2e` (1),
   `dashboard-issue-set` (1); 33 — `epic-graph` (6), `epic-issue-workflow` (6),
   `epic-factory` (8), `epic-e2e` (1); R4 — `github-watch-factory` (+1),
-  `github-polling` (+2), `epic-factory` (+1), `github-setup-guide` (8).
+  `github-polling` (+3), `epic-factory` (+1), `github-setup-guide` (9).
   Fixture adaptations along the way were additive (SCHEMA_VERSION pins 22–25,
   `sessionOf`'s new nullable fields `project`/`identity`/`issueSet`/`epic`,
   `GET /api/workflows`, the bundled-skill file list, the fake `gh`'s `pr
@@ -7999,9 +8037,15 @@ Environment image, recorded API responses and a fake `EventSource` stand in.
   weakened.
 - **R4's runs** (`TMPDIR=/dev/shm/tmp`, `--test-concurrency=2`, from an empty
   image store, clean trees): on `f0dc350` **759/759 in 286.7 s (4m48s) at load
-  0.45 → 1.52**, and on the submitted tree `31687b2` (docs-only difference)
-  **759/759 in 486.9 s (8m07s) at load 2.4–3.7**. No pre-existing
-  load-sensitive test fired in either run. The M3 tickets' records
+  0.45 → 1.52**, and on `31687b2` (docs-only difference) **759/759 in 486.9 s
+  (8m07s) at load 2.4–3.7**. No pre-existing load-sensitive test fired in
+  either run. After the advisor's follow-up (761 tests, commit `4f5171e`) a
+  full run at load 7.8–12.6 took 12m25s and was **759/761**: the two failures
+  were the pre-existing load-sensitive `multi-task-e2e` read-only orchestrator
+  (`could not write hack.txt: exit code 1` instead of `/Read-only file
+  system/`, the documented silent-exec flake) and `provider-limits`' queued
+  wait (timed out at 120 s); those two files ran **15/15 green alone in 4m09s
+  at load 5.4–9.3**, and nothing in R4's code path failed. The M3 tickets' records
   are harsher and stand: the suite ran 274–650 s at load 0.2–5.4 and up to
   1107 s at load 8–17, and the failures were always the
   pre-existing load-sensitive group (`parallel-tools-e2e` spans,

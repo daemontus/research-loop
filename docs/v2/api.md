@@ -6086,9 +6086,14 @@ are still open. Two consequences, both intended:
 - **CLI** (`pat-a-mat launch --epic <slug>`): one `CliOption` in the table and
   one line in `runLaunch`. Codes to print: `invalid_request`,
   `identity_required`, `epic_not_found`, `github_api_error`. `--json` prints
-  `Session.epic` with no CLI change.
+  `Session.epic` with no CLI change. **The option cannot be used until the CLI
+  can name a Project**: an epic needs a Project's GitHub repository and a Git
+  identity, and `pat-a-mat launch` has no `--project`/`--identity` flag yet
+  (see "Deliberately not here yet"), so the launch reaches the daemon and is
+  refused there.
 - **Dashboard**: nothing new in this ticket. The launch form has no epic field
-  (an epic is launched through the API or the CLI today) and the Session page
+  (launch an epic through `POST /api/sessions` today; the CLI's `--epic` needs
+  a Project it cannot name yet) and the Session page
   shows the epic's Subagents in the task tree like any other Subagent
   (`epic issue` in the progress label for `issue_working` / `issue_reviewing` /
   `issue_pull_request`); a dedicated epic panel is listed under "Deliberately
