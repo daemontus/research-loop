@@ -91,7 +91,7 @@ import { containerWithSecretEnv, secretEnvOf } from "../secrets/exec-env.ts";
 import { Redactor, type SecretValue } from "../secrets/redact.ts";
 import { SecretFile } from "../secrets/secrets-file.ts";
 import { SecretsService } from "../secrets/service.ts";
-import { PiAgentRuntime } from "../runtime/pi-agent-runtime.ts";
+import { PiAgentRuntime, isFailedTurn } from "../runtime/pi-agent-runtime.ts";
 import type { AgentConversation, AgentRuntime, ResolvedModel, RunOutcome } from "../runtime/types.ts";
 import { removeTree, unmountViewsUnder } from "../sandbox/fuse.ts";
 import { cleanupOrphanViews } from "../sandbox/orphans.ts";
@@ -216,6 +216,7 @@ import {
   WAIT_TOOL_NAME,
   childFinishedWakeText,
   parseWaitArgs,
+  type WaitRequest,
   planWait,
   timerWakeText,
   waitAcceptedText,
@@ -275,6 +276,7 @@ import {
 import { watchControlTool } from "./watch.ts";
 import {
   MAX_NUDGES,
+  MAX_PHASE_REQUESTS,
   effectiveSlot,
   nudgeMessage,
   runWorkflow,
@@ -738,6 +740,8 @@ export interface FactoryOptions {
    * setting, not an environment variable and not an API field.
    */
   freeSpace?: FreeSpaceProbe;
+  /** How many model requests one phase may make before the Operator is asked (default `MAX_PHASE_REQUESTS`). */
+  maxPhaseRequests?: number;
   /** How often the disk guard looks at free space once started (default 30 s). */
   diskGuardIntervalMs?: number;
   /**
@@ -1019,6 +1023,7 @@ function toSession(
     status: row.status as SessionStatus,
     paused: row.paused,
     pauseReason: row.pauseReason as Session["pauseReason"],
+    pauseDetail: row.pauseDetail,
     recipients: row.recipients,
     archived: row.archived,
     archivedAt: row.archivedAt,
@@ -1278,17 +1283,6 @@ export function interruptedToolResult(call: OpenToolCall): ToolResultMessage {
   };
 }
 
-/**
- * An assistant turn the model never finished: a failed or aborted request
- * carries no text and no tool calls, so it is no turn of the conversation.
- */
-function isFailedTurn(message: Message): boolean {
-  if (message.role !== "assistant") return false;
-  const assistant = message as AssistantMessage;
-  if (assistant.stopReason !== "error" && assistant.stopReason !== "aborted") return false;
-  return assistant.content.every((block) => block.type === "text" && block.text === "");
-}
-
 /** The last entry of a phase that is an actual message (failed requests are skipped). */
 function effectiveTail(entries: readonly TranscriptEntry[]): TranscriptEntry | undefined {
   for (let index = entries.length - 1; index >= 0; index -= 1) {
@@ -1355,13 +1349,10 @@ export function inspectPhase(
   // opening message, the turns it answered and the nudges it was given.
   const start = handoffs.length === 0 ? 0 : (handoffs[handoffs.length - 1] as number) + 1;
   const phase = entries.slice(start);
-  let delivered = false;
-  let nudges = 0;
-  for (const entry of phase) {
-    if (entry.role !== "user" || entry.source !== "factory") continue;
-    if (entry.purpose === spec.purpose) delivered = true;
-    else if (entry.purpose === "nudge") nudges += 1;
-  }
+  const delivered = phase.some(
+    (entry) => entry.role === "user" && entry.source === "factory" && entry.purpose === spec.purpose,
+  );
+  const nudges = nudgesSinceProgress(phase);
   if (!delivered) return { handoff: null, next: "send", nudges: 0 };
   const tail = effectiveTail(phase);
   if (tail === undefined || tail.role === "user") return { handoff: null, next: "continue", nudges };
@@ -1384,6 +1375,25 @@ export function inspectPhase(
     return { handoff: null, next: hasToolCalls ? "continue" : "nudge", nudges };
   }
   return { handoff: null, next: "continue", nudges };
+}
+
+/**
+ * How many nudges in a row an Agent has been given without doing any work in
+ * between. A tool call that succeeded is work, so an Agent that needs an
+ * occasional nudge over a long task never runs out of them.
+ */
+export function nudgesSinceProgress(phase: readonly TranscriptEntry[]): number {
+  let nudges = 0;
+  for (let index = phase.length - 1; index >= 0; index -= 1) {
+    const entry = phase[index] as TranscriptEntry;
+    if (entry.role === "toolResult" && (entry.message as ToolResultMessage).isError !== true) break;
+    if (entry.role === "user" && entry.source === "factory" && entry.purpose === "nudge") nudges += 1;
+  }
+  return nudges;
+}
+
+function tooManyRequests(slot: string, requests: number): string {
+  return `${slot} made ${requests} model requests without handing anything over`;
 }
 
 /** The Factory: everything the daemon does with Sessions. */
@@ -1436,6 +1446,8 @@ export class Factory {
    * Factory shutdown, or the end of the Session calls its resolver.
    */
   #sleepers = new Map<string, () => void>();
+  /** How many model requests one phase may make before the Operator is asked (`MAX_PHASE_REQUESTS`). */
+  #maxPhaseRequests: number;
   /**
    * The issues a `@mention` Session is being launched for right now (ticket
    * 34), keyed `<owner>/<repo>#<number>`: two mentions of one unbound issue
@@ -1461,6 +1473,7 @@ export class Factory {
       this.#store.setChangeListener((sessionId) => this.#sessionChanged(sessionId));
     }
     this.#runtime = options.runtime ?? new PiAgentRuntime();
+    this.#maxPhaseRequests = options.maxPhaseRequests ?? MAX_PHASE_REQUESTS;
     this.#containers = options.containers ?? new PodmanRuntime({ env: this.#env, log: this.#log });
     this.#providers =
       options.providers ??
@@ -2919,10 +2932,11 @@ export class Factory {
   // -- Waits and the event bus (ticket 25) ---------------------------------
 
   /**
-   * One event on the bus (ticket 25): does any Agent wait for it? Only the
-   * Agent named by the event can be woken by it, and only while its durable
-   * wait names that kind. Everything else about an event is delivered by the
-   * ordinary paths: a Job's completion message by `#pendingJobNotice`, a human
+   * One event on the bus (ticket 25): is the Agent it names waiting? Then the
+   * wait is over, whichever kinds it named: every event carries something the
+   * Agent is owed (a message, a review, a finished Job), and an Agent that
+   * slept through it could sleep for ever. Everything else about an event is
+   * delivered by the ordinary paths: a Job's completion message by `#pendingJobNotice`, a human
    * message by `#pendingHumanMessage`, a Subagent's outcome at the next turn
    * boundary.
    */
@@ -2930,7 +2944,9 @@ export class Factory {
     const running = this.#running.get(event.sessionId);
     if (running === undefined || running.closed || running.aborted || running.stopping) return;
     const wait = this.#store.getAgentWait(event.sessionId, event.agent);
-    if (wait === null || !wait.kinds.includes(event.kind)) return;
+    if (wait === null) return;
+    // A timer belongs to the wait that set it.
+    if (event.kind === "timer" && event.ref !== wait.waitId) return;
     this.#wakeWaiter(running, wait, event);
   }
 
@@ -2994,6 +3010,40 @@ export class Factory {
       });
     }
     return null;
+  }
+
+  /**
+   * Why a `wait` would never end by itself, or null when one of the things it
+   * waits for can still happen. The Operator can always send a message, so only
+   * a wait that names nothing possible is refused.
+   */
+  #hopelessWait(running: RunningSession, slot: string, request: WaitRequest): string | null {
+    const possible = (kind: WaitEventKind): boolean => {
+      switch (kind) {
+        case "timer":
+        case "human_message":
+          return true;
+        case "job_completed":
+          return (
+            this.#store.listRunningJobs(running.id).some((job) => job.slot === slot) ||
+            this.#pendingJobNotice(running, slot) !== null
+          );
+        case "child_finished":
+          return running.background.size > 0 || this.#pendingWaitWake(running, slot) !== null;
+        default:
+          return this.#store
+            .listBindings({ sessionId: running.id })
+            .some((binding) => binding.agent === slot && binding.state === "open");
+      }
+    };
+    if (request.kinds.some(possible)) return null;
+    const why: string[] = [];
+    if (request.kinds.includes("job_completed")) why.push("you have no background Job running");
+    if (request.kinds.includes("child_finished")) why.push("you have no Subagent running in the background");
+    if (request.kinds.some((kind) => kind.startsWith("github_"))) {
+      why.push("you watch no open pull request or issue (call `watch` first)");
+    }
+    return `nothing you want to wait for can happen: ${why.join("; ")}. Carry on with your work, or give a \`timeout\`.`;
   }
 
   /** Release one waiting Agent's resolver, if it is waiting. */
@@ -4166,14 +4216,68 @@ export class Factory {
     }
   }
 
-  /** Throw when a `send` of an Agent failed or was aborted (the Agent's phase fails with it). */
-  #checkOutcome(agent: AgentRun, outcome: RunOutcome): void {
-    if (outcome.reason === "error") {
-      throw new Error(`${agent.slot}: the model request failed: ${outcome.error ?? "unknown error"}`);
+  /**
+   * Run one Agent's conversation until its turn ends or the request cap cuts it
+   * off. A model request the Provider refused or failed does not end anything:
+   * the Session is paused with the Provider's own words, and once the Operator
+   * resumes it the same request is made again.
+   */
+  async #converse(running: RunningSession, agent: AgentRun, run: () => Promise<RunOutcome>): Promise<RunOutcome> {
+    let next = run;
+    for (;;) {
+      const outcome = await next();
+      this.#checkStopped(running);
+      if (outcome.reason === "aborted") throw new Error(`${agent.slot}: the model request was aborted`);
+      if (outcome.reason !== "error") return outcome;
+      const error = outcome.error ?? "unknown error";
+      if (outcome.internal === true) throw new Error(`${agent.slot}: the conversation broke: ${error}`);
+      await this.#pauseUntilResumed(running, agent, "provider_unavailable", `${agent.slot}: ${error}`);
+      next = () => agent.conversation.continue();
     }
-    if (outcome.reason === "aborted") {
-      throw new Error(`${agent.slot}: the model request was aborted`);
+  }
+
+  /**
+   * Pause a Session because it needs the Operator, and park this Agent until it
+   * is resumed. Nothing is thrown away: the Overlays, the conversation and the
+   * Workflow's state stay, and the pause survives a restart like any other.
+   */
+  async #pauseUntilResumed(
+    running: RunningSession,
+    agent: AgentRun,
+    reason: "provider_unavailable" | "agent_stuck",
+    detail: string,
+  ): Promise<void> {
+    // The detail is stored, shown and mailed: a Secret's value must not be in it.
+    const safe = this.#secrets.redactAll(detail);
+    // Another Agent (or the Operator) may have paused the Session already; its
+    // reason stands, and this Agent simply tries again after the resume.
+    if (!running.gate.paused) {
+      this.#log(`session ${running.id}: pausing for the Operator (${reason}): ${safe}`);
+      this.#store.setSessionPaused(running.id, true, reason, safe);
+      running.gate.pause();
+      this.#notify({
+        kind: "session_blocked",
+        dedupeKey: `session_blocked:${running.id}:${reason}:${agent.entries.length}`,
+        sessionId: running.id,
+        reason,
+        detail: safe,
+        message:
+          `The Session is paused: ${safe}. ` +
+          (reason === "provider_unavailable"
+            ? "Check the Provider's key, credit and model, then resume it: the Agent repeats the failed request."
+            : "Read the Agent's transcript, send it a message if it needs help, then resume it.") +
+          " No work was lost.",
+      });
     }
+    this.#setAgentIdle(running, agent, true);
+    try {
+      await running.gate.pass(new AbortController().signal);
+    } catch (error) {
+      this.#checkStopped(running);
+      throw error;
+    }
+    this.#checkStopped(running);
+    this.#setAgentIdle(running, agent, false);
   }
 
   /** Publish a Session's current record to the live-event sink (ticket 11). */
@@ -6117,7 +6221,7 @@ export class Factory {
     }
     if (isTerminalStatus(row.status)) return;
     this.#log(`session ${sessionId}: ${phrase}; blocking the Session for the Operator`);
-    this.#store.setSessionPaused(sessionId, true, "review_limit");
+    this.#store.setSessionPaused(sessionId, true, "review_limit", phrase);
     running.gate.pause();
     this.#notify({
       kind: "session_blocked",
@@ -6407,6 +6511,17 @@ export class Factory {
         this.#log(
           `session ${running.id}: the background Subagents ${ids.join(", ")} stopped: ${errorMessage(error)}`,
         );
+        // Their parent may be waiting for them: tell it how far each one got.
+        if (parentAgent === null) return;
+        for (const id of ids) {
+          const record = running.subagents.find((entry) => entry.id === id);
+          if (record === undefined) continue;
+          this.#childFinished(
+            running,
+            parentAgent,
+            outcomeOfSubagent(record, readConflictReport(this.#home, running.id, id)),
+          );
+        }
       })
       .finally(() => {
         running.background.delete(task);
@@ -7152,14 +7267,12 @@ export class Factory {
     // Session state, and everything after it — with the pre-handoff history
     // left in the file and out of the model's context (`replayedEntries`).
     const entries: TranscriptEntry[] = [...transcript.existing];
-    const history: Message[] = replayedEntries(entries).map((entry) => entry.message as Message);
-    // A failed or aborted turn (a request that failed or was cut off while the
-    // Factory stopped) is recorded in the transcript for the record, but it is
-    // no turn of the conversation: pi cannot continue a conversation whose
-    // last message is an assistant failure, and the model must not be shown a
-    // half-answer it never finished. The transcript keeps the entry; the
-    // replayed history leaves it out.
-    while (history.length > 0 && isFailedTurn(history[history.length - 1] as Message)) history.pop();
+    // A failed or aborted answer is in the transcript for the record, but it is
+    // no turn of the conversation: the running Agent dropped it and made the
+    // request again, so the replayed history leaves it out as well.
+    const history: Message[] = replayedEntries(entries)
+      .map((entry) => entry.message as Message)
+      .filter((message) => !isFailedTurn(message));
     for (const call of openToolCalls(history)) {
       const message = interruptedToolResult(call);
       const interrupted = transcript.append({ source: "tool", message });
@@ -7244,6 +7357,8 @@ export class Factory {
         prepareSleep: (params) => {
           const parsed = parseWaitArgs(params);
           if (!parsed.ok) return { reason: parsed.reason };
+          const hopeless = this.#hopelessWait(running, slot, parsed.request);
+          if (hopeless !== null) return { reason: hopeless };
           control.wait = planWait(parsed.request);
           return { accepted: waitAcceptedText(parsed.request) };
         },
@@ -7672,20 +7787,17 @@ export class Factory {
         const notice = this.#pendingJobNotice(running, agent.slot);
         if (notice === null) break;
         this.#log(`session ${sessionId}: delivering the completion message of ${notice.id} to ${agent.slot}`);
-        const noticeOutcome = await agent.conversation.send(this.#jobNoticeText(notice), {
-          purpose: "job-completed",
-          jobId: notice.id,
-        });
-        this.#checkStopped(running);
-        this.#checkOutcome(agent, noticeOutcome);
+        await this.#converseToTurnEnd(running, agent, () =>
+          agent.conversation.send(this.#jobNoticeText(notice), { purpose: "job-completed", jobId: notice.id }),
+        );
       }
-      const outcome = await agent.conversation.send(humanMessageText(message.text, message.origin), {
-        purpose: "human",
-        source: "operator",
-        humanMessageId: message.id,
-      });
-      this.#checkStopped(running);
-      this.#checkOutcome(agent, outcome);
+      await this.#converseToTurnEnd(running, agent, () =>
+        agent.conversation.send(humanMessageText(message.text, message.origin), {
+          purpose: "human",
+          source: "operator",
+          humanMessageId: message.id,
+        }),
+      );
     } finally {
       running.active = null;
       state.handoff = null;
@@ -7697,6 +7809,20 @@ export class Factory {
         this.#store.setAgentStatus(sessionId, agent.slot, "idle");
       }
       this.#setAgentIdle(running, agent, true);
+    }
+  }
+
+  /** `#converse`, carrying on past the request cap until the Agent ends its turn or is stuck. */
+  async #converseToTurnEnd(running: RunningSession, agent: AgentRun, run: () => Promise<RunOutcome>): Promise<void> {
+    let outcome = await this.#converse(running, agent, run);
+    let requests = outcome.turns;
+    while (outcome.reason === "request-cap") {
+      if (requests >= this.#maxPhaseRequests) {
+        await this.#pauseUntilResumed(running, agent, "agent_stuck", tooManyRequests(agent.slot, requests));
+        requests = 0;
+      }
+      outcome = await this.#converse(running, agent, () => agent.conversation.continue());
+      requests += outcome.turns;
     }
   }
 
@@ -7787,7 +7913,10 @@ export class Factory {
     // What the loop does first: the opening message, a nudge, or continuing
     // the conversation the transcript already holds.
     let step: PhaseStep;
-    let nudges = inspection.nudges;
+    // Where the count of nudges starts: a resume after a pause for a stuck
+    // Agent gives it a fresh set of them.
+    let nudgesFrom = 0;
+    let requests = 0;
     if (inspection.next === "continue") {
       step = { kind: "continue" };
     } else if (inspection.next === "wait") {
@@ -7796,13 +7925,15 @@ export class Factory {
       // tool — it is never nudged for it.
       step = { kind: "resume-wait" };
     } else if (inspection.next === "nudge") {
-      if (nudges >= MAX_NUDGES) {
-        throw new Error(
-          `${agent.slot} ended ${nudges + 1} turns without calling a control tool (legal control tools: ${legal.join(", ")})`,
-        );
-      }
+      // An Agent that had used up its nudges was paused for the Operator. The
+      // pause gate still holds it if the Session was not resumed.
+      if (inspection.nudges >= MAX_NUDGES) nudgesFrom = agent.entries.length;
       this.#log(`session ${running.id}: nudging ${agent.slot} (its turn ended without a control tool)`);
-      step = { kind: "send", text: nudgeMessage(status, legal), purpose: "nudge" };
+      step = this.#boundaryStep(running, agent) ?? {
+        kind: "send",
+        text: nudgeMessage(status, legal),
+        purpose: "nudge",
+      };
     } else {
       step = { kind: "send", text: spec.opening(), purpose };
     }
@@ -7849,19 +7980,20 @@ export class Factory {
           step = await this.#putToWait(running, agent, step.wait, spec);
           continue;
         }
-        const outcome =
-          step.kind === "continue"
-            ? await agent.conversation.continue()
-            : await agent.conversation.send(step.text, {
-                purpose: step.purpose,
-                ...(step.humanMessageId === undefined
+        const send: PhaseStep = step;
+        const outcome = await this.#converse(running, agent, () =>
+          send.kind === "continue"
+            ? agent.conversation.continue()
+            : agent.conversation.send(send.text, {
+                purpose: send.purpose,
+                ...(send.humanMessageId === undefined
                   ? {}
-                  : { source: "operator" as const, humanMessageId: step.humanMessageId }),
-                ...(step.jobId === undefined ? {} : { jobId: step.jobId }),
-                ...(step.waitWakeId === undefined ? {} : { waitWakeId: step.waitWakeId }),
-              });
-        this.#checkStopped(running);
-        this.#checkOutcome(agent, outcome);
+                  : { source: "operator" as const, humanMessageId: send.humanMessageId }),
+                ...(send.jobId === undefined ? {} : { jobId: send.jobId }),
+                ...(send.waitWakeId === undefined ? {} : { waitWakeId: send.waitWakeId }),
+              }),
+        );
+        requests += outcome.turns;
         if (state.handoff !== null) {
           recorded = state.handoff;
           break;
@@ -7891,11 +8023,31 @@ export class Factory {
           step = boundary;
           continue;
         }
-        nudges += 1;
-        if (nudges > MAX_NUDGES) {
-          throw new Error(
-            `${agent.slot} ended ${nudges} turns without calling a control tool (legal control tools: ${legal.join(", ")})`,
-          );
+        const nudges = nudgesSinceProgress(agent.entries.slice(nudgesFrom));
+        const stuck =
+          requests >= this.#maxPhaseRequests
+            ? tooManyRequests(agent.slot, requests)
+            : outcome.reason !== "request-cap" && nudges >= MAX_NUDGES
+              ? `${agent.slot} ended ${nudges + 1} turns without calling a control tool (legal control tools: ${legal.join(", ")})`
+              : null;
+        if (stuck !== null) {
+          // A Subagent's parent decides what to do about it; the Session's own
+          // Agents have nobody above them but the Operator.
+          if (spec.scopeId !== null) throw new Error(stuck);
+          await this.#pauseUntilResumed(running, agent, "agent_stuck", stuck);
+          nudgesFrom = agent.entries.length;
+          requests = 0;
+          // The Operator may have answered with a message: it goes first.
+          const owed = this.#boundaryStep(running, agent);
+          if (owed !== null) {
+            step = owed;
+            continue;
+          }
+        }
+        if (outcome.reason === "request-cap") {
+          // Cut off in the middle of its work: nothing is wrong, it carries on.
+          step = { kind: "continue" };
+          continue;
         }
         this.#log(`session ${running.id}: nudging ${agent.slot} (its turn ended without a control tool)`);
         step = { kind: "send", text: nudgeMessage(status, legal), purpose: "nudge" };

@@ -86,6 +86,16 @@ function blockedNote(session: Session): string {
       );
     case "disk_guard":
       return "Blocked: the disk guard paused it because free disk space fell below the threshold. Resume it once there is space again.";
+    case "provider_unavailable":
+      return (
+        `Blocked: a model request failed${session.pauseDetail === null ? "" : ` (${session.pauseDetail})`}. Check the ` +
+        "Provider's key, credit and model, then resume: the Agent repeats the request and no work is lost."
+      );
+    case "agent_stuck":
+      return (
+        `Blocked: ${session.pauseDetail ?? "an Agent stopped making progress"}. Read its transcript, send it a ` +
+        "message if it needs help, then resume."
+      );
     default:
       return "Blocked: the Factory paused this Session.";
   }

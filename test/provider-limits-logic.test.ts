@@ -124,7 +124,7 @@ test("throttling, outages and fatal errors are told apart", () => {
     "429 Too Many Requests",
     "HTTP 429: rate limit exceeded",
     "You have reached your usage limit for this 5-hour window",
-    "insufficient_quota: quota exceeded",
+    "429 You exceeded your current quota, please check your plan and billing details",
     "the provider is overloaded",
   ]) {
     assert.equal(classifyErrorText(text), "throttle", text);
@@ -143,6 +143,8 @@ test("throttling, outages and fatal errors are told apart", () => {
   for (const text of [
     "No more faux responses queued",
     "400 Bad Request: unknown parameter",
+    "429 insufficient_quota: quota exceeded",
+    "402 Insufficient Balance",
     "401 Unauthorized: invalid x-api-key",
     "maximum context length exceeded",
   ]) {
@@ -221,8 +223,11 @@ test("an outage is retried with growing waits until the budget runs out", async 
   assert.equal(final.stopReason, "error");
   assert.match(final.errorMessage ?? "", /503/);
   assert.ok(calls() > 1 && calls() < 10, `retried a few times, not forever: ${calls()}`);
-  const status = limiter.outageStatus();
-  assert.ok(status.attempts >= 1, "the outage was recorded");
+  // The Operator tries again later: the next request gets retries of its own
+  // instead of failing at once because an old outage had used up the budget.
+  const before = calls();
+  await drain(wrapped(MODEL, CONTEXT, {}) as AssistantMessageEventStream);
+  assert.ok(calls() - before > 1, "a request after giving up is retried again");
 });
 
 test("an outage retry succeeds once the provider answers again, and clears the outage", async () => {

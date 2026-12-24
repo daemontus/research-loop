@@ -53,7 +53,7 @@ table names every export and where this guide explains it; the built-ins
 | `validateWorkflowDefinition`, `WorkflowDefinitionError` | the authoring check `WorkflowRegistry` runs on every definition at start-up |
 | `effectiveSlot`, `slotOverlayFor` | a Slot with its effective overlay for a Session's options |
 | `validateSubagentProposals` | the Factory's check of one `propose_subagent` call's children, counted as the batch it is |
-| `nudgeMessage`, `MAX_NUDGES` | the message a turn without a control tool gets, and how many of those in a row fail the phase |
+| `nudgeMessage`, `MAX_NUDGES`, `MAX_PHASE_REQUESTS` | the message a turn without a control tool gets, and how many of those in a row (without any work in between), or how many model requests in one phase, pause the Session for the Operator |
 | `stringParam`, `stringListParam` | read a handoff's arguments: a trimmed string or a fallback, a list as strings |
 
 ## Slots and Roles
@@ -191,7 +191,7 @@ const tools: readonly ControlToolSpec[] = [
   the model can call a legal tool on its own.
 - A turn that ends **without** any control tool is not an error: the Factory
   sends a nudge (`nudgeMessage`, purpose `nudge`) naming the state and the
-  legal tools, and fails the phase after `MAX_NUDGES` (3) turns without one.
+  legal tools, and pauses the Session (`agent_stuck`) after `MAX_NUDGES` (3) nudges in a row without any work in between; a Subagent fails to its parent instead.
 
 ## States: the state machine
 

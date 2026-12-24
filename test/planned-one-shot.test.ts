@@ -1072,8 +1072,9 @@ test("the nudge names the planned one-shot state and its legal control tools", (
   assert.equal(
     nudgeMessage("worker_planning", [BEGIN_PLAN, ADD_PLAN_TASKS, SUBMIT_PLAN]),
     "You ended your turn without calling a control tool, so nothing was handed over and the Session has not moved " +
-      "on (state: worker_planning). Call exactly one control tool now: begin_plan or add_plan_tasks or submit_plan. " +
-      "It must be the only tool call in its turn.",
+      "on (state: worker_planning). If your work is not finished, carry on with your tools. If it is finished, call " +
+      "begin_plan or add_plan_tasks or submit_plan, as the only tool call in its turn. If you are waiting for " +
+      "something, call `wait`.",
   );
 });
 

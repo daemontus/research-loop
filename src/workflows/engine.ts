@@ -49,6 +49,12 @@ import type {
 /** How many turns in a row may end without a control tool before a phase fails. */
 export const MAX_NUDGES = 3;
 
+/**
+ * How many model requests an Agent may make in one phase before the Factory
+ * asks the Operator whether it is still getting anywhere.
+ */
+export const MAX_PHASE_REQUESTS = 1000;
+
 /** Every overlay a Slot may name. */
 const SLOT_OVERLAYS: readonly string[] = ["persistent", "scratch", "read-only"];
 
@@ -103,8 +109,8 @@ export function validateSubagentProposals(
 export function nudgeMessage(status: string, legal: readonly string[]): string {
   return (
     "You ended your turn without calling a control tool, so nothing was handed over and the Session " +
-    `has not moved on (state: ${status}). Call exactly one control tool now: ${legal.join(" or ")}. ` +
-    "It must be the only tool call in its turn."
+    `has not moved on (state: ${status}). If your work is not finished, carry on with your tools. If it is finished, ` +
+    `call ${legal.join(" or ")}, as the only tool call in its turn. If you are waiting for something, call \`wait\`.`
   );
 }
 

@@ -369,7 +369,8 @@ content byte for byte.
 | `autoApproveFinal` | boolean | |
 | `status` | `SessionStatus` | the current Workflow state — one-shot: `worker_working`, `reviewer_reviewing`, `reviewer_skill_review`; planned one-shot: `worker_planning`, `reviewer_plan_review`, `worker_task`, `reviewer_task_review`, `reviewer_amendment_review`; multi-task: `orchestrator_working` (and its reviewer's `reviewer_reviewing`); an epic's issue workers: `issue_working`, `issue_reviewing`, `issue_pull_request`; planner: `planner_planning`, `reviewer_issue_review`, `planner_creating`; then `awaiting_final_approval`, `completed`, `failed`, `aborted` (complete list in `SessionStatus`, `src/schema.ts`) |
 | `paused` | boolean | `true` while the Session is paused: no Agent of it starts a new model request |
-| `pauseReason` | `operator` \| `disk_guard` \| `token_budget` \| `review_limit` \| null | why it is paused (ticket 15; the last two are ticket 22's) |
+| `pauseReason` | `operator` \| `disk_guard` \| `token_budget` \| `review_limit` \| `provider_unavailable` \| `agent_stuck` \| null | why it is paused |
+| `pauseDetail` | string \| null | what exactly made the Factory pause it, e.g. the Provider's own error |
 | `recipients` | string[] | the email addresses its notifications go to (ticket 15) |
 | `archived`, `archivedAt` | boolean, date-time or null | the Session was archived and when (ticket 14) |
 | `finishedAt` | date-time or null | when it first reached a terminal status (ticket 14) |
@@ -2624,7 +2625,7 @@ is **derived, never stored**:
   offers **Give Final approval** right there.
 - `blocked:<sessionId>` — a **blocked Session**: one the Factory paused
   (`Session.paused` with a `pauseReason` that is not `operator`: `disk_guard`,
-  `token_budget` or `review_limit`). A Session that is awaiting
+  `token_budget`, `review_limit`, `provider_unavailable` or `agent_stuck`). A Session that is awaiting
   Final approval gets its Final approval item and no blocked item. An Operator's
   own pause is not a block and is not in the inbox. GitHub has no inbox item of
   its own: a waiting or watch-bound Agent is not a blocked Session (a `pr_ready`
@@ -3610,7 +3611,7 @@ Ticket 22 ports that:
 
 v1's other caps, for the record: its `maxRejections` (default 6, *consecutive
 invalid handoffs* before the run aborted) is protocol correction, and in v2
-that is `MAX_NUDGES` (3 turns without a control tool) in
+that is `MAX_NUDGES` (3 nudges in a row without any work in between) in
 `src/workflows/engine.ts`; `--max-plan-changes` (approved Plan changes in the
 main session) and `--max-handoffs` are **not** ported, and neither is
 `--max-turns-per-phase`.

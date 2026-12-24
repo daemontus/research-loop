@@ -314,8 +314,13 @@ export const DEFAULT_SESSION_LIMITS: Readonly<SessionLimits> = {
  * - `token_budget`: the Session's token budget ran out (ticket 22);
  * - `review_limit`: one of the Session's reviewers asked for changes as often
  *   as the Session's `maxReviewRejections` limit allows (ticket 22) — v1's
- *   rejection cap, where a main run asks the Operator instead of looping on.
+ *   rejection cap, where a main run asks the Operator instead of looping on;
+ * - `provider_unavailable`: a Provider refused or failed a model request and
+ *   waiting did not help (no credit, a rejected key, a long outage);
+ * - `agent_stuck`: an Agent stopped making progress: it kept ending its turns
+ *   without handing anything over, or made very many requests in one phase.
  *
+ * Nothing is lost in a pause: every Agent carries on from where it stopped.
  * Resuming a Session, or its reaching a terminal status, clears the reason.
  */
 export const PauseReason = Type.Union(
@@ -324,13 +329,21 @@ export const PauseReason = Type.Union(
     Type.Literal("disk_guard"),
     Type.Literal("token_budget"),
     Type.Literal("review_limit"),
+    Type.Literal("provider_unavailable"),
+    Type.Literal("agent_stuck"),
   ],
   { $id: "PauseReason" },
 );
 export type PauseReason = Static<typeof PauseReason>;
 
 /** The reasons that make a paused Session **blocked**: everything but the Operator's own pause. */
-export const BLOCKING_PAUSE_REASONS: readonly PauseReason[] = ["disk_guard", "token_budget", "review_limit"];
+export const BLOCKING_PAUSE_REASONS: readonly PauseReason[] = [
+  "disk_guard",
+  "token_budget",
+  "review_limit",
+  "provider_unavailable",
+  "agent_stuck",
+];
 
 /**
  * A Session's tree limits (ticket 22): how deep Subagents may nest, how many
@@ -1107,6 +1120,9 @@ export const Session = Type.Object(
       description:
         "why the Session is paused (ticket 15): `operator` when the Operator paused it, `disk_guard` when the disk " +
         "guard did; null while it is not paused. A pause the Factory imposed is what makes a Session **blocked**",
+    }),
+    pauseDetail: Type.Union([Type.String(), Type.Null()], {
+      description: "what exactly made the Factory pause the Session, e.g. the Provider's own error; null otherwise",
     }),
     recipients: Type.Array(Type.String(), {
       description:
@@ -3368,6 +3384,10 @@ export const RequestBudget = Type.Object(
   { $id: "RequestBudget", additionalProperties: false },
 );
 export type RequestBudget = Static<typeof RequestBudget>;
+
+/** How much a model is asked to reason before it answers. */
+export const REASONING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type ReasoningLevel = (typeof REASONING_LEVELS)[number];
 
 /**
  * Adaptive backoff on 429 and usage-limit errors: the delay doubles with every

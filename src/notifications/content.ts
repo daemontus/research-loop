@@ -282,6 +282,10 @@ export function blockReasonText(reason: PauseReason | string | null | undefined)
       return "the Session reached its token budget";
     case "review_limit":
       return "its reviewer rejected the work as often as the Session's review-rejection limit allows";
+    case "provider_unavailable":
+      return "a Provider refused or failed its model requests";
+    case "agent_stuck":
+      return "one of its Agents stopped making progress";
     case "operator":
       return "the Operator paused it";
     default:
@@ -485,14 +489,16 @@ export function blockedItem(session: {
   prompt: string;
   updatedAt: string;
   pauseReason: string | null;
+  pauseDetail?: string | null;
 }): InboxItem {
+  const detail = session.pauseDetail ? ` (${oneLine(session.pauseDetail, 300)})` : "";
   const title = oneLine(sessionTitle(session), 120);
   return {
     id: blockedItemId(session.id),
     kind: "session_blocked",
     sessionId: session.id,
     title: `${title} — blocked`,
-    text: `Blocked: ${blockReasonText(session.pauseReason)}. ${blockedItemAdvice(session.pauseReason)}`,
+    text: `Blocked: ${blockReasonText(session.pauseReason)}${detail}. ${blockedItemAdvice(session.pauseReason)}`,
     createdAt: session.updatedAt,
     dismissible: false,
   };
@@ -509,6 +515,10 @@ function blockedItemAdvice(reason: PauseReason | string | null | undefined): str
       return "Raise its token budget to let it carry on, or abort it.";
     case "review_limit":
       return "Resume it to let the work go on, or abort it.";
+    case "provider_unavailable":
+      return "Check the Provider's key, credit and model, then resume: the Agent repeats the failed request.";
+    case "agent_stuck":
+      return "Read its transcript, send it a message if it needs help, then resume it.";
     default:
       return "Resume the Session when you want it to carry on.";
   }

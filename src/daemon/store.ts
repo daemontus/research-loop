@@ -52,7 +52,7 @@ import { normalizeSessionLimits } from "../sessions/limits.ts";
 import { utcDayOf } from "../usage/cost.ts";
 
 /** Schema version written by this build. */
-export const SCHEMA_VERSION = 26;
+export const SCHEMA_VERSION = 27;
 
 const MIGRATIONS: string[] = [
   // 1: the configuration records and the Factory's own metadata.
@@ -577,6 +577,16 @@ const MIGRATIONS: string[] = [
   );
   CREATE INDEX mention_commands_session ON mention_commands(session_id);
   `,
+  // 27: what exactly made the Factory pause a Session, and the longer default
+  // throttle policy for Providers that still have the first one.
+  `
+  ALTER TABLE sessions ADD COLUMN pause_detail TEXT;
+  UPDATE providers
+     SET limits = json_set(limits, '$.throttle.maxMs', 300000, '$.throttle.maxRetries', 80)
+   WHERE json_extract(limits, '$.throttle.baseMs') = 1000
+     AND json_extract(limits, '$.throttle.maxMs') = 30000
+     AND json_extract(limits, '$.throttle.maxRetries') = 4;
+  `,
 ];
 
 /** One Slot's resolved binding as stored on a Session (ticket 18). */
@@ -600,6 +610,8 @@ export interface SessionRow {
   paused: boolean;
   /** Why it is paused (ticket 15): `operator`, `disk_guard`, `token_budget`; null while it is not. */
   pauseReason: string | null;
+  /** What exactly made the Factory pause the Session; null when nothing more is known. */
+  pauseDetail: string | null;
   /** The email addresses the Session's notifications go to (ticket 15); empty when it has none. */
   recipients: string[];
   /** The Environment the Session was launched in (its id). */
@@ -1306,6 +1318,7 @@ interface RawSession {
   status: string;
   paused: number;
   pause_reason: string | null;
+  pause_detail: string | null;
   recipients: string;
   environment: string;
   image: string | null;
@@ -1616,7 +1629,7 @@ function toProviderModelRow(row: RawProviderModel): ProviderModelRow {
 }
 
 const SESSION_COLUMNS =
-  "SELECT id, workflow, prompt, model, project, identity, auto_approve_final, status, paused, pause_reason, recipients, environment, image, secrets, skills, bindings, plan, issue_set, epic, tiers, subagents, options, limits, token_budget, error, archived, archived_at, finished_at, created_at, updated_at";
+  "SELECT id, workflow, prompt, model, project, identity, auto_approve_final, status, paused, pause_reason, pause_detail, recipients, environment, image, secrets, skills, bindings, plan, issue_set, epic, tiers, subagents, options, limits, token_budget, error, archived, archived_at, finished_at, created_at, updated_at";
 const GIT_IDENTITY_COLUMNS = "SELECT id, login, name, email, host, token_secret, created_at, updated_at";
 const PROJECT_COLUMNS =
   "SELECT id, name, repo_url, repo_branch, environment, workflow, model, bindings, skills, secrets, identity, recipients, allowlist, reply_to_mentions, options, limits, token_budget, created_at, updated_at";
@@ -1882,6 +1895,7 @@ function toSessionRow(row: RawSession): SessionRow {
     status: row.status,
     paused: row.paused === 1,
     pauseReason: row.pause_reason ?? null,
+    pauseDetail: row.pause_detail ?? null,
     recipients: parseRecipients(row.recipients ?? "[]"),
     environment: row.environment ?? "default",
     image: row.image ?? null,
@@ -2879,10 +2893,10 @@ export class FactoryStore {
   }
 
   /** Pause or resume a Session. The flag and its reason are durable: they survive a restart. */
-  setSessionPaused(id: string, paused: boolean, reason: string | null = null): void {
+  setSessionPaused(id: string, paused: boolean, reason: string | null = null, detail: string | null = null): void {
     this.#db
-      .prepare("UPDATE sessions SET paused = ?, pause_reason = ?, updated_at = ? WHERE id = ?")
-      .run(paused ? 1 : 0, paused ? reason : null, new Date().toISOString(), id);
+      .prepare("UPDATE sessions SET paused = ?, pause_reason = ?, pause_detail = ?, updated_at = ? WHERE id = ?")
+      .run(paused ? 1 : 0, paused ? reason : null, paused ? detail : null, new Date().toISOString(), id);
     this.#changed(id);
   }
 

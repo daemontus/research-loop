@@ -89,6 +89,7 @@ function sessionOf(id: string, status = "worker_working"): Session {
     // The pause reason and the recipients are ticket 15's fields; the hub only
     // carries them along.
     pauseReason: null,
+    pauseDetail: null,
     recipients: [],
     // Archived, its archive time and its finish time are ticket 14's fields;
     // the hub only carries them along.

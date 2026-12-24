@@ -25,7 +25,7 @@ export interface ApiError {
  * Why a Session is paused (ticket 15). Only a Factory-imposed pause blocks it;
  * `token_budget` and `review_limit` come with ticket 22.
  */
-export type PauseReason = "operator" | "disk_guard" | "token_budget" | "review_limit";
+export type PauseReason = "operator" | "disk_guard" | "token_budget" | "review_limit" | "provider_unavailable" | "agent_stuck";
 
 /**
  * A Session's tree limits (ticket 22): `null` is unlimited. The daemon's
@@ -297,6 +297,8 @@ export interface Session {
    * pause the Factory imposed is what makes a Session **blocked**.
    */
   pauseReason: PauseReason | null;
+  /** What exactly made the Factory pause the Session, e.g. the Provider's own error. */
+  pauseDetail: string | null;
   /**
    * The email addresses this Session's notifications go to (ticket 15): the
    * list given at launch, or the Operator's address when the launch named

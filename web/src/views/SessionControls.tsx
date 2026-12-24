@@ -86,7 +86,11 @@ export function SessionControls({ token, session, onChange, onError, className }
                 ? "paused by the token budget"
                 : session.pauseReason === "review_limit"
                   ? "paused by the review-rejection limit"
-                  : "paused"}
+                  : session.pauseReason === "provider_unavailable"
+                    ? "paused: Provider unavailable"
+                    : session.pauseReason === "agent_stuck"
+                      ? "paused: Agent stuck"
+                      : "paused"}
           </span>
         ) : null}
         <span className="muted session-id">{session.id}</span>

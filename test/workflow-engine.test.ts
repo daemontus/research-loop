@@ -599,8 +599,9 @@ test("the nudge names the state and the legal control tools", () => {
   assert.equal(
     nudgeMessage("worker_working", [SUBMIT_RESULT, PROPOSE_SKILL_INSTALL]),
     "You ended your turn without calling a control tool, so nothing was handed over and the Session has not moved " +
-      "on (state: worker_working). Call exactly one control tool now: submit_result or propose_skill_install. It must " +
-      "be the only tool call in its turn.",
+      "on (state: worker_working). If your work is not finished, carry on with your tools. If it is finished, call " +
+      "submit_result or propose_skill_install, as the only tool call in its turn. If you are waiting for " +
+      "something, call `wait`.",
   );
 });
 
