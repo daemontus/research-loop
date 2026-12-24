@@ -6768,6 +6768,8 @@ export class Factory {
         updatedAt: now,
       };
       running.subagents.push(record);
+      // Subagents of one batch start in parallel: list them by number, not by who was ready first.
+      running.subagents.sort((left, right) => left.id.localeCompare(right.id, "en", { numeric: true }));
       this.#saveSubagents(running);
       this.#log(
         `session ${sessionId}: Subagent ${id} (${childWorkflow.name}, depth ${record.depth}` +

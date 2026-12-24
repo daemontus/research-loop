@@ -81,7 +81,7 @@ test("the launch form's advanced options set the limits and the budget, and the 
   assert.equal(await page.getByTestId("launch-max-depth").getAttribute("placeholder"), "6");
   assert.equal(await page.getByTestId("launch-max-active").getAttribute("placeholder"), "16");
   assert.equal(await page.getByTestId("launch-max-total").getAttribute("placeholder"), "unlimited");
-  assert.equal(await page.getByTestId("launch-max-review").getAttribute("placeholder"), "unlimited");
+  assert.equal(await page.getByTestId("launch-max-review").getAttribute("placeholder"), "5");
   assert.equal(await page.getByTestId("launch-token-budget").getAttribute("placeholder"), "no budget");
   for (const id of [
     "launch-max-depth-unlimited",
