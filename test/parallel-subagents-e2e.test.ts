@@ -301,15 +301,12 @@ test("two parallel Subagents touch disjoint files and build gitignored output: b
   const output = daemon.output();
   assert.match(output, /froze Overlay sa-1\.worker into Checkpoint L\d+/);
   assert.match(output, /froze Overlay sa-2\.worker into Checkpoint L\d+/);
-  // (With excluded build output the store logs the filtered copy it made
-  // instead of the Checkpoint it was given.)
-  const integratedIds = [...output.matchAll(/integrated Checkpoint (L\d+) as (?:the new top Layer|L\d+ without)/g)].map(
-    (m) => m[1],
-  );
+  const integratedIds = [...output.matchAll(/integrated Checkpoint (L\d+) as the new top Layer/g)].map((m) => m[1]);
   assert.equal(
-    [...output.matchAll(/integrated Checkpoint L\d+ as L\d+ without (\d+) excluded path/g)].length,
+    [...output.matchAll(/froze Overlay sa-\d\.worker into Checkpoint L\d+ \(\d+ entries, \d+ changed paths, 1 git-ignored left out\)/g)]
+      .length,
     2,
-    "each child's gitignored output was dropped at Integration: " + output.split("\n").filter((line) => /integrated Checkpoint/.test(line)).join(" | "),
+    "each child's gitignored output stayed out of its Checkpoint",
   );
   assert.ok(
     integratedIds.includes(subagentOf(finished, "sa-1").checkpoints[0] as string),
@@ -332,7 +329,7 @@ test("two parallel Subagents touch disjoint files and build gitignored output: b
   assert.equal(readFlattenedFile(daemon.home, session.id, "a.txt"), "A\n");
   assert.equal(readFlattenedFile(daemon.home, session.id, "b.txt"), "B\n");
   assert.equal(readFlattenedFile(daemon.home, session.id, "seed.txt"), "seed\n");
-  // ...and none of their gitignored build output: it was dropped at Integration.
+  // ...and none of their gitignored build output: no Checkpoint held it.
   assert.equal(flattenedHas(daemon.home, session.id, "target/a.o"), false, "sa-1's build output was dropped");
   assert.equal(flattenedHas(daemon.home, session.id, "target/b.o"), false, "sa-2's build output was dropped");
   assert.equal(readFlattenedFile(daemon.home, session.id, "target/old.o"), "built before\n", "the seed's own file stays");

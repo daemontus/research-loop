@@ -21,6 +21,7 @@ import { useSideReads } from "./hooks.ts";
 import { Problems } from "./forms/fields.tsx";
 import { LaunchForm } from "./forms/LaunchForm.tsx";
 import { AgentsView } from "./views/AgentsView.tsx";
+import { GitHubView } from "./views/GitHubView.tsx";
 import { InboxView } from "./views/InboxView.tsx";
 import { EnvironmentsView } from "./views/EnvironmentsView.tsx";
 import { IdentitiesView } from "./views/IdentitiesView.tsx";
@@ -47,6 +48,7 @@ import { UsageView } from "./views/UsageView.tsx";
  *
  * The other pages are in the header's navigation:
  *   #/inbox (ticket 15: the needs-you inbox — Final approvals and blocked Sessions),
+ *   #/github (the polling status, the mentions and what came of them, the Bindings),
  *   #/usage (ticket 13: what the model requests used and cost),
  *   #/agents (ticket 18: the Agent definitions), #/providers, #/secrets, #/environments, #/skills, #/settings,
  *   #/projects and #/identities (ticket 30: Projects and the Git identities Sessions act as)
@@ -64,6 +66,7 @@ type Route =
   | { view: "launch"; project: string }
   | { view: "setup" }
   | { view: "inbox" }
+  | { view: "github" }
   | { view: "agents" }
   | { view: "usage" }
   | { view: "providers" }
@@ -80,6 +83,7 @@ function parseHash(hash: string): Route {
   const parts = hash.replace(/^#\/?/, "").split("/").filter((part) => part !== "");
   if (parts[0] === "launch") return { view: "launch", project: decodeURIComponent(parts[1] ?? "") };
   if (parts[0] === "inbox") return { view: "inbox" };
+  if (parts[0] === "github") return { view: "github" };
   if (parts[0] === "agents") return { view: "agents" };
   if (parts[0] === "usage") return { view: "usage" };
   if (parts[0] === "providers") return { view: "providers" };
@@ -103,6 +107,7 @@ function parseHash(hash: string): Route {
 function routeHash(route: Route): string {
   if (route.view === "launch") return route.project === "" ? "#/launch" : `#/launch/${encodeURIComponent(route.project)}`;
   if (route.view === "inbox") return "#/inbox";
+  if (route.view === "github") return "#/github";
   if (route.view === "agents") return "#/agents";
   if (route.view === "usage") return "#/usage";
   if (route.view === "providers") return "#/providers";
@@ -125,6 +130,7 @@ const NAV: ReadonlyArray<{ hash: string; id: string; label: string }> = [
   { hash: "#/", id: "sessions", label: "Sessions" },
   { hash: "#/launch", id: "launch", label: "Launch" },
   { hash: "#/inbox", id: "inbox", label: "Needs you" },
+  { hash: "#/github", id: "github", label: "GitHub" },
   { hash: "#/projects", id: "projects", label: "Projects" },
   { hash: "#/identities", id: "identities", label: "Git identities" },
   { hash: "#/agents", id: "agents", label: "Agents" },
@@ -512,6 +518,8 @@ export function App(): JSX.Element {
             <h2>Launch a Session</h2>
             <LaunchForm key={route.project} token={token} projectId={route.project} onLaunched={openSession} />
           </section>
+        ) : route.view === "github" ? (
+          <GitHubView token={token} />
         ) : route.view === "agents" ? (
           <AgentsView token={token} />
         ) : route.view === "usage" ? (

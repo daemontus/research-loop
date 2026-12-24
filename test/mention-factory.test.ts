@@ -364,8 +364,12 @@ test("a mention command starts a Session with the Project's defaults, bound to i
 
   // The launch and then the Binding read the issue through the one GitHub API
   // client, with the identity's token, from the loopback fake and nowhere else.
+  // (The Agent already runs then, so its own reads may come in between.)
   assert.deepEqual(
-    h.api.requests.slice(0, 3).map((request) => `${request.method} ${request.path}`),
+    h.api.requests
+      .map((request) => `${request.method} ${request.path}`)
+      .filter((request) => request.includes("/issues/12"))
+      .slice(0, 3),
     [
       "GET /repos/example/project/issues/12",
       "GET /repos/example/project/issues/12",

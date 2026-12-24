@@ -5397,6 +5397,13 @@ the raw prompt:
   `projects-empty`, `projects-error`, `projects-notice`, `project`
   (`data-project-id`), `project-id`, `project-name-label`,
   `project-repo-label`, `edit-project`, `delete-project`).
+- The Dashboard's GitHub page (`#/github`, `nav-github`) shows how polling goes
+  per Git identity (`github-identity`, `data-state`) with a token check
+  (`check-identity`, `identity-check`), every mention with its outcome
+  (`mention`, `data-action`) and the Bindings (`binding`), from
+  `GET /api/github/status`, `GET /api/mentions` and `GET /api/bindings`.
+- The launch form is its own page: `#/launch`, or `#/launch/<project>` filled in
+  from that Project (`nav-launch`, `launch-in-project` on the Project's row).
 - The launch form gained the Project selector `launch-project` (choosing a
   Project pre-fills the form: source, Environment, Workflow, Slot bindings,
   model, identity, skills, Secrets, recipients, limits, budget) and
@@ -6586,10 +6593,6 @@ of it. The handle is the **Project's** identity login, not the Session's own.
 - **Timeouts in the Dashboard launch form**: there is no per-Session timeout
   field — a `wait` takes its own `timeout` per call and the idle grace is a
   Factory Setting.
-- **An API route or a Dashboard page for handled mentions**: every mention is a
-  row in the store (`mention_commands`: the comment's id, what came of it, the
-  Session it started or was routed to and the reply posted) and a line in the
-  daemon log; there is no `GET /api/mentions` and no page that lists them.
 - **A mention command on a pull request**: a mention command starts a Session
   from an **issue**; on a pull request with no Binding it does nothing (a
   mention on a pull request that *has* a Binding reaches its Agent as a
@@ -6601,9 +6604,8 @@ of it. The handle is the **Project's** identity login, not the Session's own.
   `observe` callback is the seam that would).
 - **A webhook `EventSource`, or a GitHub App identity**: v2 polls (ADR-0004);
   the `EventSource` interface is what a later implementation replaces.
-- **A Dashboard page for Bindings, and live GitHub events on the WebSocket**:
-  `GET /api/bindings` and `POST /api/bindings` are the API; the Dashboard shows
-  no Binding and no `github.*` event kind is published.
+- **Live GitHub events on the WebSocket**: no `github.*` event kind is
+  published; the Dashboard's GitHub page is read again with its Reload button.
 - **Closing keywords, labels, reviewers or a merge from the Factory**: a Binding
   reports a merge; nothing in pat-a-mat sets one up on GitHub (the README's
   branch-protection advice is the Operator's).

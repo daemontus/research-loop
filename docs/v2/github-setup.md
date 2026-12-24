@@ -779,8 +779,8 @@ their schemas.
   tree, but nothing shows the issue graph itself.
 - **An approval from the bot**: impossibly by GitHub's own rule; your approval
   is the one that counts. **No merge path exists in pat-a-mat at all.**
-- **A Dashboard page for Bindings** and live GitHub events on the WebSocket:
-  `GET /api/bindings` is the read; no `github.*` event kind is published.
+- **Live GitHub events on the WebSocket**: no `github.*` event kind is
+  published, so the Dashboard's GitHub page (`#/github`) has a Reload button.
 - **A `planner` that starts its own epic**: the planner Session ends with its
   issues created; running them is a second launch with `epic`.
 - **An Allowlist entry for bots or teams**: only GitHub user logins are

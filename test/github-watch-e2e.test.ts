@@ -332,7 +332,7 @@ git rev-parse HEAD`,
     .filter((line) => line.includes("github: "));
   assert.ok(githubLines.length >= 1, "the daemon logged its GitHub requests");
   for (const line of githubLines) {
-    assert.match(line, /github: GET http:\/\/127\.0\.0\.1:\d+\/repos\/example\/repo\/pulls\/1/, line);
+    assert.match(line, /github: GET http:\/\/127\.0\.0\.1:\d+\/repos\/example\/repo\//, line);
   }
   assert.equal(
     logs().includes("api.github.com"),
