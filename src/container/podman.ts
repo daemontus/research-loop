@@ -31,7 +31,6 @@ import { hiddenViewsMessage, viewCheckArgv, viewsToCheck } from "./view-check.ts
 import { runProcess, type ProcessResult } from "../util/process.ts";
 import { EXEC_CLEANUP_TIMEOUT_MS, EXEC_MARKER, execCleanupArgv } from "./exec-cleanup.ts";
 import {
-  HELPERS_MOUNT,
   SANDBOX_MOUNT,
   SCRATCH_MOUNT,
   containerMounts,
@@ -51,15 +50,6 @@ export const CONTAINER_LABEL = "pat-a-mat=1";
 
 /** The `--env` values a Container gets. Nothing else from the host is passed. */
 export const CONTAINER_ENV: readonly string[] = [`HOME=${SCRATCH_MOUNT}`, "TERM=dumb"];
-
-/**
- * The `PATH` a Container gets when the harness helpers are mounted: the helper
- * directory first, then the usual image directories. It replaces the image's
- * own `PATH` (Podman would otherwise keep that one), which is why it lists the
- * standard ones; the login-shell drop-in re-prepends the helper directory for
- * `bash -l`, whose `/etc/profile` rebuilds `PATH`.
- */
-export const CONTAINER_PATH = `${HELPERS_MOUNT}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin`;
 
 /**
  * The non-privileged configuration that makes a **nested rootless Podman** work
@@ -105,6 +95,13 @@ cgroups = "disabled"
  * `catatonit` on the host; bash is in every Environment.
  */
 const CONTAINER_MAIN: readonly string[] = ["bash", "-c", "trap 'exit 0' TERM; while :; do sleep infinity & wait; done"];
+
+/** A Container that has stopped still exists, so `podman container exists` does not answer this. */
+const RUNNING_ARGS: readonly string[] = ["container", "inspect", "--format", "{{.State.Running}}"];
+
+function isRunning(result: ProcessResult): boolean {
+  return result.code === 0 && result.stdout.toString("utf8").trim() === "true";
+}
 
 const PODMAN_GLOBAL_ARGS = ["--log-level=error"];
 /** An environment variable name for `--env NAME` (a Secret's own name is validated where it is stored). */
@@ -238,12 +235,7 @@ class PodmanContainer implements Container {
       "--workdir",
       SANDBOX_MOUNT,
     ];
-    if (this.#spec.helpers !== undefined) {
-      for (const entry of CONTAINER_ENV) args.push("--env", entry);
-      args.push("--env", `PATH=${CONTAINER_PATH}`);
-    } else {
-      for (const entry of CONTAINER_ENV) args.push("--env", entry);
-    }
+    for (const entry of CONTAINER_ENV) args.push("--env", entry);
     for (const mount of this.mounts) {
       args.push("--volume", `${mount.host}:${mount.container}:${mount.readOnly ? "ro" : "rw"}`);
     }
@@ -311,7 +303,7 @@ class PodmanContainer implements Container {
     }
     const marker = crypto.randomUUID();
     args.push("--env", `${EXEC_MARKER}=${marker}`, this.name, ...argv);
-    const result = await this.#podman(args, {
+    const run = async (): Promise<ProcessResult> => await this.#podman(args, {
       terminate: async () => await this.#endExec(marker),
       ...(options.stdin === undefined ? {} : { stdin: options.stdin }),
       ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
@@ -319,6 +311,8 @@ class PodmanContainer implements Container {
       ...(options.maxOutputBytes === undefined ? {} : { maxOutputBytes: options.maxOutputBytes }),
       ...(Object.keys(extraEnv).length === 0 ? {} : { env: { ...this.#env, ...extraEnv } }),
     });
+    let result = await run();
+    if (await this.#stoppedUnderneath(result)) result = await run();
     return {
       exitCode: result.code,
       stdout: result.stdout,
@@ -328,6 +322,21 @@ class PodmanContainer implements Container {
       aborted: result.aborted,
       spawnError: result.spawnError,
     };
+  }
+
+  /**
+   * After an exec that Podman itself refused: true when the Container had
+   * stopped (its main process was killed, for memory or by the Agent) and has
+   * been started again, so the exec can run now. The command never ran.
+   */
+  async #stoppedUnderneath(result: ProcessResult): Promise<boolean> {
+    if (this.#removed || result.aborted || result.timedOut) return false;
+    if (!/container state improper|container .*is not running|no such container|no container with name or id/i.test(result.stderr)) return false;
+    if (isRunning(await this.#podman([...RUNNING_ARGS, this.name]))) return false;
+    this.#log(`container ${this.name} had stopped; starting it again`);
+    this.#started = false;
+    await this.ensureStarted();
+    return true;
   }
 
   /** End every process an exec started; a timeout, an abort or the output cap stopped it. */
@@ -361,11 +370,13 @@ class PodmanContainer implements Container {
       extraEnv[name] = value;
     }
     args.push(this.name, ...argv);
-    const result = await this.#podman(args, {
+    const run = async (): Promise<ProcessResult> => await this.#podman(args, {
       timeoutMs: options.timeoutMs ?? 60_000,
       ...(options.signal === undefined ? {} : { signal: options.signal }),
       ...(Object.keys(extraEnv).length === 0 ? {} : { env: { ...this.#env, ...extraEnv } }),
     });
+    let result = await run();
+    if (await this.#stoppedUnderneath(result)) result = await run();
     return {
       exitCode: result.code,
       stdout: result.stdout,
@@ -386,8 +397,14 @@ class PodmanContainer implements Container {
   async adoptExisting(): Promise<boolean> {
     if (this.#removed) return false;
     if (this.#started) return true;
-    const result = await this.#podman(["container", "exists", this.name]);
-    if (result.code !== 0) return false;
+    if (!isRunning(await this.#podman([...RUNNING_ARGS, this.name]))) return false;
+    try {
+      // The Overlay views may have been mounted anew since this Container started.
+      await this.#checkViews();
+    } catch (error) {
+      this.#log(`container ${this.name} is still running but cannot be adopted: ${error instanceof Error ? error.message : String(error)}`);
+      return false;
+    }
     this.#started = true;
     this.#log(`container ${this.name} was kept for a running Job and adopted`);
     return true;
@@ -607,9 +624,8 @@ ${log}`.trim(),
     return args;
   }
 
-  async containerExists(name: string): Promise<boolean> {
-    const result = await this.#podman(["container", "exists", name]);
-    return result.code === 0;
+  async containerRunning(name: string): Promise<boolean> {
+    return isRunning(await this.#podman([...RUNNING_ARGS, name]));
   }
 
   async removeSessionContainers(sessionId: string, keep: readonly string[] = []): Promise<string[]> {

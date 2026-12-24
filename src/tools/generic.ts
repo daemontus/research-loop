@@ -12,7 +12,7 @@
 import path from "node:path";
 import { Type } from "typebox";
 
-import type { Container, ExecOptions, ExecResult } from "../container/types.ts";
+import { HELPERS_MOUNT, type Container, type ExecOptions, type ExecResult } from "../container/types.ts";
 import {
   DEFAULT_GREP_RESULTS,
   MAX_GREP_RESULTS,
@@ -32,8 +32,17 @@ import type { AgentTool } from "@earendil-works/pi-agent-core";
 
 /** Most bytes `read_file` will pull out of a Container. */
 export const MAX_READ_BYTES = 8 * 1024 * 1024;
-/** Largest image `read_image` will load. */
-export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
+/** Largest image `read_image` will load: the 5 MB Providers accept, less the third base64 adds. */
+export const MAX_IMAGE_BYTES = 3_750_000;
+/** The type an image's first bytes say it has, or null. */
+function imageTypeOf(head: Buffer): string | null {
+  if (head.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return "image/png";
+  if (head.subarray(0, 3).equals(Buffer.from([0xff, 0xd8, 0xff]))) return "image/jpeg";
+  if (/^GIF8[79]a/.test(head.toString("latin1"))) return "image/gif";
+  if (/^RIFF[^]{4}WEBP/.test(head.toString("latin1"))) return "image/webp";
+  return null;
+}
+
 /** How long `bash` runs when the Agent does not say: enough for an ordinary build. */
 export const DEFAULT_BASH_TIMEOUT_MS = 600_000;
 /** Largest image `read_image` accepts, by extension. */
@@ -107,7 +116,7 @@ const LOOK_ACTIONS = {
   base64: 'echo $kind $size; if [ $kind = f ] && [ $size -le "$2" ]; then exec base64 -w0 -- "$1"; fi',
   list: 'echo $kind $size; if [ $kind = d ]; then exec ls -1 -A -p -- "$1"; fi',
   // An `rg` that is on the PATH but cannot start (a missing library) counts as none.
-  grep: 'rg --version >/dev/null 2>&1 || { echo $kind $size no-rg; exit 0; }; echo $kind $size; shift 2; exec rg "$@"',
+  grep: `PATH=${HELPERS_MOUNT}:$PATH; ` + 'rg --version >/dev/null 2>&1 || { echo $kind $size no-rg; exit 0; }; echo $kind $size; shift 2; exec rg "$@"',
   none: "echo $kind $size",
 } as const;
 
@@ -658,10 +667,14 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
           const { result } = info;
           if (result.exitCode !== 0) throw new Error(`could not read ${display}: ${failureText(result)}`);
           const data = result.stdout.toString("utf8").replace(/\s+/g, "");
+          // The bytes decide, not the name: a Provider refuses an image that is
+          // not what it is said to be, and then every later request with it.
+          const actualType = imageTypeOf(Buffer.from(data.slice(0, 64), "base64"));
+          if (actualType === null) throw new Error(`${display} is not a PNG, JPEG, GIF or WebP image (${info.size} bytes)`);
           return {
             content: [
-              { type: "text", text: `Image ${display} (${info.size} bytes, ${mimeType})` },
-              { type: "image", mimeType, data },
+              { type: "text", text: `Image ${display} (${info.size} bytes, ${actualType})` },
+              { type: "image", mimeType: actualType, data },
             ],
             details: {},
           };

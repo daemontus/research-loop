@@ -607,8 +607,8 @@ export class Factory {
     // ended, and — much more rarely — asks the runtime whether a Job's
     // Container is still there.
     this.#jobs = new JobWatcher({
-      containerExists: async (name: string): Promise<boolean> =>
-        this.#containers.containerExists === undefined ? true : await this.#containers.containerExists(name),
+      containerRunning: async (name: string): Promise<boolean> =>
+        this.#containers.containerRunning === undefined ? true : await this.#containers.containerRunning(name),
       onExit: (job, exitCode) => {
         this.#agentJobs.jobEnded(job, exitCode);
       },
@@ -2106,7 +2106,7 @@ export class Factory {
       if (keepable) {
         try {
           exists =
-            this.#containers.containerExists === undefined ? false : await this.#containers.containerExists(container);
+            this.#containers.containerRunning === undefined ? false : await this.#containers.containerRunning(container);
         } catch (error) {
           this.#log(`session ${job.sessionId}: could not check the Container of background job ${job.id}: ${errorMessage(error)}`);
         }

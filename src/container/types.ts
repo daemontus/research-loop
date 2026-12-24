@@ -30,14 +30,15 @@ export const NOTES_MOUNT = "/notes";
 export const SKILLS_MOUNT = "/skills";
 /**
  * Where the harness helpers (the static ripgrep) are mounted, read-only, in
- * every Container. It is first on the Container's `PATH`, so it can never
- * shadow an image binary that lives anywhere else.
+ * every Container. The login-shell drop-in and the `grep` tool put it first on
+ * `PATH`; the Container's own `PATH` is the image's.
  */
 export const HELPERS_MOUNT = "/usr/local/lib/pat-a-mat/bin";
 /**
  * Where the harness's login-shell drop-in is mounted, read-only: a login shell
  * (`bash -l`, which is what the `bash` tool runs) rebuilds its `PATH` from
- * `/etc/profile`, so without this the helper directory would not be on it.
+ * `/etc/profile`, so without this neither the helper directory nor what the
+ * image added to `PATH` would be on it.
  */
 export const HELPERS_PROFILE_MOUNT = "/etc/profile.d/zz-pat-a-mat-helpers.sh";
 /**
@@ -285,12 +286,12 @@ export interface ContainerRuntime {
   /** Create the handle for one Agent's Container. Nothing runs until `ensureStarted`. */
   create(spec: ContainerSpec): Container;
   /**
-   * Whether a Container with this name exists right now (ticket 24): the
+   * Whether a Container with this name is running right now (ticket 24): the
    * liveness check of a background Job whose exit file has not appeared, and
    * the check an adopted Container passes. Absent means "cannot say", and a
    * Job is then only ever ended by its exit file.
    */
-  containerExists?(name: string): Promise<boolean>;
+  containerRunning?(name: string): Promise<boolean>;
   /**
    * Remove every Container left behind for one Session — what a crash or a
    * kill leaves running, whose exec'd processes are still alive inside it. It

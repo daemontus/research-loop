@@ -246,7 +246,9 @@ the Session's **Cache paths** (`isDerivedPath(path, derived)`, ticket 08) and
 every file matched by a `.gitignore` of the Sandbox's Layers
 (`ignoreRulesOfLayers` in `src/sandbox/gitignore.ts`, ticket 21 — a pure
 matcher over the Layers' `.gitignore` files, no git binary on Sandbox
-content). The rules are read from the tree the Checkpoint would leave behind
+content), unless it is tracked all the same: a file the Sandbox already holds
+that a rule matches by itself (a committed `Cargo.lock`) is integrated like any
+other. Inside an ignored directory (`target/`) nothing is. The rules are read from the tree the Checkpoint would leave behind
 (the stack with the Checkpoint on top), so a `.gitignore` the Checkpoint
 itself adds, changes or deletes counts in that same Integration. Excluded
 paths are dropped from the Checkpoint being integrated; a Checkpoint whose
@@ -375,11 +377,10 @@ new one with the current mounts, and `dispose()` ends it for good.
 | `/etc/profile.d/zz-pat-a-mat-helpers.sh` | `<helpers>/profile.sh` | **ro** | with the helpers |
 | `/etc/containers/containers.conf.d/99-pat-a-mat-nested.conf` | `<data dir>/environments/nested-podman.conf` | **ro** | the Environment's nested-Podman flag is on |
 
-The helper directory is **first** on the Container's `PATH`
-(`CONTAINER_PATH` in `src/container/podman.ts`), so it can never shadow an image
-binary that lives anywhere else; the `/etc/profile.d` drop-in re-prepends it in
-a login shell, which `bash -l` (the `bash` tool) rebuilds its `PATH` from
-`/etc/profile`. The helpers come from `@vscode/ripgrep`, whose platform
+The Container's `PATH` is the image's own. A login shell, which the `bash` tool
+and Jobs use, replaces it from `/etc/profile`; the `/etc/profile.d` drop-in puts
+the helper directory first and brings the image's `PATH` back, so `cargo` is
+found in a Rust image and `go` in a Go one. The helpers come from `@vscode/ripgrep`, whose platform
 packages ship a **statically linked** ripgrep in the npm tarball — no download,
 no postinstall step (`src/environments/harness-helpers.ts`).
 

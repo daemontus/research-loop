@@ -56,7 +56,7 @@ interface JobWatcherOptions {
    * Does this Container exist right now? Absent (or a runtime that cannot say)
    * means "assume it does": a Job is then only ever ended by its exit file.
    */
-  containerExists: (name: string) => Promise<boolean>;
+  containerRunning: (name: string) => Promise<boolean>;
   /** A watched Job's command ended: its exit code. Called once. */
   onExit: (job: WatchedJob, exitCode: number) => void;
   /** A watched Job's Container is gone and no exit file ever appeared. Called once. */
@@ -85,7 +85,7 @@ export class JobWatcher {
   #entries = new Map<string, Entry>();
   #pollMs: number;
   #livenessMs: number;
-  #containerExists: (name: string) => Promise<boolean>;
+  #containerRunning: (name: string) => Promise<boolean>;
   #onExit: (job: WatchedJob, exitCode: number) => void;
   #onLost: (job: WatchedJob) => void;
   #log: (line: string) => void;
@@ -96,7 +96,7 @@ export class JobWatcher {
   constructor(options: JobWatcherOptions) {
     this.#pollMs = options.pollMs ?? JOB_POLL_MS;
     this.#livenessMs = options.livenessMs ?? JOB_LIVENESS_MS;
-    this.#containerExists = options.containerExists;
+    this.#containerRunning = options.containerRunning;
     this.#onExit = options.onExit;
     this.#onLost = options.onLost;
     this.#log = options.log ?? (() => {});
@@ -190,11 +190,10 @@ export class JobWatcher {
     }
   }
 
-  /** Ask the runtime whether a Job's Container still exists; a Job whose Container is gone is over. */
+  /** Ask the runtime whether a Job's Container still runs; a Job whose Container is gone or stopped is over. */
   async #checkAlive(key: string, entry: Entry): Promise<void> {
     try {
-      const exists = await this.#containerExists(entry.job.container);
-      if (exists) return;
+      if (await this.#containerRunning(entry.job.container)) return;
       // The exit file may have appeared while the runtime was answering.
       const code = readExitCode(entry.job.exitFile);
       if (code !== null) {

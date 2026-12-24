@@ -400,7 +400,7 @@ test("the watcher notices an exit file once, and a Container that disappeared wi
   const watcher = new JobWatcher({
     pollMs: 20,
     livenessMs: 30,
-    containerExists: async () => containersThere,
+    containerRunning: async () => containersThere,
     onExit: (job, code) => {
       exits.push([job.id, code]);
     },
