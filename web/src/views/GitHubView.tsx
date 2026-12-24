@@ -239,6 +239,8 @@ function IssueRow({ session }: { session: Session }): JSX.Element | null {
 }
 
 function BindingRow({ binding }: { binding: Binding }): JSX.Element {
+  // Optional here: a daemon older than the field does not send it.
+  const released = ((binding as { releasedAt?: string | null }).releasedAt ?? null) !== null;
   return (
     <li data-testid="binding" data-state={binding.state}>
       <a href={binding.url} target="_blank" rel="noreferrer">
@@ -246,7 +248,10 @@ function BindingRow({ binding }: { binding: Binding }): JSX.Element {
       </a>{" "}
       <strong>{binding.state}</strong> <span className="muted">{binding.title ?? ""}</span>{" "}
       <a href={`#/sessions/${encodeURIComponent(binding.sessionId)}`}>Session</a>{" "}
-      <span className="muted">Agent {binding.agent}</span>
+      <span className="muted">
+        Agent {binding.agent}
+        {released ? " — no longer watched: its Session is over" : ""}
+      </span>
     </li>
   );
 }
