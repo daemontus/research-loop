@@ -19,6 +19,7 @@ import os from "node:os";
 import path from "node:path";
 
 import { environmentTag, writeEnvironmentDockerfile } from "../environments/default-environment.ts";
+import { hiddenViewsMessage, viewCheckArgv, viewsToCheck } from "./view-check.ts";
 import { runProcess, type ProcessResult } from "../util/process.ts";
 import { EXEC_CLEANUP_TIMEOUT_MS, EXEC_MARKER, execCleanupArgv } from "./exec-cleanup.ts";
 import {
@@ -237,7 +238,23 @@ class PodmanContainer implements Container {
     if (result.code !== 0) {
       throw new Error(`could not start the Container ${this.name}: ${describeFailure(result)}`);
     }
+    await this.#checkViews();
     this.#log(`container ${this.name} started (${this.#spec.image})`);
+  }
+
+  /** Refuse a Container whose mounts do not show the Overlay views (`view-check.ts`). */
+  async #checkViews(): Promise<void> {
+    const paths = viewsToCheck(this.mounts);
+    if (paths.length === 0) return;
+    const result = await this.#podman(["exec", this.name, ...viewCheckArgv(paths)], { timeoutMs: 60_000 });
+    const hidden = result.stdout.toString("utf8").split("\n").filter((line) => line !== "");
+    if (result.code === 0 && hidden.length === 0) return;
+    await this.#podman(["rm", "-f", "-t", "0", this.name], { timeoutMs: 60_000 });
+    throw new Error(
+      result.code === 0
+        ? hiddenViewsMessage(this.name, hidden)
+        : `could not check the mounts of the Container ${this.name}: ${describeFailure(result)}`,
+    );
   }
 
   /**
