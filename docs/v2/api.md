@@ -804,8 +804,10 @@ When it is delivered:
   before, during and after the turn (its Agent is `working` while the turn runs
   and `idle` again afterwards). No **control tool** is legal during that turn —
   the Session is not in a phase — so a control tool call returns a
-  `Correction:` tool result and changes nothing. A model error fails the
-  Session, like any other model error.
+  `Correction:` tool result and changes nothing. A model error pauses the
+  Session, like any other model error, and a turn that a restart cut off is
+  carried on after it. An event on a pull request or issue the Agent watches wakes
+  it in the same way.
 - An Agent in a **phase** (`worker_working`, `reviewer_reviewing`,
   `reviewer_skill_review`) gets the message at its **next turn boundary**:
   after the turn in progress ends and after the phase's opening message has
@@ -4109,7 +4111,7 @@ Rules:
 - **An idle or parked Agent is not woken.** A Session at
   `awaiting_final_approval`, and a paused Session, keep the completion message
   pending; it is delivered the next time the Agent runs — for
-  `awaiting_final_approval`, when the Operator's message wakes it; for a paused
+  `awaiting_final_approval`, when a message wakes it; for a paused
   Session, after `POST /api/sessions/{id}/resume` and its next turn boundary.
   Waking a sleeping Agent on a Job's completion is ticket 25's `wait` and event
   bus: finishing a Job publishes `job_completed` on the bus (a wait for it

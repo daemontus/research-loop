@@ -213,13 +213,9 @@ export interface PhaseSpec {
   refreshView?: () => Promise<void>;
 }
 
-/** One step of a phase: continue the conversation as it stands, send a Factory message, or wait. */
-export type PhaseStep =
+/** One step of a conversation: continue it as it stands, or send a Factory message. */
+export type ConversationStep =
   | { kind: "continue" }
-  /** Put the Agent to wait on the event bus (ticket 25): its `wait` call was accepted. */
-  | { kind: "wait"; wait: WaitPlan }
-  /** A restart found the phase asleep on a `wait` call: wake it, or wait again. */
-  | { kind: "resume-wait" }
   | {
       kind: "send";
       text: string;
@@ -231,6 +227,14 @@ export type PhaseStep =
       /** Set for the wake message of a `wait` (ticket 25). */
       waitWakeId?: string;
     };
+
+/** One step of a phase: one of its conversation, or a wait. */
+export type PhaseStep =
+  | ConversationStep
+  /** Put the Agent to wait on the event bus (ticket 25): its `wait` call was accepted. */
+  | { kind: "wait"; wait: WaitPlan }
+  /** A restart found the phase asleep on a `wait` call: wake it, or wait again. */
+  | { kind: "resume-wait" };
 
 /** What an Agent's transcript shows about a phase. */
 export interface PhaseInspection {

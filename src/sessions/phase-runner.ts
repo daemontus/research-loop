@@ -14,17 +14,18 @@ import type { ViewRequest } from "../workflows/types.ts";
 import { ensureCacheMountPoints } from "./caches.ts";
 import type { Handoff } from "./control-tools.ts";
 import { humanMessageText } from "./human.ts";
-import { inspectPhase, nudgesSinceProgress, tooManyRequests } from "./phase.ts";
+import { inspectPhase, nudgesSinceProgress, tooManyRequests, turnCutOff } from "./phase.ts";
 import { isBusyStatus } from "./records.ts";
 import {
   type AgentRun,
+  type ConversationStep,
   type PhaseSpec,
   type PhaseStep,
   type RunScope,
   type RunningSession,
   scopedNameOf,
 } from "./running.ts";
-import type { WaitPlan } from "./wait.ts";
+import { WAIT_TOOL_NAME, type WaitPlan } from "./wait.ts";
 
 /** What PhaseRunner asks of the Factory. */
 export interface PhaseRunnerHost {
@@ -72,7 +73,7 @@ export class PhaseRunner {
    * 12). Null when there is nothing owed: the phase goes on, or the Agent is
    * nudged. None of these is a nudge or counts as one.
    */
-  boundaryStep(running: RunningSession, agent: AgentRun): PhaseStep | null {
+  boundaryStep(running: RunningSession, agent: AgentRun): ConversationStep | null {
     const wake = this.#host.pendingWaitWake(running, agent.slot);
     if (wake !== null) {
       this.#log(`session ${running.id}: delivering the ${wake.kind} wake ${wake.id} to ${agent.slot}`);
@@ -346,18 +347,27 @@ export class PhaseRunner {
 
   /**
    * Wait at `awaiting_final_approval` until the Operator gives Final approval
-   * (or the Session is aborted or the Factory stops) — and wake an Agent for
-   * every human message the Operator sends while the Session waits (ticket 12).
-   * The Session stays in `awaiting_final_approval` before, during and after
-   * such a turn. A paused Session delivers nothing until it is resumed.
+   * (or the Session is aborted or the Factory stops), and wake an Agent for
+   * every message that arrives meanwhile: a human message (ticket 12) or an event
+   * on what the Agent watches. The Session stays in `awaiting_final_approval`
+   * before, during and after such a turn. A paused Session delivers nothing until
+   * it is resumed.
    */
   async awaitFinalApproval(running: RunningSession): Promise<void> {
+    // Only a restart leaves a turn half-way: it is looked for once.
+    let cutOff: AgentRun[] | null = null;
     for (;;) {
       if (running.closed || running.aborted || running.approved) return;
       if (!running.gate.paused) {
-        const message = this.#pendingHumanMessage(running);
-        if (message !== null) {
-          await this.#runHumanTurn(running, message);
+        cutOff ??= this.#agentsCutOff(running);
+        const agent = cutOff.shift();
+        if (agent !== undefined) {
+          await this.#runMessageTurn(running, agent, { kind: "continue" });
+          continue;
+        }
+        const addressee = this.#agentWithMessage(running);
+        if (addressee !== null) {
+          await this.#runMessageTurn(running, addressee, null);
           continue;
         }
       }
@@ -368,21 +378,46 @@ export class PhaseRunner {
     }
   }
 
+  /** The Agents whose turn on a message the last run of the Factory did not finish. */
+  #agentsCutOff(running: RunningSession): AgentRun[] {
+    return [...running.scopes.values()].flatMap((scope) => {
+      const endsTurn = [...scope.workflow.controlTools.map((tool) => tool.name), WAIT_TOOL_NAME];
+      return [...scope.agents.values()].filter(
+        (agent) =>
+          this.#store.getAgent(running.id, agent.slot)?.status !== "failed" && turnCutOff(agent.entries, endsTurn),
+      );
+    });
+  }
+
   /**
-   * Wake one Agent for a human message: run a turn with the message as a
-   * Factory message with purpose `human` and source `operator`. The Session's
+   * An Agent to wake at Final approval, or null. What an Agent started itself (a
+   * Job, a Subagent) wakes nobody here: the result it was for is accepted.
+   */
+  #agentWithMessage(running: RunningSession): AgentRun | null {
+    const human = this.#pendingHumanMessage(running)?.slot;
+    return (
+      running.agents.find(
+        (agent) =>
+          agent.slot === human || this.#host.pendingWaitWake(running, agent.slot)?.kind.startsWith("github_") === true,
+      ) ?? null
+    );
+  }
+
+  /**
+   * Run a turn of one Agent outside any phase, on what it is owed (`first` is
+   * what goes before that), up to and including one human message. The Session's
    * state does not change; no control tool is legal while the turn runs (one
    * called anyway returns a `Correction:` and changes nothing), and the Agent's
    * Container starts lazily on its first tool call, from the spec it last had.
    */
-  async #runHumanTurn(running: RunningSession, message: HumanMessageRow): Promise<void> {
+  async #runMessageTurn(running: RunningSession, agent: AgentRun, first: ConversationStep | null): Promise<void> {
     const sessionId = running.id;
-    const agent = running.agents.find((candidate) => candidate.slot === message.slot);
-    if (agent === undefined) return;
     this.#host.checkStopped(running);
     if (running.gate.paused) return;
-    this.#log(`session ${sessionId}: waking the ${agent.slot} with a human message (${message.text.length} characters)`);
-    const view = await this.#humanTurnView(running, agent);
+    this.#log(
+      `session ${sessionId}: waking the ${agent.slot} with ${first === null ? "a message" : "the turn a restart cut off"}`,
+    );
+    const view = await this.#messageTurnView(running, agent);
     const state = agent.control;
     state.status = this.#store.getSession(sessionId)?.status ?? "awaiting_final_approval";
     state.activeSlot = null;
@@ -392,27 +427,18 @@ export class PhaseRunner {
     this.#host.setAgentIdle(running, agent, false);
     running.active = agent.conversation;
     try {
-      // A pause may have arrived while the view was prepared: the message
-      // stays pending and is delivered when the Session is resumed.
-      if (running.gate.paused) return;
-      // Jobs that ended while this Agent waited (it is at
-      // `awaiting_final_approval`, say) hand their completion messages over at
-      // this turn boundary, before the Operator's own message (ticket 24).
+      let step = first;
       for (;;) {
-        const notice = this.#host.pendingJobNotice(running, agent.slot);
-        if (notice === null) break;
-        this.#log(`session ${sessionId}: delivering the completion message of ${notice.id} to ${agent.slot}`);
-        await this.#converseToTurnEnd(running, agent, () =>
-          agent.conversation.send(this.#host.jobNoticeText(notice), { purpose: "job-completed", jobId: notice.id }),
-        );
+        // A pause may have arrived while the view was prepared, or in the last
+        // turn: the message stays pending until the Session is resumed.
+        if (running.gate.paused || running.approved) return;
+        step ??= this.boundaryStep(running, agent);
+        if (step === null) return;
+        const send = step;
+        await this.#converseToTurnEnd(running, agent, () => this.#take(agent, send));
+        if (send.kind === "send" && send.humanMessageId !== undefined) return;
+        step = null;
       }
-      await this.#converseToTurnEnd(running, agent, () =>
-        agent.conversation.send(humanMessageText(message.text, message.origin), {
-          purpose: "human",
-          source: "operator",
-          humanMessageId: message.id,
-        }),
-      );
     } finally {
       running.active = null;
       state.handoff = null;
@@ -425,6 +451,19 @@ export class PhaseRunner {
       }
       this.#host.setAgentIdle(running, agent, true);
     }
+  }
+
+  /** Take one step of a conversation: go on with it as it stands, or send the message. */
+  #take(agent: AgentRun, step: ConversationStep): Promise<RunOutcome> {
+    if (step.kind === "continue") return agent.conversation.continue();
+    return agent.conversation.send(step.text, {
+      purpose: step.purpose,
+      ...(step.humanMessageId === undefined
+        ? {}
+        : { source: "operator" as const, humanMessageId: step.humanMessageId }),
+      ...(step.jobId === undefined ? {} : { jobId: step.jobId }),
+      ...(step.waitWakeId === undefined ? {} : { waitWakeId: step.waitWakeId }),
+    });
   }
 
   /** `#converse`, carrying on past the request cap until the Agent ends its turn or is stuck. */
@@ -442,7 +481,7 @@ export class PhaseRunner {
   }
 
   /**
-   * The Sandbox view an Agent sees during a human-message turn (ticket 12).
+   * The Sandbox view an Agent sees during a turn at Final approval (ticket 12).
    *
    * A Slot with a persistent Overlay keeps its own Overlay, as it has all
    * Session, so everything it wrote is there. A scratch Slot's last Review
@@ -454,7 +493,7 @@ export class PhaseRunner {
    * is gone, so the Notes are opened again for the turn — empty — and deleted
    * again with it. Returns what to release when the turn is over.
    */
-  async #humanTurnView(
+  async #messageTurnView(
     running: RunningSession,
     agent: AgentRun,
   ): Promise<{ release: () => Promise<void> } | null> {
@@ -470,7 +509,7 @@ export class PhaseRunner {
       running.notes.add(notesName);
     }
     await agent.container.remove();
-    const overlay = sandbox.openOverlay({ label: "operator message" });
+    const overlay = sandbox.openOverlay({ label: "message at Final approval" });
     running.caches?.showStack(agent.slot, overlay.stack);
     // A read-only Slot keeps its read-only view for the turn: the Operator's
     // message never turns an orchestrator into a writer.
@@ -486,7 +525,7 @@ export class PhaseRunner {
               sandbox.deleteNotes(notesName);
             } catch (error) {
               this.#log(
-                `session ${running.id}: could not delete the ${agent.slot} Notes after a human-message turn: ${errorMessage(error)}`,
+                `session ${running.id}: could not delete the ${agent.slot} Notes after a message turn: ${errorMessage(error)}`,
               );
             }
             running.notes.delete(notesName);
@@ -596,19 +635,8 @@ export class PhaseRunner {
           step = await this.#host.putToWait(running, agent, step.wait, spec);
           continue;
         }
-        const send: PhaseStep = step;
-        const outcome = await this.#converse(running, agent, () =>
-          send.kind === "continue"
-            ? agent.conversation.continue()
-            : agent.conversation.send(send.text, {
-                purpose: send.purpose,
-                ...(send.humanMessageId === undefined
-                  ? {}
-                  : { source: "operator" as const, humanMessageId: send.humanMessageId }),
-                ...(send.jobId === undefined ? {} : { jobId: send.jobId }),
-                ...(send.waitWakeId === undefined ? {} : { waitWakeId: send.waitWakeId }),
-              }),
-        );
+        const send = step;
+        const outcome = await this.#converse(running, agent, () => this.#take(agent, send));
         requests += outcome.turns;
         if (state.handoff !== null) {
           recorded = state.handoff;

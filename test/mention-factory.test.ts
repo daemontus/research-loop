@@ -1119,6 +1119,75 @@ test("a command passed to an Agent that never took another turn starts a new Ses
   assert.equal(h.sessions().length, 2);
 });
 
+/** Launch a Session whose worker submits at once, watches a pull request, and is at Final approval. */
+async function atFinalApproval(h: Harness, turns: unknown[]): Promise<string> {
+  const sessionId = await h.launch([
+    { toolCalls: [{ name: "submit_result", arguments: { summary: "s", report: "r" } }] },
+    ...turns,
+  ]);
+  await h.factory.createBinding(sessionId, "worker", { github: "pr", ref: PR_URL });
+  await waitFor(
+    "the Session to wait for Final approval",
+    async () => (h.store.getSession(sessionId)?.status === "awaiting_final_approval" ? true : null),
+    { timeoutMs: 30_000, intervalMs: 20 },
+  );
+  return sessionId;
+}
+
+test("a comment on a watched pull request reaches its Agent at Final approval", async (t) => {
+  const h = await harness(t);
+  const sessionId = await atFinalApproval(h, [{ text: "Answered the comment." }]);
+  const binding = h.store.getBindingForAgent(sessionId, "worker", "pr");
+  h.events.emit(
+    githubEvent({
+      kind: "comment",
+      id: "comment:1601",
+      bindingId: binding?.id as string,
+      sessionId,
+      agent: "worker",
+      url: `${PR_URL}#issuecomment-1601`,
+      actor: "octocat",
+      body: "Why this way?",
+    }),
+  );
+  await waitFor(
+    "the Agent to answer",
+    async () => (h.transcript(sessionId).some((entry) => /Answered the comment/.test(textOf(entry))) ? true : null),
+    { timeoutMs: 15_000, intervalMs: 20 },
+  );
+  assert.equal(h.transcript(sessionId).filter((entry) => /Why this way/.test(textOf(entry))).length, 1);
+  assert.equal(h.store.getSession(sessionId)?.status, "awaiting_final_approval");
+});
+
+test("a message turn at Final approval that a restart cut off goes on after it, once", async (t) => {
+  const h = await harness(t);
+  const sessionId = await atFinalApproval(h, [
+    { text: "Never heard: the restart cuts this request off.", delayMs: 1_500 },
+    { text: "Answered the Operator." },
+  ]);
+  h.factory.sendHumanMessage(sessionId, "worker", "Why this way?");
+  await waitFor(
+    "the message to be in the transcript",
+    async () => (h.transcript(sessionId).some((entry) => entry.humanMessageId !== undefined) ? true : null),
+    { timeoutMs: 15_000, intervalMs: 10 },
+  );
+  await h.restart();
+  await waitFor(
+    "the Agent to answer after the restart",
+    async () => (h.transcript(sessionId).some((entry) => /Answered the Operator/.test(textOf(entry))) ? true : null),
+    { timeoutMs: 15_000, intervalMs: 20 },
+  );
+  assert.equal(h.transcript(sessionId).filter((entry) => entry.humanMessageId !== undefined).length, 1);
+  await h.restart();
+  await h.factory.giveFinalApproval(sessionId);
+  await waitFor(
+    "the Session to complete",
+    async () => (h.store.getSession(sessionId)?.status === "completed" ? true : null),
+    { timeoutMs: 15_000, intervalMs: 20 },
+  );
+  assert.equal(h.transcript(sessionId).filter((entry) => /Answered the Operator/.test(textOf(entry))).length, 1);
+});
+
 /** A multi-task Session a mention started, whose accepted result its Subagent `sa-1` delivers. */
 async function startDelivery(h: Harness, script: string, delivering: unknown[]): Promise<string> {
   h.setScript(

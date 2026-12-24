@@ -74,7 +74,11 @@ export class AgentWaits {
     const running = this.#running.get(event.sessionId);
     if (running === undefined || running.closed || running.aborted || running.stopping) return;
     const wait = this.#store.getAgentWait(event.sessionId, event.agent);
-    if (wait === null) return;
+    if (wait === null) {
+      // No Agent waits at Final approval, but one is woken for what it watches.
+      if (event.kind.startsWith("github_")) running.wake?.();
+      return;
+    }
     // A timer belongs to the wait that set it.
     if (event.kind === "timer" && event.ref !== wait.waitId) return;
     this.#wakeWaiter(running, wait, event);

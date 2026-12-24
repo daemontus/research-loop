@@ -13,7 +13,7 @@ import { test } from "node:test";
 import type { AssistantMessage, Message, ToolResultMessage } from "@earendil-works/pi-ai";
 
 import type { TranscriptPurpose, TranscriptSource } from "../src/schema.ts";
-import { inspectPhase, interruptedToolResult, openToolCalls } from "../src/sessions/phase.ts";
+import { inspectPhase, interruptedToolResult, openToolCalls, turnCutOff } from "../src/sessions/phase.ts";
 import type { TranscriptEntry } from "../src/schema.ts";
 
 let seq = 0;
@@ -251,4 +251,18 @@ test("the tool calls a crash interrupted are found in order, once, and answered 
   assert.equal(result.isError, true);
   assert.match((result.content[0] as { text?: string }).text ?? "", /^Interrupted:/);
   assert.match((result.content[0] as { text?: string }).text ?? "", /pat-a-mat Factory stopped/);
+});
+
+test("a message turn outside a phase was cut off when neither an answer nor a handoff followed the message", () => {
+  const ends = ["submit_result", "wait"];
+  const human = factoryMessage("why?", "human");
+  const done = [system, factoryMessage("go", "task"), assistantCall("c1", "submit_result", {}), toolResult("c1", "submit_result", "ok")];
+  assert.equal(turnCutOff(done, ends), false);
+  assert.equal(turnCutOff([...done, human], ends), true);
+  assert.equal(turnCutOff([...done, human, assistantCall("c2", "bash", {}), toolResult("c2", "bash", "x")], ends), true);
+  assert.equal(turnCutOff([...done, human, assistantText("because")], ends), false);
+  assert.equal(turnCutOff([...done, human, assistantCall("c2", "wait", {}), toolResult("c2", "wait", "ok")], ends), false);
+  // The message came inside the phase, and the handoff after it.
+  assert.equal(turnCutOff([system, human, ...done.slice(2)], ends), false);
+  assert.equal(turnCutOff([system, factoryMessage("go", "task")], ends), false);
 });
