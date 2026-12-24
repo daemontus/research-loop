@@ -460,7 +460,7 @@ interface RunningSession {
    * 25: `propose_subagent` with `wait: false`). They are followed so that a
    * Session cannot complete out from under a running child.
    */
-  background: Set<Promise<unknown>>;
+  background: Map<Promise<unknown>, { parent: string | null; ids: readonly string[] }>;
   /**
    * Set when the Session's own run is over and its background Subagents must
    * stop with it: `#checkStopped` then ends them like a Factory shutdown does.
@@ -5401,7 +5401,7 @@ export class Factory {
       caches: null,
       grants: [...grants],
       identityId: null,
-      background: new Set(),
+      background: new Map(),
       stopping: false,
       done: Promise.resolve(),
     };
@@ -5561,7 +5561,7 @@ export class Factory {
         );
         running.stopping = true;
         this.#releaseSleepers(running);
-        await waitAtMost(Promise.allSettled([...running.background]).then(() => undefined), 10_000);
+        await waitAtMost(Promise.allSettled([...running.background.keys()]).then(() => undefined), 10_000);
         running.stopping = false;
       }
       // The Containers go first, then every persistent Overlay (of the
@@ -5879,6 +5879,7 @@ export class Factory {
       runSubagents: async (requests) => await this.#runSubagents(running, scope, requests),
       startSubagents: (requests) => this.#startSubagents(running, scope, requests),
       subagentOutcomes: () => this.#subagentOutcomes(running, scope),
+      runningSubagents: () => this.#runningSubagents(running, scope),
     };
   }
 
@@ -6474,7 +6475,7 @@ export class Factory {
       .finally(() => {
         running.background.delete(task);
       });
-    running.background.add(task);
+    running.background.set(task, { parent: parentScope.id, ids });
     return ids;
   }
 
@@ -6493,6 +6494,15 @@ export class Factory {
           (record.status === "completed" || record.status === "failed" || record.status === "aborted"),
       )
       .map((record) => this.#outcomeOf(running.id, record));
+  }
+
+  /**
+   * The Subagents one run started in the background that are not over: those
+   * still running, and those whose batch is, so that their work is not in the
+   * Sandbox yet.
+   */
+  #runningSubagents(running: RunningSession, scope: RunScope): string[] {
+    return [...running.background.values()].filter((batch) => batch.parent === scope.id).flatMap((batch) => batch.ids);
   }
 
   #outcomeOf(sessionId: string, record: Subagent): SubagentOutcome {

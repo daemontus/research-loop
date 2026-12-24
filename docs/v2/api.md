@@ -4349,8 +4349,11 @@ without it.
   proposal order. The multi-task Workflow refreshes `data.outcomes` from it when
   the orchestrator submits, so the **reviewer** sees the outcomes of Subagents
   the orchestrator never awaited.
-- A Session that completes or aborts with a background child still running
-  **stops it** (bounded wait, then the child's run is ended and its record keeps
+- The multi-task Workflow **refuses `submit_result`** while a background child of
+  the orchestrator is running (`host.runningSubagents()`): its work is not in the
+  Sandbox yet, and the end of the Session would stop it.
+- A Session that ends with a background child still running (it is aborted, or
+  its Workflow does not check) **stops it** (bounded wait, then the child's run is ended and its record keeps
   the state it was in). The child's Integrations are applied when its batch is
   over, in proposal order, as for `runSubagents`.
 - `parseSubagentProposals` refuses a `wait` that is not a boolean; `'wait`,

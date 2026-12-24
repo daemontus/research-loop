@@ -108,6 +108,7 @@ function fakeHost(options: {
       effects.push({ effect: "installSkill", args: [proposal] });
       return { ok: true, name: proposal.name, description: "a skill" };
     },
+    runningSubagents: () => [],
     savePlan: async (plan) => {
       effects.push({ effect: "savePlan", args: [plan] });
     },
@@ -293,6 +294,7 @@ const ORCHESTRATOR_SEAT: ControlToolSeat = { role: "orchestrator", has: { epic: 
 test("an orchestrator's illegal and refused control tool calls change nothing and get a Correction", async () => {
   const state = newControlState();
   const reasons: string[] = [];
+  let stillRunning: string[] = [];
   const tools = bindControlTools(offeredControlTools(MULTI_TASK_DEFINITION.controlTools, ORCHESTRATOR_SEAT), {
     slot: "orchestrator",
     state,
@@ -312,6 +314,7 @@ test("an orchestrator's illegal and refused control tool calls change nothing an
           integrate: async () => {},
           deleteNotes: async () => {},
           installSkill: async () => ({ ok: true, name: "", description: "" }),
+          runningSubagents: () => stillRunning,
           savePlan: async () => {},
           issue: null,
           saveIssueSet: async () => {},
@@ -365,6 +368,14 @@ test("an orchestrator's illegal and refused control tool calls change nothing an
   const emptyReport = await call(MT_SUBMIT_RESULT, { summary: "s", report: " " });
   assert.equal(emptyReport.isError, true);
   assert.match(emptyReport.content[0]?.text ?? "", /^Correction: say what was done and verified in `report`\./);
+
+  // Nor is a result accepted while a Subagent is running.
+  stillRunning = ["sa-1", "sa-2"];
+  const tooEarly = await call(MT_SUBMIT_RESULT, { summary: "s", report: "r" });
+  assert.equal(tooEarly.isError, true);
+  assert.match(tooEarly.content[0]?.text ?? "", /^Correction: sa-1, sa-2 are still running/);
+  assert.equal(state.handoff, null);
+  stillRunning = [];
 
   // The reviewer's tools are not the orchestrator's to call, and neither is
   // start_issues in a Session without an epic.

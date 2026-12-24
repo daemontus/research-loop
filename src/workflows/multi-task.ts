@@ -704,6 +704,16 @@ export const MULTI_TASK_DEFINITION: WorkflowDefinition<MultiTaskData> = {
           );
         }
         if (tool === MT_SUBMIT_RESULT) {
+          // A result handed over now would be reviewed without their work, and
+          // the end of the Session would stop them half-way.
+          const running = context.host.runningSubagents();
+          if (running.length > 0) {
+            return (
+              `${running.join(", ")} ${running.length === 1 ? "is" : "are"} still running, and the work is not in ` +
+              'the Sandbox yet. Wait for it with `wait { "for": ["child_finished"] }`, look at the outcome, then ' +
+              "submit the result."
+            );
+          }
           if (stringParam(params.summary, "") === "") return "give a one-line summary in `summary`.";
           if (stringParam(params.report, "") === "") return "say what was done and verified in `report`.";
         }

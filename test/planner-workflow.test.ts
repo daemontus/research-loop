@@ -171,6 +171,7 @@ function fakeHost(options: {
       runSubagent: async () => {
         throw new Error("the planner Workflow spawns no Subagents");
       },
+      runningSubagents: () => [],
       savePlan: async (plan) => {
         effects.push({ effect: "savePlan", args: [plan] });
       },

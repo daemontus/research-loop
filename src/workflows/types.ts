@@ -417,6 +417,12 @@ export interface WorkflowHost {
    * in the background are in the reviewer's view too.
    */
   subagentOutcomes(): SubagentOutcome[];
+  /**
+   * The ids of the Subagents this run started in the background that are not
+   * over yet (their work is not in the Sandbox). A Workflow refuses to hand its
+   * result over while there are any.
+   */
+  runningSubagents(): string[];
 }
 
 /**

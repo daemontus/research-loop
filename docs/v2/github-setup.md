@@ -590,12 +590,10 @@ launch form has no epic field either (section 9). By hand the sequence is two
 launches through the API: a `planner` Session that creates the issues, then the
 `multi-task` Session with `epic`.
 
-An epic Session's outcome does **not** wait for the merges: the orchestrator
-calls `submit_result` when it judges the epic done (every issue has a finished
-Subagent), its reviewer accepts the result, and you give Final approval as for
-any Session. Pull requests you have not merged yet stay open, and a Session
-that completes while an issue worker still waits stops waiting — its pull
-request and Binding stay open for you.
+An epic Session waits for you: its orchestrator can call `submit_result` only
+when no issue worker is running any more, that is, when you merged or closed
+every pull request it opened. Its reviewer then accepts the result, and you give
+Final approval as for any Session.
 
 ## 8. Verify it works without touching GitHub
 

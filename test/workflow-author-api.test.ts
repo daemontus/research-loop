@@ -157,6 +157,7 @@ function fakeHost(handoffs: Record<string, Handoff>): Recorded {
       effects.push({ effect: "installSkill", args: [proposal] });
       return { ok: true, name: proposal.name, description: "a skill" };
     },
+    runningSubagents: () => [],
     savePlan: async () => {},
     issue: null,
     saveIssueSet: async () => {},
@@ -320,6 +321,7 @@ function probeHostMembers(): Record<string, unknown> {
     integrate: async () => {},
     deleteNotes: async () => {},
     installSkill: async (proposal: SkillProposal): Promise<SkillInstallOutcome> => ({ ok: false, error: proposal.name }),
+    runningSubagents: () => [],
     savePlan: async () => {},
     issue: null,
     saveIssueSet: async () => {},

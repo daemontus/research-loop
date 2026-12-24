@@ -161,6 +161,7 @@ function fakeHost(options: {
       runSubagent: async () => {
         throw new Error("this test's fake host has no Subagents");
       },
+      runningSubagents: () => [],
       savePlan: async (plan) => {
         effects.push({ effect: "savePlan", args: [plan === null ? null : plan.status] });
         // A snapshot: the Workflow mutates its own data as it goes.

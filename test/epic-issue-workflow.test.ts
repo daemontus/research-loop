@@ -127,6 +127,7 @@ function fakeHost(
       effects.push({ effect: "deleteNotes", args: [name] });
     },
     installSkill: async (proposal) => ({ ok: false, error: proposal.name }),
+    runningSubagents: () => [],
     savePlan: async () => {},
     saveIssueSet: async () => {},
     skillLookup: () => ({ library: null, inSession: false }),

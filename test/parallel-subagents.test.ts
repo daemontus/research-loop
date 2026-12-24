@@ -1246,6 +1246,7 @@ function fakeEffects(options: {
       effects.push({ effect: "installSkill", args: [proposal] });
       return { ok: true, name: proposal.name, description: "a skill" };
     },
+    runningSubagents: () => [],
     savePlan: async (plan) => {
       effects.push({ effect: "savePlan", args: [plan] });
     },

@@ -191,6 +191,7 @@ function fakeHost(options: {
         effects.push({ effect: "installSkill", args: [proposal] });
         return options.installSkill?.(proposal) ?? { ok: true, name: proposal.name, description: "a skill" };
       },
+      runningSubagents: () => [],
       savePlan: async (plan) => {
         effects.push({ effect: "savePlan", args: [plan] });
       },

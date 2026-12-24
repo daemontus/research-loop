@@ -75,6 +75,7 @@ async function drive(
     integrate: async (slot) => void run.effects.push(`integrate ${slot}`),
     deleteNotes: async (name) => void run.effects.push(`deleteNotes ${name}`),
     installSkill: async () => ({ ok: false, error: "none" }),
+    runningSubagents: () => [],
     savePlan: async () => {},
     saveIssueSet: async () => {},
     skillLookup: () => ({ library: null, inSession: false }),
