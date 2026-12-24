@@ -26,7 +26,7 @@
  * Four strategies are in the SPEC ("Compaction") and this build registers all
  * four, through the one registry:
  *
- * - `truncation` (ticket 26): v1's heuristics, the default; no model;
+ * - `truncation` (ticket 26): forgets the oldest detail first, the default; no model;
  * - `threshold-summary` (ticket 27): at X% of the window, the oldest N% becomes
  *   one summary note written by the compaction model;
  * - `triage-walk` (ticket 28): the compaction model reads the whole session as
