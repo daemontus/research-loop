@@ -593,6 +593,10 @@ The instructions are double- or single-quoted (`"`, `\'`, `\\`, `\n` and `\t`
 are escapes and the quoted text may span lines), or a fenced block of three or
 more backticks after the Workflow name, or the rest of that one line.
 
+A mention **in a quote, in code or in an HTML comment does not count**. So a
+"Quote reply" to a stranger's comment never runs the command in it: write your own
+below the quote.
+
 **Replies.** A Project's `replyToMentions` is **off by default**: nothing is ever
 posted on GitHub. When it is on, a mention that is not a command gets **one
 polite comment** back, saying why nothing happened — for a user not on the

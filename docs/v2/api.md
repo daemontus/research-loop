@@ -6353,7 +6353,9 @@ else may be a conversation between humans, and answering it would be noise.
 ### The command
 
 - the **mention** must be a whole mention: `@pat-a-mat` is one, `x@pat-a-mat` and
-  `@pat-a-master` are not;
+  `@pat-a-master` are not. A mention in a **block quote, a code span, a fenced
+  block or an HTML comment is none**: an allowlisted user who answers with GitHub's
+  "Quote reply" repeats somebody else's text, and must not run their command;
 - the **Workflow** name follows it, and has to be one this build runs
   (`GET /api/workflows` → `WorkflowName`: `one-shot`, `planned-one-shot`,
   `multi-task`, `planner`, `epic-issue`);
