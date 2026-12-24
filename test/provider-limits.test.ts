@@ -26,7 +26,8 @@ import {
   settle,
   traceSpans,
   transcriptOf,
-  waitForPause, waitForStatus,
+  waitForPause,
+  waitForStatus,
   writeScript,
   type TraceSpan,
 } from "./helpers/session.ts";

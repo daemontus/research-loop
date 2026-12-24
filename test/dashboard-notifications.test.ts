@@ -334,15 +334,15 @@ test("the Gmail preset, the write-only SMTP password, the launch recipients, the
     "no owner copy of a Session's notifications",
   );
 
-  // -- a failed Session: its own browser notification ------------------------
+  // -- a Session its Provider fails: its own browser notification ------------------------
   writeScript(dir, "faux-script.json", { agents: { worker: [], reviewer: [] } });
   const failing = await postJson(`${daemon.url}/api/sessions`, token, {
-    prompt: "A Session that fails in the Dashboard",
+    prompt: "A Session its Provider fails",
     model: "faux/m1",
   });
   assert.equal(failing.status, 201, JSON.stringify(failing.body));
-  const failedNote = await waitForBrowserNotification(page, /^Session failed: A Session that fails in the Dashboard$/);
-  assert.match(failedNote.body, /failed/);
+  const blockedNote = await waitForBrowserNotification(page, /^Session blocked: A Session its Provider fails$/);
+  assert.match(blockedNote.body, /Provider/);
 
   // Every browser notification is recorded, and none carries the password.
   assert.equal(JSON.stringify(await browserNotifications(page)).includes(SMTP_PASSWORD), false);

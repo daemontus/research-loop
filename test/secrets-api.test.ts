@@ -176,7 +176,7 @@ test("named Secrets: create, list, replace and delete, and no response ever carr
 
 test("a launch grants Secrets by name, refuses an unknown name before creating anything, and stores no value", async (t) => {
   const dir = tempDir(t, "pat-a-mat-secret-launch-");
-  // Every faux turn of the worker is an error: the Session fails its first
+  // Every faux turn of the worker is an error: the Session pauses at its first
   // request, so no Container is ever created and no Podman is needed here.
   const scriptFile = writeScript(dir, "faux-script.json", {
     agents: {
@@ -229,9 +229,9 @@ test("a launch grants Secrets by name, refuses an unknown name before creating a
   const settled = await waitFor("the Session to fail its request", async () => {
     const { body } = await getJson(`${daemon.url}/api/sessions/${session.id}`, daemon.token);
     const current = sessionOf(body);
-    return current.status === "failed" ? current : null;
+    return current.pauseReason === "provider_unavailable" ? current : null;
   });
-  assert.match(settled.error ?? "", /the model is unavailable/);
+  assert.match(settled.pauseDetail ?? "", /the model is unavailable/);
   assert.deepEqual(settled.secrets, ["OPENALEX_KEY", "GITHUB_TOKEN"], "the Session detail lists the grants by name");
 
   // The Session page of the API, its transcript and the log carry names, never values.
