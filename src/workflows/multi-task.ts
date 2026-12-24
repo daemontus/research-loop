@@ -44,6 +44,10 @@
  * outside the epic (`host.epic.validateStart`). Nothing merges automatically:
  * the human merges every pull request.
  *
+ * **Started from a GitHub issue** (`host.issue`), the accepted result is
+ * delivered as one pull request: the orchestrator only reads the Sandbox, so the
+ * Factory starts one `epic-issue` Subagent over it for that.
+ *
  * The orchestrator finishes with `submit_result`; the Workflow's own reviewer
  * (a fresh Agent of the Session's reviewer Slot) sees the prompt, the
  * orchestrator's submission and the recorded Subagents' reports and verdicts —
@@ -55,7 +59,7 @@ import { Type } from "typebox";
 
 import { resultFromHandoff } from "../notifications/content.ts";
 import type { ControlToolSpec, Handoff } from "../sessions/control-tools.ts";
-import type { Epic, Tier } from "../schema.ts";
+import type { Epic, SessionIssue, Tier } from "../schema.ts";
 import {
   epicOpeningSection,
   issueStartRequests,
@@ -74,6 +78,7 @@ import {
   type WorkflowDefinition,
   type WorkflowOptionSpec,
 } from "./index.ts";
+import { EPIC_ISSUE_WORKFLOW } from "./epic-issue.ts";
 import { ONE_SHOT_CONTROL_TOOLS } from "./one-shot.ts";
 
 /** The multi-task Workflow's name. */
@@ -337,6 +342,51 @@ export interface MultiTaskData {
   rounds: number;
   /** The reviewer's verdict, once it accepted. */
   verdict: string | null;
+  /** How many Subagents were started to deliver the accepted result as a pull request. */
+  deliveries: number;
+  /** What the delivering Subagent came to, once its pull request was merged or closed. */
+  delivered: SubagentOutcome | null;
+}
+
+/**
+ * The Subagent that delivers a multi-task Session's accepted result: the
+ * orchestrator only reads the Sandbox, so an `epic-issue` run takes the work
+ * that is already there through its branch, its review and its pull request. A
+ * second attempt has a branch of its own: the first one's pull request stays
+ * bound to the worker that opened it.
+ */
+function deliveryRequest(data: MultiTaskData, prompt: string, issue: SessionIssue): SubagentRequest {
+  const submission = data.acceptedSubmission as Handoff;
+  return {
+    key: String(data.proposed),
+    workflow: EPIC_ISSUE_WORKFLOW,
+    issue: data.deliveries === 1 ? issue : { ...issue, branch: `${issue.branch}-${data.deliveries}` },
+    brief: [
+      "The work on this issue is **already done** and accepted; it is in /sandbox, some or all of it uncommitted. " +
+        "Your part is to deliver it: put it on the issue's branch, commit it, and check that it builds and passes " +
+        "its tests there. `git status` and `git log` show what there is; when switching to the branch would " +
+        "overwrite uncommitted work, stash it first and apply it on the branch. Leave out what does not belong in " +
+        "the repository (build output, scratch files), and change the work itself only where the branch needs it.",
+      "",
+      "## What was done",
+      `- Summary: ${stringParam(submission.params.summary, "")}`,
+      "",
+      stringParam(submission.params.report, ""),
+      "",
+      "## What was asked for",
+      prompt,
+    ].join("\n"),
+  };
+}
+
+/** What the orchestrator of a Session that delivers an issue is told about it. */
+function deliveryNote(issue: SessionIssue): string {
+  return (
+    `This Session was started from GitHub issue #${issue.number} of ${issue.owner}/${issue.repo} and delivers it as ` +
+    "one pull request. Neither you nor your Subagents push or open it: once your reviewer accepted your result, the " +
+    `Factory starts a Subagent that commits the work in /sandbox on the branch \`${issue.branch}\`, opens the pull ` +
+    `request into \`${issue.baseBranch}\` and stays with it until the human merges or closes it.`
+  );
 }
 
 /**
@@ -344,8 +394,14 @@ export interface MultiTaskData {
  * issues and dependency graph appended when the Session was launched on an
  * epic label (ticket 33).
  */
-function orchestratorTaskMessage(prompt: string, writes: boolean, epic: Epic | null): string {
+function orchestratorTaskMessage(
+  prompt: string,
+  writes: boolean,
+  epic: Epic | null,
+  issue: SessionIssue | null,
+): string {
   const lines = ["## Task", prompt, ""];
+  if (issue !== null) lines.push(deliveryNote(issue), "");
   if (writes) {
     lines.push(
       "You are the orchestrator of this multi-task Session: you split the work into Subagents, and this Session " +
@@ -501,6 +557,7 @@ function reviewerOverallMessage(
   submission: Handoff,
   outcomes: readonly SubagentOutcome[],
   round: number,
+  issue: SessionIssue | null,
 ): string {
   const summary = stringParam(submission.params.summary, "");
   const report = typeof submission.params.report === "string" ? submission.params.report : "";
@@ -523,6 +580,13 @@ function reviewerOverallMessage(
     lines.push("## Subagents (each one's report and its own reviewer's verdict, as recorded)", "");
     for (const outcome of outcomes) lines.push(...outcomeLines(outcome), "");
   }
+  if (issue !== null) {
+    lines.push(
+      "The work is committed and becomes a pull request only after you accept it: uncommitted files and a missing " +
+        "pull request are no reason to send it back.",
+      "",
+    );
+  }
   lines.push(
     "Inspect the Sandbox in /sandbox (read-only) and call " +
       `${MT_ACCEPT_RESULT} or ${MT_REQUEST_RESULT_CHANGES}.`,
@@ -537,6 +601,7 @@ export const MULTI_TASK_DEFINITION: WorkflowDefinition<MultiTaskData> = {
     "Multi-task: an orchestrator delegates to Subagents (one at a time or several in parallel) and a reviewer " +
     "accepts its overall result; the option orchestratorWrites gives the orchestrator its own Overlay to write in.",
   options: MULTI_TASK_OPTIONS,
+  deliversIssue: true,
   slots: [
     {
       id: "orchestrator",
@@ -565,9 +630,12 @@ export const MULTI_TASK_DEFINITION: WorkflowDefinition<MultiTaskData> = {
     changes: null,
     rounds: 0,
     verdict: null,
+    deliveries: 0,
+    delivered: null,
   }),
   result: (data) =>
-    data.acceptedSubmission === null ? null : resultFromHandoff(data.acceptedSubmission.params),
+    data.delivered?.result ??
+    (data.acceptedSubmission === null ? null : resultFromHandoff(data.acceptedSubmission.params)),
   verdict: (data) => data.verdict,
   states: {
     orchestrator_working: {
@@ -602,6 +670,7 @@ export const MULTI_TASK_DEFINITION: WorkflowDefinition<MultiTaskData> = {
             prompt,
             host.options[ORCHESTRATOR_WRITES_OPTION] === true,
             host.epic.graph(),
+            host.issue,
           ),
         };
       },
@@ -756,11 +825,11 @@ export const MULTI_TASK_DEFINITION: WorkflowDefinition<MultiTaskData> = {
       // reviewer's Notes: it checks the integrated results and cannot change
       // the Sandbox.
       view: () => ({ kind: "read-only" }),
-      opening: ({ data, prompt, visit }) => ({
+      opening: ({ data, prompt, visit, host }) => ({
         purpose: "review",
-        text: reviewerOverallMessage(prompt, data.submission as Handoff, data.outcomes, visit),
+        text: reviewerOverallMessage(prompt, data.submission as Handoff, data.outcomes, visit, host.issue),
       }),
-      transition: async ({ data, handoff, host, autoApproveFinal }) => {
+      transition: async ({ data, prompt, handoff, host, autoApproveFinal }) => {
         if (handoff.tool === MT_ACCEPT_RESULT) {
           data.acceptedSubmission = data.submission;
           data.verdict = stringParam(handoff.params.feedback, "accepted");
@@ -779,9 +848,27 @@ export const MULTI_TASK_DEFINITION: WorkflowDefinition<MultiTaskData> = {
             await host.integrate("orchestrator");
             host.log("the orchestrator's own Checkpoint was integrated");
           }
-          await host.deleteNotes("reviewer");
           host.log(`the reviewer accepted the orchestrator's result: ${data.verdict}`);
-          return autoApproveFinal ? "completed" : "awaiting_final_approval";
+          let approval = autoApproveFinal ? "completed" : "awaiting_final_approval";
+          if (host.issue !== null) {
+            data.deliveries += 1;
+            data.proposed += 1;
+            const outcome = await host.runSubagent(deliveryRequest(data, prompt, host.issue));
+            if (outcome.status !== "completed") {
+              host.log(`the Subagent ${outcome.id} did not deliver the result: ${outcome.error ?? outcome.status}`);
+              // The next acceptance is a new round: its own Checkpoint key.
+              data.rounds += 1;
+              data.lastOutcomes = [outcome];
+              data.opening = "subagent-result";
+              return "orchestrator_working";
+            }
+            data.delivered = outcome;
+            // The human's merge or close was the Final approval; without a
+            // pull request nobody has decided yet.
+            if (outcome.pullRequest !== null) approval = "completed";
+          }
+          await host.deleteNotes("reviewer");
+          return approval;
         }
         data.rounds += 1;
         // The Workflow's own guard on one review loop, for a Session with no

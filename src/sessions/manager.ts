@@ -150,6 +150,7 @@ import {
   type SandboxSourceSpec,
   type ResolvedSlotBinding,
   type Session,
+  type SessionIssue,
   type SessionLimits,
   type SlotBinding,
   type SlotBindings,
@@ -247,7 +248,6 @@ import {
   GITHUB_API_URL_ENV,
   GitHubApiClient,
   GitHubApiError,
-  composeIssuePrompt,
   parseGitHubRepo,
   parseIssueReference,
   parseWatchReference,
@@ -265,6 +265,8 @@ import {
   type WatchTarget,
 } from "../github/event-source.ts";
 import { eventSourceFromEnv } from "../github/fake-event-source.ts";
+import { composeIssuePrompt } from "../github/issue-prompt.ts";
+import { clonedBranch, isCloneOf, sessionIssueOf, type IssueOrigin } from "../github/issue-session.ts";
 import { githubWakeText, isAllowlisted, waitKindOfEvent, watchAcceptedText } from "../github/watch.ts";
 import {
   mentionReplyText,
@@ -375,6 +377,8 @@ interface RunScope {
   /** null for the Session's own Workflow run; the Subagent's id for a child. */
   id: string | null;
   workflow: RegisteredWorkflow;
+  /** The GitHub issue this run delivers as one pull request; null for every other run. */
+  issue: SessionIssue | null;
   /** What each of this run's Slots runs with. */
   slots: Map<string, RunningSlot>;
   /** Each Slot's Agent of this run, by Slot id. */
@@ -566,6 +570,7 @@ function newRunScope(
   slots: Map<string, RunningSlot>,
   data: unknown,
   prompt: string,
+  issue: SessionIssue | null,
 ): RunScope {
   return {
     id,
@@ -575,6 +580,7 @@ function newRunScope(
     overlays: new Map(),
     data,
     prompt,
+    issue,
     replayedHandoff: false,
     lastAgent: null,
   };
@@ -639,7 +645,11 @@ function scopedNameOf(scopeId: string | null, name: string): string {
  * (ticket 20). `conflictReport` is the both-versions text of a Conflict
  * (ticket 21), read from the Session's data directory by the caller.
  */
-function outcomeOfSubagent(record: Subagent, conflictReport: string | null = null): SubagentOutcome {
+function outcomeOfSubagent(
+  record: Subagent,
+  conflictReport: string | null,
+  pullRequest: BindingRow | null,
+): SubagentOutcome {
   const status: SubagentOutcome["status"] =
     record.status === "completed" ? "completed" : record.status === "aborted" ? "aborted" : "failed";
   return {
@@ -656,6 +666,7 @@ function outcomeOfSubagent(record: Subagent, conflictReport: string | null = nul
     conflictPaths: [...record.conflictPaths],
     conflictReport: record.integration === "conflict" ? conflictReport : null,
     error: record.error,
+    pullRequest: pullRequest === null ? null : toWorkflowBinding(pullRequest),
   };
 }
 
@@ -1039,6 +1050,7 @@ function toSession(
     plan: row.plan,
     issueSet: row.issueSet,
     epic: row.epic,
+    issue: row.issue,
     tiers: row.tiers,
     options: { ...row.options },
     subagents,
@@ -4130,7 +4142,7 @@ export class Factory {
           project: project.id,
           workflow: command.workflow as WorkflowName,
           prompt: command.instructions,
-        });
+        }, { url: issueUrl, from: named });
       } catch (error) {
         const reason = this.#secrets.redactAll(errorMessage(error));
         const detail = `the launch was refused: ${reason}`;
@@ -4200,8 +4212,11 @@ export class Factory {
    * Session is recorded: an Import root denial, an unusable archive or a clone
    * that fails is a `400` on the launch request and leaves no Session, no
    * Sandbox and no leftover upload behind.
+   *
+   * `origin` is the issue a mention was written on: the prompt is then what its
+   * author asked for, and the issue itself is fetched beside it.
    */
-  async launch(request: LaunchSessionRequest): Promise<Session> {
+  async launch(request: LaunchSessionRequest, origin: IssueOrigin | null = null): Promise<Session> {
     if (this.#closed) throw conflict("shutting_down", "the Factory is shutting down and cannot launch a Session");
     // The disk guard (ticket 14): while free space is below the threshold the
     // guard has paused every Session and a new launch is refused, so a Factory
@@ -4259,6 +4274,15 @@ export class Factory {
       );
     }
 
+    // Whose issues are instructions rather than untrusted data: the Project's
+    // Allowlist, and the bot itself (a planner Session's issues were reviewed
+    // and approved before it created them).
+    const trustsIssueAuthor = (author: string): boolean =>
+      isAllowlisted(author, [
+        ...(project?.allowlist ?? []),
+        ...(resolvedIdentity === null ? [] : [resolvedIdentity.login]),
+      ]);
+
     // An epic run (ticket 33): the launch's `epic` names the GitHub label
     // `epic/<slug>` whose open issues this Session runs. The Workflow, the
     // label, the Project's repository and the Git identity are checked first;
@@ -4295,6 +4319,7 @@ export class Factory {
         );
       }
       epic = await this.#readEpic(parsedEpic, repoRef, resolvedIdentity.token);
+      epic.issues = epic.issues.map((entry) => ({ ...entry, trusted: trustsIssueAuthor(entry.author) }));
     }
 
     // The Secrets the Operator grants to this Session, checked before anything
@@ -4384,11 +4409,27 @@ export class Factory {
     // Session's identity token — and becomes the task prompt. A prompt that
     // merely mentions an issue is a task, not a reference. A fetch that fails
     // is an error here, before anything is created.
-    const issueReference = parseIssueReference(request.prompt, { repo: project?.repo ?? null });
+    const issueReference = parseIssueReference(origin?.url ?? request.prompt, { repo: project?.repo ?? null });
     let prompt = request.prompt;
     if (issueReference !== null) {
-      prompt = composeIssuePrompt(await this.#fetchIssue(issueReference, resolvedIdentity));
+      const text = await this.#fetchIssue(issueReference, resolvedIdentity);
+      prompt = composeIssuePrompt(text, {
+        trusted: trustsIssueAuthor(text.author),
+        ...(origin === null ? {} : { instructions: { from: origin.from, text: request.prompt } }),
+      });
     }
+    // A Session started from an issue delivers it as one pull request when it
+    // can: its Workflow has that phase, it acts as a Git identity, and its
+    // Sandbox is a clone of the repository the issue is in.
+    const delivers =
+      issueReference !== null &&
+      epic === null &&
+      workflow.deliversIssue === true &&
+      resolvedIdentity !== null &&
+      resolvedIdentity.token !== null &&
+      source?.kind === "clone" &&
+      isCloneOf(source.url, issueReference);
+    let issue: SessionIssue | null = null;
 
     // The Session's `/skills` view holds every skill any Slot was given: the
     // launch's own skills and each Slot's definition defaults (or binding
@@ -4414,7 +4455,7 @@ export class Factory {
             token: resolvedIdentity.token,
           });
     try {
-      createSandbox(
+      const sandbox = createSandbox(
         {
           root: sandboxStoreRoot(this.#home, sessionId),
           source: this.#sandboxSourceOf(source),
@@ -4423,6 +4464,23 @@ export class Factory {
         },
         { log: this.#log, derivedPaths: derivedPathsForSlots(slots) },
       );
+      if (epic !== null || (delivers && issueReference !== null)) {
+        // The branch the pull requests go into: the one the clone was asked
+        // for, else the repository's default, which a fresh clone is on.
+        const baseBranch =
+          (source?.kind === "clone" ? source.branch : undefined) ??
+          clonedBranch(sandbox.lowersOf(sandbox.stack().reverse()));
+        if (epic !== null && baseBranch !== null) epic.baseBranch = baseBranch;
+        if (delivers && issueReference !== null) {
+          if (baseBranch === null) {
+            throw invalid(
+              `the clone of ${source.url} is on no branch, so there is nothing a pull request for ` +
+                `${issueReference.url} could go into: name the Project's base branch`,
+            );
+          }
+          issue = sessionIssueOf(issueReference, sessionId, baseBranch);
+        }
+      }
       // The Session's `/skills` view: one copy of each chosen skill in
       // `<home>/sessions/<sessionId>/skills`, bound read-only into every
       // Agent's Container at `/skills` (ticket 10).
@@ -4455,6 +4513,7 @@ export class Factory {
         limits,
         tokenBudget,
         epic,
+        issue,
       });
       for (const binding of bindings) {
         this.#store.createAgent({
@@ -4480,6 +4539,7 @@ export class Factory {
         `${project === null ? "" : `, project ${project.id}`}` +
         `${identity === null ? "" : `, identity ${identity.id}`}` +
         `${issueReference === null ? "" : `, prompt from ${issueReference.url}`}` +
+        `${issue === null ? "" : `, delivered from ${issue.branch} into ${issue.baseBranch}`}` +
         `${epic === null ? "" : `, epic ${epic.label} (${epic.issues.length} open issue${epic.issues.length === 1 ? "" : "s"})`}` +
         `${grants.length === 0 ? "" : `, Secrets granted: ${grants.join(", ")}`}` +
         `${verifiedSkills.length === 0 ? "" : `, skills: ${verifiedSkills.map((skill) => skill.name).join(", ")}`}` +
@@ -5432,7 +5492,7 @@ export class Factory {
       this.#checkStopped(running);
       // Nothing of a previous run's per-Agent caches may survive into this one.
       caches.discardAgents();
-      const rootScope = newRunScope(null, workflow, running.slots, workflow.initialData(), row.prompt);
+      const rootScope = newRunScope(null, workflow, running.slots, workflow.initialData(), row.prompt, row.issue);
       running.scopes.set(null, rootScope);
       // Each persistent Slot works in its own Overlay over the Sandbox stack
       // (a resumed Session re-attaches the same Overlay, upper directory
@@ -5733,6 +5793,7 @@ export class Factory {
     if (sandbox === null) throw new Error(`the Session ${sessionId} has no Sandbox store open`);
     return {
       epic: this.#epicHost(running, scope),
+      issue: scope.issue,
       options: running.options,
       limits: this.#limitsOf(running),
       log: (line) => this.#log(`session ${sessionId}${scope.id === null ? "" : `: ${scope.id}`}: ${line}`),
@@ -6359,7 +6420,7 @@ export class Factory {
     return ids.map((id) => {
       const record = running.subagents.find((entry) => entry.id === id);
       if (record === undefined) throw new Error(`the Subagent ${id} disappeared from the Session`);
-      return outcomeOfSubagent(record, readConflictReport(this.#home, running.id, id));
+      return this.#outcomeOf(running.id, record);
     });
   }
 
@@ -6431,7 +6492,15 @@ export class Factory {
           record.parent === scope.id &&
           (record.status === "completed" || record.status === "failed" || record.status === "aborted"),
       )
-      .map((record) => outcomeOfSubagent(record, readConflictReport(this.#home, running.id, record.id)));
+      .map((record) => this.#outcomeOf(running.id, record));
+  }
+
+  #outcomeOf(sessionId: string, record: Subagent): SubagentOutcome {
+    return outcomeOfSubagent(
+      record,
+      readConflictReport(this.#home, sessionId, record.id),
+      this.#store.getBindingForAgent(sessionId, agentKeyOf(record.id, "worker"), "pr"),
+    );
   }
 
   /**
@@ -6577,7 +6646,7 @@ export class Factory {
       this.#log(`session ${sessionId}: Subagent ${id} failed: ${bindingFailure}`);
       return;
     }
-    const scope = newRunScope(id, childWorkflow, slots, childWorkflow.initialData(), brief);
+    const scope = newRunScope(id, childWorkflow, slots, childWorkflow.initialData(), brief, request.issue ?? null);
     running.scopes.set(id, scope);
     const effects = this.#scopeEffects(running, scope);
     // The child Workflow's Slots as this Session's options select them (ticket
@@ -7222,7 +7291,7 @@ export class Factory {
     }).filter((tool) => allowed.has(tool.name));
     const toolSeat: ControlToolSeat = {
       role,
-      has: { epic: effects.epic.graph() !== null, "git-identity": running.identityId !== null },
+      has: { epic: effects.epic.graph() !== null, issue: effects.issue !== null, "git-identity": running.identityId !== null },
     };
     const workflowTools = offeredControlTools(workflow.controlTools, toolSeat);
     const watchTools = offeredControlTools([watchControlTool()], toolSeat);

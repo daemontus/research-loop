@@ -166,6 +166,7 @@ function fakeHost(options: {
         // A snapshot: the Workflow mutates its own data as it goes.
         plans.push(plan === null ? null : (JSON.parse(JSON.stringify(plan)) as Plan));
       },
+      issue: null,
       saveIssueSet: async () => {},
       epic: { graph: () => null, validateStart: () => null, bindingOf: () => null },
     },
@@ -963,7 +964,7 @@ test("the control-tool binder refuses illegal moves in the planned one-shot stat
     planOf([{ id: "t1", status: "done" }, { id: "t2", status: "in_progress" }, { id: "t3", status: "pending" }], "approved"),
   );
   let callsInTurn = 1;
-  const tools = bindControlTools(offeredControlTools(PLANNED_ONE_SHOT_CONTROL_TOOLS, { role: "worker", has: { epic: false, "git-identity": false } }), {
+  const tools = bindControlTools(offeredControlTools(PLANNED_ONE_SHOT_CONTROL_TOOLS, { role: "worker", has: { epic: false, issue: false, "git-identity": false } }), {
     slot: "worker",
     state,
     toolCallsInCurrentTurn: () => callsInTurn,
@@ -1112,6 +1113,7 @@ test("the planned one-shot Workflow is registered, its Slots are the one-shot's,
       [PROPOSE_PLAN_AMENDMENT, ["worker"]],
       [APPROVE_AMENDMENT, ["reviewer"]],
       [REJECT_AMENDMENT, ["reviewer"]],
+      ["finish_issue", ["worker"]],
     ],
   );
 });

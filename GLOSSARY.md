@@ -65,7 +65,7 @@ An ordered list of tasks with acceptance criteria that a worker proposes and a r
 _Avoid_: todo list, roadmap
 
 **Final approval**:
-The **Operator**'s sign-off that ends a local **Session**.
+The **Operator**'s sign-off that ends a local **Session**. In a **Session** started from an issue, merging or closing its pull request is that sign-off.
 _Avoid_: human review, gate
 
 ### Sandboxes

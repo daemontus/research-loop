@@ -158,6 +158,7 @@ function fakeHost(handoffs: Record<string, Handoff>): Recorded {
       return { ok: true, name: proposal.name, description: "a skill" };
     },
     savePlan: async () => {},
+    issue: null,
     saveIssueSet: async () => {},
     epic: { graph: () => null, validateStart: () => null, bindingOf: () => null },
     skillLookup: () => ({ library: null, inSession: false }),
@@ -320,6 +321,7 @@ function probeHostMembers(): Record<string, unknown> {
     deleteNotes: async () => {},
     installSkill: async (proposal: SkillProposal): Promise<SkillInstallOutcome> => ({ ok: false, error: proposal.name }),
     savePlan: async () => {},
+    issue: null,
     saveIssueSet: async () => {},
     epic: { graph: () => null, validateStart: () => null, bindingOf: () => null },
     skillLookup: () => ({ library: null, inSession: false }),

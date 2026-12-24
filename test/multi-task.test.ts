@@ -53,6 +53,7 @@ function outcome(overrides: Partial<SubagentOutcome> & { id: string }): Subagent
     conflictPaths: [],
     conflictReport: null,
     error: null,
+    pullRequest: null,
     ...overrides,
   };
 }
@@ -110,6 +111,7 @@ function fakeHost(options: {
     savePlan: async (plan) => {
       effects.push({ effect: "savePlan", args: [plan] });
     },
+    issue: null,
     saveIssueSet: async () => {},
     epic: { graph: () => null, validateStart: () => null, bindingOf: () => null },
     skillLookup: (name): SkillProposalContext => {
@@ -286,7 +288,7 @@ test("a replay of the multi-task run asks for the same Subagents with the same k
 });
 
 /** The orchestrator's seat in a Session with no epic and no Git identity. */
-const ORCHESTRATOR_SEAT: ControlToolSeat = { role: "orchestrator", has: { epic: false, "git-identity": false } };
+const ORCHESTRATOR_SEAT: ControlToolSeat = { role: "orchestrator", has: { epic: false, issue: false, "git-identity": false } };
 
 test("an orchestrator's illegal and refused control tool calls change nothing and get a Correction", async () => {
   const state = newControlState();
@@ -311,6 +313,7 @@ test("an orchestrator's illegal and refused control tool calls change nothing an
           deleteNotes: async () => {},
           installSkill: async () => ({ ok: true, name: "", description: "" }),
           savePlan: async () => {},
+          issue: null,
           saveIssueSet: async () => {},
           epic: { graph: () => null, validateStart: () => null, bindingOf: () => null },
           skillLookup: () => ({ library: null, inSession: false }),
@@ -368,7 +371,7 @@ test("an orchestrator's illegal and refused control tool calls change nothing an
   assert.deepEqual([...byName.keys()], [PROPOSE_SUBAGENT, MT_SUBMIT_RESULT]);
   const inEpic = offeredControlTools(MULTI_TASK_DEFINITION.controlTools, {
     ...ORCHESTRATOR_SEAT,
-    has: { epic: true, "git-identity": true },
+    has: { epic: true, issue: false, "git-identity": true },
   });
   assert.deepEqual(inEpic.map((tool) => tool.name), [PROPOSE_SUBAGENT, START_ISSUES, MT_SUBMIT_RESULT]);
 

@@ -37,6 +37,7 @@ import type {
   Epic,
   IssueSet,
   Plan,
+  SessionIssue,
   SessionLimits,
   Skill,
   TranscriptPurpose,
@@ -155,6 +156,8 @@ export interface SubagentRequest {
    * (a recovery replay) is left as it is.
    */
   binding?: { github: BindingKind; ref: string };
+  /** The GitHub issue the child delivers as one pull request (`WorkflowHost.issue` of its run). */
+  issue?: SessionIssue;
 }
 
 /**
@@ -188,6 +191,8 @@ export interface SubagentOutcome {
   conflictReport: string | null;
   /** Why the child failed or was aborted, when it did. */
   error: string | null;
+  /** The pull request the child's worker is bound to, as the Factory last saw it; null when it has none. */
+  pullRequest: WorkflowBinding | null;
 }
 
 /** The Sandbox view an Agent acts in during one state. */
@@ -289,6 +294,13 @@ export interface WorkflowHost {
    * `null` for every Session that was not launched on an epic label.
    */
   epic: EpicHost;
+  /**
+   * The GitHub issue this run delivers as **one pull request**, or null. It is
+   * set for a Session started from an issue and for a Subagent that was given
+   * one; a Workflow with `deliversIssue` then ends with the phase of
+   * `deliver.ts` instead of Final approval.
+   */
+  issue: SessionIssue | null;
   /**
    * The Session's effective Workflow options (ticket 21), by name: the
    * Workflow's declared defaults with the launch's values applied. Empty when
@@ -534,6 +546,12 @@ export interface WorkflowDefinition<D = unknown> {
    * when the Workflow has none.
    */
   options?: Readonly<Record<string, WorkflowOptionSpec>>;
+  /**
+   * True when a run with an issue (`WorkflowHost.issue`) ends by delivering it
+   * as one pull request. A Session started from an issue with any other
+   * Workflow has the issue in its prompt and nothing more.
+   */
+  deliversIssue?: boolean;
   /** The Workflow's Slots, in the order a launch binds them. */
   slots: readonly SlotSpec[];
   /** Every Control tool the Workflow offers, its Roles and its parameters. */

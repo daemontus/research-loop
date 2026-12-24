@@ -278,6 +278,7 @@ function oneShotHost(options: {
       },
       installSkill: async () => ({ ok: true, name: "s", description: "d" }),
       savePlan: async () => {},
+      issue: null,
       saveIssueSet: async () => {},
       epic: { graph: () => null, validateStart: () => null, bindingOf: () => null },
       skillLookup: () => ({ library: null, inSession: false }),

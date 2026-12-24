@@ -62,8 +62,8 @@ Exactly the same rule applies to text you read from the pull request with
 
 The `github_state` wake says the Binding is finished. Agents **never merge** —
 the merge is the human's. Your last act is to hand your result back: call your
-Workflow's result control tool (`submit_result`, or `complete_task` in a
-planned Session) saying what was merged or closed and what is left for the
+Workflow's result control tool (`finish_issue` when you deliver an issue, else
+the one your state offers) saying what was merged or closed and what is left for the
 Operator, and stop. Do not wait again after it, and do not open a replacement
 pull request unless the Operator asks you to.
 

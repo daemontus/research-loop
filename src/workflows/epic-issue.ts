@@ -6,21 +6,17 @@
  * of its epic (`start_issues`), and it can also be launched on its own for a
  * single issue. One worker Agent and one reviewer Agent:
  *
- * 1. `issue_working` — the worker implements the issue in /sandbox, on a
- *    branch named `issue/<n>` cut from `origin/main` (so a blocker's merged
- *    pull request is already in it), commits on that branch and calls
+ * 1. `issue_working` — the worker implements the issue in /sandbox, on the
+ *    issue's own branch cut from the base branch as it is now (so a blocker's
+ *    merged pull request is already in it), commits there and calls
  *    `submit_result`.
  * 2. `issue_reviewing` — the worker's Overlay is frozen into a Checkpoint; the
  *    reviewer inspects a fresh Review view of it beside its Notes and calls
  *    `accept_result` or `request_result_changes`. A rejection is a review
  *    rejection (ticket 22) and sends the worker back with the required
  *    changes.
- * 3. `issue_pull_request` — the worker pushes its branch, opens exactly one
- *    pull request with `gh`, binds itself to it with `watch`, waits for the
- *    human to merge or close it (`wait { "for": ["github_state"] }`) and then
- *    calls `finish_issue`. The Workflow **refuses** `finish_issue` while the
- *    pull request's Binding is still open: nothing starts a dependent issue on
- *    an unmerged main.
+ * 3. `issue_pull_request` — the shared delivery phase (`deliver.ts`): one pull
+ *    request, watched until the human merges or closes it, then `finish_issue`.
  *
  * Three things it deliberately does **not** do:
  *
@@ -39,6 +35,15 @@ import { Type } from "typebox";
 
 import { resultFromHandoff } from "../notifications/content.ts";
 import type { ControlToolSpec, Handoff } from "../sessions/control-tools.ts";
+import type { SessionIssue } from "../schema.ts";
+import {
+  DELIVER_STATE,
+  deliverState,
+  deliveryReviewNote,
+  deliverySection,
+  finishIssueTool,
+  type DeliveryData,
+} from "./deliver.ts";
 import { stringListParam, stringParam, type OpeningMessage, type WorkflowDefinition } from "./index.ts";
 
 /** The epic-issue Workflow's name. */
@@ -51,7 +56,6 @@ export const MAX_ISSUE_ROUNDS = 25;
 export const ISSUE_SUBMIT_RESULT = "submit_result";
 export const ISSUE_ACCEPT_RESULT = "accept_result";
 export const ISSUE_REQUEST_RESULT_CHANGES = "request_result_changes";
-export const ISSUE_FINISH = "finish_issue";
 
 /** The branch an issue worker works on: `issue/<n>`. */
 export function issueBranchName(issueNumber: number): string {
@@ -64,9 +68,8 @@ export const EPIC_ISSUE_CONTROL_TOOLS: readonly ControlToolSpec[] = [
     name: ISSUE_SUBMIT_RESULT,
     label: "Submit Issue Work",
     description:
-      "Hand your work on this issue to your reviewer. The work must be committed on the issue's branch " +
-      "(`issue/<n>`, cut from `origin/main`) in /sandbox. It ends your turn; the reviewer inspects the work and " +
-      "accepts it or asks for changes.",
+      "Hand your work on this issue to your reviewer. The work must be committed on the issue's branch in " +
+      "/sandbox. It ends your turn; the reviewer inspects the work and accepts it or asks for changes.",
     roles: ["worker"],
     parameters: Type.Object({
       summary: Type.String({ description: "One line: what the issue's change is." }),
@@ -108,36 +111,16 @@ export const EPIC_ISSUE_CONTROL_TOOLS: readonly ControlToolSpec[] = [
     }),
     accepted: "Work accepted. The worker now pushes the branch and opens the pull request.",
   },
-  {
-    name: ISSUE_FINISH,
-    label: "Finish Issue",
-    description:
-      "Hand the issue's result back once your pull request was merged or closed. Call it only when you have been " +
-      "woken that the pull request is merged or closed: the Factory refuses it while the pull request is still " +
-      "open. Say what was merged (or what was done before it was closed) and what is left for the Operator. " +
-      "Agents never merge a pull request: the human does.",
-    roles: ["worker"],
-    parameters: Type.Object({
-      summary: Type.String({ description: "One line: what the pull request did." }),
-      report: Type.String({
-        description:
-          "The issue's number and pull request URL, what was merged or closed, how it was verified, and what is " +
-          "left for the Operator.",
-      }),
-      artifacts: Type.Optional(
-        Type.Array(Type.String(), { description: "Paths of the files the change touches, relative to /sandbox." }),
-      ),
-    }),
-    accepted: "The issue's result is handed back to the orchestrator. End your turn.",
-  },
+  finishIssueTool,
 ];
 
 /** The message that starts the worker's first phase. */
-export function issueTaskMessage(prompt: string): string {
+export function issueTaskMessage(prompt: string, issue: SessionIssue | null = null): string {
   return [
     "## Task",
     prompt,
     "",
+    ...(issue === null ? [] : [deliverySection(issue), ""]),
     `Carry out the issue in /sandbox, commit the work on the issue's branch, then call ${ISSUE_SUBMIT_RESULT} with ` +
       "your summary, report and artifacts.",
   ].join("\n");
@@ -163,7 +146,12 @@ export function issueChangesRequestedMessage(handoff: Handoff): string {
 }
 
 /** The message that gives the reviewer the issue and the worker's submission. */
-export function issueReviewerMessage(prompt: string, handoff: Handoff, round: number): string {
+export function issueReviewerMessage(
+  prompt: string,
+  handoff: Handoff,
+  round: number,
+  issue: SessionIssue | null = null,
+): string {
   const summary = typeof handoff.params.summary === "string" ? handoff.params.summary : "";
   const report = typeof handoff.params.report === "string" ? handoff.params.report : "";
   const artifacts = stringListParam(handoff.params.artifacts);
@@ -178,42 +166,14 @@ export function issueReviewerMessage(prompt: string, handoff: Handoff, round: nu
     "",
     `- Artifacts: ${artifacts.length === 0 ? "(none given)" : artifacts.join(", ")}`,
     "",
+    ...(issue === null ? [] : [deliveryReviewNote(issue), ""]),
     `Inspect the work in /sandbox (it is the Checkpoint as the worker left it; you cannot change it) and call ` +
       `${ISSUE_ACCEPT_RESULT} or ${ISSUE_REQUEST_RESULT_CHANGES}.`,
   ].join("\n");
 }
 
-/**
- * The message that opens the phase after the work was accepted: push the
- * branch, open exactly one pull request, bind yourself to it, wait for the
- * human to merge or close it, then call `finish_issue`.
- */
-export function issuePullRequestMessage(verdict: string | null, branch: string): string {
-  const lines = [
-    "## Your work on this issue was accepted" +
-      `${verdict === null || verdict === "" ? "" : ` — your reviewer said: ${verdict}`}`,
-    "",
-    "Now deliver it as **one** pull request, and stay bound to it until the human merges or closes it:",
-    "",
-    `1. Push your branch \`${branch}\`: \`git push -u origin ${branch}\`.`,
-    `2. Open exactly one pull request from it into \`main\`: ` +
-      `\`gh pr create --base main --head ${branch} --title "<title>" --body "<body>"\`. It prints the pull ` +
-      "request's URL — keep it.",
-    `3. Bind yourself to it: \`watch { "github": "pr", "ref": "<the pull request's URL>" }\`. The Factory then ` +
-      "watches it for you: comments, reviews and CI results reach you as wake messages.",
-    '4. Wait for the merge: `wait { "for": ["github_state"] }`. It uses no tokens and no Provider slot, so ' +
-      "waiting costs nothing — do not poll the pull request with `bash` or `sleep`.",
-    `5. When you are woken that the pull request was merged or closed, call ${ISSUE_FINISH} with a summary and a ` +
-      "report naming the pull request URL and what happened to it.",
-    "",
-    "**Agents never merge a pull request.** The merge is the human's, and the Factory has no code path that " +
-      `merges one; the Factory refuses ${ISSUE_FINISH} while your pull request is still open.`,
-  ];
-  return lines.join("\n");
-}
-
 /** What a transition carries from one state to the next: rebuilt by replaying the transitions. */
-interface EpicIssueData {
+interface EpicIssueData extends DeliveryData {
   /** How the worker's next visit to `issue_working` opens. */
   opening: "task" | "changes-requested";
   /** How many `submit_result` calls were accepted (one Checkpoint per round). */
@@ -221,18 +181,14 @@ interface EpicIssueData {
   changes: Handoff | null;
   submission: Handoff | null;
   checkpointId: string | null;
-  /** The reviewer's verdict on the accepted work. */
-  verdict: string | null;
-  /** The worker's `finish_issue` handoff: the issue's result. */
-  finish: Handoff | null;
 }
 
 /** The worker's opening for its current visit to `issue_working`. */
-function workingOpening(data: EpicIssueData, prompt: string): OpeningMessage {
+function workingOpening(data: EpicIssueData, prompt: string, issue: SessionIssue | null): OpeningMessage {
   if (data.opening === "changes-requested" && data.changes !== null) {
     return { purpose: "changes-requested", text: issueChangesRequestedMessage(data.changes) };
   }
-  return { purpose: "issue-task", text: issueTaskMessage(prompt) };
+  return { purpose: "issue-task", text: issueTaskMessage(prompt, issue) };
 }
 
 /** The `epic-issue` Workflow: one issue, one pull request, bound until merged or closed. */
@@ -242,6 +198,7 @@ export const EPIC_ISSUE_DEFINITION: WorkflowDefinition<EpicIssueData> = {
     "Epic issue: a worker implements one GitHub issue on a branch, its reviewer accepts the work, then the worker " +
     "opens one pull request, stays bound to it and finishes when the human merges or closes it. Nothing merges " +
     "automatically.",
+  deliversIssue: true,
   slots: [
     { id: "worker", role: "worker", name: "Issue worker", overlay: "persistent" },
     { id: "reviewer", role: "reviewer", name: "Reviewer", overlay: "scratch", notes: "reviewer" },
@@ -265,7 +222,7 @@ export const EPIC_ISSUE_DEFINITION: WorkflowDefinition<EpicIssueData> = {
       kind: "agent",
       slot: "worker",
       legal: [ISSUE_SUBMIT_RESULT],
-      opening: ({ data, prompt }) => workingOpening(data, prompt),
+      opening: ({ data, prompt, host }) => workingOpening(data, prompt, host.issue),
       transition: async ({ data, handoff, host }) => {
         data.submits += 1;
         // Freeze the worker's Overlay into a Checkpoint for the reviewer's
@@ -288,16 +245,16 @@ export const EPIC_ISSUE_DEFINITION: WorkflowDefinition<EpicIssueData> = {
       // Every review round is a fresh Review view on the Checkpoint the worker
       // just submitted, beside the reviewer's persistent Notes.
       view: (data) => ({ kind: "review", checkpoint: data.checkpointId as string, notes: "reviewer" }),
-      opening: ({ data, prompt, visit }) => ({
+      opening: ({ data, prompt, visit, host }) => ({
         purpose: "review",
-        text: issueReviewerMessage(prompt, data.submission as Handoff, visit),
+        text: issueReviewerMessage(prompt, data.submission as Handoff, visit, host.issue),
       }),
       transition: async ({ data, handoff, host }) => {
         if (handoff.tool === ISSUE_ACCEPT_RESULT) {
           data.verdict = stringParam(handoff.params.feedback, "accepted");
           await host.deleteNotes("reviewer");
           host.log(`the reviewer accepted the issue's work: ${data.verdict}`);
-          return "issue_pull_request";
+          return DELIVER_STATE;
         }
         // The Workflow's own guard on one review loop, for a Session with no
         // review-rejection limit of its own (ticket 22): a Session that set
@@ -311,43 +268,7 @@ export const EPIC_ISSUE_DEFINITION: WorkflowDefinition<EpicIssueData> = {
         return "issue_working";
       },
     },
-    issue_pull_request: {
-      kind: "agent",
-      slot: "worker",
-      legal: [ISSUE_FINISH],
-      opening: ({ data, prompt }) => ({
-        purpose: "issue-pull-request",
-        text: issuePullRequestMessage(data.verdict, issueBranchOfPrompt(prompt)),
-      }),
-      validate: (tool, _params, context) => {
-        if (tool !== ISSUE_FINISH) return null;
-        const pr = context.host.epic.bindingOf("worker", "pr");
-        if (pr === null) {
-          return (
-            "you hold no pull request: push your branch, open exactly one pull request with `gh pr create`, and " +
-            `bind yourself to it with \`watch { "github": "pr", "ref": "<the pull request's URL>" }\` before ` +
-            `${ISSUE_FINISH}.`
-          );
-        }
-        if (pr.state === "open") {
-          return (
-            `the pull request ${pr.url} is still open. The human merges pull requests — the Factory never does — and ` +
-            `this issue is not finished until it is merged or closed. Wait for it with ` +
-            `\`wait { "for": ["github_state"] }\`; you are woken when it is merged or closed.`
-          );
-        }
-        return null;
-      },
-      transition: ({ data, handoff, host }) => {
-        data.finish = handoff;
-        const pr = host.epic.bindingOf("worker", "pr");
-        host.log(
-          `the issue's pull request${pr === null ? "" : ` ${pr.url}`} is ${pr?.state ?? "finished"}` +
-            `${pr !== null && pr.state === "closed" ? " without being merged" : ""}`,
-        );
-        return "completed";
-      },
-    },
+    issue_pull_request: deliverState("worker"),
     awaiting_final_approval: {
       kind: "final-approval",
       log: "awaiting Final approval",
@@ -363,15 +284,3 @@ export const EPIC_ISSUE_DEFINITION: WorkflowDefinition<EpicIssueData> = {
     aborted: { kind: "terminal", outcome: "aborted" },
   },
 };
-
-/**
- * The branch an issue worker works on, read from the brief (its prompt): the
- * `issue/<n>` the brief names, else the issue's number in `issue #<n>`, else
- * `issue/1`. It is only used for the words of the `issue_pull_request` opening;
- * the brief itself names the branch the worker was told to cut.
- */
-export function issueBranchOfPrompt(brief: string): string {
-  const match = /`issue\/(\d+)`/.exec(brief) ?? /issue #(\d+)/i.exec(brief);
-  const number = match === null ? Number.NaN : Number.parseInt(match[1] as string, 10);
-  return issueBranchName(Number.isFinite(number) && number > 0 ? number : 1);
-}

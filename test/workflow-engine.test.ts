@@ -194,6 +194,7 @@ function fakeHost(options: {
       savePlan: async (plan) => {
         effects.push({ effect: "savePlan", args: [plan] });
       },
+      issue: null,
       saveIssueSet: async () => {},
       epic: { graph: () => null, validateStart: () => null, bindingOf: () => null },
       skillLookup: (name) => {
@@ -460,7 +461,7 @@ test("the control-tool binder refuses every illegal move with a Correction: tool
   state.legal = ["build_done"];
   let callsInTurn = 1;
   let validated: Array<{ tool: string; params: Record<string, unknown> }> = [];
-  const tools = bindControlTools(offeredControlTools(PROBE_TOOLS, { role: "worker", has: { epic: false, "git-identity": false } }), {
+  const tools = bindControlTools(offeredControlTools(PROBE_TOOLS, { role: "worker", has: { epic: false, issue: false, "git-identity": false } }), {
     slot: "builder",
     state,
     toolCallsInCurrentTurn: () => callsInTurn,
@@ -664,7 +665,7 @@ test("the registry holds the built-in Workflows and agrees with the API schema's
   assert.equal(withProbe.get("probe"), probeWorkflow);
 });
 
-test("ONE_SHOT_CONTROL_TOOLS declares the six control tools with their Roles", () => {
+test("ONE_SHOT_CONTROL_TOOLS declares the six control tools and the delivery's with their Roles", () => {
   assert.deepEqual(
     ONE_SHOT_CONTROL_TOOLS.map((tool) => [tool.name, [...tool.roles]]),
     [
@@ -674,6 +675,7 @@ test("ONE_SHOT_CONTROL_TOOLS declares the six control tools with their Roles", (
       [PROPOSE_SKILL_INSTALL, ["worker"]],
       [APPROVE_SKILL_INSTALL, ["reviewer"]],
       [REJECT_SKILL_INSTALL, ["reviewer"]],
+      ["finish_issue", ["worker"]],
     ],
   );
 });
