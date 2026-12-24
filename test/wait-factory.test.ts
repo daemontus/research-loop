@@ -29,7 +29,8 @@ import { FAUX_SCRIPT_ENV, FAUX_TRACE_ENV } from "../src/models/faux.ts";
 import { EventBus, WAIT_EVENT_KINDS, newWaitId } from "../src/sessions/bus.ts";
 import { bindControlTools, newControlState } from "../src/sessions/control-tools.ts";
 import { systemPromptFor, waitingSection } from "../src/sessions/environment-prompt.ts";
-import { Factory, inspectPhase } from "../src/sessions/manager.ts";
+import { Factory } from "../src/sessions/manager.ts";
+import { inspectPhase } from "../src/sessions/phase.ts";
 import {
   MAX_WAIT_TIMEOUT_MS,
   WAIT_TOOL_NAME,

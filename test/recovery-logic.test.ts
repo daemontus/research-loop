@@ -13,7 +13,7 @@ import { test } from "node:test";
 import type { AssistantMessage, Message, ToolResultMessage } from "@earendil-works/pi-ai";
 
 import type { TranscriptPurpose, TranscriptSource } from "../src/schema.ts";
-import { inspectPhase, interruptedToolResult, openToolCalls } from "../src/sessions/manager.ts";
+import { inspectPhase, interruptedToolResult, openToolCalls } from "../src/sessions/phase.ts";
 import type { TranscriptEntry } from "../src/schema.ts";
 
 let seq = 0;
