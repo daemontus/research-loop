@@ -40,6 +40,7 @@ import { Factory } from "../src/sessions/manager.ts";
 import type { ControlToolSpec } from "../src/sessions/control-tools.ts";
 import type { WorkflowDefinition } from "../src/workflows/types.ts";
 import { removeTestHome, waitFor } from "./helpers/daemon.ts";
+import { THIRD_REQUEST_OVER, measureOpening, windowAbove } from "./helpers/opening-size.ts";
 
 function tempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -63,10 +64,12 @@ const fakeRuntime: ContainerRuntime = {
   removeSessionContainers: async () => [],
 };
 
-/** The pinned window: a 7 000-token prompt budget (8 000 minus a 1 000-token output reserve). */
-const CONTEXT_WINDOW = 8000;
-const MAX_OUTPUT = 1000;
-const PROMPT_BUDGET = CONTEXT_WINDOW - MAX_OUTPUT;
+/** The pinned window: the measured opening request plus room for the first long turn, not for the second. */
+const OPENING = await measureOpening();
+const { contextWindow: CONTEXT_WINDOW, maxTokens: MAX_OUTPUT, promptBudget: PROMPT_BUDGET } = windowAbove(
+  OPENING,
+  THIRD_REQUEST_OVER,
+);
 
 /**
  * The script: a long text turn (so the nudge makes the second request cross
@@ -145,7 +148,7 @@ async function closeHarness(t: { after: (fn: () => void | Promise<void>) => void
   });
 }
 
-/** Price faux/m1 and pin its context window: prompt budget 7 000. */
+/** Price faux/m1 and pin its context window: the measured prompt budget. */
 function pinFauxModel(factory: Factory, pin: { contextWindow?: number; maxTokens?: number } = {}): void {
   factory.providers.ensureBuiltinProviders();
   factory.providers.putModel("faux", "m1", {
@@ -377,7 +380,7 @@ test("a Session crossing the threshold compacts with threshold-summary: the note
   );
   assert.equal(done.status, "completed", `the Session failed: ${done.error ?? ""}\n${h.logs.join("\n")}`);
 
-  // One compaction: the third request crossed the 7 000-token budget.
+  // One compaction: the third request crossed the budget.
   const compactions = h.factory.compactions(launched.id, "worker");
   assert.equal(compactions.length, 1, `compactions: ${JSON.stringify(compactions)}`);
   const first = compactions[0]!;
@@ -519,11 +522,10 @@ test("a compaction model's usage counts towards the Session's token budget", asy
 
 test("a context over the budget but below X% is left unchanged with no compaction-model call, and the log says so", async (t) => {
   const dir = tempDir("pat-a-mat-threshold-below-");
-  // Window 6 000, output cap 1 000 -> prompt budget 5 000. X = 99% -> 5 940.
-  // The worker's second request is ~5 500 tokens: over the budget, under X%.
-  // (The padding was 5 700 characters until ticket 31: the system prompt grew
-  // by the `watch` control tool and the GitHub wait kinds, ~300 tokens, which
-  // put this fixture over the 99% mark. The bounds are unchanged.)
+  // The worker's second request is about 1 200 tokens over the opening. The
+  // budget is 600 over it and 99% of the window about 1 550 over it, so that
+  // request is over the budget and under X%.
+  const pin = windowAbove(OPENING, 600);
   const h = harness(dir, {
     script: {
       agents: {
@@ -540,7 +542,7 @@ test("a context over the budget but below X% is left unchanged with no compactio
     },
   });
   await closeHarness(t, h, dir);
-  pinFauxModel(h.factory, { contextWindow: 6000, maxTokens: 1000 });
+  pinFauxModel(h.factory, pin);
   const launched = await h.factory.launch({
     prompt: "Do the task.",
     model: "faux/m1",
@@ -565,12 +567,12 @@ test("a context over the budget but below X% is left unchanged with no compactio
   const entry = compactions[0]!;
   assert.equal(entry.strategy, "threshold-summary");
   assert.equal(entry.compactionModel, "faux/m1");
-  assert.equal(entry.budget, 5000);
-  assert.ok(entry.tokensBefore > 5000, `${entry.tokensBefore} is over the budget`);
-  assert.ok(entry.tokensBefore < 5940, `${entry.tokensBefore} is below 99% of the 6 000-token window`);
+  assert.equal(entry.budget, pin.promptBudget);
+  assert.ok(entry.tokensBefore > pin.promptBudget, `${entry.tokensBefore} is over the budget`);
+  assert.ok(entry.tokensBefore < 0.99 * pin.contextWindow, `${entry.tokensBefore} is below 99% of the window`);
   assert.equal(entry.tokensAfter, entry.tokensBefore, "the context was left unchanged");
   assert.equal(entry.overBudget, true, "the request went out over the budget anyway");
-  assert.match(entry.notes ?? "", /^below the 99% threshold \(\d+ of 6000 tokens\): the context was left unchanged$/);
+  assert.match(entry.notes ?? "", new RegExp(`^below the 99% threshold \\(\\d+ of ${pin.contextWindow} tokens\\): the context was left unchanged$`));
   // No model call: no cost, no usage key, no usage row, no compaction-model request.
   assert.equal(entry.costMicros, null);
   assert.equal(entry.usageKey, null);
@@ -686,39 +688,43 @@ test("a child Workflow's Slot inherits the Session's compaction binding, options
     },
   } as unknown as WorkflowDefinition<never>;
 
-  const h = harness(dir, {
-    workflows: [child],
-    script: {
-      agents: {
-        orchestrator: [
-          {
-            toolCalls: [
-              { name: "propose_subagent", arguments: { workflow: "threshold-child", brief: "review the draft" } },
-            ],
-          },
-          {
-            toolCalls: [
-              { name: "submit_result", arguments: { summary: "child ran", report: "The threshold child ran." } },
-            ],
-          },
+  const agents = {
+    orchestrator: [
+      {
+        toolCalls: [
+          { name: "propose_subagent", arguments: { workflow: "threshold-child", brief: "review the draft" } },
         ],
-        reviewer: [{ toolCalls: [{ name: "accept_result", arguments: { feedback: "ok" } }] }],
-        // The Session's reviewer binding carries threshold-summary; the root
-        // reviewer opens with it, so its compaction model needs turns too.
-        "reviewer:compaction": [{ text: "ROOT REVIEWER SUMMARY", usage: { input: 400, output: 50 } }],
-        "sa-1.writer": [{ toolCalls: [{ name: "writer_done", arguments: { note: "draft ready" } }] }],
-        // The child's critic inherits the Session's reviewer binding by Role:
-        // its first turn is a long text (so the second request is over budget).
-        "sa-1.critic": [
-          { text: "Critique. " + "c".repeat(8000), usage: { input: 100, output: 20 } },
-          { toolCalls: [{ name: "critic_ok", arguments: { verdict: "good" } }], usage: { input: 120, output: 30 } },
-        ],
-        "sa-1.critic:compaction": [{ text: "CHILD CRITIC SUMMARY", usage: { input: 400, output: 50 } }],
       },
-    },
-  });
+      {
+        toolCalls: [
+          { name: "submit_result", arguments: { summary: "child ran", report: "The threshold child ran." } },
+        ],
+      },
+    ],
+    reviewer: [{ toolCalls: [{ name: "accept_result", arguments: { feedback: "ok" } }] }],
+    // The Session's reviewer binding carries threshold-summary; the root
+    // reviewer opens with it, so its compaction model needs turns too.
+    "reviewer:compaction": [{ text: "ROOT REVIEWER SUMMARY", usage: { input: 400, output: 50 } }],
+    "sa-1.writer": [{ toolCalls: [{ name: "writer_done", arguments: { note: "draft ready" } }] }],
+    // The child's critic inherits the Session's reviewer binding by Role:
+    // its first turn is a long text (so the second request is over budget).
+    "sa-1.critic": [
+      { text: "Critique. " + "c".repeat(8000), usage: { input: 100, output: 20 } },
+      { toolCalls: [{ name: "critic_ok", arguments: { verdict: "good" } }], usage: { input: 120, output: 30 } },
+    ],
+    "sa-1.critic:compaction": [{ text: "CHILD CRITIC SUMMARY", usage: { input: 400, output: 50 } }],
+  };
+  const h = harness(dir, { workflows: [child], script: { agents } });
   await closeHarness(t, h, dir);
-  pinFauxModel(h.factory, { contextWindow: 6000, maxTokens: 1000 });
+  // The critic's second request carries its 8 000-character turn: it is over.
+  const criticOpening = await measureOpening({
+    agent: "sa-1.critic",
+    workflow: "multi-task",
+    prompt: "Run the child.",
+    workflows: [child],
+    script: { ...agents, "sa-1.critic": [agents["sa-1.critic"][1]] },
+  });
+  pinFauxModel(h.factory, windowAbove(criticOpening, 1000));
   const launched = await h.factory.launch({
     prompt: "Run the child.",
     model: "faux/m1",

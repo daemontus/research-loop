@@ -46,6 +46,7 @@ import { FactoryStore, type SessionRow } from "../src/daemon/store.ts";
 import { FactoryError } from "../src/errors.ts";
 import { Factory } from "../src/sessions/manager.ts";
 import { removeTestHome, waitFor } from "./helpers/daemon.ts";
+import { THIRD_REQUEST_OVER, measureOpening, windowAbove } from "./helpers/opening-size.ts";
 
 function tempDir(prefix: string): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -69,10 +70,11 @@ const fakeRuntime: ContainerRuntime = {
   removeSessionContainers: async () => [],
 };
 
-/** The pinned window: a 7 000-token prompt budget (8 000 minus a 1 000-token output reserve). */
-const CONTEXT_WINDOW = 8000;
-const MAX_OUTPUT = 1000;
-const PROMPT_BUDGET = CONTEXT_WINDOW - MAX_OUTPUT;
+/** The pinned window: the measured opening request plus room for the first long turn, not for the second. */
+const { contextWindow: CONTEXT_WINDOW, maxTokens: MAX_OUTPUT, promptBudget: PROMPT_BUDGET } = windowAbove(
+  await measureOpening(),
+  THIRD_REQUEST_OVER,
+);
 
 const SENTINEL = "SENTINEL-OLD-HISTORY";
 const NOTE = "HANDOFF-NOTE the draft is done; call submit_result next";
@@ -81,7 +83,7 @@ const DRAFT_TWO = "Almost. " + "y".repeat(4000);
 
 /**
  * The script: two long text turns (so the third worker request is over the
- * 7 000-token budget), the submission, the reviewer's acceptance, and the note
+ * budget), the submission, the reviewer's acceptance, and the note
  * writer's own turn under `worker:compaction` — the Agent's own model.
  */
 function script(extra: Record<string, unknown> = {}): unknown {
@@ -139,7 +141,7 @@ async function closeHarness(t: { after: (fn: () => void | Promise<void>) => void
   });
 }
 
-/** Price faux/m1 and pin its context window: prompt budget 7 000. */
+/** Price faux/m1 and pin its context window: the measured prompt budget. */
 function pinFauxModel(factory: Factory): void {
   factory.providers.ensureBuiltinProviders();
   factory.providers.putModel("faux", "m1", {

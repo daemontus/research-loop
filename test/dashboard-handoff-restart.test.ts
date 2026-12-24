@@ -24,10 +24,14 @@ import { chromium } from "playwright";
 
 import type { Compaction } from "../src/schema.ts";
 import { completeSetup, getJson, putJson, startDaemonProcess } from "./helpers/daemon.ts";
+import { THIRD_REQUEST_OVER, measureOpening, windowAbove } from "./helpers/opening-size.ts";
 import { waitForStatus, writeScript } from "./helpers/session.ts";
 
-const CONTEXT_WINDOW = 8000;
-const MAX_OUTPUT = 1000;
+/** The window the third worker request does not fit, whatever length the prompts are. */
+const { contextWindow: CONTEXT_WINDOW, maxTokens: MAX_OUTPUT } = windowAbove(
+  await measureOpening(),
+  THIRD_REQUEST_OVER,
+);
 const NOTE = "HANDOFF-NOTE the draft is done; call submit_result next";
 
 function scriptFile(dir: string): string {
