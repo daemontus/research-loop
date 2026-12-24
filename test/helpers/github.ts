@@ -615,6 +615,17 @@ export async function startFakeGitHub(options: {
   });
   const comments: FakeGitHubComment[] = [];
   let nextCommentId = 9000;
+  /** What was posted on an issue or pull request; null when nothing was. */
+  const postedOn = (pathname: string): unknown => {
+    const match = /^\/repos\/([^/]+)\/([^/]+)\/issues\/(\d+)\/comments$/.exec(pathname);
+    if (match === null) return null;
+    const posted = comments.filter(
+      (entry) => entry.owner === match[1] && entry.repo === match[2] && entry.number === Number(match[3]),
+    );
+    return posted.length === 0
+      ? null
+      : posted.map((entry) => ({ id: entry.id, body: entry.body, user: { login: "pat-a-mat-bot" } }));
+  };
   const handle = (req: http.IncomingMessage, res: http.ServerResponse, rawBody: string): void => {
     const url = new URL(req.url ?? "/", "http://127.0.0.1");
     const authorization = req.headers.authorization ?? null;
@@ -642,7 +653,7 @@ export async function startFakeGitHub(options: {
       return;
     }
     if (method === "GET") {
-      const answer = answers.get(url.pathname) ?? emptyAnswer(url.pathname);
+      const answer = answers.get(url.pathname) ?? postedOn(url.pathname) ?? emptyAnswer(url.pathname);
       if (answer !== null) {
         res.writeHead(200, { "Content-Type": "application/json" });
         res.end(JSON.stringify(answer));
@@ -685,6 +696,19 @@ export async function startFakeGitHub(options: {
           html_url: `https://github.com/${owner}/${repo}/issues/${String(number)}#issuecomment-${String(comment.id)}`,
         }),
       );
+      return;
+    }
+    // PATCH /repos/<o>/<r>/issues/comments/<id>: a comment of ours is edited in place.
+    const editComment = /^\/repos\/([^/]+)\/([^/]+)\/issues\/comments\/(\d+)$/.exec(url.pathname);
+    if (editComment !== null && method === "PATCH") {
+      const comment = comments.find((entry) => entry.id === Number(editComment[3]));
+      if (comment === undefined) {
+        notFound(res);
+        return;
+      }
+      comment.body = (JSON.parse(rawBody) as { body: string }).body;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ id: comment.id, body: comment.body, user: { login: "pat-a-mat-bot" } }));
       return;
     }
     // GET /repos/<o>/<r>/pulls/<n>: a pull request (ticket 31).

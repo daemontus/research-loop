@@ -1218,3 +1218,17 @@ form.raise-budget button {
   overflow: auto;
   white-space: pre-wrap;
 }
+
+/* A question an Agent waits for: the one thing on the Session page that asks for something. */
+.question {
+  border: 1px solid color-mix(in srgb, var(--fg) 30%, transparent);
+  border-radius: 0.4rem;
+  padding: 0.2rem 0.9rem 0.9rem;
+  margin: 0 0 1rem;
+}
+
+/* An Agent's own text, with its line breaks. */
+.question-text {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

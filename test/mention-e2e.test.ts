@@ -142,6 +142,8 @@ test("an @mention command starts a bound Session, mentions on the bound issue an
     pulls: [{ number: 1, title: "Fix the widget", state: "open", merged: false, draft: false }],
   });
   t.after(() => fakeApi.close());
+  /** The comments but for the Session's own reports on its issue. */
+  const replies = () => fakeApi.comments.filter((comment) => !comment.body.startsWith("<!-- pat-a-mat:"));
   const eventsFile = path.join(dir, "events.jsonl");
 
   // The script: every turn is a control tool, so no Container ever starts.
@@ -383,7 +385,7 @@ test("an @mention command starts a bound Session, mentions on the bound issue an
   assert.equal((allSessions.body as { sessions: Session[] }).sessions.length, 1, "one Session only");
   const finalList = await getJson(api(`/api/bindings?sessionId=${session.id}`), daemon.token);
   assert.equal((finalList.body as { bindings: Binding[] }).bindings.length, 2, "one issue Binding and one pull request Binding");
-  assert.equal(fakeApi.comments.length, 0, "nothing was posted on GitHub for a routed mention");
+  assert.equal(replies().length, 0, "nothing was posted on GitHub for a routed mention");
 
   // The human merges: that is the Final approval, and the Session is completed.
   const pullBinding = (finalList.body as { bindings: Binding[] }).bindings.find((binding) => binding.kind === "pr");
@@ -413,7 +415,6 @@ test("an @mention command starts a bound Session, mentions on the bound issue an
   const turnedOn = await putJson(api("/api/projects/widget"), daemon.token, { replyToMentions: true });
   assert.equal(turnedOn.status, 200, JSON.stringify(turnedOn.body));
   assert.equal((turnedOn.body as { replyToMentions: boolean }).replyToMentions, true);
-  const requestsBefore = fakeApi.requests.length;
   const otherRepo = mention({
     commentId: 1004,
     owner: "someone",
@@ -428,8 +429,8 @@ test("an @mention command starts a bound Session, mentions on the bound issue an
     async () => (/mention:1004 .*the repository is not a Project/.test(daemon.output()) ? true : null),
     { timeoutMs: 120_000 },
   );
-  assert.equal(fakeApi.requests.length, requestsBefore, "no GitHub request at all for a repository that is not a Project");
-  assert.equal(fakeApi.comments.length, 0, "and no reply — there is no Project whose setting could ask for one");
+  assert.equal(fakeApi.requests.some((request) => request.path.includes("/someone/other")), false, "no GitHub request at all for a repository that is not a Project");
+  assert.equal(replies().length, 0, "and no reply — there is no Project whose setting could ask for one");
   const afterOther = await getJson(api("/api/sessions"), daemon.token);
   assert.equal((afterOther.body as { sessions: Session[] }).sessions.length, 1, "no Session was started");
   assert.equal((await humanMessages(daemon, session.id, "worker")).length, 2, "no message was passed on");
@@ -451,13 +452,15 @@ test("an @mention command starts a bound Session, mentions on the bound issue an
   );
   await waitFor(
     "the one polite reply to a user not on the Allowlist",
-    async () => (fakeApi.comments.length === 1 ? true : null),
+    async () => (replies().length === 1 ? true : null),
     { timeoutMs: 60_000 },
   );
-  const allowlistReply = fakeApi.comments[0];
+  const allowlistReply = replies()[0];
   assert.equal(allowlistReply?.number, UNBOUND_ISSUE);
   assert.match(allowlistReply?.body ?? "", /Only GitHub users on this Project's Allowlist can start a Session with a mention, so this one is not a command and nothing was started or changed\./);
-  const post = fakeApi.requests.filter((request) => request.method === "POST");
+  const post = fakeApi.requests.filter(
+    (request) => request.method === "POST" && !(request.body ?? "").includes("<!-- pat-a-mat:"),
+  );
   assert.equal(post.length, 1, "one POST, to the issue's comments");
   assert.equal(post[0]?.path, `/repos/example/project/issues/${UNBOUND_ISSUE}/comments`);
   assert.equal(post[0]?.authorization, `Bearer ${SENTINEL}`, "posted with the identity's token");
@@ -482,10 +485,10 @@ test("an @mention command starts a bound Session, mentions on the bound issue an
   );
   await waitFor(
     "the second polite reply, for a mention under an empty Allowlist",
-    async () => (fakeApi.comments.length === 2 ? true : null),
+    async () => (replies().length === 2 ? true : null),
     { timeoutMs: 120_000 },
   );
-  assert.match(fakeApi.comments[1]?.body ?? "", /Only GitHub users on this Project's Allowlist can start a Session/);
+  assert.match(replies()[1]?.body ?? "", /Only GitHub users on this Project's Allowlist can start a Session/);
   const afterEmpty = await getJson(api("/api/sessions"), daemon.token);
   assert.equal((afterEmpty.body as { sessions: Session[] }).sessions.length, 1, "an empty Allowlist trusts nobody");
 
@@ -503,10 +506,10 @@ test("an @mention command starts a bound Session, mentions on the bound issue an
   emitEvent(eventsFile, unknownWorkflow);
   await waitFor(
     "the helpful reply for an unknown Workflow",
-    async () => (fakeApi.comments.length === 3 ? true : null),
+    async () => (replies().length === 3 ? true : null),
     { timeoutMs: 120_000 },
   );
-  const helpful = fakeApi.comments[2]?.body ?? "";
+  const helpful = replies()[2]?.body ?? "";
   assert.match(helpful, /There is no Workflow called `shenanigans` here, so nothing was started\./);
   for (const name of ["one-shot", "planned-one-shot", "multi-task", "planner", "epic-issue"]) {
     assert.match(helpful, new RegExp(`\`${name}\``), `the reply names the ${name} Workflow`);
@@ -523,7 +526,7 @@ test("an @mention command starts a bound Session, mentions on the bound issue an
     async () => (/mention:1007 .*was handled already/.test(daemon.output()) ? true : null),
     { timeoutMs: 120_000 },
   );
-  assert.equal(fakeApi.comments.length, 3, "the replay posted nothing");
+  assert.equal(replies().length, 3, "the replay posted nothing");
 
   // The durable records: one row per comment, with what came of it.
   assert.equal(store.getMention("comment:1001")?.action, "started");
@@ -534,7 +537,7 @@ test("an @mention command starts a bound Session, mentions on the bound issue an
   assert.equal(store.getMention("comment:1005")?.action, "replied");
   assert.equal(store.getMention("comment:1006")?.action, "replied");
   assert.equal(store.getMention("comment:1007")?.action, "replied");
-  assert.equal(store.getMention("comment:1007")?.replyCommentId, fakeApi.comments[2]?.id);
+  assert.equal(store.getMention("comment:1007")?.replyCommentId, replies()[2]?.id);
 
   // Nothing left loopback: every GitHub request the fake saw carried the bot's
   // token on 127.0.0.1, and the real API was never called.
@@ -565,7 +568,7 @@ test("an @mention command starts a bound Session, mentions on the bound issue an
     1,
     "the replay after a restart started no Session",
   );
-  assert.equal(fakeApi.comments.length, 3, "the replay after a restart posted no reply");
+  assert.equal(replies().length, 3, "the replay after a restart posted no reply");
   assert.equal((await humanMessages(daemon, session.id, "worker")).length, 2, "and passed on no message");
   assert.equal(daemon.output().includes("api.github.com"), false, "no request left loopback after the restart");
 });

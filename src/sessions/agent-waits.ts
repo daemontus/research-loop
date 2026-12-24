@@ -4,6 +4,7 @@
 import type { ToolResultMessage } from "@earendil-works/pi-ai";
 import type { AgentWaitRow, FactoryStore, JobRow, WaitWakeRow } from "../daemon/store.ts";
 import type { TranscriptEntry } from "../schema.ts";
+import { ANSWER_WAIT, ASK_TOOL_NAME } from "./ask.ts";
 import { EventBus, WAIT_EVENT_KINDS, type WaitEvent, type WaitEventKind, newWakeId } from "./bus.ts";
 import { toolCallOf } from "./phase.ts";
 import type { AgentRun, PhaseSpec, PhaseStep, RunningSession } from "./running.ts";
@@ -304,7 +305,9 @@ export class AgentWaits {
       const entry = agent.entries[index] as TranscriptEntry;
       if (entry.role !== "toolResult") continue;
       const message = entry.message as ToolResultMessage;
-      if (message.isError === true || message.toolName !== WAIT_TOOL_NAME) continue;
+      if (message.isError === true) continue;
+      if (message.toolName === ASK_TOOL_NAME) return planWait(ANSWER_WAIT, Date.parse(entry.at));
+      if (message.toolName !== WAIT_TOOL_NAME) continue;
       const call = toolCallOf(agent.entries, index, message.toolCallId);
       if (call === null) return null;
       const parsed = parseWaitArgs(call.args);

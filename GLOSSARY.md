@@ -140,6 +140,10 @@ _Avoid_: task, process
 An **Agent**'s state of sleeping, without using tokens, until a subscribed event arrives.
 _Avoid_: idle, sleep, block
 
+**Question**:
+What an **Agent** that is blocked asks a person. It is open, and the **Agent** waits, until somebody answers.
+_Avoid_: escalation, ticket
+
 **Watch**:
 An **Agent**'s subscription to a GitHub pull request or issue.
 _Avoid_: monitor, follow

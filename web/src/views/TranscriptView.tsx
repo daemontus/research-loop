@@ -32,6 +32,7 @@ import { useEventView, type EventClient, type ResyncInfo } from "../events.ts";
 import { entryRoleTitle, isTerminalStatus, readMessage, skipsSessionPage } from "../format.ts";
 import { SessionControls } from "./SessionControls.tsx";
 import { SessionOutcome } from "./SessionOutcome.tsx";
+import { SessionQuestions } from "./SessionQuestions.tsx";
 
 /** Entries one page asks for; the server caps a page at 500. */
 const PAGE_SIZE = 200;
@@ -625,6 +626,7 @@ export function TranscriptView({
               onError={(message) => setError(message)}
             />
             <SessionOutcome token={token} session={session} onAnswer={answer} />
+            <SessionQuestions session={session} slot={slot} onOpenTranscript={onOpenTranscript} />
             <div className="agent-tabs" data-testid="agent-tabs">
               {session.agents.map((agent) => (
                 <button

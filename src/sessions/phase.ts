@@ -7,6 +7,7 @@ import type { AssistantMessage, Message, ToolResultMessage } from "@earendil-wor
 import { isFailedTurn } from "../runtime/pi-agent-runtime.ts";
 import type { TranscriptEntry, TranscriptPurpose } from "../schema.ts";
 import type { PhaseInspection } from "./running.ts";
+import { ASK_TOOL_NAME } from "./ask.ts";
 import { WAIT_TOOL_NAME } from "./wait.ts";
 
 /**
@@ -94,7 +95,7 @@ export function toolCallOf(
  */
 export function inspectPhase(
   entries: readonly TranscriptEntry[],
-  spec: { slot: string; legal: readonly string[]; purpose: TranscriptPurpose; round: number; waitTool?: string },
+  spec: { slot: string; legal: readonly string[]; purpose: TranscriptPurpose; round: number },
 ): PhaseInspection {
   const handoffs: number[] = [];
   for (let index = 0; index < entries.length; index += 1) {
@@ -130,12 +131,12 @@ export function inspectPhase(
   const tail = effectiveTail(phase);
   if (tail === undefined || tail.role === "user") return { handoff: null, next: "continue", nudges };
   if (tail.role === "toolResult") {
-    // A `wait` call ends the turn with its result in the transcript (ticket
+    // A `wait` or `ask` call ends the turn with its result in the transcript (ticket
     // 25): the Agent is **waiting**, not between turns. Recovery puts it back
     // on the bus (or delivers the wake it is owed); it is never a turn that
     // ended without a control tool, so it is never nudged.
     const result = tail.message as ToolResultMessage;
-    if (result.isError !== true && result.toolName === (spec.waitTool ?? WAIT_TOOL_NAME)) {
+    if (result.isError !== true && (result.toolName === WAIT_TOOL_NAME || result.toolName === ASK_TOOL_NAME)) {
       return { handoff: null, next: "wait", nudges };
     }
     return { handoff: null, next: "continue", nudges };

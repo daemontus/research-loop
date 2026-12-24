@@ -564,6 +564,11 @@ export interface WorkflowDefinition<D = unknown> {
    * Workflow has the issue in its prompt and nothing more.
    */
   deliversIssue?: boolean;
+  /**
+   * True when the Agents of a Session's own run may stop and ask a person (`ask`),
+   * and the Factory keeps a status comment on the Session's issue.
+   */
+  talksToPeople?: boolean;
   /** The Workflow's Slots, in the order a launch binds them. */
   slots: readonly SlotSpec[];
   /** Every Control tool the Workflow offers, its Roles and its parameters. */

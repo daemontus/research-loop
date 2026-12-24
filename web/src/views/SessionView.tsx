@@ -18,6 +18,7 @@ import { IssueSetView } from "./IssueSetView.tsx";
 import { PlanView } from "./PlanView.tsx";
 import { SessionControls } from "./SessionControls.tsx";
 import { SessionOutcome } from "./SessionOutcome.tsx";
+import { SessionQuestions } from "./SessionQuestions.tsx";
 import { SessionRetention } from "./SessionRetention.tsx";
 import { SubagentTree } from "./SubagentTree.tsx";
 import { TaskTree } from "./TaskTree.tsx";
@@ -195,6 +196,7 @@ export function SessionView({ token, sessionId, events, onOpenTranscript, onBack
               />
             )}
             <SessionOutcome token={token} session={session} onAnswer={answer} />
+            <SessionQuestions session={session} onOpenTranscript={onOpenTranscript} />
             <dl className="facts">
               <dt>Workflow</dt>
               <dd>{session.workflow}</dd>
@@ -221,6 +223,20 @@ export function SessionView({ token, sessionId, events, onOpenTranscript, onBack
               <dt>Final approval</dt>
               <dd>{session.autoApproveFinal ? "auto-approved by the launch flag" : "given by the Operator"}</dd>
             </dl>
+
+            {session.approach === null ? null : (
+              <section data-testid="session-approach">
+                <h3>How the worker goes about it</h3>
+                <dl className="facts">
+                  <dt>The task</dt>
+                  <dd className="question-text">{session.approach.understanding}</dd>
+                  <dt>Approach</dt>
+                  <dd className="question-text">{session.approach.approach}</dd>
+                  <dt>Checked by</dt>
+                  <dd className="question-text">{session.approach.verification}</dd>
+                </dl>
+              </section>
+            )}
 
             <h3>Slots</h3>
             <section className="slots" data-testid="session-slots" data-count={session.bindings.length}>

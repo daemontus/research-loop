@@ -592,7 +592,9 @@ export class MentionHandler implements MentionSink {
     handle: string,
     binding: BindingRow,
   ): Promise<void> {
-    const { sessionId, agent } = binding;
+    const { sessionId } = binding;
+    // An Agent that waits for an answer gets it, also when another one holds the Binding.
+    const agent = this.#store.openQuestions(sessionId)[0]?.slot ?? binding.agent;
     if (binding.state === "closed" && binding.kind === "issue") {
       const detail =
         `${binding.url} was closed while the Session ${sessionId} still works: this waits until the Session is over ` +

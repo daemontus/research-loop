@@ -25,6 +25,7 @@ import {
   type RunningSession,
   scopedNameOf,
 } from "./running.ts";
+import { ASK_TOOL_NAME, STILL_OPEN_NOTE } from "./ask.ts";
 import { WAIT_TOOL_NAME, type WaitPlan } from "./wait.ts";
 
 /** What PhaseRunner asks of the Factory. */
@@ -76,9 +77,17 @@ export class PhaseRunner {
    * (a Job's completion message, a timer, a Subagent's outcome), then a Job's
    * completion message of its own (ticket 24), then a human message (ticket
    * 12). Null when there is nothing owed: the phase goes on, or the Agent is
-   * nudged. None of these is a nudge or counts as one.
+   * nudged. None of these is a nudge or counts as one. An Agent whose question
+   * nobody has answered is reminded of it.
    */
   boundaryStep(running: RunningSession, agent: AgentRun): ConversationStep | null {
+    const step = this.#owedStep(running, agent);
+    if (step === null || step.kind !== "send") return step;
+    const open = this.#store.openQuestions(running.id).some((question) => question.slot === agent.slot);
+    return open ? { ...step, text: `${step.text}\n\n${STILL_OPEN_NOTE}` } : step;
+  }
+
+  #owedStep(running: RunningSession, agent: AgentRun): ConversationStep | null {
     const wake = this.#host.pendingWaitWake(running, agent.slot);
     if (wake !== null) {
       this.#log(`session ${running.id}: delivering the ${wake.kind} wake ${wake.id} to ${agent.slot}`);
@@ -386,7 +395,7 @@ export class PhaseRunner {
   /** The Agents whose turn on a message the last run of the Factory did not finish. */
   #agentsCutOff(running: RunningSession): AgentRun[] {
     return [...running.scopes.values()].flatMap((scope) => {
-      const endsTurn = [...scope.workflow.controlTools.map((tool) => tool.name), WAIT_TOOL_NAME];
+      const endsTurn = [...scope.workflow.controlTools.map((tool) => tool.name), WAIT_TOOL_NAME, ASK_TOOL_NAME];
       return [...scope.agents.values()].filter(
         (agent) =>
           this.#store.getAgent(running.id, agent.slot)?.status !== "failed" && turnCutOff(agent.entries, endsTurn),

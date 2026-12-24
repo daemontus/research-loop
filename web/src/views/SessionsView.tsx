@@ -208,6 +208,11 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
                     {failureLine(session)}
                   </p>
                 )}
+                {session.questions.length === 0 ? null : (
+                  <p className="warning session-row-error" data-testid="session-row-question">
+                    Needs an answer: {session.questions[0]?.question}
+                  </p>
+                )}
                 {isBlocked(session) ? (
                   <p className="warning session-row-error" data-testid="session-row-blocked">
                     Blocked: {pauseWhy(session.pauseReason)}. {pauseAdvice(session.pauseReason)}

@@ -44,6 +44,7 @@ function countText(count: number): string {
  *   approval right here, or open the Session to read its result;
  * - a **blocked** Session — one the Factory paused (the disk guard today,
  *   the token budget in ticket 22); resuming it clears the item;
+ * - an open **question** of an Agent that is blocked, until somebody answers it;
  * - a **failed** Session, until the Operator dismisses it;
  * - an open **owner notice** — the disk guard's or a crash's, which the
  *   Operator dismisses here.
@@ -183,8 +184,8 @@ export function InboxView({ token, events, onOpenSession, onChanged }: Props): J
         ) : null}
         {inbox !== null && items.length === 0 ? (
           <p className="muted" data-testid="inbox-empty">
-            Nothing needs you: no Session is waiting for Final approval, none is blocked, and no failure or notice is
-            open.
+            Nothing needs you: no Session is waiting for Final approval, none is blocked, no Agent asks
+            anything, and no failure or notice is open.
           </p>
         ) : null}
         {items.length === 0 ? null : (
@@ -244,8 +245,8 @@ export function InboxView({ token, events, onOpenSession, onChanged }: Props): J
       <section className="panel">
         <h2>Browser notifications</h2>
         <p className="muted">
-          While this Dashboard is open, show a browser notification for Final approval needed, a blocked Session, a
-          finished or failed Session, and the owner-only disk guard and crash notices. The browser asks for permission
+          While this Dashboard is open, show a browser notification for Final approval needed, a blocked Session, an
+          Agent that needs an answer, a finished or failed Session, and the owner-only disk guard and crash notices. The browser asks for permission
           when you click the button; the choice is kept in this browser. Real OS notifications are the browser&apos;s
           job, and a browser without the Notification API simply shows none.
         </p>

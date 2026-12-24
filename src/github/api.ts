@@ -469,6 +469,17 @@ export class GitHubApiClient {
     return created;
   }
 
+  /** Replace the text of a comment on an issue or pull request. An edit notifies nobody. */
+  async updateIssueComment(
+    owner: string,
+    repo: string,
+    commentId: number,
+    body: string,
+    options: GitHubRequestOptions = {},
+  ): Promise<void> {
+    await this.#request("PATCH", `${repoPath(owner, repo)}/issues/comments/${commentId}`, { ...options, body: { body } });
+  }
+
   /** The issue comments of an issue or pull request (the PR's conversation, ticket 31). */
   async listIssueComments(
     owner: string,

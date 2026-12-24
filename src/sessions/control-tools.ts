@@ -132,22 +132,22 @@ export interface BindControlToolsOptions {
    */
   validateTool?: (tool: string, params: Record<string, unknown>) => string | null;
   /**
-   * Called for the sleep control tool (`wait`, ticket 25) once the call is
+   * Called for a sleep control tool (`wait`, `ask`) once the call is
    * otherwise legal. It reads the call's arguments: a refusal comes back as a
    * reason (the same `Correction:` an illegal move gets, and nothing changes);
    * on success it records what the Agent waits for in `state.wait` and returns
    * the text the Agent is told. A Workflow's own `validateTool` is not asked
    * about a sleep call: a wait is never a Workflow state's business.
    */
-  prepareSleep?: (params: Record<string, unknown>) => SleepPreparation;
+  prepareSleep?: (tool: string, params: Record<string, unknown>) => SleepPreparation;
   /**
-   * Called for a subscribe control tool (`watch`, ticket 31) once the call is
+   * Called for a subscribe control tool (`watch`, `share_approach`) once the call is
    * otherwise legal: a refusal is a reason (the same `Correction:`), on success
    * the text the Agent is told. The tool hands nothing over and does not end
    * the turn; the Factory's own handler records the Binding. A Workflow's
    * `validateTool` is not asked about it either.
    */
-  prepareSubscribe?: (params: Record<string, unknown>) => SleepPreparation | Promise<SleepPreparation>;
+  prepareSubscribe?: (tool: string, params: Record<string, unknown>) => SleepPreparation | Promise<SleepPreparation>;
 }
 
 /** A fresh control state, before any phase has begun. */
@@ -201,10 +201,10 @@ export function bindControlTools(specs: readonly ControlToolSpec[], options: Bin
         let reason = invalidReason(spec, options);
         if (reason === null) {
           if (spec.sleep === true) {
-            prepared = options.prepareSleep?.(params) ?? { reason: `${spec.name} is not available in this Session.` };
+            prepared = options.prepareSleep?.(spec.name, params) ?? { reason: `${spec.name} is not available in this Session.` };
             if ("reason" in prepared) reason = prepared.reason;
           } else if (spec.subscribe === true) {
-            prepared = (await options.prepareSubscribe?.(params)) ?? {
+            prepared = (await options.prepareSubscribe?.(spec.name, params)) ?? {
               reason: `${spec.name} is not available in this Session.`,
             };
             if ("reason" in prepared) reason = prepared.reason;

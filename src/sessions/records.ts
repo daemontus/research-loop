@@ -87,6 +87,7 @@ export function toSession(
   agents: AgentSummary[],
   subagents: Subagent[],
   usage: UsageTotals,
+  talk: Pick<Session, "approach" | "questions">,
 ): Session {
   return {
     id: row.id,
@@ -119,6 +120,8 @@ export function toSession(
     issueSet: row.issueSet,
     epic: row.epic,
     issue: row.issue,
+    approach: talk.approach,
+    questions: talk.questions,
     tiers: row.tiers,
     options: { ...row.options },
     subagents,

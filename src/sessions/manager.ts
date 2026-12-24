@@ -70,6 +70,7 @@ import { cloneCredentialsFor } from "../github/credential-helper.ts";
 import type { EventSource } from "../github/event-source.ts";
 import { eventSourceFromEnv } from "../github/fake-event-source.ts";
 import { GitIdentitiesService } from "../github/identity.ts";
+import { IssueReporter } from "../github/issue-reporter.ts";
 import { composeIssuePrompt } from "../github/issue-prompt.ts";
 import { type IssueOrigin, clonedBranch, isCloneOf, sessionIssueOf } from "../github/issue-session.ts";
 import { MentionHandler } from "../github/mention-handler.ts";
@@ -170,6 +171,7 @@ import type { EpicHost, SkillProposal, WorkflowHost } from "../workflows/types.t
 import { AgentJobs, waitAtMost } from "./agent-jobs.ts";
 import { AgentOpener, slotSkillListing, uniqueSkills } from "./agent-opener.ts";
 import { AgentWaits } from "./agent-waits.ts";
+import type { QuestionText } from "./ask.ts";
 import { EventBus } from "./bus.ts";
 import { SessionCaches, derivedPathsOf } from "./caches.ts";
 import type { SleepPreparation } from "./control-tools.ts";
@@ -281,6 +283,8 @@ export interface FactoryOptions {
   eventSource?: EventSource;
   /** The delays before a mention that met a passing error is tried again (a test shortens them). */
   mentionRetryDelaysMs?: readonly number[];
+  /** How long a change of a Session waits before its issue is updated (a test shortens it). */
+  issueReportSettleMs?: number;
   /** How often GitHub is polled (default a minute); a test polls more often. */
   githubPollIntervalMs?: number;
   log?: (line: string) => void;
@@ -410,6 +414,8 @@ export class Factory {
   #github: GitHubApiClient;
   #bindings: BindingService;
   #mentions: MentionHandler;
+  /** Absent only while the Factory is being put together. */
+  #reporter: IssueReporter | undefined;
   /** Where GitHub events come from (ticket 31): the polling source, or a test's fake one. */
   #eventSource: EventSource;
   #workflows: WorkflowRegistry;
@@ -458,11 +464,13 @@ export class Factory {
     // the redactor of all stored Secrets first.
     this.#log = (line: string): void => rawLog(this.#secrets.redactAll(line));
     this.#events = options.events;
-    if (this.#events !== undefined) {
-      // Every store write that changes a Session or one of its Agents becomes a
-      // live event for the Dashboard's WebSocket subscribers (ticket 11).
-      this.#store.setChangeListener((sessionId) => this.#sessionChanged(sessionId));
-    }
+    // Every store write that changes a Session or one of its Agents becomes a
+    // live event for the Dashboard's WebSocket subscribers (ticket 11), and may
+    // change what its issue says.
+    this.#store.setChangeListener((sessionId) => {
+      this.#sessionChanged(sessionId);
+      this.#reporter?.changed(sessionId);
+    });
     this.#runtime = options.runtime ?? new PiAgentRuntime();
     this.#maxPhaseRequests = options.maxPhaseRequests ?? MAX_PHASE_REQUESTS;
     this.#containers = options.containers ?? new PodmanRuntime({ env: this.#env, log: this.#log });
@@ -636,6 +644,17 @@ export class Factory {
       },
       log: this.#log,
     });
+    this.#reporter = new IssueReporter(
+      {
+        store: this.#store,
+        github: this.#github,
+        identities: this.#identities,
+        secrets: this.#secrets,
+        reports: (session) => this.#workflows.get(session.workflow)?.talksToPeople === true,
+        log: this.#log,
+      },
+      options.issueReportSettleMs === undefined ? {} : { settleMs: options.issueReportSettleMs },
+    );
     this.#mentions = new MentionHandler(
       {
         store: this.#store,
@@ -774,6 +793,7 @@ export class Factory {
         bindWatch: (...args) => this.#bindWatch(...args),
         sessionChanged: (...args) => this.#sessionChanged(...args),
         messageWaits: (...args) => this.#phases.messageWaits(...args),
+        ask: (...args) => this.#ask(...args),
         identityExecEnv: (...args) => this.#identityExecEnv(...args),
       },
     );
@@ -916,7 +936,13 @@ export class Factory {
       ...subagent,
       agents: nested.get(subagent.id) ?? [],
     }));
-    return toSession(row, agents, subagents, this.#store.usageTotalsForSession(row.id));
+    const over = row.archived || isTerminalStatus(row.status);
+    return toSession(row, agents, subagents, this.#store.usageTotalsForSession(row.id), {
+      approach: this.#store.sessionReport(row.id).approach,
+      questions: over
+        ? []
+        : this.#store.openQuestions(row.id).map(({ sessionId: _session, commentId: _comment, ...question }) => question),
+    });
   }
 
   /**
@@ -1304,6 +1330,8 @@ export class Factory {
     if (text.trim() === "") throw invalid("the message must not be empty");
     const origin: HumanMessageOrigin = options.origin ?? "operator";
     const message = this.#store.createHumanMessage({ sessionId, slot, text, origin });
+    // Whatever it says, it is the answer to what the Agent asked.
+    this.#store.closeQuestion(sessionId, slot);
     this.#log(
       `session ${sessionId}: ${
         origin === "github" ? "a GitHub @mention" : "the Operator"
@@ -1432,6 +1460,27 @@ export class Factory {
   async #bindWatch(running: RunningSession, slot: string, params: Record<string, unknown>): Promise<SleepPreparation> {
     const outcome = await this.#bindings.bind(running.id, slot, params);
     return outcome.ok ? { accepted: outcome.text } : { reason: outcome.message };
+  }
+
+  /** An Agent is blocked: its question goes to the inbox, the Session's recipients and its issue. */
+  #ask(running: RunningSession, slot: string, text: QuestionText): void {
+    const redact = (value: string): string => this.#secrets.redactAll(value);
+    const question = this.#store.askQuestion(running.id, slot, {
+      problem: redact(text.problem),
+      tried: redact(text.tried),
+      options: text.options.map(redact),
+      question: redact(text.question),
+    });
+    this.#log(`session ${running.id}: the ${slot} asks a person (${question.id})`);
+    const options = question.options.map((option, index) => `\n${String(index + 1)}. ${option}`).join("");
+    this.#notify({
+      kind: "question_asked",
+      dedupeKey: `question_asked:${question.id}`,
+      sessionId: running.id,
+      detail:
+        `The ${slot} asks: ${question.question}\n\nWhat is in the way: ${question.problem}\n\n` +
+        `What it tried: ${question.tried}${options === "" ? "" : `\n\nOptions it sees:${options}`}`,
+    });
   }
 
   // -- Running an epic (ticket 33) ------------------------------------------
@@ -2080,6 +2129,7 @@ export class Factory {
       await this.#recoverSessions();
     } finally {
       this.#mentions.resume();
+      this.#reporter?.start();
     }
   }
 
@@ -2406,6 +2456,7 @@ export class Factory {
       this.#log(`github events: the ${this.#eventSource.name} EventSource did not stop cleanly: ${errorMessage(error)}`);
     }
     await this.#mentions.close();
+    await this.#reporter?.close();
     const running = [...this.#running.values()];
     for (const session of running) {
       session.closed = true;
@@ -2893,7 +2944,16 @@ export class Factory {
             `the ${workflow.name} Workflow asked the Slot ${JSON.stringify(request.slot)} to act, but it has no Agent`,
           );
         }
-        return await this.#phases.runPhase(running, scope, agent, request);
+        const handoff = await this.#phases.runPhase(running, scope, agent, request);
+        if (scope.id === null) {
+          // Work that is handed over needs no answer any more.
+          this.#store.closeQuestion(sessionId, agent.slot, handoff.at);
+          const tool = workflow.controlTools.find((spec) => spec.name === handoff.tool);
+          if (tool?.roles.includes("reviewer") === true) {
+            this.#store.setChangesRequested(sessionId, tool.reviewRejection === true);
+          }
+        }
+        return handoff;
       },
       setStatus: (state) => this.#setStatus(running, state),
       awaitFinalApproval: async (_state, result) => {

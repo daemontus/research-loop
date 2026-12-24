@@ -24,6 +24,7 @@ import {
   type InboxItem,
   type NotificationKind,
   type OwnerNotice,
+  type Question,
   type Session,
   type TranscriptEntry,
 } from "../schema.ts";
@@ -254,6 +255,8 @@ export function kindLabel(kind: NotificationKind): string {
       return "The Factory stopped unexpectedly";
     case "github_access":
       return "GitHub refuses a Git identity";
+    case "question_asked":
+      return "An Agent needs an answer";
     case "pr_ready":
       return "Pull request ready for review";
     default:
@@ -291,6 +294,11 @@ export function notificationMessage(subject: NotificationSubject): string {
       );
     case "session_blocked":
       return `The Session "${title}" is blocked: ${pauseWhy(subject.reason)}. ${pauseAdvice(subject.reason)}`;
+    case "question_asked":
+      return (
+        `The Session "${title}" is blocked and waits for an answer. ${subject.detail ?? ""}\n\n` +
+        "Answer with a message to the Agent in the Dashboard, or in a comment on the Session's GitHub issue."
+      );
     case "session_finished":
       return `The Session "${title}" completed. ${usageLine(subject.usage)}`;
     case "session_failed": {
@@ -486,6 +494,19 @@ export function blockedItem(session: {
     title: `${title} — blocked`,
     text: `Blocked: ${pauseWhy(session.pauseReason, detail)}. ${pauseAdvice(session.pauseReason)}`,
     createdAt: session.updatedAt,
+    dismissible: false,
+  };
+}
+
+/** The inbox's item for a question an Agent asked. It lasts until somebody answers. */
+export function questionItem(session: Pick<Session, "id" | "prompt">, question: Question): InboxItem {
+  return {
+    id: `question:${question.id}`,
+    kind: "question_asked",
+    sessionId: session.id,
+    title: `${oneLine(sessionTitle(session), 120)} — waits for your answer`,
+    text: `The ${question.slot} asks: ${oneLine(question.question, 600)} (What is in the way: ${oneLine(question.problem, 600)})`,
+    createdAt: question.askedAt,
     dismissible: false,
   };
 }

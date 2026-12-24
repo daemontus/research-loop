@@ -210,7 +210,8 @@ when the Agent opens (`systemPromptFor` in `src/sessions/environment-prompt.ts`)
 in this order: the definition's body, `## Workspace` (from the Slot's effective
 overlay, its Notes and the definition's allowed tools), `## Control tools` (from
 the Workflow's `controlTools` this Agent is offered), `## Environment`,
-`## Waiting` and `## Skills`. So a definition can be bound into any Workflow with
+`## Waiting`, `## When something is in the way` (only for an Agent that is offered
+`ask`) and `## Skills`. So a definition can be bound into any Workflow with
 a Slot of its Role, and a Workflow's author writes no prompt for the mounts or the
 tools: only the states' opening messages.
 
@@ -446,6 +447,30 @@ In a Session with a Git identity every Agent also has the **`watch` control tool
 A Workflow author does not have to do anything for this — but do not put
 `watch` in a state's `legal` list (or in `controlTools`): handoff counting would
 then count its calls as handoffs.
+
+## `ask` and `share_approach`: talking to the people behind a task
+
+A Workflow with **`talksToPeople: true`** (`one-shot` and `planned-one-shot`) gives the
+Agents of a Session's own run two more control tools, defined in `src/sessions/ask.ts`.
+A Subagent has neither: it has a parent. Like `wait`, a Workflow does not declare them.
+
+- **`ask { "problem", "tried", "options"?, "question" }`** (worker and reviewer) is for a
+  task that cannot be done as it was asked. It is a `wait` for `human_message` and
+  `github_comment` without a timeout that also records a **question**: one open question per
+  Agent, in the needs-you inbox, mailed to the Session's recipients, and posted on the
+  Session's issue. The Session keeps its status and the phase goes on when the Agent wakes.
+- The question is **answered** by a message to that Agent, or by a comment, review or
+  mention of somebody on the Allowlist, which goes to the Agent that asked even when another
+  one holds the Binding. Anything else that wakes the Agent carries a note that the question
+  is still open. A question also ends when its Agent hands its work over.
+- **`share_approach { "understanding", "approach", "verification" }`** (worker, only with an
+  issue and a Git identity) does not end the turn, like `watch`. The worker is told to call it
+  before its first change; nothing enforces that, and nobody has to approve it.
+
+For the same Workflows the Factory keeps **one status comment** on the Session's issue
+(`src/github/issue-reporter.ts`). It is derived from the stored Session, its report, its open
+question and its pull request Binding, so a Workflow writes nothing for it: a new state only
+needs a line in `statusLine` when "Working on it." does not fit.
 
 ## Recovery: how a restart lands in the same state
 

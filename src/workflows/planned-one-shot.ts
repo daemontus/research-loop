@@ -716,6 +716,7 @@ export const PLANNED_ONE_SHOT_DEFINITION: WorkflowDefinition<PlannedOneShotData>
   name: PLANNED_ONE_SHOT_WORKFLOW,
   title: "Planned one-shot: the worker submits a Plan, the reviewer approves it, and the worker completes its tasks in order.",
   deliversIssue: true,
+  talksToPeople: true,
   slots: [
     { id: "worker", role: "worker", name: "Worker", overlay: "persistent" },
     { id: "reviewer", role: "reviewer", name: "Reviewer", overlay: "scratch", notes: "reviewer" },

@@ -391,6 +391,8 @@ content byte for byte.
 | `tokenBudget` | integer or null | the token budget (ticket 22) |
 | `plan` | `Plan` or null | the Plan of a planned one-shot Session (ticket 19) |
 | `issueSet` | `IssueSet` or null | the issue set of a planner Session (ticket 32) |
+| `approach` | `Approach` or null | how the worker of a Session with an issue goes about it (`understanding`, `approach`, `verification`), once it has said so |
+| `questions` | `Question[]` | what its Agents asked and nobody has answered (`id`, `slot`, `problem`, `tried`, `options`, `question`, `askedAt`); empty once the Session is over. A message to the Agent in `slot` answers it |
 | `epic` | `Epic` or null | the epic graph an epic run read at launch (ticket 33) |
 | `issue` | `SessionIssue` or null | the GitHub issue the Session was started from and delivers as one pull request: `owner`, `repo`, `number`, `url`, `baseBranch`, `branch` ("A Session started from an issue") |
 | `tiers` | `Tier[]` | the Tiers defined at launch (ticket 20) |
@@ -2516,7 +2518,7 @@ migration 12 — ticket 14's `owner_notices` table renamed and widened):
 
 | Field | Notes |
 | --- | --- |
-| `kind` | `final_approval_needed`, `session_blocked`, `session_finished`, `session_failed`, `disk_guard`, `crash`, `pr_ready` (ticket 31: the Watch/Binding observed its pull request open and not a draft), `github_access` |
+| `kind` | `final_approval_needed`, `session_blocked`, `session_finished`, `session_failed`, `question_asked`, `disk_guard`, `crash`, `pr_ready` (ticket 31: the Watch/Binding observed its pull request open and not a draft), `github_access` |
 | `sessionId` | the Session it is about; `null` for an owner-only notice |
 | `title` | one line, at most 200 characters, control characters removed |
 | `message` | one paragraph: what happened and what to do |
@@ -2538,6 +2540,7 @@ No response carries a Secret's value.
 | `session_finished` | a Session reaches `completed` (Final approval given, or auto-approved) | the Session's `recipients` |
 | `session_failed` | a Session reaches `failed` — a run error, or a Session that could not be resumed | the Session's `recipients` |
 | `session_blocked` | the Factory pauses a Session: the disk guard (ticket 14), the token budget (ticket 22) or the review-rejection limit (ticket 22) | the Session's `recipients`, **but the Owner only** when the disk guard caused the block |
+| `question_asked` | a blocked Agent asks a person (`ask`) | the Session's `recipients` |
 | `disk_guard` | the disk guard crosses its threshold | the Owner only (`smtp.operatorEmail`) |
 | `crash` | the previous run of the daemon did not shut down cleanly | the Owner only |
 | `github_access` | GitHub refused an identity's token (401), or the comments of a Project's repository (403, 404), three polls in a row | the Owner only |
@@ -2552,7 +2555,7 @@ No response carries a Secret's value.
 - **Deduplication.** Every notification has a `dedupeKey` with a unique index,
   and one notification per transition, ever:
   `final_approval_needed:<sessionId>`, `session_finished:<sessionId>`,
-  `session_failed:<sessionId>`,
+  `session_failed:<sessionId>`, `question_asked:<questionId>`,
   `session_blocked:<sessionId>:<reason>:<crossing>` (the crossings are
   `disk_guard:<crossing>` (ticket 14), `token_budget:<budget>:<used>` and
   `review_limit:<total>:<limit>` (ticket 22)),
@@ -2669,6 +2672,7 @@ is **derived, never stored**:
 
 - `approval:<sessionId>` — a Session in `awaiting_final_approval`. The Dashboard
   offers **Give Final approval** right there.
+- `question:<questionId>` — a **question** of a blocked Agent, until somebody answers it. Not dismissible;
 - `blocked:<sessionId>` — a **blocked Session**: one the Factory paused
   (`Session.paused` with a `pauseReason` that is not `operator`: `disk_guard`,
   `token_budget`, `review_limit`, `provider_unavailable` or `agent_stuck`). A Session that is awaiting

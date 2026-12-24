@@ -333,6 +333,7 @@ export const ONE_SHOT_DEFINITION: WorkflowDefinition<OneShotData> = {
   name: ONE_SHOT_WORKFLOW,
   title: "One-shot: a worker carries out the task, and a reviewer accepts it or asks for changes.",
   deliversIssue: true,
+  talksToPeople: true,
   slots: [
     { id: "worker", role: "worker", name: "Worker", overlay: "persistent" },
     { id: "reviewer", role: "reviewer", name: "Reviewer", overlay: "scratch", notes: "reviewer" },

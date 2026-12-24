@@ -1134,6 +1134,36 @@ export const Subagent = Type.Object(
 );
 export type Subagent = Static<typeof Subagent>;
 
+/** How the worker understood its task and goes about it (`share_approach`), as the issue's status comment shows it. */
+export const Approach = Type.Object(
+  {
+    understanding: Type.String({ description: "the task in the worker's own words" }),
+    approach: Type.String({ description: "what it is going to change" }),
+    verification: Type.String({ description: "how it will show that the result does what was asked" }),
+  },
+  { $id: "Approach", additionalProperties: false },
+);
+export type Approach = Static<typeof Approach>;
+
+/**
+ * A question an Agent asked with `ask` because it is blocked. The Agent waits
+ * until somebody answers: a message to it, or a comment on the Session's issue by
+ * someone on the Allowlist.
+ */
+export const Question = Type.Object(
+  {
+    id: Type.String({ description: "`qst_` and twelve hex characters" }),
+    slot: Type.String({ description: "the Agent that asked and waits for the answer" }),
+    problem: Type.String({ description: "what is in the way" }),
+    tried: Type.String({ description: "what the Agent checked or tried" }),
+    options: Type.Array(Type.String(), { description: "the ways forward it sees, the recommended one first" }),
+    question: Type.String({ description: "what it needs to know" }),
+    askedAt: Type.String({ format: "date-time" }),
+  },
+  { $id: "Question", additionalProperties: false },
+);
+export type Question = Static<typeof Question>;
+
 /** A Session: one unit of requested work. */
 export const Session = Type.Object(
   {
@@ -1240,6 +1270,12 @@ export const Session = Type.Object(
       description:
         "the GitHub issue this Session was started from and delivers as one pull request; null for every other " +
         "Session",
+    }),
+    approach: Type.Union([Approach, Type.Null()], {
+      description: "how the worker of a Session with an issue goes about the task; null until it has said so",
+    }),
+    questions: Type.Array(Question, {
+      description: "the questions of the Session's Agents nobody has answered yet; empty once the Session is over",
     }),
     tiers: Type.Array(Tier, {
       description:
@@ -3295,6 +3331,7 @@ export type TranscriptDeltaEvent = Static<typeof TranscriptDeltaEvent>;
  *   — the **Owner only**;
  * - `crash`: the previous run of the daemon did not shut down cleanly — the
  *   **Owner only**;
+ * - `question_asked`: an Agent is blocked and waits for an answer (`ask`);
  * - `pr_ready`: a pull request is ready for review (ticket 31);
  * - `github_access`: GitHub keeps refusing a Git identity's token, or a
  *   Project's repository to it — the **Owner only**.
@@ -3307,6 +3344,7 @@ export const NotificationKind = Type.Union(
     Type.Literal("session_failed"),
     Type.Literal("disk_guard"),
     Type.Literal("crash"),
+    Type.Literal("question_asked"),
     Type.Literal("pr_ready"),
     Type.Literal("github_access"),
   ],
@@ -3406,8 +3444,8 @@ export type NotificationListResponse = Static<typeof NotificationListResponse>;
  * it — so an item never outlives the condition that raised it, and a restart
  * never brings a stale one back.
  *
- * `id` is `approval:<sessionId>`, `blocked:<sessionId>`, `failed:<sessionId>`
- * or `notice:<noticeId>`. A failed Session's item lasts until it is dismissed.
+ * `id` is `approval:<sessionId>`, `blocked:<sessionId>`, `failed:<sessionId>`,
+ * `question:<questionId>` or `notice:<noticeId>`. A question's item lasts until it is answered. A failed Session's item lasts until it is dismissed.
  * (A Final approval item's id and a blocked item's can never collide: a blocked
  * item is only raised for a Session that is not awaiting Final approval.)
  */
@@ -3416,6 +3454,7 @@ export const InboxItemKind = Type.Union(
     Type.Literal("final_approval_needed"),
     Type.Literal("session_blocked"),
     Type.Literal("session_failed"),
+    Type.Literal("question_asked"),
     Type.Literal("disk_guard"),
     Type.Literal("crash"),
     Type.Literal("github_access"),
@@ -3426,7 +3465,7 @@ export type InboxItemKind = Static<typeof InboxItemKind>;
 
 export const InboxItem = Type.Object(
   {
-    id: Type.String({ description: "`approval:<sessionId>`, `blocked:<sessionId>`, `failed:<sessionId>` or `notice:<noticeId>`" }),
+    id: Type.String({ description: "`approval:<sessionId>`, `blocked:<sessionId>`, `failed:<sessionId>`, `question:<questionId>` or `notice:<noticeId>`" }),
     kind: InboxItemKind,
     sessionId: Type.Union([Type.String(), Type.Null()], {
       description: "the Session to open; null for an owner-only notice",

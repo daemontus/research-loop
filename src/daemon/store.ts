@@ -23,6 +23,7 @@ import {
   REASONING_LEVELS,
   TERMINAL_SESSION_STATUSES,
   UsageReport as UsageReportSchema,
+  type Approach,
   type BindingKind,
   type BindingState,
   type HumanMessageOrigin,
@@ -44,6 +45,7 @@ import {
   type SessionIssue,
   type IssueSet,
   type Plan,
+  type Question,
   type ResolvedSlotBinding,
   type SessionLimits,
   type SessionLimitsRequest,
@@ -679,6 +681,29 @@ export const MIGRATIONS: readonly string[] = [
   `
   ALTER TABLE mentions ADD COLUMN message_id TEXT;
   `,
+  // 34: what the Agents tell the people behind a task. `questions` holds what an
+  // Agent asked (`ask`), open until `closed_at`, with the comment it was posted
+  // as; an Agent has one open question at most. `session_reports` holds what the
+  // status comment on a Session's issue is made of, and what was last written there.
+  `
+  CREATE TABLE questions (
+    id TEXT PRIMARY KEY,
+    session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    slot TEXT NOT NULL,
+    content TEXT NOT NULL,
+    asked_at TEXT NOT NULL,
+    closed_at TEXT,
+    comment_id INTEGER
+  );
+  CREATE UNIQUE INDEX questions_open ON questions(session_id, slot) WHERE closed_at IS NULL;
+  CREATE TABLE session_reports (
+    session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+    approach TEXT,
+    changes_requested INTEGER NOT NULL DEFAULT 0,
+    comment_id INTEGER,
+    comment_text TEXT
+  );
+  `,
 ];
 
 /** One Slot's resolved binding as stored on a Session (ticket 18). */
@@ -1259,6 +1284,22 @@ export interface AgentWaitRow {
   timeoutMs: number | null;
   deadlineAt: string | null;
   createdAt: string;
+}
+
+/** A question an Agent asked (`src/sessions/ask.ts`) that nobody has answered. */
+export interface QuestionRow extends Question {
+  sessionId: string;
+  /** The comment it was posted as on the Session's issue; null while it is not. */
+  commentId: number | null;
+}
+
+/** What the status comment on a Session's issue is made of, and what was last written there. */
+export interface SessionReportRow {
+  approach: Approach | null;
+  /** The reviewer sent the work back, and nothing was accepted since. */
+  changesRequested: boolean;
+  commentId: number | null;
+  commentText: string | null;
 }
 
 /** What is needed to record a wait. */
@@ -2608,6 +2649,7 @@ export class FactoryStore {
       );
     const row = this.getBinding(binding.id);
     if (row === null) throw new Error(`the Binding ${binding.id} was not stored`);
+    this.#changed(binding.sessionId);
     return row;
   }
 
@@ -2689,6 +2731,7 @@ export class FactoryStore {
         "UPDATE bindings SET state = ?, title = ?, url = ?, finished_at = ?, updated_at = ? WHERE id = ?",
       )
       .run(state, title, url, finishedAt, now, id);
+    this.#changed(existing.sessionId);
     return this.getBinding(id);
   }
 
@@ -3602,6 +3645,121 @@ export class FactoryStore {
   clearSessionWaits(sessionId: string): void {
     this.#db.prepare("DELETE FROM agent_waits WHERE session_id = ?").run(sessionId);
     this.#db.prepare("DELETE FROM wait_wakes WHERE session_id = ?").run(sessionId);
+  }
+
+  /** The wake one event was recorded as, for whichever Agent of the Session; null when it was not. */
+  findWaitWake(sessionId: string, kind: string, ref: string): { slot: string } | null {
+    const row = this.#db
+      .prepare("SELECT agent_slot AS slot FROM wait_wakes WHERE session_id = ? AND kind = ? AND ref = ?")
+      .get(sessionId, kind, ref) as unknown as { slot: string } | undefined;
+    return row ?? null;
+  }
+
+  // -- Questions and the report on a Session's issue -------------------------
+
+  /**
+   * Record what an Agent asks. A question it already has open takes the new text,
+   * and its comment is written again.
+   */
+  askQuestion(
+    sessionId: string,
+    slot: string,
+    content: Pick<Question, "problem" | "tried" | "options" | "question">,
+  ): QuestionRow {
+    this.#db
+      .prepare(
+        `INSERT INTO questions (id, session_id, slot, content, asked_at) VALUES (?, ?, ?, ?, ?)
+         ON CONFLICT (session_id, slot) WHERE closed_at IS NULL
+         DO UPDATE SET content = excluded.content, asked_at = excluded.asked_at, comment_id = NULL`,
+      )
+      .run(`qst_${crypto.randomBytes(6).toString("hex")}`, sessionId, slot, JSON.stringify(content), new Date().toISOString());
+    this.#changed(sessionId);
+    return this.openQuestions(sessionId).find((question) => question.slot === slot) as QuestionRow;
+  }
+
+  /** The questions of a Session nobody has answered, oldest first. */
+  openQuestions(sessionId: string): QuestionRow[] {
+    const rows = this.#db
+      .prepare(
+        `SELECT id, session_id, slot, content, asked_at, comment_id FROM questions
+         WHERE session_id = ? AND closed_at IS NULL ORDER BY asked_at, rowid`,
+      )
+      .all(sessionId) as unknown as Array<{
+      id: string;
+      session_id: string;
+      slot: string;
+      content: string;
+      asked_at: string;
+      comment_id: number | null;
+    }>;
+    return rows.map((row) => ({
+      ...(JSON.parse(row.content) as Pick<Question, "problem" | "tried" | "options" | "question">),
+      id: row.id,
+      sessionId: row.session_id,
+      slot: row.slot,
+      askedAt: row.asked_at,
+      commentId: row.comment_id,
+    }));
+  }
+
+  setQuestionComment(id: string, commentId: number): void {
+    this.#db.prepare("UPDATE questions SET comment_id = ? WHERE id = ?").run(commentId, id);
+  }
+
+  /** An Agent's question asked up to `askedBy` is over: it was answered, or the Agent handed its work over. */
+  closeQuestion(sessionId: string, slot: string, askedBy = new Date().toISOString()): void {
+    const { changes } = this.#db
+      .prepare(
+        "UPDATE questions SET closed_at = ? WHERE session_id = ? AND slot = ? AND closed_at IS NULL AND asked_at <= ?",
+      )
+      .run(new Date().toISOString(), sessionId, slot, askedBy);
+    if (Number(changes) > 0) this.#changed(sessionId);
+  }
+
+  sessionReport(sessionId: string): SessionReportRow {
+    const row = this.#db
+      .prepare(
+        "SELECT approach, changes_requested, comment_id, comment_text FROM session_reports WHERE session_id = ?",
+      )
+      .get(sessionId) as unknown as
+      | { approach: string | null; changes_requested: number; comment_id: number | null; comment_text: string | null }
+      | undefined;
+    return {
+      approach: row === undefined || row.approach === null ? null : (JSON.parse(row.approach) as Approach),
+      changesRequested: row !== undefined && row.changes_requested !== 0,
+      commentId: row?.comment_id ?? null,
+      commentText: row?.comment_text ?? null,
+    };
+  }
+
+  setSessionApproach(sessionId: string, approach: Approach): void {
+    this.#db
+      .prepare(
+        `INSERT INTO session_reports (session_id, approach) VALUES (?, ?)
+         ON CONFLICT (session_id) DO UPDATE SET approach = excluded.approach`,
+      )
+      .run(sessionId, JSON.stringify(approach));
+    this.#changed(sessionId);
+  }
+
+  setChangesRequested(sessionId: string, requested: boolean): void {
+    if (this.sessionReport(sessionId).changesRequested === requested) return;
+    this.#db
+      .prepare(
+        `INSERT INTO session_reports (session_id, changes_requested) VALUES (?, ?)
+         ON CONFLICT (session_id) DO UPDATE SET changes_requested = excluded.changes_requested`,
+      )
+      .run(sessionId, requested ? 1 : 0);
+    this.#changed(sessionId);
+  }
+
+  setSessionReportComment(sessionId: string, commentId: number, text: string): void {
+    this.#db
+      .prepare(
+        `INSERT INTO session_reports (session_id, comment_id, comment_text) VALUES (?, ?, ?)
+         ON CONFLICT (session_id) DO UPDATE SET comment_id = excluded.comment_id, comment_text = excluded.comment_text`,
+      )
+      .run(sessionId, commentId, text);
   }
 
   // -- Compactions (ticket 26) --------------------------------------------

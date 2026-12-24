@@ -74,6 +74,7 @@ import {
   noticeItem,
   notificationMessage,
   notificationTitle,
+  questionItem,
   oneLine,
   sessionTitleOf,
   type AcceptedResult,
@@ -470,6 +471,7 @@ export class NotificationService {
       // behind is history, not a call to action). An archived Session is over
       // by definition.
       if (row.archived || (TERMINAL_SESSION_STATUSES as readonly string[]).includes(row.status)) continue;
+      for (const question of this.#store.openQuestions(row.id)) items.push(questionItem(row, question));
       if (row.status === "awaiting_final_approval") {
         items.push(approvalItem(row));
         continue;

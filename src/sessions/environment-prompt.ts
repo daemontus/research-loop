@@ -16,6 +16,7 @@
 import { resolveLimits } from "../container/limits.ts";
 import type { Environment } from "../schema.ts";
 import type { SkillListing } from "../skills/skill-files.ts";
+import { blockedSection } from "./ask.ts";
 import { controlToolsSection, workspaceSection, type AgentSeat } from "./seat-prompt.ts";
 
 /** The system-prompt section that describes the Environment an Agent runs in. */
@@ -130,6 +131,8 @@ export interface SystemPromptSeat {
   seat: AgentSeat;
   /** The Agent is offered `watch`. */
   watch: boolean;
+  /** The Agent is offered `ask`, and whether it is asked to share its approach; absent when it is not. */
+  ask?: { reviewer: boolean; approach: boolean };
 }
 
 /**
@@ -153,6 +156,7 @@ export function systemPromptFor(
         : { watch: seated.watch, subagents: seated.seat.controlTools.some((tool) => tool.startsSubagents === true) },
     ),
   );
+  if (seated?.ask !== undefined) sections.push(blockedSection(seated.ask));
   const skillsText = skillsSection(skills);
   if (skillsText !== null) sections.push(skillsText);
   return sections.join("\n\n");

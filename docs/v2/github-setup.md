@@ -31,7 +31,7 @@ A Session launched with an identity:
   draft pull requests, reviews and inline comments, CI logs, issue links,
   creating an epic's issues and running one issue of an epic).
 
-With that, the five GitHub things pat-a-mat does today are:
+With that, the six GitHub things pat-a-mat does today are:
 
 1. **An issue URL as the prompt** — a launch whose whole prompt is a GitHub
    issue reference fetches that issue and composes the task from its title,
@@ -56,6 +56,9 @@ With that, the five GitHub things pat-a-mat does today are:
    starts, bound to that issue. It does the work, has it reviewed, opens **one**
    pull request and stays with it until you merge or close it; a mention on an issue or pull request that
    already has a bound Agent is passed to that Agent as a message (section 6.3).
+6. **Reporting on the issue** — a `one-shot` or `planned-one-shot` Session that was
+   started from an issue keeps one status comment on it, and asks there when it is
+   blocked (section 6.4).
 
 What pat-a-mat **never** does:
 
@@ -626,6 +629,28 @@ mentions of one issue are handled one after the other: the second is passed to
 the Agent the first one started. A Session that cannot be bound to its issue is
 aborted rather than left running unattached, and a launch that is refused leaves
 no Session, no Binding and no Sandbox behind.
+
+### 6.4 What a Session writes on its issue
+
+This holds for `one-shot` and `planned-one-shot` Sessions that were started from an issue and
+have a Git identity. There is no setting for it, and `replyToMentions` does not matter here.
+
+- **One status comment**, edited in place, so it notifies you once. It says how the worker
+  understood the task, what it is going to do, how the result will be checked, and where the
+  Session stands: working, in review, waiting for an answer, pull request open, finished or
+  stopped. If the worker is going the wrong way, say so in a comment on the issue: it reads
+  that before its next step, without waiting for the end of its turn.
+- **One comment per question.** A worker or a reviewer that finds that the task cannot be done
+  as it was asked stops and asks: what is in the way, what it tried, which options it sees.
+  This is a new comment, so GitHub notifies you. It waits without using tokens. **Reply in a
+  comment on the issue** (a mention is not needed) or with a message in the Dashboard. Only a
+  reply of somebody on the Allowlist counts as an answer. If the task should not be done at
+  all, abort the Session in the Dashboard.
+
+Both are written with the identity's token, which needs what it needs for replies to mentions.
+Stored Secrets are redacted, an `@name` an Agent wrote notifies nobody, and an error's text is
+shown in the Dashboard only. If GitHub cannot be reached, the comment is written later. A
+status comment you delete is not posted again.
 
 ## 7. Launch on the Project
 

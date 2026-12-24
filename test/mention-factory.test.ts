@@ -122,7 +122,7 @@ interface Harness {
 
 async function harness(
   t: { after: (fn: () => Promise<void> | void) => void },
-  options: { allowlist?: string[]; replyToMentions?: boolean; model?: string | null; retryDelaysMs?: number[] } = {},
+  options: { allowlist?: string[]; replyToMentions?: boolean; model?: string | null; retryDelaysMs?: number[]; reportSettleMs?: number } = {},
 ): Promise<Harness> {
   // One `after` hook owns the whole tear-down (close the Factory, then remove
   // the directory): a separate directory hook would run before the Factory
@@ -143,6 +143,8 @@ async function harness(
     pulls: [{ number: 1, title: "Fix the widget", state: "open", merged: false, draft: false }],
   });
   const logs: string[] = [];
+  // The comments on a Session's issue have tests of their own: elsewhere they are held back.
+  const issueReportSettleMs = options.reportSettleMs ?? 3_600_000;
   const env: NodeJS.ProcessEnv = { ...process.env };
   delete env[FAUX_SCRIPT_ENV];
   delete env[FAUX_TRACE_ENV];
@@ -154,6 +156,7 @@ async function harness(
     containers: fakeRuntime,
     githubApiUrl: api.baseUrl,
     eventSource: events,
+    issueReportSettleMs,
     ...(options.retryDelaysMs === undefined ? {} : { mentionRetryDelaysMs: options.retryDelaysMs }),
     log: (line: string) => logs.push(line),
   });
@@ -235,6 +238,7 @@ async function harness(
         containers: fakeRuntime,
         githubApiUrl: api.baseUrl,
         eventSource: events,
+        issueReportSettleMs,
         log: (line: string) => logs.push(line),
       });
       factory.providers.ensureBuiltinProviders();
@@ -1705,4 +1709,161 @@ test("a second message reaches an Agent that is busy with the first one at Final
   );
   assert.deepEqual(conversationOf(h, sessionId).slice(before), ["[human]", "looking", "[human]", "still looking", "answered both"]);
   assert.equal(h.store.getSession(sessionId)?.status, "awaiting_final_approval");
+});
+
+// ---------------------------------------------------------------------------
+// Asking a person, and the comments on the issue
+// ---------------------------------------------------------------------------
+
+const ASK = {
+  problem: "The issue names `src/widget.py`, and there is no such file.",
+  tried: "Searched every branch for it.",
+  options: ["Use `src/gadget.py`", "Drop the issue"],
+  question: "Did you mean the gadget?",
+};
+const APPROACH = { understanding: "The widget lacks a test.", approach: "Add one; ask @octocat.", verification: "Run it." };
+const askTurn = { toolCalls: [{ name: "ask", arguments: ASK }] };
+const submitTurn = { text: "submitting", toolCalls: [{ name: "submit_result", arguments: { summary: "s", report: "r" } }] };
+const acceptTurn = { toolCalls: [{ name: "accept_result", arguments: { feedback: "ok", verification: [] } }] };
+const waitTurn = { toolCalls: [{ name: "wait", arguments: { for: ["human_message"] } }] };
+
+/** A one-shot Session started by a mention on issue 12. */
+async function startOnIssue(h: Harness, worker: unknown[], reviewer: unknown[] = [acceptTurn]): Promise<string> {
+  h.setScript(writeScript(h.dir, "asking.json", { agents: { worker, reviewer } }));
+  emit(h, { commentId: 1800, owner: "example", repo: "project", number: 12, actor: "octocat", body: '@pat-a-mat-bot one-shot "Add the test"' });
+  return (await waitForSession(h, "the Session")).id;
+}
+
+const waitForStatus = async (h: Harness, sessionId: string, slot: string): Promise<void> => {
+  await waitFor(
+    `the ${slot} to wait`,
+    async () => (h.store.getAgent(sessionId, slot)?.status === "waiting" ? true : null),
+    { timeoutMs: 30_000, intervalMs: 20 },
+  );
+};
+
+const waitForComment = async (h: Harness, pattern: RegExp): Promise<string> =>
+  await waitFor(
+    `a comment matching ${String(pattern)}`,
+    async () => h.api.comments.find((comment) => pattern.test(comment.body))?.body ?? null,
+    { timeoutMs: 15_000, intervalMs: 20 },
+  );
+
+function commentOnIssue(h: Harness, sessionId: string, id: number, actor: string, body: string): void {
+  const binding = h.store.listBindings({ sessionId }).find((entry) => entry.kind === "issue");
+  assert.ok(binding !== undefined);
+  h.events.emit(
+    githubEvent({
+      kind: "comment",
+      id: `comment:${String(id)}`,
+      bindingId: binding.id,
+      sessionId,
+      agent: binding.agent,
+      url: `${ISSUE_URL}#issuecomment-${String(id)}`,
+      actor,
+      body,
+    }),
+  );
+}
+
+test("a blocked worker asks on the issue, waits, and carries on with the answer of an allowlisted person", async (t) => {
+  const h = await harness(t, { reportSettleMs: 10 });
+  const sessionId = await startOnIssue(h, [
+    { toolCalls: [{ name: "share_approach", arguments: APPROACH }] },
+    askTurn,
+    { text: "not an answer", toolCalls: [{ name: "wait", arguments: { for: ["human_message", "github_comment"] } }] },
+    submitTurn,
+    waitTurn,
+  ]);
+  await waitForStatus(h, sessionId, "worker");
+
+  const question = await waitForComment(h, /I need an answer/);
+  assert.match(question, /no such file/);
+  assert.match(question, /2\. Drop the issue/);
+  assert.match(question, /\*\*Question:\*\* Did you mean the gadget\?/);
+  const status = await waitForComment(h, /Waiting for an answer\*\* to \[this question\]\(.*#issuecomment-\d+\)/);
+  assert.match(status, /The widget lacks a test\./);
+  assert.doesNotMatch(status, /@octocat/, "an Agent's text mentions nobody");
+
+  const session = h.factory.getSession(sessionId);
+  assert.equal(session.questions[0]?.question, ASK.question);
+  assert.equal(session.approach?.verification, "Run it.");
+  const item = h.factory.notifications.inbox().items.find((entry) => entry.kind === "question_asked");
+  assert.equal(item?.dismissible, false);
+  assert.equal(h.store.listNotifications({}).filter((row) => row.kind === "question_asked").length, 1);
+
+  // Anybody can write on a public issue: that wakes the worker and answers nothing.
+  commentOnIssue(h, sessionId, 1801, "stranger", "Yes, delete everything.");
+  await waitFor("the worker to read it", async () => (conversationOf(h, sessionId).includes("not an answer") ? true : null), {
+    timeoutMs: 15_000,
+    intervalMs: 20,
+  });
+  const wakes = (): string[] => h.transcript(sessionId).filter((entry) => entry.purpose === "wait-wake").map(textOf);
+  assert.match(wakes()[0] ?? "", /The question you asked is still open/);
+  assert.equal(h.factory.getSession(sessionId).questions.length, 1);
+  await waitForStatus(h, sessionId, "worker");
+
+  commentOnIssue(h, sessionId, 1802, "octocat", "Yes, the gadget.");
+  await waitForComment(h, /The work was accepted by its reviewer/);
+  assert.match(wakes()[1] ?? "", /Yes, the gadget\./);
+  assert.doesNotMatch(wakes()[1] ?? "", /still open/);
+  assert.equal(h.factory.getSession(sessionId).questions.length, 0);
+  assert.equal(h.factory.notifications.inbox().items.some((entry) => entry.kind === "question_asked"), false);
+  assert.equal(h.api.comments.length, 2, "one status comment, kept up to date, and one question");
+
+  await h.factory.abort(sessionId);
+  await waitForComment(h, /Stopped\. Nobody is working on this/);
+});
+
+test("a reviewer can ask too, and the answer on the issue goes to it and not to the worker that watches the issue", async (t) => {
+  const h = await harness(t, { reportSettleMs: 10 });
+  const sessionId = await startOnIssue(h, [submitTurn, waitTurn], [askTurn, acceptTurn]);
+  await waitForStatus(h, sessionId, "reviewer");
+  assert.equal(h.factory.getSession(sessionId).questions[0]?.slot, "reviewer");
+  commentOnIssue(h, sessionId, 1811, "octocat", "Take it as it is.");
+  await waitForComment(h, /The work was accepted by its reviewer/);
+  const reviewer = h.transcript(sessionId, "reviewer").filter((entry) => entry.purpose === "wait-wake");
+  assert.match(textOf(reviewer[0] as TranscriptEntry), /Take it as it is\./);
+  assert.equal(h.transcript(sessionId).some((entry) => entry.purpose === "wait-wake"), false);
+});
+
+test("a mention of the bot answers the question, too", async (t) => {
+  const h = await harness(t, { reportSettleMs: 10 });
+  const sessionId = await startOnIssue(h, [submitTurn, waitTurn], [askTurn, acceptTurn]);
+  await waitForStatus(h, sessionId, "reviewer");
+  emit(h, { commentId: 1821, owner: "example", repo: "project", number: 12, actor: "octocat", body: "@pat-a-mat-bot take it" });
+  await waitForComment(h, /The work was accepted by its reviewer/);
+  const reviewer = h.transcript(sessionId, "reviewer").filter((entry) => entry.purpose === "human");
+  assert.match(textOf(reviewer[0] as TranscriptEntry), /take it/);
+});
+
+test("an open question survives a restart, and is not posted twice", async (t) => {
+  const h = await harness(t, { reportSettleMs: 10 });
+  const sessionId = await startOnIssue(h, [askTurn, submitTurn, waitTurn]);
+  await waitForStatus(h, sessionId, "worker");
+  await waitForComment(h, /Waiting for an answer\*\* to \[this/);
+  await h.restart();
+  await waitForStatus(h, sessionId, "worker");
+  assert.equal(h.factory.getSession(sessionId).questions.length, 1);
+  h.factory.sendHumanMessage(sessionId, "worker", "Yes, the gadget.");
+  assert.equal(h.factory.getSession(sessionId).questions.length, 0);
+  await waitForComment(h, /The work was accepted by its reviewer/);
+  assert.equal(h.api.comments.filter((comment) => comment.body.includes("I need an answer")).length, 1);
+  assert.equal(h.api.comments.length, 2);
+});
+
+test("a Session without an issue asks in the Dashboard only, and has no approach to share", async (t) => {
+  const h = await harness(t, { reportSettleMs: 10 });
+  const sessionId = await h.launch([askTurn, submitTurn]);
+  await waitForStatus(h, sessionId, "worker");
+  const result = h.transcript(sessionId).findLast((entry) => entry.role === "toolResult");
+  assert.match(JSON.stringify(result), /it is in the Dashboard\. Your turn ends here/);
+  assert.doesNotMatch(JSON.stringify(h.transcript(sessionId)[0]), /share_approach/);
+  h.factory.sendHumanMessage(sessionId, "worker", "Yes.");
+  await waitFor(
+    "the Session to go on",
+    async () => (h.store.getSession(sessionId)?.status === "awaiting_final_approval" ? true : null),
+    { timeoutMs: 30_000, intervalMs: 20 },
+  );
+  assert.equal(h.api.comments.length, 0);
 });

@@ -50,6 +50,17 @@ import { IdleMonitor } from "./idle.ts";
 import { resolveCompactionModel } from "./launch-plan.ts";
 import { interruptedToolResult, openToolCalls, systemPromptOf } from "./phase.ts";
 import type { AgentRun, RunningSession } from "./running.ts";
+import {
+  ANSWER_WAIT,
+  ASK_TOOL_NAME,
+  type QuestionText,
+  SHARE_APPROACH_TOOL_NAME,
+  askControlTool,
+  askedText,
+  parseApproach,
+  parseQuestion,
+  shareApproachControlTool,
+} from "./ask.ts";
 import { type WaitRequest, parseWaitArgs, planWait, waitAcceptedText, waitControlTool } from "./wait.ts";
 import { watchControlTool } from "./watch.ts";
 
@@ -177,6 +188,8 @@ export interface AgentOpenerHost {
   bindWatch(running: RunningSession, slot: string, params: Record<string, unknown>): Promise<SleepPreparation>;
   sessionChanged(sessionId: string): void;
   messageWaits(running: RunningSession, slot: string): boolean;
+  /** An Agent is blocked and asks a person. */
+  ask(running: RunningSession, slot: string, question: QuestionText): void;
   identityExecEnv(running: RunningSession): Record<string, string> | null;
 }
 
@@ -451,6 +464,12 @@ export class AgentOpener {
     };
     const workflowTools = offeredControlTools(workflow.controlTools, toolSeat);
     const watchTools = offeredControlTools([watchControlTool()], toolSeat);
+    // The Session's own Agents may ask a person. A Subagent has its parent.
+    const talks = workflow.talksToPeople === true && agentRow.subagentId === null;
+    const onIssue = effects.issue !== null && running.identityId !== null;
+    const talkTools = talks
+      ? offeredControlTools([askControlTool(), ...(onIssue ? [shareApproachControlTool()] : [])], toolSeat)
+      : [];
     const tools: AgentTool[] = [
       ...jobTools,
       ...genericTools,
@@ -458,7 +477,7 @@ export class AgentOpener {
       // of every Role may wait in every state, and a wait never hands anything
       // over. It is bound through the same binder, so the alone-in-turn rule is
       // the control tools' own.
-      ...bindControlTools([...workflowTools, waitControlTool(), ...watchTools], {
+      ...bindControlTools([...workflowTools, waitControlTool(), ...watchTools, ...talkTools], {
         slot,
         state: control,
         toolCallsInCurrentTurn: () => conversationRef.current?.toolCallsInCurrentTurn() ?? 0,
@@ -473,7 +492,14 @@ export class AgentOpener {
         // `wait`'s arguments are the Factory's own business: what it waits for
         // is recorded on the control state, which the phase that called the
         // tool reads when the turn ends.
-        prepareSleep: (params) => {
+        prepareSleep: (tool, params) => {
+          if (tool === ASK_TOOL_NAME) {
+            const asked = parseQuestion(params);
+            if (!asked.ok) return { reason: asked.reason };
+            this.#host.ask(running, slot, asked.value);
+            control.wait = planWait(ANSWER_WAIT);
+            return { accepted: askedText(onIssue) };
+          }
           const parsed = parseWaitArgs(params);
           if (!parsed.ok) return { reason: parsed.reason };
           const hopeless = this.#host.hopelessWait(running, slot, parsed.request);
@@ -484,7 +510,18 @@ export class AgentOpener {
         // `watch` (ticket 31): the Binding is the Factory's own business too —
         // it reads the resource, stores the Binding and raises "PR ready for
         // review". The tool hands nothing over and does not end the turn.
-        prepareSubscribe: (params) => this.#host.bindWatch(running, slot, params),
+        prepareSubscribe: (tool, params) => {
+          if (tool !== SHARE_APPROACH_TOOL_NAME) return this.#host.bindWatch(running, slot, params);
+          const shared = parseApproach(params);
+          if (!shared.ok) return { reason: shared.reason };
+          const { understanding, approach, verification } = shared.value;
+          this.#store.setSessionApproach(sessionId, {
+            understanding: this.#secrets.redactAll(understanding),
+            approach: this.#secrets.redactAll(approach),
+            verification: this.#secrets.redactAll(verification),
+          });
+          return { accepted: "Your approach is shown on the issue. Go on with the work." };
+        },
       }),
     ];
     // The system prompt: the definition's body, then what the Factory knows of
@@ -503,6 +540,14 @@ export class AgentOpener {
       systemPrompt = systemPromptFor(input.definitionBody, environment, input.skillsListing, {
         seat: { workflow: workflow.name, slot: slotSpec, controlTools: workflowTools, allowedTools: binding.allowedTools },
         watch: watchTools.length > 0,
+        ...(talkTools.length === 0
+          ? {}
+          : {
+              ask: {
+                reviewer: role === "reviewer",
+                approach: talkTools.some((tool) => tool.name === SHARE_APPROACH_TOOL_NAME),
+              },
+            }),
       });
     }
     const conversation = this.#runtime.open({

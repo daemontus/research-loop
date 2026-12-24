@@ -529,12 +529,19 @@ export class BindingService {
     if (session === null || session.archived) return null;
     if ((TERMINAL_SESSION_STATUSES as readonly string[]).includes(session.status)) return null;
     const context = this.#contextOf(session.id);
+    const trusted = isAllowlisted(event.actor, context.allowlist);
     const kind = waitKindOfEvent(event.kind);
+    // While an Agent waits for an answer, what a trusted person writes is for it,
+    // also when another Agent holds the Binding. An event that was recorded before
+    // stays with the Agent it went to.
+    const isWriting = event.kind === "comment" || event.kind === "review_comment" || event.kind === "review";
+    const asker = trusted && isWriting ? this.#store.openQuestions(session.id)[0]?.slot : undefined;
+    const agent = this.#store.findWaitWake(session.id, kind, event.id)?.slot ?? asker ?? binding.agent;
     const id = newWakeId();
     const row = this.#store.createWaitWake({
       id,
       sessionId: binding.sessionId,
-      slot: binding.agent,
+      slot: agent,
       kind,
       ref: event.id,
       waitId: null,
@@ -542,11 +549,11 @@ export class BindingService {
       createdAt: new Date().toISOString(),
     });
     // The same event again: its wake is on its way, or was delivered.
-    const owed: OwedEvent = { kind, sessionId: binding.sessionId, agent: binding.agent, ref: event.id };
+    const owed: OwedEvent = { kind, sessionId: binding.sessionId, agent, ref: event.id };
     if (row.id !== id) return row.deliveredAt === null ? owed : null;
-    const trusted = isAllowlisted(event.actor, context.allowlist);
+    if (asker !== undefined) this.#store.closeQuestion(session.id, asker);
     this.#host.log(
-      `session ${binding.sessionId}: github ${event.kind} ${event.id} on ${binding.url} for the ${binding.agent}` +
+      `session ${binding.sessionId}: github ${event.kind} ${event.id} on ${binding.url} for the ${agent}` +
         `${event.actor === null ? "" : ` (by @${event.actor}${trusted ? ", allowlisted" : ", untrusted"})`}` +
         ` -> ${kind}`,
     );

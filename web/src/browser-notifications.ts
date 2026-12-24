@@ -30,6 +30,7 @@ export const BROWSER_NOTIFIED_KINDS: readonly NotificationKind[] = [
   "session_blocked",
   "session_finished",
   "session_failed",
+  "question_asked",
   "disk_guard",
   "crash",
   "pr_ready",

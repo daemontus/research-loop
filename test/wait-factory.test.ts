@@ -272,7 +272,7 @@ test("a wait's texts name what it waits for, and its tool result says the wait i
 // ---------------------------------------------------------------------------
 
 test("inspectPhase reads a wait call as a deliberate wait: not a silent turn, and never a nudge", () => {
-  const spec = { slot: "worker", legal: ["submit_result"], purpose: "task" as const, round: 1, waitTool: WAIT_TOOL_NAME };
+  const spec = { slot: "worker", legal: ["submit_result"], purpose: "task" as const, round: 1 };
   const opening = entry(2, "user", { role: "user", content: [{ type: "text", text: "## Task" }] }, {
     source: "factory",
     purpose: "task",
@@ -330,7 +330,7 @@ test("the wait tool obeys the control-tool rules: alone in its turn, one per tur
     slot: "worker",
     state,
     toolCallsInCurrentTurn: () => callsInTurn,
-    prepareSleep: (params) => {
+    prepareSleep: (_tool, params) => {
       const parsed = parseWaitArgs(params);
       if (!parsed.ok) return { reason: parsed.reason };
       state.wait = planWait(parsed.request);
