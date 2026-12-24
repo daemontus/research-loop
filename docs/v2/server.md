@@ -33,6 +33,16 @@ Then check that a Container runs at all:
 podman run --rm docker.io/library/debian:stable-slim echo ok
 ```
 
+The Factory limits each Container to half the memory and all CPUs but one (an Environment can
+change that). Podman can only do so when systemd hands those controllers to your user; the
+setup check says whether it does. If not:
+
+```bash
+sudo mkdir -p /etc/systemd/system/user@.service.d && printf '[Service]\nDelegate=cpu cpuset io memory pids\n' | sudo tee /etc/systemd/system/user@.service.d/delegate.conf && sudo systemctl daemon-reload
+```
+
+Then log out and in again.
+
 ## 3. pat-a-mat
 
 In the checkout:
