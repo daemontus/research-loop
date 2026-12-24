@@ -2939,20 +2939,29 @@ export class FactoryStore {
 
   /**
    * A Session that is over holds no pull request or issue any more, and a
-   * mention its Agent was sent and never read is unsettled again.
+   * mention its Agent was sent and never read is unsettled again. Not after an
+   * abort: the Operator stopped the work, so what was meant for it starts none.
    */
   #releaseGitHub(sessionId: string, now: string): void {
     this.#db
       .prepare("UPDATE bindings SET released_at = ?, updated_at = ? WHERE session_id = ? AND released_at IS NULL")
       .run(now, now, sessionId);
+    const aborted = this.getSession(sessionId)?.status === "aborted";
     this.#db
       .prepare(
-        `UPDATE mentions SET action = 'received', session_id = NULL, message_id = NULL, attempts = 0,
-           next_attempt_at = NULL, detail = ?, updated_at = ?
+        `UPDATE mentions SET action = ?, session_id = ?, message_id = NULL, attempts = 0, next_attempt_at = NULL,
+           detail = ?, updated_at = ?
          WHERE action = 'routed' AND session_id = ? AND message_id IN
            (SELECT id FROM human_messages WHERE session_id = ? AND delivered_at IS NULL)`,
       )
-      .run(`the Session ${sessionId} was over before its Agent read this`, now, sessionId, sessionId);
+      .run(
+        aborted ? "refused" : "received",
+        aborted ? sessionId : null,
+        `the Session ${sessionId} was ${aborted ? "aborted" : "over"} before its Agent read this`,
+        now,
+        sessionId,
+        sessionId,
+      );
   }
 
   /**

@@ -129,6 +129,14 @@ test("a mention whose message was never read is unsettled again when its Session
   assert.match(store.getMention("comment:1")?.detail ?? "", /ses_a was over before its Agent read this/);
   assert.equal(store.getMention("comment:2")?.action, "routed");
   assert.equal(store.getMention("comment:3")?.action, "routed");
+
+  // After an abort it starts nothing new.
+  const late = store.createHumanMessage({ ...message, sessionId: "ses_b" });
+  store.claimMention("comment:4", event);
+  store.updateMention("comment:4", { action: "routed", sessionId: "ses_b", messageId: late.id });
+  store.setSessionStatus("ses_b", "aborted");
+  assert.equal(store.getMention("comment:4")?.action, "refused");
+  assert.match(store.getMention("comment:4")?.detail ?? "", /ses_b was aborted before its Agent read this/);
 });
 
 test("an issue Binding is handed to another Agent with what the first one was not told yet, and back", (t) => {

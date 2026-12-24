@@ -126,7 +126,8 @@ who decides whether it is a command, and what a comment can cause at most once.
   instead of being refused.
 - **A mention is settled when an Agent has read it**, not when it was put in its
   queue. One that a finishing Session did not read, and one on an issue that was
-  closed under a working Session, are handled when that Session is over.
+  closed under a working Session, are handled when that Session is over. After an
+  abort the unread one is refused: the Operator stopped the work.
 - **Only the author's own words are a command.** A mention in a quote, in code or in
   an HTML comment is none: "Quote reply" puts a stranger's text into a comment of an
   allowlisted user.
