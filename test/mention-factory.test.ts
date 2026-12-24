@@ -254,6 +254,8 @@ function writeQuickScript(h: Harness, name: string): string {
             },
           ],
         },
+        // The delivery: it stays with its (imagined) pull request.
+        ...[1, 2, 3].map(() => ({ toolCalls: [{ name: "wait", arguments: { for: ["human_message"] } }] })),
       ],
       reviewer: [{ toolCalls: [{ name: "accept_result", arguments: { feedback: "accepted", verification: [] } }] }],
     },
@@ -1039,10 +1041,9 @@ test("a refused launch leaves no Session, no Binding and no Sandbox, and the ref
 test("a Session that was launched but cannot be bound to its issue is aborted rather than left unattached", async (t) => {
   const h = await harness(t, { replyToMentions: true });
   h.setScript(writeQuickScript(h, "faux-mention-bind-fail.json"));
-  // GitHub answers 500 for the issue the Binding would read: the launch runs
-  // (the prompt is not an issue URL, so nothing asks GitHub before it) and the
-  // Binding is what fails.
-  h.api.errors.set("GET /repos/example/project/issues/12", 500);
+  // GitHub answers the launch, which reads the issue for the prompt, and then
+  // answers 500 when the Binding reads it.
+  h.api.errors.set("GET /repos/example/project/issues/12", { status: 500, after: 1 });
   emit(h, {
     commentId: 1500,
     owner: "example",

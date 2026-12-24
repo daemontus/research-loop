@@ -14,7 +14,7 @@ move it from state to state, and what the Factory does at every handoff. It is
   Slots at launch;
 - it is written against **one module**, `src/workflows/index.ts`: the
   authoring API (the definition and state types, the `WorkflowHost` effects,
-  the engine and its helpers, `stringParam`/`stringListParam`) a Workflow
+  the engine and its helpers, `stringParam`/`stringListParam`/`requiredChanges`) a Workflow
   imports everything from. Every name that module exports is documented here,
   and `test/workflow-author-api.test.ts` checks that and compiles and runs the
   example below.
@@ -38,7 +38,7 @@ table names every export and where this guide explains it; the built-ins
 | `WorkflowOptionSpec` | one option a launch may set: `type` (`"boolean"`), `default`, `description` |
 | `ControlToolSpec` | one control tool (declared in `src/sessions/control-tools.ts`): `name`, `label`, `description`, `roles`, `parameters`, `accepted`, `reviewRejection?` |
 | `Handoff` | the accepted call a transition is handed: `tool`, `params`, `at` |
-| `AgentState<D>` | an Agent's turn: `slot`, `legal`, `view?`, `opening`, `validate?`, `transition` |
+| `AgentState<D>` | an Agent's turn: `slot`, `legal`, `reviewItem?`, `view?`, `opening`, `validate?`, `transition` |
 | `FinalApprovalState<D>` | the Operator's Final approval: `log`, `onApproved` |
 | `TerminalState<D>` | a terminal state: `outcome`, `message?`, `log?` |
 | `WorkflowState<D>` | `AgentState<D> \| FinalApprovalState<D> \| TerminalState<D>` |
@@ -55,6 +55,7 @@ table names every export and where this guide explains it; the built-ins
 | `validateSubagentProposals` | the Factory's check of one `propose_subagent` call's children, counted as the batch it is |
 | `nudgeMessage`, `MAX_NUDGES`, `MAX_PHASE_REQUESTS` | the message a turn without a control tool gets, and how many of those in a row (without any work in between), or how many model requests in one phase, pause the Session for the Operator |
 | `stringParam`, `stringListParam` | read a handoff's arguments: a trimmed string or a fallback, a list as strings |
+| `requiredChanges` | the schema of a review rejection's `required` argument: a list with at least one change |
 
 ## Slots and Roles
 
@@ -177,11 +178,12 @@ const tools: readonly ControlToolSpec[] = [
   legal call **ends the Agent's turn** (`terminate: true`).
 - **`reviewRejection: true`** marks a reviewer's tool that **declines or sends
   back the work under review** (ticket 22) — `request_result_changes`,
-  `request_plan_changes`, `request_task_changes`, `reject_amendment` in the
-  built-ins. The engine counts the accepted calls of these tools per Workflow
-  run, which is what a Session's `maxReviewRejections` limit caps (see "Tree
-  limits and the token budget" below). A tool that rejects something else — a
-  skill install, say — is not marked.
+  `request_plan_changes`, `request_task_changes`, `request_issue_changes`,
+  `reject_amendment`, `reject_skill_install` in the built-ins. The engine counts
+  the accepted calls of these tools per reviewed item, which is what a Session's
+  `maxReviewRejections` limit caps (see "Tree limits and the token budget"
+  below). A tool that asks for changes takes them as
+  `required: requiredChanges("…")`, a list that may not be empty.
 - The binder (`bindControlTools` in `src/sessions/control-tools.ts`) refuses an
   illegal call and changes nothing:
 
@@ -258,6 +260,9 @@ const workflow: WorkflowDefinition<MyData> = {
 - **`legal`** lists the control tools legal in this state. Each must be
   declared in `controlTools` and its `roles` must include the Slot's Role:
   `validateWorkflowDefinition` throws on a definition that gets this wrong.
+- **`reviewItem(data)`** names what a review state is reviewing on this visit
+  (`task t1`). The engine counts review rejections per item; a state that always
+  reviews the same thing needs none.
 - **`opening({ data, prompt, visit, host })`** returns the Factory message that
   starts each visit: `{ purpose, text }`. `purpose` is one of the transcript
   purposes (`task`, `review`, `changes-requested`, `nudge`, `skill-review`,
@@ -551,9 +556,10 @@ silently.
 7. **Spawning Subagents** validates the whole proposal with
    `validateSubagentProposals(host, children)` in the state's `validate`, so a
    tree limit is a `Correction:` and nothing is created.
-8. **A review loop** marks its rejecting tools `reviewRejection: true` (the
-   engine counts and caps them) and its own round guard defers to a Session's
-   limit: only throw when `host.limits.maxReviewRejections === null`.
+8. **A review loop** marks its rejecting tools `reviewRejection: true` and has no
+   round guard of its own: the engine counts and caps the rejections. A state
+   that reviews different things on different visits names the current one with
+   `reviewItem(data)`.
 9. **`result(data)` and `verdict(data)`** read from `data` what a notification
    carries inline and what a Subagent's parent orchestrator is told.
 
@@ -657,9 +663,9 @@ in the list as `removed`, so the Session page shows what happened to it.
 | State | Slot | Legal tools | Opening (`purpose`) | Transition |
 | --- | --- | --- | --- | --- |
 | `worker_planning` | `worker` | `begin_plan`, `add_plan_tasks`, `submit_plan` | `plan`: `planTaskMessage`, `planCollectingMessage`, `planChangesRequestedMessage` | `begin_plan` / `add_plan_tasks`: mutate the Plan, `host.savePlan`, → `worker_planning` (the next chunk). `submit_plan`: the Plan becomes `in_review`, `host.savePlan`, → `reviewer_plan_review`. |
-| `reviewer_plan_review` | `reviewer` | `approve_plan`, `request_plan_changes` | `plan-review` (`renderPlan`) | approve: the Plan becomes `approved`, its first task `in_progress`, `host.savePlan`, → `worker_task`. request changes: the Plan becomes `changes_requested`, remember the handoff, → `worker_planning` (fails after `MAX_PLAN_ROUNDS`). |
+| `reviewer_plan_review` | `reviewer` | `approve_plan`, `request_plan_changes` | `plan-review` (`renderPlan`) | approve: the Plan becomes `approved`, its first task `in_progress`, `host.savePlan`, → `worker_task`. request changes: the Plan becomes `changes_requested`, remember the handoff, → `worker_planning`. |
 | `worker_task` | `worker` | `complete_task`, `propose_plan_amendment` | `task`: the task the worker is on, the Plan, and the reviewer's changes or the amendment's outcome | `complete_task`: a keyed Checkpoint (`task:<n>:<taskId>`), remember the completion, → `reviewer_task_review`. `propose_plan_amendment`: remember the amendment, → `reviewer_amendment_review`. |
-| `reviewer_task_review` | `reviewer` | `approve_task`, `request_task_changes` | `task-review`, in a fresh Review view on the task's Checkpoint | approve: the task becomes `done`, the next task `in_progress`, `host.savePlan`; when no task is left, `host.deleteNotes`, `host.integrate`, → `completed` (auto-approve) or `awaiting_final_approval`. request changes: → `worker_task` (fails after `MAX_TASK_ROUNDS`). |
+| `reviewer_task_review` | `reviewer` | `approve_task`, `request_task_changes` | `task-review`, in a fresh Review view on the task's Checkpoint | approve: the task becomes `done`, the next task `in_progress`, `host.savePlan`; when no task is left, `host.deleteNotes`, `host.integrate`, → `completed` (auto-approve) or `awaiting_final_approval`. request changes: → `worker_task`. |
 | `reviewer_amendment_review` | `reviewer` | `approve_amendment`, `reject_amendment` | `amendment-review` (the operations, the Plan, and the Plan if approved) | approve: `applyAmendment`, `host.savePlan` (the version goes up), the task the worker is on, → `worker_task` (or the acceptance path when the amendment removed the last task). reject: remember why, → `worker_task` with the Plan unchanged. |
 | `awaiting_final_approval` | — | — | — | on approval → `completed`. |
 | `completed` / `failed` / `aborted` | — | — | — | terminal. |
@@ -717,7 +723,7 @@ Plan as Markdown for a prompt; its output is pinned in
 | State | Slot | Legal tools | Opening (`purpose`) | Transition |
 | --- | --- | --- | --- | --- |
 | `orchestrator_working` | `orchestrator` | `propose_subagent`, `submit_result` | `task` (the prompt and how to delegate), `subagent-result` (the outcomes of the last proposal), `subagent-spawned` (the ids of Subagents started in the background, ticket 25), `changes-requested` (the reviewer's required changes) | `propose_subagent`: keys `data.proposed + 1 …` in proposal order; one Subagent through `host.runSubagent`, a batch through `host.runSubagents`, or — with `wait: false` (ticket 25) — through `host.startSubagents`, which returns the ids and leaves the outcomes to the wake; remember the outcomes, → `orchestrator_working`. `submit_result`: remember the submission and refresh `data.outcomes` from `host.subagentOutcomes()`, → `reviewer_reviewing`. |
-| `reviewer_reviewing` | `reviewer` | `accept_result`, `request_result_changes` | `review` (the prompt, the submission, the Subagents' reports and verdicts), in a fresh **read-only** view | accept: remember the accepted submission and the verdict; with `orchestratorWrites`, `host.checkpoint("orchestrator", { key: "orchestrator:<rounds>" })` and `host.integrate("orchestrator")` first; `host.deleteNotes("reviewer")`; → `completed` (auto-approve) or `awaiting_final_approval`. request changes: `data.rounds += 1`, → `orchestrator_working` (fails after `MAX_ORCHESTRATOR_ROUNDS`). |
+| `reviewer_reviewing` | `reviewer` | `accept_result`, `request_result_changes` | `review` (the prompt, the submission, the Subagents' reports and verdicts), in a fresh **read-only** view | accept: remember the accepted submission and the verdict; with `orchestratorWrites`, `host.checkpoint("orchestrator", { key: "orchestrator:<rounds>" })` and `host.integrate("orchestrator")` first; `host.deleteNotes("reviewer")`; → `completed` (auto-approve) or `awaiting_final_approval`. request changes: `data.rounds += 1`, → `orchestrator_working`. |
 | `awaiting_final_approval` | — | — | — | on approval → `completed`. |
 | `completed` / `failed` / `aborted` | — | — | — | terminal. |
 
@@ -818,7 +824,7 @@ the Factory: the planner **creates GitHub issues with `gh`** in its Container.
 | State | Slot | Legal tools | Opening (`purpose`) | Transition |
 | --- | --- | --- | --- | --- |
 | `planner_planning` | `planner` | `begin_issue_set`, `add_issues`, `submit_issue_set` | `issues`: `issueSetTaskMessage`, `issueSetCollectingMessage`, `issueSetChangesRequestedMessage` | `begin_issue_set` / `add_issues`: mutate the set, `host.saveIssueSet`, → `planner_planning` (the next chunk). `submit_issue_set`: the set becomes `in_review`, `host.saveIssueSet`, → `reviewer_issue_review`. |
-| `reviewer_issue_review` | `reviewer` | `approve_issue_set`, `request_issue_changes` | `issue-review` (`renderIssueSet`) | approve **that version**: the set becomes `approved`, `host.saveIssueSet`, → `planner_creating`. request changes: the set becomes `changes_requested`, remember the handoff, → `planner_planning` (fails after `MAX_ISSUE_ROUNDS`). |
+| `reviewer_issue_review` | `reviewer` | `approve_issue_set`, `request_issue_changes` | `issue-review` (`renderIssueSet`) | approve **that version**: the set becomes `approved`, `host.saveIssueSet`, → `planner_creating`. request changes: the set becomes `changes_requested`, remember the handoff, → `planner_planning`. |
 | `planner_creating` | `planner` | `issues_created` | `issue-creation` (`issueCreationMessage`: the set in dependency order and the `gh` recipe) | `issues_created`: each issue's number on the set, the set becomes `created`, `host.saveIssueSet`, → `completed` (auto-approve) or `awaiting_final_approval`. |
 | `awaiting_final_approval` | — | — | — | on approval → `completed`. |
 | `completed` / `failed` / `aborted` | — | — | — | terminal. |
@@ -908,7 +914,7 @@ one pull request, bound until the human merges or closes it:
 | State | Slot | Legal tools | Opening (`purpose`) | Transition |
 | --- | --- | --- | --- | --- |
 | `issue_working` | `worker` | `submit_result` | `issue-task` (`issueTaskMessage`: the brief), then `changes-requested` (`issueChangesRequestedMessage`) | `submit_result`: `host.checkpoint("worker", { key: "issue-submit:<n>" })`, → `issue_reviewing`. |
-| `issue_reviewing` | `reviewer` | `accept_result`, `request_result_changes` | `review` (`issueReviewerMessage`), in a fresh Review view on the Checkpoint | accept: remember the verdict, `host.deleteNotes("reviewer")`, → `issue_pull_request`. request changes (`reviewRejection: true`): `data.opening = "changes-requested"`, → `issue_working` (fails after `MAX_ISSUE_ROUNDS` when the Session sets no `maxReviewRejections`). |
+| `issue_reviewing` | `reviewer` | `accept_result`, `request_result_changes` | `review` (`issueReviewerMessage`), in a fresh Review view on the Checkpoint | accept: remember the verdict, `host.deleteNotes("reviewer")`, → `issue_pull_request`. request changes (`reviewRejection: true`): `data.opening = "changes-requested"`, → `issue_working`. |
 | `issue_pull_request` | `worker` | `finish_issue` | `issue-pull-request` (`pullRequestMessage` of `deliver.ts`) | `finish_issue`: **refuses while `host.epic.bindingOf("worker", "pr")` is `open` or missing**; then `data.finish = handoff`, → `completed`. |
 
 Its last state is the shared delivery phase (next section), and its worker's
@@ -1123,18 +1129,21 @@ limits it was launched with.
 ### The review-rejection cap lives in the engine
 
 A Workflow does not implement `maxReviewRejections`. The engine counts the
-accepted handoffs of the Workflow's `reviewRejection` control tools for the run
-it is driving, and at the cap:
+accepted handoffs of the Workflow's `reviewRejection` control tools **per
+reviewed item**: the state's `reviewItem(data)`, a short phrase like `task t1`
+or `the Plan` (`the work` when the state names none). Any other handoff of that
+review state accepts the item and starts its count again, so four rejections of
+one task and four of the next never add up. At the cap (5 by default):
 
-- **the Session's own run** gets `blockForReviewRejectionLimit({ rejections,
-  limit, tool })` — a callback on the engine's own host (`WorkflowEngineHost`,
+- **the Session's own run** gets `blockForReviewRejectionLimit({ item,
+  rejections, total, limit, tool })` — a callback on the engine's own host (`WorkflowEngineHost`,
   not the author's `WorkflowHost`): the Factory blocks the Session (`pauseReason: "review_limit"`, a
   needs-you inbox item, a `session_blocked` notification) and the run's next
   phase parks at the pause gate. The transition that took the rejection has
   already run, so the worker has the reviewer's required changes when the
   Operator resumes the Session. A further rejection blocks again.
 - **a Subagent's run** ends there: the engine returns a failed run with the
-  message `the reviewer called <tool> N time(s), reaching this Session's
+  message `the reviewer rejected <item>: it called <tool> N time(s), reaching this Session's
   maxReviewRejections limit of L: the run stops asking the worker for changes`.
   The rejection's transition does not run; the Subagent's record says `failed`
   with that message and its parent orchestrator reads it in the outcome.
@@ -1142,23 +1151,8 @@ it is driving, and at the cap:
 That is v1's `--max-subagent-rejections` behaviour (see api.md for the quote):
 the main run went to the human, a child orchestrator's session ended.
 
-**What a Workflow's own round guard should do now.** Each built-in Workflow has
-its own guard on one review loop — `MAX_REVIEW_ROUNDS` in the one-shot,
-`MAX_PLAN_ROUNDS` and `MAX_TASK_ROUNDS` in the planned one-shot,
-`MAX_ORCHESTRATOR_ROUNDS` in the multi-task — and each throws when the loop has
-gone on too long. Those guards now apply **only when the Session has no
-`maxReviewRejections`**:
-
-```ts
-if (host.limits.maxReviewRejections === null && data.rounds > MAX_ORCHESTRATOR_ROUNDS) {
-  throw new Error(`the reviewer asked for changes ${MAX_ORCHESTRATOR_ROUNDS} times; the Session is giving up`);
-}
-```
-
-so that a Session that sets a limit (say 30) is capped by the engine, at 30,
-and never cut short at 25 by its Workflow. A new Workflow with a review loop
-should do the same: one guard per loop, deferred to the Session's limit when
-one is set.
+A Workflow has **no round guard of its own**: the limit is the only one, and a
+Session launched with `maxReviewRejections: null` has none.
 
 ### What the token budget means for the engine
 

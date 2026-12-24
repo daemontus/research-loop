@@ -57,11 +57,10 @@ export interface ControlToolSpec {
   /**
    * True when the tool is a reviewer's **review rejection** (ticket 22): it
    * declines or sends back the work under review — `request_result_changes`,
-   * `request_plan_changes`, `request_task_changes`, `reject_amendment`. The
-   * engine counts the accepted calls of these tools per Workflow run, which
-   * is what a Session's `maxReviewRejections` limit caps (v1's
-   * `--max-subagent-rejections`). A tool that rejects something else (a skill
-   * install, say) is not one.
+   * `request_plan_changes`, `request_task_changes`, `reject_amendment`,
+   * `reject_skill_install`. The engine counts the accepted calls of these tools
+   * per reviewed item, which is what a Session's `maxReviewRejections` limit
+   * caps.
    */
   reviewRejection?: boolean;
   /**

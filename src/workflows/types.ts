@@ -26,8 +26,8 @@
  *   counts accepted calls of a state's legal tools in the Slot's transcript);
  * - transitions re-run on recovery: rebuild `data` from `initialData()` by
  *   mutating it in the transition, and keep every effect idempotent;
- * - the engine enforces `host.limits`; a Workflow's own review-loop guard
- *   defers to a Session's `maxReviewRejections` when one is set.
+ * - the engine enforces `host.limits`, the cap on review rejections included:
+ *   a Workflow marks its rejecting tools and has no guard of its own.
  */
 import type { AcceptedResult } from "../notifications/content.ts";
 import type {
@@ -479,6 +479,12 @@ export interface AgentState<D> {
   slot: string;
   /** The control tools legal in this state (declared in the Workflow's `controlTools`). */
   legal: readonly string[];
+  /**
+   * What a review state is reviewing right now, as a short phrase that names it
+   * (`task t1`); omitted means `the work`. The engine counts review rejections
+   * per item, starting again when the item is accepted.
+   */
+  reviewItem?: (data: D) => string;
   /** The view the Agent acts in; omitted means the Slot's own (`{ kind: "slot" }`). */
   view?: (data: D) => ViewRequest;
   /** The message that opens each visit to this state. */

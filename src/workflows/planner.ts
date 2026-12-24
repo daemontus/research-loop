@@ -55,12 +55,10 @@ import {
   recipeSteps,
   renderIssueSet,
 } from "./issue-set.ts";
-import type { OpeningMessage, WorkflowDefinition } from "./index.ts";
+import { requiredChanges, type OpeningMessage, type WorkflowDefinition } from "./index.ts";
 
 /** The planner Workflow's name. */
 export const PLANNER_WORKFLOW = "planner";
-/** How many times the reviewer may send an issue set back before the Session fails. */
-export const MAX_ISSUE_ROUNDS = 25;
 
 /** Control tool names of the planner Workflow. */
 export const BEGIN_ISSUE_SET = "begin_issue_set";
@@ -163,11 +161,9 @@ export const PLANNER_CONTROL_TOOLS: readonly ControlToolSpec[] = [
     roles: ["reviewer"],
     parameters: Type.Object({
       feedback: Type.String({ description: "what is wrong with the issue set, and why" }),
-      required: Type.Array(Type.String(), { description: "the concrete changes the planner must make" }),
+      required: requiredChanges("the concrete changes the planner must make"),
     }),
     accepted: "Issue set changes requested. The planner revises the set and submits it again.",
-    // A review rejection (ticket 22): the engine counts these for the Session's
-    // `maxReviewRejections` limit.
     reviewRejection: true,
   },
   {
@@ -657,6 +653,7 @@ export const PLANNER_DEFINITION: WorkflowDefinition<PlannerData> = {
       kind: "agent",
       slot: "reviewer",
       legal: [APPROVE_ISSUE_SET, REQUEST_ISSUE_CHANGES],
+      reviewItem: () => "the issue set",
       // The issue set is text: the reviewer reads it in a throw-away view
       // discarded with the turn.
       view: () => ({ kind: "scratch", id: "issuereview", label: "issue set review" }),
@@ -679,12 +676,6 @@ export const PLANNER_DEFINITION: WorkflowDefinition<PlannerData> = {
           return "planner_creating";
         }
         data.reviewRounds += 1;
-        // The Workflow's own guard on one review loop, for a Session with no
-        // review-rejection limit of its own (ticket 22): a Session that set
-        // `maxReviewRejections` is capped by the engine instead.
-        if (host.limits.maxReviewRejections === null && data.reviewRounds > MAX_ISSUE_ROUNDS) {
-          throw new Error(`the reviewer asked for issue set changes ${MAX_ISSUE_ROUNDS} times; the Session is giving up`);
-        }
         set.status = "changes_requested";
         await host.saveIssueSet(set);
         data.reviewChanges = handoff;

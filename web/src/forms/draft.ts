@@ -29,7 +29,7 @@ export const LIMIT_FIELDS: ReadonlyArray<{ key: LimitKey; id: string; label: str
   { key: "maxDepth", id: "max-depth", label: "Max Subagent depth", max: 32, default: "6" },
   { key: "maxConcurrentActiveAgents", id: "max-active", label: "Max concurrent active Agents", max: 1000, default: "16" },
   { key: "maxTotalSpawned", id: "max-total", label: "Max Subagents spawned in total", max: 100_000, default: "unlimited" },
-  { key: "maxReviewRejections", id: "max-review", label: "Max review rejections per run", max: 1000, default: "unlimited" },
+  { key: "maxReviewRejections", id: "max-review", label: "Max review rejections per item", max: 1000, default: "5" },
 ];
 
 export function limitsDraftOf(limits: SessionLimitsRequest): LimitsDraft {

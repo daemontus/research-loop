@@ -292,14 +292,13 @@ export const MAX_TOKEN_BUDGET = 1_000_000_000_000;
 /**
  * The tree limits a Session is launched with when its launch names none
  * (ticket 22): depth 6, 16 concurrent active Agents, no cap on the total
- * spawned, and no cap on review rejections (v1's `--max-subagent-rejections`
- * default was unlimited too).
+ * spawned, and 5 review rejections of one item before the Operator is asked.
  */
 export const DEFAULT_SESSION_LIMITS: Readonly<SessionLimits> = {
   maxDepth: 6,
   maxConcurrentActiveAgents: 16,
   maxTotalSpawned: null,
-  maxReviewRejections: null,
+  maxReviewRejections: 5,
 };
 
 /**
@@ -367,14 +366,15 @@ export const BLOCKING_PAUSE_REASONS: readonly PauseReason[] = [
  *   Default 16.
  * - `maxTotalSpawned` — Subagent records the Session has created at every
  *   level, plus the Subagents of the proposal. Default unlimited.
- * - `maxReviewRejections` — review rejections of one Workflow run (the
- *   Session's own run, or one Subagent's): the accepted calls of a reviewer's
- *   rejection control tools (`request_result_changes`, `request_plan_changes`,
- *   `request_task_changes`, `reject_amendment`). The run that reaches the
+ * - `maxReviewRejections` — review rejections of one reviewed item (the
+ *   result, the Plan, one of its tasks, an amendment, a skill, an issue set)
+ *   since it was last accepted: the accepted calls of a reviewer's rejection
+ *   control tools (`request_result_changes`, `request_plan_changes`,
+ *   `request_task_changes`, `request_issue_changes`, `reject_amendment`,
+ *   `reject_skill_install`). The run that reaches the
  *   limit stops asking the worker: the Session is **blocked** for its own run
  *   (v1: "main goes to the human") and the Subagent fails with the reason for
- *   a child run (v1: "a child orchestrator's session ends"). Default unlimited
- *   (v1's `--max-subagent-rejections` default was 0, unlimited).
+ *   a child run (v1: "a child orchestrator's session ends"). Default 5.
  */
 export const SessionLimits = Type.Object(
   {
@@ -396,8 +396,8 @@ export const SessionLimits = Type.Object(
       [Type.Integer({ minimum: MIN_MAX_REVIEW_REJECTIONS, maximum: MAX_MAX_REVIEW_REJECTIONS }), Type.Null()],
       {
         description:
-          "how often the reviewers of one Workflow run may reject the work (request changes) before the run " +
-          "stops asking the worker; null = unlimited (the default)",
+          "how often a reviewer may reject the same item (the result, the Plan, one task) before the run stops " +
+          "asking the worker; null = unlimited (default 5)",
       },
     ),
   },
@@ -425,7 +425,7 @@ export const SessionLimitsRequest = Type.Object(
     ),
     maxReviewRejections: Type.Optional(
       Type.Union([Type.Integer({ minimum: MIN_MAX_REVIEW_REJECTIONS, maximum: MAX_MAX_REVIEW_REJECTIONS }), Type.Null()], {
-        description: "how often the reviewers of one run may reject the work (default unlimited; `null` = unlimited)",
+        description: "how often a reviewer may reject the same item (default 5; `null` = unlimited)",
       }),
     ),
   },

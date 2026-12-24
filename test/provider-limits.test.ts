@@ -26,7 +26,7 @@ import {
   settle,
   traceSpans,
   transcriptOf,
-  waitForStatus,
+  waitForPause, waitForStatus,
   writeScript,
   type TraceSpan,
 } from "./helpers/session.ts";
@@ -362,7 +362,7 @@ test("v1's outage retry policy waits out a 503, and gives up once the outage bud
   assert.ok(second > first, `the wait grew, as v1's schedule does (${first} → ${second} ms)`);
   assert.match(daemon.output(), /503 Service Unavailable; retrying in/);
 
-  // Now a budget of 100 ms: the outage outlasts it and the Session fails.
+  // Now a budget of 100 ms: the outage outlasts it and the Session pauses.
   writeScript(dir, "faux-script.json", {
     agents: { worker: Array.from({ length: 40 }, () => busy), reviewer: [ACCEPT] },
   });
@@ -372,9 +372,8 @@ test("v1's outage retry policy waits out a 503, and gives up once the outage bud
   });
   fs.rmSync(trace, { force: true });
   const failing = await launch(daemon, "run into a long outage");
-  const failed = await waitForStatus(daemon, failing, ["completed", "failed"], 120_000);
-  assert.equal(failed.status, "failed");
-  assert.match(failed.error ?? "", /503 Service Unavailable/);
+  const failed = await waitForPause(daemon, failing, "provider_unavailable");
+  assert.match(failed.pauseDetail ?? "", /503 Service Unavailable/);
   const attempts = readTrace(trace).filter((line) => line.slot === "worker").length;
   assert.ok(attempts > 1 && attempts < 12, `a handful of retries, not forever (${attempts})`);
   assert.match(daemon.output(), /giving up after \d+ retries over \d+s \(outage retry budget \d+s\)/);
@@ -475,16 +474,14 @@ test("a slot is released after a success, after a failed request and after an ab
     },
   });
   const failing = await launch(daemon, "a Session whose request is throttled and fails");
-  const failed = await waitForStatus(daemon, failing, ["completed", "failed"]);
-  assert.equal(failed.status, "failed");
-  assert.match(failed.error ?? "", /429 Too Many Requests/);
+  const failed = await waitForPause(daemon, failing, "provider_unavailable");
+  assert.match(failed.pauseDetail ?? "", /429 Too Many Requests/);
 
   // 3. After a request that fails with a fatal error (the script runs out).
   writeScript(dir, "faux-script.json", { agents: { worker: [], reviewer: [ACCEPT] } });
   const exhausted = await launch(daemon, "a Session whose script runs out");
-  const exhaustedDone = await waitForStatus(daemon, exhausted, ["completed", "failed"]);
-  assert.equal(exhaustedDone.status, "failed");
-  assert.match(exhaustedDone.error ?? "", /No more faux responses queued/);
+  const exhaustedDone = await waitForPause(daemon, exhausted, "provider_unavailable");
+  assert.match(exhaustedDone.pauseDetail ?? "", /No more faux responses queued/);
 
   // 4. After an aborted Session, one that was aborted in the middle of a request.
   writeScript(dir, "faux-script.json", {
