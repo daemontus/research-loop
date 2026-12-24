@@ -71,8 +71,8 @@ three things those ADRs left open: **how several Subagents run at once**,
   Workflow supplies an implicit Tier `integration` that binds a child's `worker`
   Slot to the bundled `integration-worker` definition; a launch's own Tier of
   that name wins. The orchestrator proposes one with
-  `propose_subagent { workflow: "one-shot", brief: <both versions>, tier:
-  "integration" }`. There is still **no automatic combining of content**: a
+  `propose_subagent { subagents: [{ workflow: "one-shot", brief: <both
+  versions>, tier: "integration" }] }`. There is still **no automatic combining of content**: a
   person — or an Agent the orchestrator drives — decides what the combined
   result is.
 

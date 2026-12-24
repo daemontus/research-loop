@@ -138,7 +138,7 @@ test("a restart in the middle of a child run resumes the Subagent deterministica
         orchestrator: [
           {
             toolCalls: [
-              { name: "propose_subagent", arguments: { workflow: "one-shot", brief: "a child with a slow reviewer" } },
+              { name: "propose_subagent", arguments: { subagents: [{ workflow: "one-shot", brief: "a child with a slow reviewer" }] } },
             ],
           },
           {
@@ -339,7 +339,7 @@ test("a child Workflow's bindings are inherited: same Slot id, then same Role, t
         orchestrator: [
           {
             toolCalls: [
-              { name: "propose_subagent", arguments: { workflow: "precedence-child", brief: "check the bindings" } },
+              { name: "propose_subagent", arguments: { subagents: [{ workflow: "precedence-child", brief: "check the bindings" }] } },
             ],
           },
           {
@@ -424,7 +424,7 @@ test("nested multi-task Subagents compose recursively to depth 3 with determinis
   const home = path.join(dir, "home");
   const scriptFile = path.join(dir, "faux-script.json");
   const proposeThenSubmit = [
-    { toolCalls: [{ name: "propose_subagent", arguments: { workflow: "multi-task", brief: "go deeper" } }] },
+    { toolCalls: [{ name: "propose_subagent", arguments: { subagents: [{ workflow: "multi-task", brief: "go deeper" }] } }] },
     { toolCalls: [{ name: "submit_result", arguments: { summary: "nested done", report: "nested report" } }] },
   ];
   fs.writeFileSync(
@@ -432,12 +432,12 @@ test("nested multi-task Subagents compose recursively to depth 3 with determinis
     JSON.stringify({
       agents: {
         orchestrator: [
-          { toolCalls: [{ name: "propose_subagent", arguments: { workflow: "multi-task", brief: "level 1" } }] },
+          { toolCalls: [{ name: "propose_subagent", arguments: { subagents: [{ workflow: "multi-task", brief: "level 1" }] } }] },
           { toolCalls: [{ name: "submit_result", arguments: { summary: "root done", report: "root report" } }] },
         ],
         "sa-1.orchestrator": proposeThenSubmit,
         "sa-1-1.orchestrator": [
-          { toolCalls: [{ name: "propose_subagent", arguments: { workflow: "one-shot", brief: "the leaf" } }] },
+          { toolCalls: [{ name: "propose_subagent", arguments: { subagents: [{ workflow: "one-shot", brief: "the leaf" }] } }] },
           { toolCalls: [{ name: "submit_result", arguments: { summary: "level 2 done", report: "level 2 report" } }] },
         ],
         "sa-1-1-1.worker": [
@@ -517,7 +517,7 @@ test("aborting a Session in the middle of a child marks its Subagent aborted, le
     JSON.stringify({
       agents: {
         orchestrator: [
-          { toolCalls: [{ name: "propose_subagent", arguments: { workflow: "one-shot", brief: "a slow child" } }] },
+          { toolCalls: [{ name: "propose_subagent", arguments: { subagents: [{ workflow: "one-shot", brief: "a slow child" }] } }] },
           { toolCalls: [{ name: "submit_result", arguments: { summary: "never", report: "never" } }] },
         ],
         // The child's worker is mid-turn when the Operator aborts.
@@ -618,7 +618,7 @@ test("a planned one-shot Subagent keeps its Plan on its own record and its verdi
         orchestrator: [
           {
             toolCalls: [
-              { name: "propose_subagent", arguments: { workflow: "planned-one-shot", brief: "plan the notes" } },
+              { name: "propose_subagent", arguments: { subagents: [{ workflow: "planned-one-shot", brief: "plan the notes" }] } },
             ],
           },
           { toolCalls: [{ name: "submit_result", arguments: { summary: "planned child done", report: "The planned child finished." } }] },

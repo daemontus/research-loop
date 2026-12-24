@@ -32,8 +32,10 @@ where the boundary between a Workflow author and the engine runs.
 - **An Agent definition is a Markdown file** with YAML frontmatter under
   `<data dir>/agent-definitions/<id>.md`: name, Role, default skills, allowed
   tools, optional default model and Environment, and the system prompt as the
-  body. The five bundled definitions are seeded when their files are missing
-  and never overwritten. A definition is parsed strictly; a malformed file is
+  body. The body is the Role's doctrine; what depends on the Workflow (mounts,
+  control tools) is generated per Slot. The five bundled definitions are seeded
+  when their files are missing; an unedited copy of an earlier bundled text is
+  upgraded, an edited file is never overwritten. A definition is parsed strictly; a malformed file is
   reported (file and line) in the listing rather than failing the daemon.
 - **Bindings are resolved at launch and validated before any side effect.**
   Each Slot is bound to a definition of the Slot's Role, with optional per-Slot

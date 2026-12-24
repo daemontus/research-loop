@@ -236,7 +236,7 @@ test("a Slot bound to a custom definition runs with its prompt; the defaults, ov
   assert.match(reviewerPrompt, /## Skills\n\nThese skills are installed for this Session, read-only, at \/skills/);
   assert.match(reviewerPrompt, /- alpha: Alpha: the first skill\. — \/skills\/alpha\/SKILL\.md/);
   const workerPrompt = await systemPromptOf(daemon, session.id, "worker");
-  assert.match(workerPrompt, /You are the worker Agent of a one-shot Session/);
+  assert.match(workerPrompt, /You are the worker Agent of a Session/);
   assert.equal(workerPrompt.includes("CUSTOM_REVIEWER_MARKER"), false);
   assert.equal(workerPrompt.includes("## Skills"), false, "the worker's Slot was given no skills");
 

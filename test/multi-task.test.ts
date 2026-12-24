@@ -6,7 +6,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { bindControlTools, newControlState, type Handoff } from "../src/sessions/control-tools.ts";
+import {
+  bindControlTools,
+  newControlState,
+  offeredControlTools,
+  type ControlToolSeat,
+  type Handoff,
+} from "../src/sessions/control-tools.ts";
 import type { PhaseRequest, WorkflowEngineHost } from "../src/workflows/engine.ts";
 import { runWorkflow } from "../src/workflows/engine.ts";
 import {
@@ -279,12 +285,14 @@ test("a replay of the multi-task run asks for the same Subagents with the same k
   );
 });
 
+/** The orchestrator's seat in a Session with no epic and no Git identity. */
+const ORCHESTRATOR_SEAT: ControlToolSeat = { role: "orchestrator", has: { epic: false, "git-identity": false } };
+
 test("an orchestrator's illegal and refused control tool calls change nothing and get a Correction", async () => {
   const state = newControlState();
   const reasons: string[] = [];
-  const tools = bindControlTools(MULTI_TASK_DEFINITION.controlTools, {
+  const tools = bindControlTools(offeredControlTools(MULTI_TASK_DEFINITION.controlTools, ORCHESTRATOR_SEAT), {
     slot: "orchestrator",
-    role: "orchestrator",
     state,
     toolCallsInCurrentTurn: () => 1,
     onIllegal: ({ reason }) => reasons.push(reason),
@@ -355,11 +363,16 @@ test("an orchestrator's illegal and refused control tool calls change nothing an
   assert.equal(emptyReport.isError, true);
   assert.match(emptyReport.content[0]?.text ?? "", /^Correction: say what was done and verified in `report`\./);
 
-  // A reviewer tool called by the orchestrator is the wrong Role, and a
-  // legal call then hands over and ends the turn.
-  const wrong = await call(MT_ACCEPT_RESULT, { feedback: "no" });
-  assert.equal(wrong.isError, true);
-  assert.match(wrong.content[0]?.text ?? "", /^Correction: accept_result belongs to the reviewer Role; you are the orchestrator/);
+  // The reviewer's tools are not the orchestrator's to call, and neither is
+  // start_issues in a Session without an epic.
+  assert.deepEqual([...byName.keys()], [PROPOSE_SUBAGENT, MT_SUBMIT_RESULT]);
+  const inEpic = offeredControlTools(MULTI_TASK_DEFINITION.controlTools, {
+    ...ORCHESTRATOR_SEAT,
+    has: { epic: true, "git-identity": true },
+  });
+  assert.deepEqual(inEpic.map((tool) => tool.name), [PROPOSE_SUBAGENT, START_ISSUES, MT_SUBMIT_RESULT]);
+
+  // A legal call hands over and ends the turn.
   const legal = await call(PROPOSE_SUBAGENT, { workflow: "one-shot", brief: "do it" });
   assert.notEqual(legal.isError, true);
   assert.equal(legal.terminate, true);

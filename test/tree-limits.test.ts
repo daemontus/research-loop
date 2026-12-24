@@ -592,11 +592,11 @@ test("maxDepth: a Subagent's own Subagent is refused at depth 1 with an actionab
   const nestedScript = (withGrandchild: boolean): unknown =>
     scriptOf({
       orchestrator: [
-        { tool: "propose_subagent", args: { workflow: "multi-task", brief: "the child" } },
+        { tool: "propose_subagent", args: { subagents: [{ workflow: "multi-task", brief: "the child" }] } },
         { tool: "submit_result", args: { summary: "root done", report: "the child did it" } },
       ],
       "sa-1.orchestrator": [
-        { tool: "propose_subagent", args: { workflow: "one-shot", brief: "the grandchild" } },
+        { tool: "propose_subagent", args: { subagents: [{ workflow: "one-shot", brief: "the grandchild" }] } },
         { tool: "submit_result", args: { summary: "child done", report: "the grandchild did it" } },
       ],
       "sa-1.reviewer": [{ tool: "accept_result", args: { feedback: "child accepted" } }],
@@ -660,8 +660,8 @@ test("maxDepth: a Subagent's own Subagent is refused at depth 1 with an actionab
 test("maxTotalSpawned: a proposal past the total is refused and nothing is created; unlimited (the default) allows it", async (t) => {
   const twoChildren = scriptOf({
     orchestrator: [
-      { tool: "propose_subagent", args: { workflow: "one-shot", brief: "first" } },
-      { tool: "propose_subagent", args: { workflow: "one-shot", brief: "second" } },
+      { tool: "propose_subagent", args: { subagents: [{ workflow: "one-shot", brief: "first" }] } },
+      { tool: "propose_subagent", args: { subagents: [{ workflow: "one-shot", brief: "second" }] } },
       { tool: "submit_result", args: { summary: "done", report: "one child did it" } },
     ],
     "sa-1.worker": [{ tool: "submit_result", args: { summary: "a done", report: "a" } }],
@@ -697,8 +697,8 @@ test("maxTotalSpawned: a proposal past the total is refused and nothing is creat
     "pat-a-mat-limits-total-open-",
     scriptOf({
       orchestrator: [
-        { tool: "propose_subagent", args: { workflow: "one-shot", brief: "first" } },
-        { tool: "propose_subagent", args: { workflow: "one-shot", brief: "second" } },
+        { tool: "propose_subagent", args: { subagents: [{ workflow: "one-shot", brief: "first" }] } },
+        { tool: "propose_subagent", args: { subagents: [{ workflow: "one-shot", brief: "second" }] } },
         { tool: "submit_result", args: { summary: "done", report: "two children did it" } },
       ],
       "sa-1.worker": [{ tool: "submit_result", args: { summary: "a done", report: "a" } }],
@@ -743,7 +743,7 @@ test("maxConcurrentActiveAgents: a batch bigger than the limit is refused with a
         ...(twoChildren
           ? [{ tool: "submit_result" as const, args: { summary: "both", report: "both done" } }]
           : [
-              { tool: "propose_subagent" as const, args: { workflow: "one-shot", brief: "just one" } },
+              { tool: "propose_subagent" as const, args: { subagents: [{ workflow: "one-shot", brief: "just one" }] } },
               { tool: "submit_result" as const, args: { summary: "one", report: "one done" } },
             ]),
       ],
@@ -809,8 +809,8 @@ test("the limits are persisted on the Session and enforced again after a daemon 
     "pat-a-mat-limits-recovery-",
     scriptOf({
       orchestrator: [
-        { tool: "propose_subagent", args: { workflow: "one-shot", brief: "first" } },
-        { tool: "propose_subagent", args: { workflow: "one-shot", brief: "second" } },
+        { tool: "propose_subagent", args: { subagents: [{ workflow: "one-shot", brief: "first" }] } },
+        { tool: "propose_subagent", args: { subagents: [{ workflow: "one-shot", brief: "second" }] } },
         { tool: "submit_result", args: { summary: "done", report: "one child did it" } },
       ],
       "sa-1.worker": [{ tool: "submit_result", args: { summary: "a done", report: "a" } }],
@@ -1166,7 +1166,7 @@ test("a Subagent's run that reaches the review-rejection limit fails, and its pa
   const fix = fixture(t, "pat-a-mat-review-limit-child-", {
     agents: {
       orchestrator: [
-        { toolCalls: [{ name: "propose_subagent", arguments: { workflow: "one-shot", brief: "the child" } }] },
+        { toolCalls: [{ name: "propose_subagent", arguments: { subagents: [{ workflow: "one-shot", brief: "the child" }] } }] },
         { toolCalls: [{ name: "submit_result", arguments: { summary: "done", report: "the child failed" } }] },
       ],
       "sa-1.worker": [{ toolCalls: [{ name: "submit_result", arguments: { summary: "s", report: "r" } }] }],

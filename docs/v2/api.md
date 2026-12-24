@@ -1952,7 +1952,7 @@ resumed (including a finished Session's copy left by a crash).
   the Session's copy or the library.
 
 **The system prompt listing.** `systemPromptFor(rolePrompt, environment,
-skills)` (`src/sessions/environment-prompt.ts`) adds a `## Skills` section only
+skills, seat)` (`src/sessions/environment-prompt.ts`) adds a `## Skills` section only
 when the Session has skills:
 
 ```
@@ -1969,8 +1969,8 @@ runtime is announced by a Factory message instead of a new prompt (below).
 
 ### Runtime install: `propose_skill_install`
 
-The one-shot Workflow has three more control tools (all five are bound to both
-Agents and validated by Role and state, as in ticket 03):
+The one-shot Workflow has three more control tools (each is offered to its Role
+only and validated by state):
 
 | Control tool | Role | Parameters | Legal in |
 | --- | --- | --- | --- |
@@ -2833,8 +2833,8 @@ requiring one of the four Roles), its **Control tools**, and a **state
 machine** whose state ids are the Session statuses. `docs/v2/workflows.md` is
 the author's guide; `src/workflows/one-shot.ts` is the built-in Workflow.
 
-- **Control tools** are checked on every call. A legal call (the right Role,
-  the Slot's turn, a tool legal in the current state, alone in its turn, the
+- **Control tools** are checked on every call. An Agent has the tools of its own Role only.
+  A legal call (the Slot's turn, a tool legal in the current state, alone in its turn, the
   state's own validation passed) ends the Agent's turn and hands over. An
   illegal one changes nothing and returns an error tool result starting
   `Correction:` that names the legal control tools for that Agent now; a turn
@@ -2943,9 +2943,13 @@ You are the reviewer Agent ...
 **Bundled definitions.** Five ship with pat-a-mat: `worker` (General Worker),
 `reviewer` (General Reviewer, carrying v1's advisor doctrine ported to Notes
 and review views), `orchestrator`, `planner` and `integration-worker`. They are
-written when their file is missing, on every start — an existing file (edited
-by the Operator, or a hand-made one) is never overwritten. A bundled definition
-can be edited and reset to the bundled text, and cannot be deleted
+written when their file is missing, on every start. A file that still is, byte
+for byte, what an earlier version seeded is brought up to date on start
+(`src/agents/superseded.ts` holds the hashes); a file the Operator edited in any
+way, its model included, is never overwritten — reset it to take the new text. The
+bodies hold the Role's doctrine only: the Workspace and Control tools sections are
+generated per Slot (`docs/v2/workflows.md` → "What the Agent is told"), so an
+edited copy of an older text says some things twice. A bundled definition can be edited and reset to the bundled text, and cannot be deleted
 (`409 bundled_definition`). A custom definition can be created, updated and
 deleted. Editing a definition file by hand is visible to the API at once.
 
@@ -3008,7 +3012,7 @@ the one-shot. A launch starts in `worker_planning`.
 | `approve_amendment` | reviewer | `{ note? }` — applies the amendment, the Plan's version goes up by one |
 | `reject_amendment` | reviewer | `{ reason }` — the Plan is unchanged |
 
-A legal call ends the Agent's turn. Every illegal call — the wrong Role, the
+A legal call ends the Agent's turn. Every illegal call — the
 wrong state, not the Slot's turn, a control tool beside other tools, or the
 state's own check below — changes **nothing** and returns the same
 `Correction:` error tool result as the one-shot; a turn that ends without a
@@ -3120,7 +3124,7 @@ own record: `Subagent.plan`).
 
 | Tool | Role | Arguments |
 | --- | --- | --- |
-| `propose_subagent` | orchestrator | `{ workflow, brief, tier? }` for one Subagent, or `{ subagents: [{ workflow, brief, tier? }, …] }` for several at once (ticket 21, below) — a child Workflow (`one-shot`, `planned-one-shot`, `multi-task`, recursively), what it must do, and optionally a Tier's name |
+| `propose_subagent` | orchestrator | `{ subagents: [{ workflow, brief, tier? }, …] }`, one to 8 — for each, a child Workflow (`one-shot`, `planned-one-shot`, `multi-task`, recursively), what it must do, and optionally a Tier's name |
 | `submit_result` | orchestrator | `{ summary, report, artifacts?: [string] }` — hands the Session's overall result to the reviewer. `summary` and `report` must not be blank |
 | `accept_result` | reviewer | `{ feedback, verification?: [string] }` — accepts; the verdict is `feedback` |
 | `request_result_changes` | reviewer | `{ feedback, required: [string] }` — sends the orchestrator back (at most 25 rounds) |
@@ -3144,7 +3148,7 @@ Factory's tier resolution raises `unknown_tier` for it, which the proposal
 check turns into the `Correction:`), a child
 Slot whose definition cannot be resolved or has the wrong Role, an Environment
 without an image, an unknown skill, a malformed model, a blank `summary` or
-`report`, the wrong Role, a tool not legal in the state, or a control tool
+`report`, a tool not legal in the state, or a control tool
 called beside another tool.
 
 ### `Session.tiers` and the launch's `tiers`
@@ -3324,13 +3328,12 @@ is the decision.
 
 | Tool | Role | Arguments |
 | --- | --- | --- |
-| `propose_subagent` | orchestrator | one Subagent: `{ workflow, brief, tier? }`; several at once: `{ subagents: [{ workflow, brief, tier? }, …] }` (at most 8) — never both |
+| `propose_subagent` | orchestrator | `{ subagents: [{ workflow, brief, tier? }, …] }`, one to 8 |
 
 Nothing else changed in the tool's contract: a legal call is still the only
 tool call in its turn, a refusal is still a `Correction:` tool result that
 changes nothing, and the outcome still comes back in the orchestrator's next
-opening (purpose `subagent-result`). Refusals a batch adds: neither form, both
-forms, an empty list, more than `MAX_SUBAGENTS_PER_BATCH` (8), an item that is
+opening (purpose `subagent-result`). Refusals a batch adds: an empty list, more than `MAX_SUBAGENTS_PER_BATCH` (8), an item that is
 not an object, a blank `workflow` or `brief` in an item, a blank `tier`. A
 batch of one is a batch: its Subagent is `sa-<n>` as usual.
 
@@ -3408,8 +3411,8 @@ with `conflictPaths` as before, and the Factory writes a **Conflict report**:
 
 The multi-task Workflow supplies one **implicit Tier**, `integration`
 (`INTEGRATION_TIER`): `{ name: "integration", bindings: { worker: { definition:
-"integration-worker" } } }`. `propose_subagent { workflow: "one-shot", brief,
-tier: "integration" }` therefore binds the child's `worker` Slot to the bundled
+"integration-worker" } } }`. `propose_subagent { subagents: [{ workflow:
+"one-shot", brief, tier: "integration" }] }` therefore binds the child's `worker` Slot to the bundled
 `integration-worker` definition (ticket 18's; it allows every generic tool) and
 resolves every other Slot by the usual precedence — the `reviewer` Slot falls
 to the child Workflow's default binding, the bundled `reviewer`. A Tier the
@@ -3787,8 +3790,8 @@ must be the only tool call of the assistant message that makes it:
 - The check is the binder's (`src/sessions/control-tools.ts`): every Control
   tool call asks `toolCallsInCurrentTurn()` — the number of tool calls in the
   assistant message being executed — so it holds for Control tools of every
-  Workflow and under parallel execution alike. The other refusals (wrong Role,
-  wrong state, not the Slot's turn, the Workflow's own argument validation)
+  Workflow and under parallel execution alike. The other refusals (wrong
+  state, not the Slot's turn, the Workflow's own argument validation)
   are unchanged and come before or after it as before.
 - A **lone** Control tool in its turn is accepted exactly as before (and the
   other outcomes of the turn — its Checkpoint, the next phase — are the
@@ -5444,7 +5447,7 @@ watch { "github": "pr" | "issue", "ref": "<reference>" }
 | a Workflow declares it | no — a Workflow never sees it |
 
 An **accepted** call returns one text: what it is watching, that it is bound to
-it (an Agent is bound to one pull request — or one issue — at a time, and at
+it (an Agent holds at most one pull request and one issue at a time, and at
 most one Agent to a pull request or issue), that polling in
 `bash` is not the way, and the `wait { "for": ["github_comment", …] }` call to
 make. A draft pull request says it is not ready for review yet; an already
@@ -5558,8 +5561,9 @@ A comment or review body is quoted up to 4 000 characters
 says whether to fix or to carry on; a `merged` / `closed` wake is the
 "Binding finished" message above. Every wake text passes the Secret redactor.
 
-The same rule is in the **Agent's instructions**: the `## Waiting` section of
-every system prompt names `watch` and the `github_*` kinds and says that a
+The same rule is in the **Agent's instructions**: in a Session with a Git
+identity (the only one that is offered `watch`), the `## Waiting` section of every
+system prompt names `watch` and the `github_*` kinds and says that a
 non-allowlisted comment may only be replied to or reported, and the bundled
 `github` skill has a whole recipe for it (`watching.md`, and a section in its
 `SKILL.md`).
@@ -5927,9 +5931,8 @@ again.
 ### The orchestrator's tool: `start_issues`
 
 The multi-task orchestrator's state (`orchestrator_working`) gains one control
-tool, legal beside `propose_subagent` and `submit_result` for **every**
-multi-task Session (a Workflow's tool list is static; outside an epic run it
-is refused as a `Correction:`):
+tool, legal beside `propose_subagent` and `submit_result`. Only a Session
+launched on an epic is offered it (`needs: "epic"`):
 
 ```
 start_issues { "issues": [1, 3], "wait": false }

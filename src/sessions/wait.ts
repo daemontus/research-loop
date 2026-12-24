@@ -220,9 +220,11 @@ export function waitControlTool(): ControlToolSpec {
       "whatever `for` names; `timer` in `for` needs one. Never wait by running `sleep` in bash.",
     roles: ["worker", "reviewer", "orchestrator", "planner"],
     parameters: Type.Object({
-      for: Type.Array(Type.String(), {
+      for: Type.Array(Type.Enum([...WAIT_EVENT_KINDS]), {
+        minItems: 1,
         description:
-          "the event kinds to wait for: `job_completed` (a background Job finishes), `human_message` (the " +
+          "what you mainly expect; a message that reaches you meanwhile wakes you too, whatever this names: " +
+          "`job_completed` (a background Job finishes), `human_message` (the " +
           "Operator sends you a message), `child_finished` (a Subagent finishes), `github_comment` (a comment on " +
           "the pull request or issue you watch), `github_review` (a review of the pull request you watch), " +
           "`github_ci` (its CI results finished), `github_state` (it was merged or closed), `timer` (the timeout " +

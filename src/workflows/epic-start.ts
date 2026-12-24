@@ -101,6 +101,8 @@ export const startIssuesTool: ControlToolSpec = {
     "[\"child_finished\"] }` sleeps until one does); without it your turn waits for all of them. A control tool " +
     "must be the only tool call in its turn.",
   roles: ["orchestrator"],
+  needs: "epic",
+  startsSubagents: true,
   parameters: Type.Object({
     issues: Type.Array(Type.Integer({ minimum: 1 }), {
       description: "the GitHub issue numbers to start, e.g. [1, 3] — at most 8 in one call",

@@ -162,9 +162,16 @@ const tools: readonly ControlToolSpec[] = [
 ];
 ```
 
-- **`roles`** is which Roles may call the tool. Every Agent of the Session is
-  offered every control tool of the Workflow, so a wrong-Role call gets a
-  correction rather than a missing tool.
+- **`roles`** is which Roles the tool is offered to: an Agent only has the
+  control tools of its own Role (`offeredControlTools`).
+- **`needs`** says what the run must have for the tool to be offered at all:
+  `"epic"` (`start_issues`) or `"git-identity"` (`watch`). A tool that could
+  only ever refuse the Agent is not shown to it, nor named among the legal ones.
+- **`startsSubagents: true`** marks a tool that starts Subagents, so its Agent
+  is told that it can wait for one to finish.
+- **The first sentence of `description`** is also the tool's line in the Agent's
+  system prompt (see "What the Agent is told" below): make it say what the tool
+  does.
 - **`accepted`** is the tool result the Agent sees when the call is legal. A
   legal call **ends the Agent's turn** (`terminate: true`).
 - **`reviewRejection: true`** marks a reviewer's tool that **declines or sends
@@ -180,7 +187,6 @@ const tools: readonly ControlToolSpec[] = [
   | Illegal move | `Correction:` message starts |
   | --- | --- |
   | not the active Slot's turn | `it is not the <slot>'s turn (<slot> is working).` |
-  | the wrong Role | `<tool> belongs to the <role> Role; you are the <role>.` |
   | a tool that is not legal in the state | `<tool> is not a legal control tool in the state <state>.` |
   | called alongside other tools in the turn | `a control tool must be the only tool call in its turn, and this turn calls <n> tools.` |
   | a second control tool in one turn | `you already called <tool> in this turn; a turn takes one control tool call.` |
@@ -192,6 +198,18 @@ const tools: readonly ControlToolSpec[] = [
 - A turn that ends **without** any control tool is not an error: the Factory
   sends a nudge (`nudgeMessage`, purpose `nudge`) naming the state and the
   legal tools, and fails the phase after `MAX_NUDGES` (3) turns without one.
+
+### What the Agent is told
+
+An Agent definition's body holds the **Role's doctrine only**: how a worker or a
+reviewer works, whatever the Workflow. The rest of the system prompt is generated
+when the Agent opens (`systemPromptFor` in `src/sessions/environment-prompt.ts`),
+in this order: the definition's body, `## Workspace` (from the Slot's effective
+overlay, its Notes and the definition's allowed tools), `## Control tools` (from
+the Workflow's `controlTools` this Agent is offered), `## Environment`,
+`## Waiting` and `## Skills`. So a definition can be bound into any Workflow with
+a Slot of its Role, and a Workflow's author writes no prompt for the mounts or the
+tools: only the states' opening messages.
 
 ## States: the state machine
 
@@ -393,7 +411,7 @@ same, or its reviewer will not see those children.
 
 ## `watch`: binding to a GitHub pull request or issue (ticket 31)
 
-Every Agent also has the **`watch` control tool**
+In a Session with a Git identity every Agent also has the **`watch` control tool**
 (`watch { "github": "pr"|"issue", "ref": "<url|owner/repo#n|#n>" }`), and like
 `wait` a Workflow neither declares it nor sees it:
 
@@ -406,7 +424,7 @@ Every Agent also has the **`watch` control tool**
   same turn, normally with `wait { "for": ["github_comment", "github_review",
   "github_ci", "github_state"] }`. A Workflow's `validate` and `transition` are
   never called for it.
-- **Its refusals are `Correction:`s** — no Git identity, a malformed reference,
+- **Its refusals are `Correction:`s** — a malformed reference,
   a pull request that already has an Agent — so a Workflow author needs no
   special state for "the watch failed".
 - **What follows is a `wait` wake**: the four `github_*` event kinds are wake
@@ -700,8 +718,8 @@ Plan as Markdown for a prompt; its output is pinned in
 | `awaiting_final_approval` | — | — | — | on approval → `completed`. |
 | `completed` / `failed` / `aborted` | — | — | — | terminal. |
 
-**`propose_subagent { workflow, brief, tier? }`** runs a child Workflow of
-the same Session: a Subagent (below). The state's `validate` parses the call
+**`propose_subagent { subagents: [{ workflow, brief, tier? }, …] }`** runs child
+Workflows of the same Session: Subagents (below). The state's `validate` parses the call
 with `parseSubagentProposals` and checks every child through
 `validateSubagentProposals(host, parsed.children)` — which calls
 `host.validateSubagentProposal(child, { index, batchSize })` for each — and
@@ -741,9 +759,8 @@ is a Factory effect. The Factory:
 - records the child's outcome on the Session (`Session.subagents`) and returns
   a `SubagentOutcome` to the parent's transition, which puts it in its data
   (so a replay rebuilds it) and in the next opening message;
-- **one call may propose several**: `propose_subagent` takes either one
-  Subagent (`workflow`, `brief`, optional `tier`) or a batch
-  (`subagents: [{ workflow, brief, tier? }, …]`, at most 8). A batch runs in
+- **one call may propose several**: `propose_subagent` takes a list
+  (`subagents: [{ workflow, brief, tier? }, …]`, one to 8). A batch runs in
   parallel — see "Parallel Subagents" below — and tree limits (concurrent
   Agents, depth, total spawned) are ticket 22's.
 
@@ -909,10 +926,11 @@ error codes, the wait chain, the completion rule and the tests.
 
 ## Parallel Subagents, exclusions and the integration worker (ticket 21)
 
-**A proposal batch.** One `propose_subagent` call names one Subagent
-(`{ workflow, brief, tier? }`) or several (`{ subagents: [ … ] }`, at most
-`MAX_SUBAGENTS_PER_BATCH` = 8): never both, never an empty batch. Everything
-that is wrong with the batch — neither form, both forms, an empty or oversized
+**A proposal batch.** One `propose_subagent` call names one or more Subagents
+(`{ subagents: [ … ] }`, at most `MAX_SUBAGENTS_PER_BATCH` = 8), never an empty
+batch. (Transcripts of earlier versions hold a single form, `{ workflow, brief,
+tier? }`; the parser still reads it for a recovery replay, and the tool no longer
+offers it.) Everything that is wrong with the batch — an empty or oversized
 list, an item that is not an object, a blank `workflow`/`brief`, an unknown
 Workflow or Tier, a Role mismatch — is the state's `validate` returning a
 reason, so the model gets a `Correction:` and **nothing changes**. The
@@ -1009,8 +1027,8 @@ full (then a line naming the rest) and 1500 characters per side (the head of
 the file, with its total size), redacted of Secret values.
 
 **The integration worker.** The report is the orchestrator's cue to propose one:
-`propose_subagent { workflow: "one-shot", brief: <both versions and what the
-combined result must be>, tier: "integration" }`. `integration` is the
+`propose_subagent { subagents: [{ workflow: "one-shot", brief: <both versions and
+what the combined result must be>, tier: "integration" }] }`. `integration` is the
 multi-task Workflow's **implicit Tier** (`INTEGRATION_TIER`): it binds the
 child's `worker` Slot to the bundled `integration-worker` definition and leaves
 every other Slot to the Session's bindings (so its reviewer is the bundled

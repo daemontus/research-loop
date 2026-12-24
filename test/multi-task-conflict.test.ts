@@ -121,7 +121,7 @@ test("an Integration Conflict inside a Subagent is reported to the orchestrator,
         orchestrator: [
           {
             toolCalls: [
-              { name: "propose_subagent", arguments: { workflow: "two-overlays", brief: "write shared.txt twice" } },
+              { name: "propose_subagent", arguments: { subagents: [{ workflow: "two-overlays", brief: "write shared.txt twice" }] } },
             ],
           },
           {
