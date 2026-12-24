@@ -25,9 +25,11 @@ import {
   type TranscriptEntry,
 } from "../api.ts";
 import { formatCostMicros, formatTokens } from "../cost.ts";
+import { useLiveRecord } from "../hooks.ts";
 import { useEventView, type EventClient, type ResyncInfo } from "../events.ts";
 import { entryRoleTitle, isTerminalStatus, readMessage, skipsSessionPage } from "../format.ts";
 import { SessionControls } from "./SessionControls.tsx";
+import { SessionOutcome } from "./SessionOutcome.tsx";
 
 /** Entries one page asks for; the server caps a page at 500. */
 const PAGE_SIZE = 200;
@@ -223,7 +225,8 @@ export function TranscriptView({
   onBack,
   onOpenSession,
 }: Props): JSX.Element {
-  const [session, setSession] = useState<Session | null>(null);
+  const record = useLiveRecord<Session>();
+  const { value: session, answer } = record;
   const [entries, setEntries] = useState<TranscriptEntry[]>([]);
   const [hasOlder, setHasOlder] = useState(false);
   const [loaded, setLoaded] = useState(false);
@@ -309,12 +312,8 @@ export function TranscriptView({
   }, []);
 
   const refreshSession = useCallback((): void => {
-    fetchSession(token, sessionId)
-      .then((result) => setSession(result))
-      .catch(() => {
-        // The transcript's own error covers a Session that cannot be read yet.
-      });
-  }, [sessionId, token]);
+    answer(fetchSession(token, sessionId)).catch((cause: unknown) => setError(errorText(cause)));
+  }, [answer, sessionId, token]);
 
   /** Read the newest page (and any entry appended while it loaded), then show it. */
   const loadInitial = useCallback(
@@ -485,7 +484,7 @@ export function TranscriptView({
     (event, view) => {
       if (view.kind !== "transcript") return;
       if (event.kind === "session") {
-        if (event.session.id === sessionId) setSession(event.session);
+        if (event.session.id === sessionId) record.event(event.session);
         return;
       }
       // Owner notices, notifications and a Session's removal (tickets 14 and
@@ -626,9 +625,10 @@ export function TranscriptView({
             <SessionControls
               token={token}
               session={session}
-              onChange={(next) => setSession(next)}
+              onAnswer={answer}
               onError={(message) => setError(message)}
             />
+            <SessionOutcome token={token} session={session} onAnswer={answer} />
             <div className="agent-tabs" data-testid="agent-tabs">
               {session.agents.map((agent) => (
                 <button

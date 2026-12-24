@@ -44,6 +44,7 @@ function countText(count: number): string {
  *   approval right here, or open the Session to read its result;
  * - a **blocked** Session — one the Factory paused (the disk guard today,
  *   the token budget in ticket 22); resuming it clears the item;
+ * - a **failed** Session, until the Operator dismisses it;
  * - an open **owner notice** — the disk guard's or a crash's, which the
  *   Operator dismisses here.
  *
@@ -138,7 +139,7 @@ export function InboxView({ token, events, onOpenSession, onChanged }: Props): J
       setBusyId(item.id);
       dismissInboxItem(token, item.id)
         .then(() => {
-          setNotice("Notice dismissed.");
+          setNotice("Dismissed.");
           refresh();
           onChanged?.();
         })
@@ -182,7 +183,8 @@ export function InboxView({ token, events, onOpenSession, onChanged }: Props): J
         ) : null}
         {inbox !== null && items.length === 0 ? (
           <p className="muted" data-testid="inbox-empty">
-            Nothing needs you: no Session is waiting for Final approval, none is blocked, and no notice is open.
+            Nothing needs you: no Session is waiting for Final approval, none is blocked, and no failure or notice is
+            open.
           </p>
         ) : null}
         {items.length === 0 ? null : (

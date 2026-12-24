@@ -1,5 +1,6 @@
 import { useCallback, useState, type JSX } from "react";
 
+import { pauseLabel } from "../../../src/notifications/pause-text.ts";
 import {
   abortSession,
   errorText,
@@ -14,8 +15,8 @@ import { isTerminalStatus, statusLabel } from "../format.ts";
 interface Props {
   token: string;
   session: Session;
-  /** Called with the Session the API answered after an action. */
-  onChange: (session: Session) => void;
+  /** Called with an action's request; the page applies its answer unless it already holds a newer record. */
+  onAnswer: (request: Promise<Session>) => Promise<void>;
   /** Report a failed action (an alert) or clear it (null). */
   onError: (message: string | null) => void;
   /** Extra class for layout, if the page wants one. */
@@ -32,22 +33,19 @@ interface Props {
  * event for it follows; the caller applies the answer at once so the page does
  * not wait for the event.
  */
-export function SessionControls({ token, session, onChange, onError, className }: Props): JSX.Element {
+export function SessionControls({ token, session, onAnswer, onError, className }: Props): JSX.Element {
   const [busy, setBusy] = useState(false);
   const sessionId = session.id;
 
   const apply = useCallback(
     (action: (token: string, id: string) => Promise<Session>) => {
       setBusy(true);
-      action(token, sessionId)
-        .then((result) => {
-          onChange(result);
-          onError(null);
-        })
+      onAnswer(action(token, sessionId))
+        .then(() => onError(null))
         .catch((cause: unknown) => onError(errorText(cause)))
         .finally(() => setBusy(false));
     },
-    [onChange, onError, sessionId, token],
+    [onAnswer, onError, sessionId, token],
   );
 
   /** Download the Sandbox as a tar archive: fetched with the token and saved by the browser. */
@@ -81,13 +79,7 @@ export function SessionControls({ token, session, onChange, onError, className }
             data-testid="session-paused"
             data-reason={session.pauseReason ?? ""}
           >
-            {session.pauseReason === "disk_guard"
-              ? "paused by the disk guard"
-              : session.pauseReason === "token_budget"
-                ? "paused by the token budget"
-                : session.pauseReason === "review_limit"
-                  ? "paused by the review-rejection limit"
-                  : "paused"}
+            {pauseLabel(session.pauseReason)}
           </span>
         ) : null}
         <span className="muted session-id">{session.id}</span>

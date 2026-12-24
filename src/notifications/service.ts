@@ -38,8 +38,8 @@
  *
  * **The needs-you inbox** (`inbox()`) is **derived**, not stored: a Final
  * approval item exists while its Session is `awaiting_final_approval`, a
- * blocked item while the Factory has paused it, and an owner-notice item until
- * the Operator dismisses it. That is what makes an item clear itself when the
+ * blocked item while the Factory has paused it, and an owner-notice item or a
+ * failed Session's item until the Operator dismisses it. That is what makes an item clear itself when the
  * Operator approves or resumes the Session, and what makes it impossible for a
  * stale item to come back after a restart.
  */
@@ -59,6 +59,7 @@ import {
   type OwnerNotice,
   type PauseReason,
   type SmtpSettings,
+  type TestEmailResponse,
 } from "../schema.ts";
 import type { SettingsService } from "../settings.ts";
 import type { SecretsService } from "../secrets/service.ts";
@@ -69,6 +70,7 @@ import {
   blockedItem,
   emailSubject,
   emailText,
+  failedItem,
   noticeItem,
   notificationMessage,
   notificationTitle,
@@ -393,6 +395,32 @@ export class NotificationService {
     if (timer !== undefined) clearTimeout(timer);
   }
 
+  /**
+   * `POST /api/settings/test-email`: send one short email to the Operator's own
+   * address with the stored settings, and say how it went. It waits for the
+   * transport, and it is not a notification: nothing is recorded.
+   */
+  async sendTestEmail(): Promise<TestEmailResponse> {
+    const smtp = this.#settings.smtp();
+    if (smtp.operatorEmail === "") {
+      return { status: "skipped", recipients: [], error: "the Operator's email address is not configured" };
+    }
+    const recipients = [smtp.operatorEmail];
+    const { transport, reason } = this.#resolveTransport();
+    if (transport === null) return { status: "skipped", recipients, error: reason };
+    try {
+      await transport.send({
+        from: smtp.from,
+        to: recipients,
+        subject: "[pat-a-mat] Test email",
+        text: "This is a test email from pat-a-mat. The notification email settings work.\n",
+      });
+      return { status: "sent", recipients, error: null };
+    } catch (error) {
+      return { status: "failed", recipients, error: this.#redact(describeMailError(error)) };
+    }
+  }
+
   // -- reading notifications ----------------------------------------------
 
   /** `GET /api/notifications`: every notification, newest first; `sessionId` narrows to one Session's. */
@@ -420,14 +448,23 @@ export class NotificationService {
   /**
    * `GET /api/inbox`: what the Operator has to do right now, **derived** from
    * live state — every Session in `awaiting_final_approval`, every Session the
-   * Factory has paused (a blocked Session), and every owner notice the Operator
-   * has not dismissed. Newest first. Nothing is stored for an inbox item, so
+   * Factory has paused (a blocked Session), and every failed Session and owner
+   * notice the Operator has not dismissed. Newest first. Nothing is stored for an inbox item, so
    * approving, resuming, archiving, deleting or purging the Session clears its
    * item with no extra bookkeeping.
    */
   inbox(): InboxResponse {
     const items: InboxItem[] = [];
+    // A failure is over the moment it happens, so its item lasts as long as the
+    // `session_failed` notification is unread: dismissing the item reads it.
+    const unreadFailures = new Set(
+      this.#store
+        .listNotifications({ unreadOnly: true })
+        .filter((row) => row.kind === "session_failed")
+        .map((row) => row.sessionId),
+    );
     for (const row of this.#store.listSessions()) {
+      if (row.status === "failed" && !row.archived && unreadFailures.has(row.id)) items.push(failedItem(row));
       // A finished Session is nothing to act on: its Final approval is given
       // and no block can hold it any more (a pause a terminal status leaves
       // behind is history, not a call to action). An archived Session is over
@@ -457,11 +494,21 @@ export class NotificationService {
   }
 
   /**
-   * `POST /api/inbox/{id}/dismiss`: dismiss an owner-notice item. A derived
-   * item (a Final approval, a blocked Session) cannot be dismissed — it clears
-   * when the Session is approved or resumed — and is a `409 invalid_state`.
+   * `POST /api/inbox/{id}/dismiss`: dismiss an owner notice's or a failed
+   * Session's item. A Final approval or a blocked Session cannot be dismissed —
+   * it clears when the Session is approved or resumed — and is a `409
+   * invalid_state`.
    */
   dismiss(itemId: string): InboxDismissResponse {
+    if (itemId.startsWith("failed:")) {
+      const sessionId = itemId.slice("failed:".length);
+      const failure = this.#store
+        .listNotifications({ sessionId })
+        .find((entry) => entry.kind === "session_failed");
+      const read = failure === undefined ? null : this.#store.markNotificationRead(failure.id);
+      if (read === null) throw notFound(`no inbox item ${itemId}`);
+      return { id: itemId, dismissed: true, dismissedAt: read.readAt ?? new Date().toISOString() };
+    }
     const noticeId = noticeItemIdOf(itemId);
     if (noticeId === null) {
       throw new FactoryError(

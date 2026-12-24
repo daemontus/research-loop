@@ -3037,13 +3037,26 @@ export const Notification = Type.Object(
     message: Type.String({ description: "the one-paragraph text the Dashboard shows" }),
     createdAt: Type.String({ format: "date-time" }),
     readAt: Type.Union([Type.String({ format: "date-time" }), Type.Null()], {
-      description: "when the Operator dismissed it; null while it is open. Only owner-only notices are dismissible",
+      description: "when the Operator dismissed it; null while it is open. Owner-only notices and `session_failed` are dismissible",
     }),
     delivery: NotificationDelivery,
   },
   { $id: "Notification", additionalProperties: false },
 );
 export type Notification = Static<typeof Notification>;
+
+/** `POST /api/settings/test-email`: how a test email to the Operator's own address went. */
+export const TestEmailResponse = Type.Object(
+  {
+    status: Type.Union([Type.Literal("sent"), Type.Literal("failed"), Type.Literal("skipped")]),
+    recipients: Type.Array(Type.String()),
+    error: Type.Union([Type.String(), Type.Null()], {
+      description: "why nothing was sent: what is missing in the settings, or the mail server's error",
+    }),
+  },
+  { $id: "TestEmailResponse", additionalProperties: false },
+);
+export type TestEmailResponse = Static<typeof TestEmailResponse>;
 
 /** `GET /api/notifications`: the notifications raised, newest first. */
 export const NotificationListResponse = Type.Object(
@@ -3060,7 +3073,8 @@ export type NotificationListResponse = Static<typeof NotificationListResponse>;
  * it — so an item never outlives the condition that raised it, and a restart
  * never brings a stale one back.
  *
- * `id` is `approval:<sessionId>`, `blocked:<sessionId>` or `notice:<noticeId>`.
+ * `id` is `approval:<sessionId>`, `blocked:<sessionId>`, `failed:<sessionId>`
+ * or `notice:<noticeId>`. A failed Session's item lasts until it is dismissed.
  * (A Final approval item's id and a blocked item's can never collide: a blocked
  * item is only raised for a Session that is not awaiting Final approval.)
  */
@@ -3068,6 +3082,7 @@ export const InboxItemKind = Type.Union(
   [
     Type.Literal("final_approval_needed"),
     Type.Literal("session_blocked"),
+    Type.Literal("session_failed"),
     Type.Literal("disk_guard"),
     Type.Literal("crash"),
   ],
@@ -3077,7 +3092,7 @@ export type InboxItemKind = Static<typeof InboxItemKind>;
 
 export const InboxItem = Type.Object(
   {
-    id: Type.String({ description: "`approval:<sessionId>`, `blocked:<sessionId>` or `notice:<noticeId>`" }),
+    id: Type.String({ description: "`approval:<sessionId>`, `blocked:<sessionId>`, `failed:<sessionId>` or `notice:<noticeId>`" }),
     kind: InboxItemKind,
     sessionId: Type.Union([Type.String(), Type.Null()], {
       description: "the Session to open; null for an owner-only notice",
@@ -3086,7 +3101,7 @@ export const InboxItem = Type.Object(
     text: Type.String({ description: "what the Operator has to do, or why the Session is blocked" }),
     createdAt: Type.String({ format: "date-time" }),
     dismissible: Type.Boolean({
-      description: "true for an owner notice (POST /api/inbox/{id}/dismiss); false for a derived item, which clears itself",
+      description: "true for an owner notice and a failed Session (POST /api/inbox/{id}/dismiss); false for an item that clears itself",
     }),
   },
   { $id: "InboxItem", additionalProperties: false },

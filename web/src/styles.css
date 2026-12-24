@@ -1166,3 +1166,18 @@ form.raise-budget input[type="number"] {
 form.raise-budget button {
   justify-self: start;
 }
+
+.outcome {
+  margin: 0.75rem 0;
+}
+
+.outcome pre {
+  max-height: 16rem;
+  overflow: auto;
+  white-space: pre-wrap;
+}
+
+.session-row-error {
+  margin: 0.25rem 0;
+  overflow-wrap: anywhere;
+}

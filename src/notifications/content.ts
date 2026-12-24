@@ -22,11 +22,11 @@
 import type {
   InboxItem,
   NotificationKind,
-  PauseReason,
   Session,
   TranscriptEntry,
 } from "../schema.ts";
 import { scanTranscript } from "../transcripts/transcript.ts";
+import { pauseAdvice, pauseWhy } from "./pause-text.ts";
 
 /** The prefix every notification email's subject starts with. */
 export const SUBJECT_PREFIX = "[pat-a-mat]";
@@ -273,22 +273,6 @@ export function notificationTitle(subject: NotificationSubject): string {
   return oneLine(`${kindLabel(subject.kind)}: ${sessionLabel(subject)}`, MAX_TITLE_LENGTH);
 }
 
-/** Why a Session is blocked, as the inbox and the email say it. */
-export function blockReasonText(reason: PauseReason | string | null | undefined): string {
-  switch (reason) {
-    case "disk_guard":
-      return "the Factory paused it because free disk space fell below the disk guard's threshold";
-    case "token_budget":
-      return "the Session reached its token budget";
-    case "review_limit":
-      return "its reviewer rejected the work as often as the Session's review-rejection limit allows";
-    case "operator":
-      return "the Operator paused it";
-    default:
-      return "the Factory paused it";
-  }
-}
-
 /**
  * A notification's **message**: the one paragraph the Dashboard shows under
  * the title and the stored record keeps.
@@ -302,7 +286,7 @@ export function notificationMessage(subject: NotificationSubject): string {
         "open the Session to give Final approval or to send the worker a message."
       );
     case "session_blocked":
-      return `The Session "${title}" is blocked: ${blockReasonText(subject.reason)}. Resume it when you want it to carry on.`;
+      return `The Session "${title}" is blocked: ${pauseWhy(subject.reason)}. ${pauseAdvice(subject.reason)}`;
     case "session_finished":
       return `The Session "${title}" completed. ${usageLine(subject.usage)}`;
     case "session_failed": {
@@ -492,26 +476,29 @@ export function blockedItem(session: {
     kind: "session_blocked",
     sessionId: session.id,
     title: `${title} — blocked`,
-    text: `Blocked: ${blockReasonText(session.pauseReason)}. ${blockedItemAdvice(session.pauseReason)}`,
+    text: `Blocked: ${pauseWhy(session.pauseReason)}. ${pauseAdvice(session.pauseReason)}`,
     createdAt: session.updatedAt,
     dismissible: false,
   };
 }
 
-/**
- * What the Operator can do about a blocked Session (ticket 22): a token-budget
- * block clears when the budget is raised, a review-rejection block when the
- * Session is resumed; anything else by resuming it.
- */
-function blockedItemAdvice(reason: PauseReason | string | null | undefined): string {
-  switch (reason) {
-    case "token_budget":
-      return "Raise its token budget to let it carry on, or abort it.";
-    case "review_limit":
-      return "Resume it to let the work go on, or abort it.";
-    default:
-      return "Resume the Session when you want it to carry on.";
-  }
+/** The needs-you inbox item id of a failed Session. */
+export function failedItemId(sessionId: string): string {
+  return `failed:${sessionId}`;
+}
+
+/** The inbox's item for a failed Session, shown until the Operator dismisses it. */
+export function failedItem(session: { id: string; prompt: string; updatedAt: string; error: string | null }): InboxItem {
+  const reason = oneLine(session.error ?? "", 300);
+  return {
+    id: failedItemId(session.id),
+    kind: "session_failed",
+    sessionId: session.id,
+    title: `${oneLine(sessionTitle(session), 120)} — failed`,
+    text: reason === "" ? "The Session failed. Open it to see where it stopped." : `The Session failed: ${reason}`,
+    createdAt: session.updatedAt,
+    dismissible: true,
+  };
 }
 
 /** The inbox's item for an unread owner notice (the disk guard's, a crash's). */

@@ -7,9 +7,9 @@
  * place they are written, and only its types are imported (never its code).
  */
 import type {
-  ApiError as ApiErrorBody,
   AgentDefinition,
   AgentDefinitionListResponse,
+  ApiError as ApiErrorBody,
   CatalogProviderSummary,
   Compaction,
   CompactionStrategyListResponse,
@@ -28,6 +28,8 @@ import type {
   Job,
   LaunchSessionRequest,
   ModelMetadataPatch,
+  Notification,
+  NotificationListResponse,
   OwnerNotice,
   PodmanCheckReport,
   Project,
@@ -40,6 +42,7 @@ import type {
   SetupStatus,
   Skill,
   StorageReport,
+  TestEmailResponse,
   Tombstone,
   TranscriptPage,
   UpdateAgentDefinitionRequest,
@@ -455,6 +458,20 @@ export async function saveSettings(
   return await request<Settings>(token, "/api/settings", { method: "PUT", body: JSON.stringify(settings) });
 }
 
+/** `POST /api/settings/test-email`: try the stored mail settings on the Operator's own address. */
+export async function sendTestEmail(token: string): Promise<TestEmailResponse> {
+  return await request<TestEmailResponse>(token, "/api/settings/test-email", {
+    method: "POST",
+    body: JSON.stringify({}),
+  });
+}
+
+/** `GET /api/notifications`: every notification with how its email went, newest first. */
+export async function fetchNotifications(token: string, signal?: AbortSignal): Promise<Notification[]> {
+  const body = await request<NotificationListResponse>(token, "/api/notifications", signal === undefined ? {} : { signal });
+  return body.notifications;
+}
+
 /** `POST /api/sessions/{id}/agents/{slot}/messages`: send a human message to one Agent (ticket 12). */
 export async function sendHumanMessage(
   token: string,
@@ -642,7 +659,7 @@ export async function fetchInbox(token: string, signal?: AbortSignal): Promise<I
   return await request<InboxResponse>(token, "/api/inbox", signal === undefined ? {} : { signal });
 }
 
-/** `POST /api/inbox/{id}/dismiss`: dismiss one owner notice. A derived item answers `409`. */
+/** `POST /api/inbox/{id}/dismiss`: dismiss an owner notice or a failed Session; any other item answers `409`. */
 export async function dismissInboxItem(
   token: string,
   id: string,
