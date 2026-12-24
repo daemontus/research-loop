@@ -229,7 +229,7 @@ nested-rootless-Podman flag. Images are tagged by the Dockerfile's content hash
 Dockerfile reuses its own; `POST /api/environments/{id}/build` streams the build log.
 Harness helpers (a static `rg`) are mounted read-only into every Container, so an image
 needs only bash and coreutils. The built-in `default` **Environment** (a small Debian
-image) is built on the first launch that needs it and reused after that. See
+image with `git` and `gh`) is built on the first launch that needs it and reused after that. See
 [`docs/v2/api.md`](docs/v2/api.md).
 
 ### Git identities, Projects and the `github` skill

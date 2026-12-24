@@ -109,9 +109,9 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
         scheduleStorageRefresh();
       }
     },
-    () => {
+    (info) => {
       sessionList.reload();
-      refreshStorage();
+      if (info.reason !== "subscribed") refreshStorage();
     },
   );
 

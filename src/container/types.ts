@@ -272,6 +272,12 @@ export interface ContainerRuntime {
   buildImage(request: ImageBuildRequest): Promise<ImageBuildResult>;
   /** Whether an image reference exists in the runtime's store. */
   imageExists(tag: string): Promise<boolean>;
+  /**
+   * Run one command in a throwaway Container of an image, with no mount and no
+   * network. Never throws: an image that cannot be started has a non-zero (or
+   * null) code. Absent on a runtime that cannot.
+   */
+  runOnce?(image: string, argv: readonly string[]): Promise<{ code: number | null; stdout: string }>;
   /** Create the handle for one Agent's Container. Nothing runs until `ensureStarted`. */
   create(spec: ContainerSpec): Container;
   /**

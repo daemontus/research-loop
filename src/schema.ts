@@ -1684,6 +1684,32 @@ export const CreateProjectRequest = Type.Object(
 );
 export type CreateProjectRequest = Static<typeof CreateProjectRequest>;
 
+/** One readiness check of a Project: what was found and, when it is not fine, what to do. */
+export const ReadinessCheck = Type.Object(
+  {
+    name: Type.String({
+      description:
+        "`environment`, `environment-tools`, `model`, `provider`, `secrets`, `skills`, `identity` or `mentions`",
+    }),
+    ok: Type.Boolean(),
+    detail: Type.String({ description: "what was found, in one line" }),
+    remediation: Type.String({ description: "what the Operator can do about it; empty when the check passed" }),
+  },
+  { $id: "ReadinessCheck", additionalProperties: false },
+);
+export type ReadinessCheck = Static<typeof ReadinessCheck>;
+
+/** `GET /api/projects/{id}/readiness`: would a launch in the Project work now? It warns and never blocks. */
+export const ProjectReadiness = Type.Object(
+  {
+    project: Type.String(),
+    ready: Type.Boolean({ description: "true when every check passed" }),
+    checks: Type.Array(ReadinessCheck),
+  },
+  { $id: "ProjectReadiness", additionalProperties: false },
+);
+export type ProjectReadiness = Static<typeof ProjectReadiness>;
+
 /** `PUT /api/projects/{id}`: change a Project. A field left out keeps its value. */
 export const UpdateProjectRequest = Type.Object(
   {

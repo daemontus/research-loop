@@ -18,6 +18,7 @@ import { WebSocketServer, type WebSocket } from "ws";
 import { errorMessage, FactoryError } from "../errors.ts";
 import type { EventSource } from "../github/event-source.ts";
 import { ARCHIVE_LIMITS } from "../sandbox/tar.ts";
+import { projectReadiness } from "../projects/readiness.ts";
 import type { Factory } from "../sessions/manager.ts";
 import { Factory as SessionFactory } from "../sessions/manager.ts";
 import { SecretFile } from "../secrets/secrets-file.ts";
@@ -694,6 +695,13 @@ async function handleProjects(
       return;
     }
     return methodNotAllowed(res, req, pathname);
+  }
+
+  // GET /api/projects/{id}/readiness: would a launch in the Project work now?
+  if (parts.length === 4 && parts[3] === "readiness") {
+    if (!READ_METHODS.has(method)) return methodNotAllowed(res, req, pathname);
+    sendJson(res, 200, await projectReadiness(projects.get(id), factory));
+    return;
   }
 
   sendApiError(res, 404, "not_found", `no API route ${method} ${pathname}`);

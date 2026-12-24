@@ -30,6 +30,8 @@ import {
   environmentDockerfilePath,
   environmentHash,
   environmentTag,
+  FORMER_DEFAULT_DESCRIPTION,
+  upgradeEnvironmentDockerfile,
   writeEnvironmentDockerfile,
 } from "./default-environment.ts";
 import type {
@@ -140,12 +142,20 @@ export interface EnvironmentServiceOptions {
   log?: (line: string) => void;
 }
 
+/** The tools an image has that GitHub work needs. */
+export interface ImageTools {
+  git: boolean;
+  gh: boolean;
+}
+
 /** The Environments of one Factory. */
 export class EnvironmentService {
   #home: string;
   #store: FactoryStore;
   #containers: ContainerRuntime;
   #log: (line: string) => void;
+  /** Which tools an image has, by image id: an image never changes, so each is started once. */
+  #tools = new Map<string, Promise<ImageTools | null>>();
 
   constructor(options: EnvironmentServiceOptions) {
     this.#home = path.resolve(options.home);
@@ -158,7 +168,7 @@ export class EnvironmentService {
    * Seed the built-in default Environment: its Dockerfile is written into the
    * data directory when it is not there yet and its record is created on first
    * start. An existing record (and an existing Dockerfile) is the Operator's
-   * and is left alone.
+   * and is left alone, unless it is exactly what an older Factory seeded.
    */
   ensureBuiltin(): Environment {
     const { hash } = writeEnvironmentDockerfile(this.#home);
@@ -172,6 +182,12 @@ export class EnvironmentService {
         builtIn: true,
       });
       this.#log(`environments: seeded the built-in ${DEFAULT_ENVIRONMENT_ID} Environment (Dockerfile ${hash})`);
+    }
+    if (upgradeEnvironmentDockerfile(this.#home)) {
+      if (this.get(DEFAULT_ENVIRONMENT_ID).description === FORMER_DEFAULT_DESCRIPTION) {
+        this.#store.updateEnvironment(DEFAULT_ENVIRONMENT_ID, { description: DEFAULT_ENVIRONMENT_DESCRIPTION });
+      }
+      this.#log("environments: the built-in default Environment now installs git and gh; the next launch builds its image");
     }
     return this.get(DEFAULT_ENVIRONMENT_ID);
   }
@@ -346,6 +362,29 @@ export class EnvironmentService {
       this.#log(`environments: the build of ${id} (${tag}) failed: ${message}`);
       return { environment: this.get(id), built: false, reused: false, error: message };
     }
+  }
+
+  /**
+   * Whether the image of a built Environment has git and gh; null when it could
+   * not be started (which is not remembered, so the next call tries again).
+   */
+  async imageTools(id: string): Promise<ImageTools | null> {
+    const row = this.#require(id);
+    if (row.image === null || this.#containers.runOnce === undefined) return null;
+    const image = row.image;
+    const key = row.imageId ?? image;
+    const known = this.#tools.get(key);
+    if (known !== undefined) return await known;
+    const probe = this.#containers
+      .runOnce(image, ["sh", "-c", "command -v git; command -v gh; echo probed"])
+      .then((result): ImageTools | null => {
+        const found = result.stdout.split("\n").map((line) => path.posix.basename(line.trim()));
+        return found.includes("probed") ? { git: found.includes("git"), gh: found.includes("gh") } : null;
+      });
+    this.#tools.set(key, probe);
+    const tools = await probe;
+    if (tools === null) this.#tools.delete(key);
+    return tools;
   }
 
   /**

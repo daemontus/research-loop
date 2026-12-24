@@ -150,9 +150,9 @@ export function SessionView({ token, sessionId, events, onOpenTranscript, onBack
       setError(null);
       if (moved) scheduleStorageRefresh();
     },
-    (_info: ResyncInfo) => {
+    (info: ResyncInfo) => {
       refresh();
-      scheduleStorageRefresh();
+      if (info.reason !== "subscribed") scheduleStorageRefresh();
     },
   );
 

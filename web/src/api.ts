@@ -33,6 +33,7 @@ import type {
   OwnerNotice,
   PodmanCheckReport,
   Project,
+  ProjectReadiness,
   Provider,
   ProviderLimitsRequest,
   PurgeResponse,
@@ -778,6 +779,15 @@ export async function updateProject(token: string, id: string, change: UpdatePro
     method: "PUT",
     body: JSON.stringify(change),
   });
+}
+
+/** `GET /api/projects/{id}/readiness`: would a launch in the Project work now? */
+export async function fetchProjectReadiness(token: string, id: string, signal?: AbortSignal): Promise<ProjectReadiness> {
+  return await request<ProjectReadiness>(
+    token,
+    `/api/projects/${encodeURIComponent(id)}/readiness`,
+    signal === undefined ? {} : { signal },
+  );
 }
 
 /** `DELETE /api/projects/{id}`: delete a Project. */
