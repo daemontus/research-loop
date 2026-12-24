@@ -33,8 +33,9 @@
  * `400 invalid_agent_definition`.
  *
  * **Seeding.** The bundled definitions are written when their file is
- * missing, on every start: an existing file — edited by the Operator or not —
- * is never overwritten. A bundled definition can be edited in place and reset
+ * missing, on every start. An existing file is replaced only when it still is
+ * what an earlier version seeded, byte for byte (`superseded.ts`): a file the
+ * Operator edited is never overwritten. A bundled definition can be edited in place and reset
  * to the bundled text (`POST /api/agent-definitions/{id}/reset`); it cannot be
  * deleted (`409 bundled_definition`), while a custom definition can.
  *
@@ -54,9 +55,12 @@ import {
   type AgentRole,
   type CreateAgentDefinitionRequest,
   type UpdateAgentDefinitionRequest,
+  REASONING_LEVELS,
+  type ReasoningLevel,
 } from "../schema.ts";
 import { isValidSkillName } from "../skills/skill-files.ts";
 import { BUNDLED_AGENT_DEFINITIONS, type BundledAgentDefinition } from "./bundled.ts";
+import { isSupersededBundledText } from "./superseded.ts";
 
 /** The directory, under the data directory, that holds the definition files. */
 export const AGENT_DEFINITIONS_DIR = "agent-definitions";
@@ -97,6 +101,18 @@ function invalidDefinition(id: string, detail: string): FactoryError {
   return new FactoryError(400, "invalid_agent_definition", `${fileLabel(id)}: ${detail}`);
 }
 
+/**
+ * How much the model of each Role reasons unless its definition or binding says
+ * otherwise. Planning and reviewing are short and decide what everything else
+ * costs; a worker makes hundreds of requests that mostly run tools.
+ */
+export const DEFAULT_REASONING: Readonly<Record<AgentRole, ReasoningLevel>> = {
+  planner: "high",
+  reviewer: "high",
+  orchestrator: "off",
+  worker: "off",
+};
+
 /** What a parsed definition file holds, before the service adds timestamps and the bundled flag. */
 export interface ParsedAgentDefinition {
   id: string;
@@ -106,10 +122,12 @@ export interface ParsedAgentDefinition {
   allowedTools: string[];
   model: string | null;
   environment: string | null;
+  /** How much its model reasons; null for the Role's default. */
+  reasoning: ReasoningLevel | null;
   body: string;
 }
 
-const KNOWN_KEYS = ["name", "role", "skills", "allowedTools", "model", "environment"] as const;
+const KNOWN_KEYS = ["name", "role", "skills", "allowedTools", "model", "environment", "reasoning"] as const;
 type FrontmatterKey = (typeof KNOWN_KEYS)[number];
 
 /** One frontmatter value as the strict parser reads it. */
@@ -326,7 +344,17 @@ export function parseAgentDefinitionText(
     }
   }
 
-  return { id, name, role: role as AgentRole, skills, allowedTools, model, environment, body };
+  const reasoningEntry = scalar("reasoning");
+  let reasoning: ReasoningLevel | null = null;
+  if (reasoningEntry !== null && reasoningEntry.value.trim() !== "") {
+    const value = reasoningEntry.value.trim();
+    if (!(REASONING_LEVELS as readonly string[]).includes(value)) {
+      throw where(`line ${reasoningEntry.line}: ${JSON.stringify(value)} is not one of ${REASONING_LEVELS.join(", ")}`);
+    }
+    reasoning = value as ReasoningLevel;
+  }
+
+  return { id, name, role: role as AgentRole, skills, allowedTools, model, environment, reasoning, body };
 }
 
 /** Render a definition file: canonical frontmatter, a blank line, the body. */
@@ -337,6 +365,7 @@ export function renderAgentDefinitionText(definition: {
   allowedTools: readonly string[];
   model: string | null;
   environment: string | null;
+  reasoning?: ReasoningLevel | null;
   body: string;
 }): string {
   const lines: string[] = ["---", `name: ${definition.name}`, `role: ${definition.role}`];
@@ -354,8 +383,20 @@ export function renderAgentDefinitionText(definition: {
   }
   if (definition.model !== null) lines.push(`model: ${definition.model}`);
   if (definition.environment !== null) lines.push(`environment: ${definition.environment}`);
+  if (definition.reasoning !== undefined && definition.reasoning !== null) {
+    lines.push(`reasoning: ${definition.reasoning}`);
+  }
   lines.push("---", "", definition.body.trim(), "");
   return lines.join("\n");
+}
+
+/** A file's text, or empty when it cannot be read: the listing reports that problem. */
+function readTextOrEmpty(file: string): string {
+  try {
+    return fs.readFileSync(file, "utf8");
+  } catch {
+    return "";
+  }
 }
 
 /** Options for `AgentDefinitionService`. */
@@ -389,22 +430,31 @@ export class AgentDefinitionService {
   }
 
   /**
-   * Write every bundled definition whose file is missing. Non-destructive:
-   * an existing file is left exactly as it is (edited by the Operator, or
-   * malformed — a problem the listing reports). Idempotent. Returns the ids
-   * seeded this time.
+   * Write every bundled definition whose file is missing, and bring a file
+   * that still is an earlier version's bundled text, byte for byte, to today's.
+   * Any other existing file is left exactly as it is (edited by the Operator,
+   * or malformed — a problem the listing reports). Idempotent. Returns the ids
+   * seeded or upgraded this time.
    */
   seedBundled(): string[] {
     fs.mkdirSync(this.root, { recursive: true, mode: 0o700 });
     const seeded: string[] = [];
+    const upgraded: string[] = [];
     for (const entry of this.#bundled) {
       const file = agentDefinitionFile(path.dirname(this.root), entry.id);
-      if (fs.existsSync(file)) continue;
-      fs.writeFileSync(file, renderAgentDefinitionText(entry), { mode: 0o600 });
-      seeded.push(entry.id);
+      if (!fs.existsSync(file)) {
+        fs.writeFileSync(file, renderAgentDefinitionText(entry), { mode: 0o600 });
+        seeded.push(entry.id);
+      } else if (isSupersededBundledText(entry.id, readTextOrEmpty(file))) {
+        this.#writeFile(file, renderAgentDefinitionText(entry));
+        upgraded.push(entry.id);
+      }
     }
     if (seeded.length > 0) this.#log(`agent definitions: seeded the bundled definitions ${seeded.join(", ")}`);
-    return seeded;
+    if (upgraded.length > 0) {
+      this.#log(`agent definitions: upgraded the unedited bundled definitions ${upgraded.join(", ")}`);
+    }
+    return [...seeded, ...upgraded];
   }
 
   /** True when `id` names a bundled definition. */
@@ -607,16 +657,23 @@ export class AgentDefinitionService {
     if (body.length > MAX_AGENT_DEFINITION_BODY_LENGTH) {
       throw new FactoryError(400, "invalid_request", `the definition body is too long (at most ${MAX_AGENT_DEFINITION_BODY_LENGTH} characters)`);
     }
-    return { id: "", name, role: input.role, skills, allowedTools, model, environment, body };
+    const reasoning = input.reasoning ?? null;
+    if (reasoning !== null && !REASONING_LEVELS.includes(reasoning)) {
+      throw new FactoryError(400, "invalid_request", `reasoning must be one of ${REASONING_LEVELS.join(", ")}`);
+    }
+    return { id: "", name, role: input.role, skills, allowedTools, model, environment, reasoning, body };
   }
 
   #write(id: string, fields: ParsedAgentDefinition, verb: string): void {
     fs.mkdirSync(this.root, { recursive: true, mode: 0o700 });
-    const file = agentDefinitionFile(path.dirname(this.root), id);
-    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmp, renderAgentDefinitionText(fields), { mode: 0o600 });
-    fs.renameSync(tmp, file);
+    this.#writeFile(agentDefinitionFile(path.dirname(this.root), id), renderAgentDefinitionText(fields));
     this.#log(`agent definitions: ${verb} ${id}`);
+  }
+
+  #writeFile(file: string, text: string): void {
+    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, text, { mode: 0o600 });
+    fs.renameSync(tmp, file);
   }
 
   #freeId(name: string): string {
@@ -657,6 +714,7 @@ export class AgentDefinitionService {
       allowedTools: parsed.allowedTools,
       model: parsed.model,
       environment: parsed.environment,
+      reasoning: parsed.reasoning,
       body: parsed.body,
       bundled: this.isBundled(id),
       createdAt: created,

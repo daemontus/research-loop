@@ -30,7 +30,8 @@ import {
 } from "./helpers/session.ts";
 
 const DESCRIPTION = "A distinctive Environment description: carrot-9127, with /sandbox/target as the Cache path.";
-const DOCKERFILE = "FROM debian:stable-slim\nRUN echo mini > /etc/pat-a-mat-environment\n";
+// Its own content every run: the host may still hold the image of an earlier one.
+const DOCKERFILE = `FROM debian:stable-slim\nRUN echo mini-${Date.now()} > /etc/pat-a-mat-environment\n`;
 
 function tempDir(t: { after: (fn: () => void) => void }, prefix: string): string {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));

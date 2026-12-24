@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState, type FormEvent, type JSX } from "reac
 import {
   createGitIdentity,
   deleteGitIdentity,
+  errorText,
   fetchGitIdentities,
   updateGitIdentity,
   type GitIdentity,
@@ -46,7 +47,7 @@ export function IdentitiesView({ token }: Props): JSX.Element {
         })
         .catch((cause: unknown) => {
           if (signal.aborted) return;
-          setError(cause instanceof Error ? cause.message : String(cause));
+          setError(errorText(cause));
         });
     },
     [token],
@@ -94,7 +95,7 @@ export function IdentitiesView({ token }: Props): JSX.Element {
           setIdentities((current) => [...(current ?? []).filter((entry) => entry.id !== identity.id), identity]);
           reload(`Registered the Git identity ${identity.id} as ${identity.login}. Its token is not shown again.`);
         })
-        .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)))
+        .catch((cause: unknown) => setError(errorText(cause)))
         .finally(() => setBusy(false));
     },
     [newEmail, newHost, newLogin, newName, newToken, newTokenSecret, reload, token],
@@ -113,7 +114,7 @@ export function IdentitiesView({ token }: Props): JSX.Element {
           setIdentities((current) => (current ?? []).map((entry) => (entry.id === id ? identity : entry)));
           reload(`Rotated the token of ${identity.id}; a running Session picks it up on its next tool call.`);
         })
-        .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)))
+        .catch((cause: unknown) => setError(errorText(cause)))
         .finally(() => setBusy(false));
     },
     [reload, token, tokens],
@@ -134,7 +135,7 @@ export function IdentitiesView({ token }: Props): JSX.Element {
           setIdentities((current) => (current ?? []).filter((entry) => entry.id !== id));
           reload(`Deleted the Git identity ${id} and the Secret its token lived in.`);
         })
-        .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)))
+        .catch((cause: unknown) => setError(errorText(cause)))
         .finally(() => setBusy(false));
     },
     [reload, token],

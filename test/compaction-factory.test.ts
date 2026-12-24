@@ -30,6 +30,7 @@ import { FactoryError } from "../src/errors.ts";
 import { FAUX_SCRIPT_ENV } from "../src/models/faux.ts";
 import { Factory } from "../src/sessions/manager.ts";
 import { removeTestHome, waitFor } from "./helpers/daemon.ts";
+import { measureOpening, windowAbove } from "./helpers/opening-size.ts";
 
 /**
  * A temp directory removed at the end of the test. The cleanup is registered
@@ -155,17 +156,15 @@ function harness(
   return { factory, home, store, logs };
 }
 
-/**
- * Price faux/m1 (1 micro-USD per input token, 2 per output token) and pin a
- * context window: 6 000 tokens with a 1 000-token output reserve leaves a
- * prompt budget of 5 000, which the worker's system prompt and opening fit and
- * its second request — one long turn later — does not.
- */
+/** A budget the worker's opening request fits and its second — one 8 000-character turn later — does not. */
+const PIN = windowAbove(await measureOpening(), 1000);
+
+/** Price faux/m1 (1 micro-USD per input token, 2 per output token) and pin its context window. */
 function pinFauxModel(factory: Factory, pin: { contextWindow?: number; maxTokens?: number } = {}): void {
   factory.providers.ensureBuiltinProviders();
   factory.providers.putModel("faux", "m1", {
-    contextWindow: pin.contextWindow ?? 6000,
-    maxTokens: pin.maxTokens ?? 1000,
+    contextWindow: pin.contextWindow ?? PIN.contextWindow,
+    maxTokens: pin.maxTokens ?? PIN.maxTokens,
     cost: { input: 1, output: 2, cacheRead: 0, cacheWrite: 0 },
   });
 }
@@ -239,7 +238,7 @@ test("a Slot's compaction strategy and compaction model apply, are logged, and t
   const first = compactions[0]!;
   assert.equal(first.strategy, "test-summary");
   assert.equal(first.compactionModel, "faux/m1");
-  assert.equal(first.budget, 5000, "contextWindow 6000 minus the 1000-token output reserve");
+  assert.equal(first.budget, PIN.promptBudget, "the context window minus the output reserve");
   assert.ok(first.tokensBefore > first.budget, "the request was over the budget");
   assert.ok(first.tokensAfter <= first.budget, "and the result fits it");
   assert.equal(first.overBudget, false);

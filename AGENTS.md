@@ -25,12 +25,12 @@ runnable, and its tests are `cd v1 && npm install && npm test`.
 - `test/` — `node --test` suites over TypeScript; `npm test` at the root builds the
   Dashboard first and runs them.
 - `scripts/v2/` — v2 tooling: the ticket 01 Overlay prototype, the glossary check, the smoke run,
-  the compaction comparison harness (`compare-compaction.ts`) and its transcript fixture. Not part of v1.
+  the test runner behind the npm scripts (`run-tests.ts`), the compaction comparison harness (`compare-compaction.ts`) and its transcript fixture. Not part of v1.
 - `docs/` — shared with both: `docs/v2/SPEC.md`, `docs/v2/tickets/`,
   `docs/v2/PROGRESS.md`, `docs/adr/`, `docs/PROTOCOL.md` (the frozen v1 protocol).
 - `GLOSSARY.md` — the domain vocabulary. Use its terms in code, docs and reports, and
   never the words listed under "Avoid".
 
-Commands: `npm run typecheck`, `npm test`, `npm run build`, `npm run dev:web`,
+Commands: `npm run typecheck`, `npm run test:unit` (fast: no Podman, no browser), `npm run test:e2e`, `npm test` (both), `npm run build`, `npm run dev:web`,
 `node bin/pat-a-mat.ts serve --help`. The Dashboard browser test needs Chromium once:
 `npx playwright install chromium`.

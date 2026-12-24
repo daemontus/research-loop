@@ -1,15 +1,16 @@
 import { useCallback, useEffect, useRef, useState, type FormEvent, type JSX } from "react";
 
 import {
+  errorText,
   fetchHealth,
   fetchInbox,
   fetchNotices,
   fetchSetup,
   forgetToken,
   markNoticeRead,
-  storeToken,
   storedToken,
-  type Health,
+  storeToken,
+  type HealthResponse,
   type OwnerNotice,
   type Session,
 } from "./api.ts";
@@ -120,7 +121,7 @@ function routeHash(route: Route): string {
 export function App(): JSX.Element {
   const [token, setToken] = useState<string>(() => storedToken() ?? "");
   const [draft, setDraft] = useState<string>("");
-  const [health, setHealth] = useState<Health | null>(null);
+  const [health, setHealth] = useState<HealthResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [route, setRoute] = useState<Route>(() => parseHash(window.location.hash));
@@ -162,7 +163,7 @@ export function App(): JSX.Element {
       .catch((cause: unknown) => {
         if (controller.signal.aborted) return;
         setHealth(null);
-        setError(cause instanceof Error ? cause.message : String(cause));
+        setError(errorText(cause));
       })
       .finally(() => {
         if (!controller.signal.aborted) setBusy(false);

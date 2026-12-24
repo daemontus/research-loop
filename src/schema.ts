@@ -314,8 +314,13 @@ export const DEFAULT_SESSION_LIMITS: Readonly<SessionLimits> = {
  * - `token_budget`: the Session's token budget ran out (ticket 22);
  * - `review_limit`: one of the Session's reviewers asked for changes as often
  *   as the Session's `maxReviewRejections` limit allows (ticket 22) — v1's
- *   rejection cap, where a main run asks the Operator instead of looping on.
+ *   rejection cap, where a main run asks the Operator instead of looping on;
+ * - `provider_unavailable`: a Provider refused or failed a model request and
+ *   waiting did not help (no credit, a rejected key, a long outage);
+ * - `agent_stuck`: an Agent stopped making progress: it kept ending its turns
+ *   without handing anything over, or made very many requests in one phase.
  *
+ * Nothing is lost in a pause: every Agent carries on from where it stopped.
  * Resuming a Session, or its reaching a terminal status, clears the reason.
  */
 export const PauseReason = Type.Union(
@@ -324,13 +329,21 @@ export const PauseReason = Type.Union(
     Type.Literal("disk_guard"),
     Type.Literal("token_budget"),
     Type.Literal("review_limit"),
+    Type.Literal("provider_unavailable"),
+    Type.Literal("agent_stuck"),
   ],
   { $id: "PauseReason" },
 );
 export type PauseReason = Static<typeof PauseReason>;
 
 /** The reasons that make a paused Session **blocked**: everything but the Operator's own pause. */
-export const BLOCKING_PAUSE_REASONS: readonly PauseReason[] = ["disk_guard", "token_budget", "review_limit"];
+export const BLOCKING_PAUSE_REASONS: readonly PauseReason[] = [
+  "disk_guard",
+  "token_budget",
+  "review_limit",
+  "provider_unavailable",
+  "agent_stuck",
+];
 
 /**
  * A Session's tree limits (ticket 22): how deep Subagents may nest, how many
@@ -503,7 +516,7 @@ export type SessionSkill = Static<typeof SessionSkill>;
 /**
  * Whether an Agent's Container exists right now (ticket 12):
  *
- * - `running`: a Container for the Agent is there (its `sleep infinity` runs
+ * - `running`: a Container for the Agent is there (its idle main process runs
  *   and tool calls execute in it);
  * - `stopped`: there is none — it never started, it was stopped after the idle
  *   grace period, or it was removed with the Session.
@@ -657,6 +670,16 @@ export const ResolvedCompactionBinding = Type.Object(
 );
 export type ResolvedCompactionBinding = Static<typeof ResolvedCompactionBinding>;
 
+/** How much a model is asked to reason before it answers; a model that has no such level gets the nearest it has. */
+export const REASONING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type ReasoningLevel = (typeof REASONING_LEVELS)[number];
+export const ReasoningLevel = Type.Unsafe<ReasoningLevel>(
+  Type.Union(
+    REASONING_LEVELS.map((level) => Type.Literal(level)),
+    { $id: "ReasoningLevel" },
+  ),
+);
+
 /** One Slot binding as resolved at launch: what the Agent actually runs with (persisted on the Session). */
 export const ResolvedSlotBinding = Type.Object(
   {
@@ -673,6 +696,7 @@ export const ResolvedSlotBinding = Type.Object(
       description: "the generic tools the Slot's definition allows; the Workflow's control tools are added by the engine",
     }),
     compaction: ResolvedCompactionBinding,
+    reasoning: ReasoningLevel,
   },
   { $id: "ResolvedSlotBinding", additionalProperties: false },
 );
@@ -715,6 +739,7 @@ export const TierSlotBinding = Type.Object(
         description: "replaces the inherited skills for this Slot (the Session's launch skills are not added back)",
       }),
     ),
+    reasoning: Type.Optional(ReasoningLevel),
   },
   { $id: "TierSlotBinding", additionalProperties: false },
 );
@@ -960,6 +985,13 @@ export const EpicIssue = Type.Object(
         "the numbers of open issues that block this one and are not part of this epic: this run cannot start the " +
         "issue",
     }),
+    trusted: Type.Optional(
+      Type.Boolean({
+        description:
+          "true when its author is on the Project's Allowlist or is the Session's own bot account; the text of any " +
+          "other issue is handed to its worker as untrusted data",
+      }),
+    ),
     inCycle: Type.Boolean({
       description:
         "true when the issue can never start because of a dependency cycle: it sits in one, or it waits (directly " +
@@ -984,6 +1016,9 @@ export const Epic = Type.Object(
     label: Type.String({ description: "the epic's GitHub label, `epic/<slug>`" }),
     owner: Type.String({ description: "the GitHub owner of the repository the epic's issues live in" }),
     repo: Type.String({ description: "the GitHub repository the epic's issues live in" }),
+    baseBranch: Type.Optional(
+      Type.String({ description: "the branch the issues' pull requests go into: the Project's base branch" }),
+    ),
     issues: Type.Array(EpicIssue, {
       description: "the epic's open issues, in GitHub's order (oldest first)",
     }),
@@ -991,6 +1026,25 @@ export const Epic = Type.Object(
   { $id: "Epic", additionalProperties: false },
 );
 export type Epic = Static<typeof Epic>;
+
+/**
+ * The GitHub issue a Session was started from (a mention on it, or its URL as
+ * the prompt) and delivers as **one pull request**: the Session works on
+ * `branch`, opens a pull request into `baseBranch` once its own reviewer
+ * accepted the work, and stays active until a human merges or closes it.
+ */
+export const SessionIssue = Type.Object(
+  {
+    owner: Type.String({ description: "the GitHub owner of the issue's repository" }),
+    repo: Type.String({ description: "the GitHub repository of the issue" }),
+    number: Type.Integer({ minimum: 1, description: "the issue's number" }),
+    url: Type.String({ description: "the issue's web URL" }),
+    baseBranch: Type.String({ description: "the branch the pull request goes into" }),
+    branch: Type.String({ description: "the branch the work is done on" }),
+  },
+  { $id: "SessionIssue", additionalProperties: false },
+);
+export type SessionIssue = Static<typeof SessionIssue>;
 
 /**
  * The result a Subagent handed back to its parent: the accepted result of the
@@ -1108,6 +1162,9 @@ export const Session = Type.Object(
         "why the Session is paused (ticket 15): `operator` when the Operator paused it, `disk_guard` when the disk " +
         "guard did; null while it is not paused. A pause the Factory imposed is what makes a Session **blocked**",
     }),
+    pauseDetail: Type.Union([Type.String(), Type.Null()], {
+      description: "what exactly made the Factory pause the Session, e.g. the Provider's own error; null otherwise",
+    }),
     recipients: Type.Array(Type.String(), {
       description:
         "the email addresses this Session's notifications go to (ticket 15): the list given at launch, or the " +
@@ -1179,6 +1236,11 @@ export const Session = Type.Object(
         "the issue graph of an epic run (ticket 33): the open issues of the launch's `epic` label and their " +
         "`blocked_by` edges, read from GitHub at launch; null for every Session that was not launched on an epic",
     }),
+    issue: Type.Union([SessionIssue, Type.Null()], {
+      description:
+        "the GitHub issue this Session was started from and delivers as one pull request; null for every other " +
+        "Session",
+    }),
     tiers: Type.Array(Tier, {
       description:
         "the Tiers defined at launch (ticket 20): named alternative Slot binding sets an orchestrator picks by name; " +
@@ -1228,6 +1290,9 @@ export const AgentDefinition = Type.Object(
     environment: Type.Union([Type.String(), Type.Null()], {
       description: "optional default Environment id for a Slot binding that names none",
     }),
+    reasoning: Type.Union([ReasoningLevel, Type.Null()], {
+      description: "how much its model reasons; null = the Role's default (planners and reviewers `high`, others `off`)",
+    }),
     body: Type.String({ minLength: 1, description: "the Agent's system prompt (the Markdown body of the file)" }),
     bundled: Type.Boolean({ description: "true for a definition pat-a-mat ships; a bundled definition can be edited and reset but not deleted" }),
     createdAt: Type.String({ format: "date-time" }),
@@ -1269,6 +1334,7 @@ export const CreateAgentDefinitionRequest = Type.Object(
     allowedTools: Type.Optional(Type.Array(Type.String(), { maxItems: 20 })),
     model: Type.Optional(Type.Union([Type.String({ minLength: 1 }), Type.Null()])),
     environment: Type.Optional(Type.Union([Type.String({ minLength: 1, maxLength: 100 }), Type.Null()])),
+    reasoning: Type.Optional(Type.Union([ReasoningLevel, Type.Null()])),
     body: Type.String({ minLength: 1, maxLength: 200_000 }),
   },
   { $id: "CreateAgentDefinitionRequest", additionalProperties: false },
@@ -1284,6 +1350,7 @@ export const UpdateAgentDefinitionRequest = Type.Object(
     allowedTools: Type.Optional(Type.Array(Type.String(), { maxItems: 20 })),
     model: Type.Optional(Type.Union([Type.String({ minLength: 1 }), Type.Null()])),
     environment: Type.Optional(Type.Union([Type.String({ minLength: 1, maxLength: 100 }), Type.Null()])),
+    reasoning: Type.Optional(Type.Union([ReasoningLevel, Type.Null()])),
     body: Type.String({ minLength: 1, maxLength: 200_000 }),
   },
   { $id: "UpdateAgentDefinitionRequest", additionalProperties: false },
@@ -1310,6 +1377,7 @@ export const SlotBinding = Type.Object(
       }),
     ),
     compaction: Type.Optional(CompactionBinding),
+    reasoning: Type.Optional(ReasoningLevel),
   },
   { $id: "SlotBinding", additionalProperties: false },
 );
@@ -1649,6 +1717,32 @@ export const CreateProjectRequest = Type.Object(
   { $id: "CreateProjectRequest", additionalProperties: false },
 );
 export type CreateProjectRequest = Static<typeof CreateProjectRequest>;
+
+/** One readiness check of a Project: what was found and, when it is not fine, what to do. */
+export const ReadinessCheck = Type.Object(
+  {
+    name: Type.String({
+      description:
+        "`environment`, `environment-tools`, `model`, `provider`, `secrets`, `skills`, `identity` or `mentions`",
+    }),
+    ok: Type.Boolean(),
+    detail: Type.String({ description: "what was found, in one line" }),
+    remediation: Type.String({ description: "what the Operator can do about it; empty when the check passed" }),
+  },
+  { $id: "ReadinessCheck", additionalProperties: false },
+);
+export type ReadinessCheck = Static<typeof ReadinessCheck>;
+
+/** `GET /api/projects/{id}/readiness`: would a launch in the Project work now? It warns and never blocks. */
+export const ProjectReadiness = Type.Object(
+  {
+    project: Type.String(),
+    ready: Type.Boolean({ description: "true when every check passed" }),
+    checks: Type.Array(ReadinessCheck),
+  },
+  { $id: "ProjectReadiness", additionalProperties: false },
+);
+export type ProjectReadiness = Static<typeof ProjectReadiness>;
 
 /** `PUT /api/projects/{id}`: change a Project. A field left out keeps its value. */
 export const UpdateProjectRequest = Type.Object(
@@ -2202,6 +2296,15 @@ export const LaunchSessionRequest = Type.Object(
       }),
     ),
     project: Type.Optional(ProjectId),
+    exact: Type.Optional(
+      Type.Boolean({
+        description:
+          "take the launch exactly as it is (default false): the Session is in `project`, and none of the Project's " +
+          "defaults — its Secrets and skills included — is added to what the launch names. A field left out then " +
+          "has the default a launch outside any Project gives it. The token Secret of the Session's Git identity " +
+          "is granted either way",
+      }),
+    ),
     identity: Type.Optional(Type.Union([GitIdentityId, Type.Null()])),
     workflow: Type.Optional(WorkflowName),
     bindings: Type.Optional(
@@ -3241,13 +3344,26 @@ export const Notification = Type.Object(
     message: Type.String({ description: "the one-paragraph text the Dashboard shows" }),
     createdAt: Type.String({ format: "date-time" }),
     readAt: Type.Union([Type.String({ format: "date-time" }), Type.Null()], {
-      description: "when the Operator dismissed it; null while it is open. Only owner-only notices are dismissible",
+      description: "when the Operator dismissed it; null while it is open. Owner-only notices and `session_failed` are dismissible",
     }),
     delivery: NotificationDelivery,
   },
   { $id: "Notification", additionalProperties: false },
 );
 export type Notification = Static<typeof Notification>;
+
+/** `POST /api/settings/test-email`: how a test email to the Operator's own address went. */
+export const TestEmailResponse = Type.Object(
+  {
+    status: Type.Union([Type.Literal("sent"), Type.Literal("failed"), Type.Literal("skipped")]),
+    recipients: Type.Array(Type.String()),
+    error: Type.Union([Type.String(), Type.Null()], {
+      description: "why nothing was sent: what is missing in the settings, or the mail server's error",
+    }),
+  },
+  { $id: "TestEmailResponse", additionalProperties: false },
+);
+export type TestEmailResponse = Static<typeof TestEmailResponse>;
 
 /** `GET /api/notifications`: the notifications raised, newest first. */
 export const NotificationListResponse = Type.Object(
@@ -3264,7 +3380,8 @@ export type NotificationListResponse = Static<typeof NotificationListResponse>;
  * it — so an item never outlives the condition that raised it, and a restart
  * never brings a stale one back.
  *
- * `id` is `approval:<sessionId>`, `blocked:<sessionId>` or `notice:<noticeId>`.
+ * `id` is `approval:<sessionId>`, `blocked:<sessionId>`, `failed:<sessionId>`
+ * or `notice:<noticeId>`. A failed Session's item lasts until it is dismissed.
  * (A Final approval item's id and a blocked item's can never collide: a blocked
  * item is only raised for a Session that is not awaiting Final approval.)
  */
@@ -3272,6 +3389,7 @@ export const InboxItemKind = Type.Union(
   [
     Type.Literal("final_approval_needed"),
     Type.Literal("session_blocked"),
+    Type.Literal("session_failed"),
     Type.Literal("disk_guard"),
     Type.Literal("crash"),
     Type.Literal("github_access"),
@@ -3282,7 +3400,7 @@ export type InboxItemKind = Static<typeof InboxItemKind>;
 
 export const InboxItem = Type.Object(
   {
-    id: Type.String({ description: "`approval:<sessionId>`, `blocked:<sessionId>` or `notice:<noticeId>`" }),
+    id: Type.String({ description: "`approval:<sessionId>`, `blocked:<sessionId>`, `failed:<sessionId>` or `notice:<noticeId>`" }),
     kind: InboxItemKind,
     sessionId: Type.Union([Type.String(), Type.Null()], {
       description: "the Session to open; null for an owner-only notice",
@@ -3291,7 +3409,7 @@ export const InboxItem = Type.Object(
     text: Type.String({ description: "what the Operator has to do, or why the Session is blocked" }),
     createdAt: Type.String({ format: "date-time" }),
     dismissible: Type.Boolean({
-      description: "true for an owner notice (POST /api/inbox/{id}/dismiss); false for a derived item, which clears itself",
+      description: "true for an owner notice and a failed Session (POST /api/inbox/{id}/dismiss); false for an item that clears itself",
     }),
   },
   { $id: "InboxItem", additionalProperties: false },
@@ -3831,7 +3949,8 @@ export const LayerStorage = Type.Object(
 export type LayerStorage = Static<typeof LayerStorage>;
 
 /**
- * What one Session uses on disk right now: every category under
+ * `GET /api/sessions/{id}/storage`, and one row of `GET /api/storage`: what
+ * one Session uses on disk: every category under
  * `<data dir>/sessions/<sessionId>/` and each of its Sandbox Layers. A Session
  * with no directory any more (never ran, or purged) is all zeros.
  */
@@ -3839,6 +3958,7 @@ export const SessionStorage = Type.Object(
   {
     sessionId: Type.String(),
     archived: Type.Boolean({ description: "true when the Session is archived: its Layers, caches and scratch are gone" }),
+    measuredAt: Type.String({ format: "date-time", description: "when the numbers were measured: they are reused for a short while" }),
     totalBytes: Type.Integer({ minimum: 0, description: "apparent bytes of the whole Session directory" }),
     totalDiskBytes: Type.Integer({ minimum: 0, description: "allocated bytes of the whole Session directory" }),
     categories: Type.Array(StorageBreakdown, {

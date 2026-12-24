@@ -53,7 +53,7 @@ table names every export and where this guide explains it; the built-ins
 | `validateWorkflowDefinition`, `WorkflowDefinitionError` | the authoring check `WorkflowRegistry` runs on every definition at start-up |
 | `effectiveSlot`, `slotOverlayFor` | a Slot with its effective overlay for a Session's options |
 | `validateSubagentProposals` | the Factory's check of one `propose_subagent` call's children, counted as the batch it is |
-| `nudgeMessage`, `MAX_NUDGES` | the message a turn without a control tool gets, and how many of those in a row fail the phase |
+| `nudgeMessage`, `MAX_NUDGES`, `MAX_PHASE_REQUESTS` | the message a turn without a control tool gets, and how many of those in a row (without any work in between), or how many model requests in one phase, pause the Session for the Operator |
 | `stringParam`, `stringListParam` | read a handoff's arguments: a trimmed string or a fallback, a list as strings |
 
 ## Slots and Roles
@@ -162,9 +162,17 @@ const tools: readonly ControlToolSpec[] = [
 ];
 ```
 
-- **`roles`** is which Roles may call the tool. Every Agent of the Session is
-  offered every control tool of the Workflow, so a wrong-Role call gets a
-  correction rather than a missing tool.
+- **`roles`** is which Roles the tool is offered to: an Agent only has the
+  control tools of its own Role (`offeredControlTools`).
+- **`needs`** says what the run must have for the tool to be offered at all:
+  `"epic"` (`start_issues`), `"issue"` (`finish_issue` in a Session that may also
+  run without one) or `"git-identity"` (`watch`). A tool that could
+  only ever refuse the Agent is not shown to it, nor named among the legal ones.
+- **`startsSubagents: true`** marks a tool that starts Subagents, so its Agent
+  is told that it can wait for one to finish.
+- **The first sentence of `description`** is also the tool's line in the Agent's
+  system prompt (see "What the Agent is told" below): make it say what the tool
+  does.
 - **`accepted`** is the tool result the Agent sees when the call is legal. A
   legal call **ends the Agent's turn** (`terminate: true`).
 - **`reviewRejection: true`** marks a reviewer's tool that **declines or sends
@@ -180,7 +188,6 @@ const tools: readonly ControlToolSpec[] = [
   | Illegal move | `Correction:` message starts |
   | --- | --- |
   | not the active Slot's turn | `it is not the <slot>'s turn (<slot> is working).` |
-  | the wrong Role | `<tool> belongs to the <role> Role; you are the <role>.` |
   | a tool that is not legal in the state | `<tool> is not a legal control tool in the state <state>.` |
   | called alongside other tools in the turn | `a control tool must be the only tool call in its turn, and this turn calls <n> tools.` |
   | a second control tool in one turn | `you already called <tool> in this turn; a turn takes one control tool call.` |
@@ -191,7 +198,19 @@ const tools: readonly ControlToolSpec[] = [
   the model can call a legal tool on its own.
 - A turn that ends **without** any control tool is not an error: the Factory
   sends a nudge (`nudgeMessage`, purpose `nudge`) naming the state and the
-  legal tools, and fails the phase after `MAX_NUDGES` (3) turns without one.
+  legal tools, and pauses the Session (`agent_stuck`) after `MAX_NUDGES` (3) nudges in a row without any work in between; a Subagent fails to its parent instead.
+
+### What the Agent is told
+
+An Agent definition's body holds the **Role's doctrine only**: how a worker or a
+reviewer works, whatever the Workflow. The rest of the system prompt is generated
+when the Agent opens (`systemPromptFor` in `src/sessions/environment-prompt.ts`),
+in this order: the definition's body, `## Workspace` (from the Slot's effective
+overlay, its Notes and the definition's allowed tools), `## Control tools` (from
+the Workflow's `controlTools` this Agent is offered), `## Environment`,
+`## Waiting` and `## Skills`. So a definition can be bound into any Workflow with
+a Slot of its Role, and a Workflow's author writes no prompt for the mounts or the
+tools: only the states' opening messages.
 
 ## States: the state machine
 
@@ -322,11 +341,13 @@ The checks, the reads and starting background children are synchronous:
 | `host.savePlan(plan)` | Saves the Session's Plan (ticket 19), so `Session.plan`, the API and the Dashboard show it. `null` clears it. Writing the same Plan twice changes nothing. |
 | `host.saveIssueSet(issueSet)` | Saves the Session's **issue set** (ticket 32), so `Session.issueSet`, the API and the Dashboard show it. `null` clears it. Writing the same issue set twice changes nothing. A Subagent's own run has no Session record of its own: there the issue set stays in the run's data. |
 | `host.validateSubagentProposal(params, context?)` | The Factory's check of **one** `propose_subagent` child (ticket 20): the Workflow exists, the brief is not blank, a named Tier exists, the Session's tree limits allow the proposal (ticket 22), and the child's Slots can be bound. Return a reason to refuse, or null. `context` is `{ index, batchSize }`: the limits count the whole proposal, so they are checked once, on the child at `index: 0`, with `batchSize` Subagents proposed. For a call that names one Subagent or a batch, call `validateSubagentProposals(host, children)` instead — it loops with that context. |
-| `host.runSubagent(request)` | Run one **Subagent** (ticket 20): `{ key, workflow, brief, tier?, binding? }` — a child Workflow run in the same Session, to a terminal state, returning a `SubagentOutcome` (id, status, result, verdict, integration, conflict paths, the Conflict report, error). `key` is the Workflow's own deterministic key (the multi-task Workflow passes the ordinal of its `propose_subagent` handoff); the Factory builds the Subagent id from it. `binding` (ticket 33) is `{ github: "issue" \| "pr", ref }`: the child's **worker** Slot's Agent is bound to that GitHub resource before its run starts, exactly as `watch` would bind it. Idempotent by that id: a replay returns the recorded outcome without running a finished Subagent and resumes an interrupted one. An Integration Conflict inside a child does not throw — it comes back in the outcome. |
+| `host.runSubagent(request)` | Run one **Subagent** (ticket 20): `{ key, workflow, brief, tier?, binding?, issue? }` — a child Workflow run in the same Session, to a terminal state, returning a `SubagentOutcome` (id, status, result, verdict, integration, conflict paths, the Conflict report, error, the pull request its worker is bound to). `key` is the Workflow's own deterministic key (the multi-task Workflow passes the ordinal of its `propose_subagent` handoff); the Factory builds the Subagent id from it. `binding` (ticket 33) is `{ github: "issue" \| "pr", ref }`: the child's **worker** Slot's Agent is bound to that GitHub resource before its run starts, exactly as `watch` would bind it. `issue` is the child run's `host.issue`. Idempotent by that id: a replay returns the recorded outcome without running a finished Subagent and resumes an interrupted one. An Integration Conflict inside a child does not throw — it comes back in the outcome. |
 | `host.runSubagents(requests)` | Run several **Subagents** of one proposal **in parallel** (ticket 21), returning their outcomes **in proposal order**. Each request needs its own `key`. Their Integrations are applied when the whole batch is over, in proposal order (see "Parallel Subagents" below). |
 | `host.startSubagents(requests)` | Start several **Subagents** in the **background** (ticket 25) and return their ids at once: the children run while the parent Agent's turn goes on, and each child's outcome reaches it later — as the wake of `wait { for: ["child_finished"] }`, or at its next turn boundary if it did not wait (exactly once). Each request needs its own `key`. The batch's Integrations are applied when the whole batch is over, in proposal order, as for `runSubagents`. |
 | `host.subagentOutcomes()` | Every finished Subagent of this run, in proposal order: the durable outcomes, for a Workflow that hands them on without having waited for them (the multi-task Workflow refreshes its `outcomes` from this before the reviewer reads them). |
+| `host.runningSubagents()` | The ids of the Subagents this run started in the background that are not over yet. The multi-task Workflow refuses `submit_result` while there are any: their work is not in the Sandbox, and the end of the Session would stop them. |
 | `host.epic` | The **epic** side of the Factory (ticket 33), an `EpicHost`: `host.epic.graph()` returns the `Epic` the Session was launched on (its issues and their `blocked_by` edges) or `null` for every Session that is not an epic run; `host.epic.validateStart(params)` is the Factory's check of a `start_issues` call — the issue is an open issue of the epic, has no Subagent yet, can start at all, and **every blocker's pull request is merged** — returning a reason to refuse or null; `host.epic.bindingOf(slot, kind)` is the `WorkflowBinding` (`open`, `merged` or `closed`) one Slot's Agent of this run holds of that kind, or null (one Binding per kind per Agent). |
+| `host.issue` | The GitHub issue this run **delivers as one pull request** (`SessionIssue`: `owner`, `repo`, `number`, `url`, `baseBranch`, `branch`), or `null`. It is the Session's own (`Session.issue`) at the root, and what the parent gave as `issue` in a Subagent. See "Delivering an issue" below. |
 | `host.options` | The Session's effective Workflow options (ticket 21), by name. |
 | `host.limits` | The Session's effective **tree limits** (ticket 22): `{ maxDepth, maxConcurrentActiveAgents, maxTotalSpawned, maxReviewRejections }`, each a number or `null` for unlimited. Read them to see what the Operator allows. |
 | `host.log(line)` | A daemon log line (the Factory prefixes the Session id). |
@@ -393,7 +414,7 @@ same, or its reviewer will not see those children.
 
 ## `watch`: binding to a GitHub pull request or issue (ticket 31)
 
-Every Agent also has the **`watch` control tool**
+In a Session with a Git identity every Agent also has the **`watch` control tool**
 (`watch { "github": "pr"|"issue", "ref": "<url|owner/repo#n|#n>" }`), and like
 `wait` a Workflow neither declares it nor sees it:
 
@@ -406,7 +427,7 @@ Every Agent also has the **`watch` control tool**
   same turn, normally with `wait { "for": ["github_comment", "github_review",
   "github_ci", "github_state"] }`. A Workflow's `validate` and `transition` are
   never called for it.
-- **Its refusals are `Correction:`s** — no Git identity, a malformed reference,
+- **Its refusals are `Correction:`s** — a malformed reference,
   a pull request that already has an Agent — so a Workflow author needs no
   special state for "the watch failed".
 - **What follows is a `wait` wake**: the four `github_*` event kinds are wake
@@ -700,8 +721,8 @@ Plan as Markdown for a prompt; its output is pinned in
 | `awaiting_final_approval` | — | — | — | on approval → `completed`. |
 | `completed` / `failed` / `aborted` | — | — | — | terminal. |
 
-**`propose_subagent { workflow, brief, tier? }`** runs a child Workflow of
-the same Session: a Subagent (below). The state's `validate` parses the call
+**`propose_subagent { subagents: [{ workflow, brief, tier? }, …] }`** runs child
+Workflows of the same Session: Subagents (below). The state's `validate` parses the call
 with `parseSubagentProposals` and checks every child through
 `validateSubagentProposals(host, parsed.children)` — which calls
 `host.validateSubagentProposal(child, { index, batchSize })` for each — and
@@ -741,9 +762,8 @@ is a Factory effect. The Factory:
 - records the child's outcome on the Session (`Session.subagents`) and returns
   a `SubagentOutcome` to the parent's transition, which puts it in its data
   (so a replay rebuilds it) and in the next opening message;
-- **one call may propose several**: `propose_subagent` takes either one
-  Subagent (`workflow`, `brief`, optional `tier`) or a batch
-  (`subagents: [{ workflow, brief, tier? }, …]`, at most 8). A batch runs in
+- **one call may propose several**: `propose_subagent` takes a list
+  (`subagents: [{ workflow, brief, tier? }, …]`, one to 8). A batch runs in
   parallel — see "Parallel Subagents" below — and tree limits (concurrent
   Agents, depth, total spawned) are ticket 22's.
 
@@ -889,7 +909,11 @@ one pull request, bound until the human merges or closes it:
 | --- | --- | --- | --- | --- |
 | `issue_working` | `worker` | `submit_result` | `issue-task` (`issueTaskMessage`: the brief), then `changes-requested` (`issueChangesRequestedMessage`) | `submit_result`: `host.checkpoint("worker", { key: "issue-submit:<n>" })`, → `issue_reviewing`. |
 | `issue_reviewing` | `reviewer` | `accept_result`, `request_result_changes` | `review` (`issueReviewerMessage`), in a fresh Review view on the Checkpoint | accept: remember the verdict, `host.deleteNotes("reviewer")`, → `issue_pull_request`. request changes (`reviewRejection: true`): `data.opening = "changes-requested"`, → `issue_working` (fails after `MAX_ISSUE_ROUNDS` when the Session sets no `maxReviewRejections`). |
-| `issue_pull_request` | `worker` | `finish_issue` | `issue-pull-request` (`issuePullRequestMessage`: push, `gh pr create`, `watch`, `wait`, `finish_issue` — and the never-merge rule) | `finish_issue`: **refuses while `host.epic.bindingOf("worker", "pr")` is `open` or missing**; then `data.finish = handoff`, → `completed`. |
+| `issue_pull_request` | `worker` | `finish_issue` | `issue-pull-request` (`pullRequestMessage` of `deliver.ts`) | `finish_issue`: **refuses while `host.epic.bindingOf("worker", "pr")` is `open` or missing**; then `data.finish = handoff`, → `completed`. |
+
+Its last state is the shared delivery phase (next section), and its worker's
+first message carries `deliverySection(host.issue)`: branch `issue/<n>`, base
+branch `Epic.baseBranch`.
 
 Three things the epic run never does:
 
@@ -904,15 +928,37 @@ Three things the epic run never does:
   ["child_finished"] }` wakes it to start the issues the merge unblocked.
 - **Skill proposals**: `epic-issue` has no `propose_skill_install` round.
 
+### Delivering an issue
+
+A run with a `host.issue` ends with one pull request (`docs/adr/0015`). Declare
+`deliversIssue: true`, and a Session started from an issue gets one; then use
+`src/workflows/deliver.ts`:
+
+- `deliverySection(issue)` in the worker's first message and
+  `deliveryReviewNote(issue)` in the reviewer's: the branch, the base branch, and
+  that nothing is pushed before the work is accepted;
+- `afterAcceptance(host, autoApproveFinal)` as what the accepting transition
+  returns: `issue_pull_request` with an issue, else the usual end;
+- `issue_pull_request: deliverState("worker", keep?)` as the state, and
+  `finishSessionIssueTool` (offered only with an issue) or `finishIssueTool`
+  among the control tools. `keep` runs when the phase ends; the one-shot
+  Workflows integrate the worker's Overlay there, once, so the Sandbox also has
+  what the reviews changed.
+
+Only a Slot with a persistent Overlay can deliver. A Workflow whose first Agent
+only reads starts an `epic-issue` Subagent with `issue: host.issue` instead, as
+`multi-task` does.
+
 See `docs/v2/api.md` → "Running an epic (ticket 33)" for the launch field, the
 error codes, the wait chain, the completion rule and the tests.
 
 ## Parallel Subagents, exclusions and the integration worker (ticket 21)
 
-**A proposal batch.** One `propose_subagent` call names one Subagent
-(`{ workflow, brief, tier? }`) or several (`{ subagents: [ … ] }`, at most
-`MAX_SUBAGENTS_PER_BATCH` = 8): never both, never an empty batch. Everything
-that is wrong with the batch — neither form, both forms, an empty or oversized
+**A proposal batch.** One `propose_subagent` call names one or more Subagents
+(`{ subagents: [ … ] }`, at most `MAX_SUBAGENTS_PER_BATCH` = 8), never an empty
+batch. (Transcripts of earlier versions hold a single form, `{ workflow, brief,
+tier? }`; the parser still reads it for a recovery replay, and the tool no longer
+offers it.) Everything that is wrong with the batch — an empty or oversized
 list, an item that is not an object, a blank `workflow`/`brief`, an unknown
 Workflow or Tier, a Role mismatch — is the state's `validate` returning a
 reason, so the model gets a `Correction:` and **nothing changes**. The
@@ -1009,8 +1055,8 @@ full (then a line naming the rest) and 1500 characters per side (the head of
 the file, with its total size), redacted of Secret values.
 
 **The integration worker.** The report is the orchestrator's cue to propose one:
-`propose_subagent { workflow: "one-shot", brief: <both versions and what the
-combined result must be>, tier: "integration" }`. `integration` is the
+`propose_subagent { subagents: [{ workflow: "one-shot", brief: <both versions and
+what the combined result must be>, tier: "integration" }] }`. `integration` is the
 multi-task Workflow's **implicit Tier** (`INTEGRATION_TIER`): it binds the
 child's `worker` Slot to the bundled `integration-worker` definition and leaves
 every other Slot to the Session's bindings (so its reviewer is the bundled

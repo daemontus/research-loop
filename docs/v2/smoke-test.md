@@ -182,8 +182,9 @@ The page lists four steps, and the ones you can do here are done in order:
    streams into the page and ends with
    `[pat-a-mat] built localhost/pat-a-mat/env:46c6b5910e80 in 0.4 s`.
    Success: "An Environment is built: Sessions can run in it." This is the
-   first pull of `debian:stable-slim` (a few seconds, the only network access
-   in the whole smoke run).
+   first pull of `debian:stable-slim` and installs `git` and `gh` from Debian's
+   package servers (up to a minute, the only network access in the whole smoke
+   run); a later build of the same Dockerfile reuses the image.
 4. **Add a Git identity (optional)** — the step is **done** as soon as one
    exists, and its panel links to the **Git identities** page (`#/identities`),
    where the first one is made: a bot login, its token Secret and the token
@@ -624,9 +625,13 @@ cat > "$SMOKE/faux-script.json" <<'JSON'
           {
             "name": "propose_subagent",
             "arguments": {
-              "workflow": "one-shot",
-              "brief": "Resolve the Integration Conflict on shared.txt. The Sandbox as it stands holds `one`. The Subagent's version is `two`. Write both lines into shared.txt.",
-              "tier": "integration"
+              "subagents": [
+                {
+                  "workflow": "one-shot",
+                  "brief": "Resolve the Integration Conflict on shared.txt. The Sandbox as it stands holds `one`. The Subagent's version is `two`. Write both lines into shared.txt.",
+                  "tier": "integration"
+                }
+              ]
             }
           }
         ],
@@ -844,7 +849,7 @@ so `sa-2` finishes first — and still integrates second, because Integration
 order is proposal order. `sa-1`'s Checkpoint applies; `sa-2`'s gets a
 **Conflict** on `shared.txt`, and the orchestrator is handed both versions in
 the Conflict report. Its next turn proposes the bundled integration worker
-(`propose_subagent { workflow: "one-shot", tier: "integration" }`), which reads
+(`propose_subagent { subagents: [{ workflow: "one-shot", tier: "integration" }] }`), which reads
 both sides, writes `one` and `two` into `shared.txt`, has its own reviewer
 accept, and integrates; the Session's reviewer then accepts the orchestrator's
 result.

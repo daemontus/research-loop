@@ -1,56 +1,34 @@
 /**
- * The `truncation` Compaction strategy: v1's heuristics, ported (ticket 26).
+ * The `truncation` Compaction strategy, the default of every Slot. It calls no
+ * model: it forgets the oldest detail first, and only as much as it has to.
  *
- * v1 compacted when a Provider stopped the answer with `stopReason: "length"`.
- * v2 compacts **before** a request, when the estimated context is over the
- * Agent's budget (`needsCompaction`), and the transform is the same one v1
- * applied, ported rule for rule from `v1/agent/lib/context-compaction.mjs`:
+ * A context over the Agent's budget is reduced to `TRUNCATION_TARGET_SHARE` of
+ * it, in this order, stopping as soon as that is reached:
  *
- * 1. **Strip tool-result bodies** — every result becomes the one-line
- *    `TOOL_OUTPUT_OMITTED` note — except the results of the **most recent
- *    assistant turn** (the model has usually not read those yet), which are
- *    kept but **clipped** to `RECENT_TOOL_RESULT_MAX_CHARS`.
- * 2. **Truncate long tool-call arguments** in every assistant message
- *    (`MAX_TOOL_ARG_STRING` per string; `write_file`/`edit_file` bodies are the
- *    dominant source of growth and are recoverable from the Sandbox).
- * 3. **Shrink earlier compaction notes** to their marker line.
- * 4. **Drop thinking** from every session older than the previous one (the
- *    messages after the last compaction marker).
- * 5. **Drop the oldest messages** until the estimate fits the budget, keeping
- *    the **bootstrap** (every message before the first assistant message) and
- *    the last assistant turn, and never letting the kept tail start with an
- *    orphaned tool result. A short note says how many messages went.
+ * 1. the oldest interactions are **outlined**: tool output becomes a one-line
+ *    note, long tool-call arguments are cut, reasoning is dropped. The Agent
+ *    still sees what it did, and can run a tool again for the data;
+ * 2. if that is not enough to fit, the newest turn's output is **clipped**;
+ * 3. if that is not enough either, the oldest interactions are **dropped**, and
+ *    a short note says how many messages went.
  *
- * What changed against v1, and why (recorded in `docs/v2/PROGRESS.md` under
- * "Decisions for human review"):
+ * The **bootstrap** (everything before the first assistant message) and the
+ * newest turn always stay, and a tool call always keeps its result.
  *
- * - the budget is in **tokens** (`estimateMessagesTokens`, the one counting rule
- *   of `tokens.ts`) rather than in characters, so the trigger, the strategy and
- *   the tests speak the same unit; the char-based constants (8000, 500, 200)
- *   are kept as they were and only the message-size accounting moved;
- * - v1 injected a compaction note **into the conversation**. In v2 the
- *   transcript is append-only and a compaction only changes what is **sent**,
- *   so the note (and the marker) exist in the transformed request only and
- *   never in the Agent's transcript. A consequence: the input of a compaction
- *   is the full transcript, so there is never a marker in it, and
- *   `previousSessionStartIndex` is always 0 — nothing is older than "the
- *   previous session", so rule 4 drops no thinking. The rules are ported and
- *   tested as they were, and a strategy of tickets 27–29 that replays its own
- *   compacted context may rely on them;
- * - v1 ran the transform on a stop, v2 runs it before a request; the guard
- *   against an endless loop is v1's too (see `docs/v2/compaction.md`: one
- *   compaction per request, then the request goes out even if it is still over
- *   budget);
- * - pairing is repaired as a last step (`repairPairing`): a tool result whose
- *   call is gone, or a call whose result is gone, is dropped with its partner,
- *   so a strategy can never hand the model half a tool interaction.
+ * Why it reduces to a share of the budget rather than to the budget: a request
+ * that only just fits makes the next one compact again, and every compaction
+ * changes the prefix the Provider has cached. Why the transform **replays** the
+ * conversation's requests instead of looking at the last one alone: a
+ * compaction is computed from the whole conversation before every request and
+ * never stored, so what an earlier request forgot must stay forgotten, and
+ * nothing more, until the budget is reached again. The same messages therefore
+ * always give the same result, also after a Factory restart.
  */
 import type { AssistantMessage, Message } from "@earendil-works/pi-ai";
 
 import type { CompactionResult, CompactionStrategy } from "./types.ts";
-import { CHARS_PER_TOKEN, estimateMessageTokens } from "./tokens.ts";
-
-export const COMPACTION_MARKER_PREFIX = "[context compaction ";
+import { estimateMessageTokens, estimateMessagesTokens } from "./tokens.ts";
+import { historyStartOf, interactionUnits } from "./units.ts";
 
 export const TOOL_OUTPUT_OMITTED =
   "[tool output omitted during context compaction; re-run the tool if you still need the data]";
@@ -59,18 +37,16 @@ export const TOOL_ARGS_OMITTED = "[older tool-call arguments truncated during co
 
 export const TOOL_OUTPUT_CLIPPED = "[tool output clipped during context compaction; re-run the tool for the rest]";
 
-export const COMPACTION_NOTE_SHRUNK = "[earlier compaction note shortened]";
-
 export const MESSAGES_DROPPED_PREFIX = "[context compaction removed ";
 
-/** Longest text kept for one recent tool result that survives compaction (v1's constant). */
+/** Longest text kept for one recent tool result that survives compaction. */
 export const RECENT_TOOL_RESULT_MAX_CHARS = 8000;
 
-/** Maximum length kept for any single string inside older tool-call arguments (v1's constant). */
+/** Maximum length kept for any single string inside older tool-call arguments. */
 export const MAX_TOOL_ARG_STRING = 500;
 
-/** Room kept for the "removed N messages" note itself: v1's 200 characters, in tokens. */
-export const COMPACTION_NOTE_RESERVE_TOKENS = Math.ceil(200 / CHARS_PER_TOKEN);
+/** What a context over the budget is reduced to, as a share of the budget. */
+export const TRUNCATION_TARGET_SHARE = 0.6;
 
 /** The text of a user message: its string content, or its text blocks joined by a newline. */
 export function userMessageText(message: unknown): string {
@@ -81,26 +57,6 @@ export function userMessageText(message: unknown): string {
     .filter((block): block is { type: "text"; text?: string } => (block as { type?: unknown })?.type === "text")
     .map((block) => block.text ?? "")
     .join("\n");
-}
-
-/** True for the v1 compaction marker message (`[context compaction N]…`). */
-export function isCompactionMarker(message: unknown): boolean {
-  const record = message as { role?: unknown } | null | undefined;
-  if (record?.role !== "user") return false;
-  return userMessageText(record).startsWith(COMPACTION_MARKER_PREFIX);
-}
-
-/**
- * Index of the first message of the previous session (after the last compaction
- * marker); 0 when there is no marker, so the whole history is "the previous
- * session".
- */
-export function previousSessionStartIndex(messages: readonly unknown[]): number {
-  let lastMarker = -1;
-  for (let index = 0; index < messages.length; index += 1) {
-    if (isCompactionMarker(messages[index])) lastMarker = index;
-  }
-  return lastMarker === -1 ? 0 : lastMarker + 1;
 }
 
 /** Replace a tool result's body with the omitted note, keeping toolName / toolCallId / isError. */
@@ -118,20 +74,6 @@ export function stripAssistantReasoning(message: Message): Message {
   return { ...message, content: filtered };
 }
 
-/** The ids of the tool calls of the last assistant message (whose results the model has not read yet). */
-export function lastTurnToolCallIds(messages: readonly Message[]): Set<string> {
-  for (let index = messages.length - 1; index >= 0; index -= 1) {
-    const message = messages[index];
-    if (message?.role !== "assistant") continue;
-    const ids = new Set<string>();
-    for (const block of Array.isArray(message.content) ? message.content : []) {
-      if (block?.type === "toolCall" && typeof block.id === "string") ids.add(block.id);
-    }
-    return ids;
-  }
-  return new Set<string>();
-}
-
 /** Keep a tool result's text (clipped), dropping images; the body stays readable to the model. */
 export function clipToolResultContent(message: Message, maxChars = RECENT_TOOL_RESULT_MAX_CHARS): Message {
   if (message.role !== "toolResult") return message;
@@ -145,15 +87,6 @@ export function clipToolResultContent(message: Message, maxChars = RECENT_TOOL_R
   let clipped = text.length > maxChars ? `${text.slice(0, maxChars)}\n${TOOL_OUTPUT_CLIPPED}` : text;
   if (hadOther) clipped = `${clipped}${clipped === "" ? "" : "\n"}[non-text tool output omitted during context compaction]`;
   return { ...message, content: [{ type: "text", text: clipped }] };
-}
-
-/** Reduce an earlier compaction note to its marker line. */
-export function shrinkCompactionNote(message: Message): Message {
-  if (!isCompactionMarker(message)) return message;
-  const text = userMessageText(message);
-  const firstLine = text.split("\n", 1)[0] ?? "";
-  if (text === firstLine || text === `${firstLine}\n${COMPACTION_NOTE_SHRUNK}`) return message;
-  return { ...message, content: [{ type: "text", text: `${firstLine}\n${COMPACTION_NOTE_SHRUNK}` }] };
 }
 
 function truncateArgValue(value: unknown, maxLen: number): unknown {
@@ -204,58 +137,6 @@ export function messagesDroppedNote(dropped: number, timestamp: number): Message
     ],
     timestamp,
   } as Message;
-}
-
-/**
- * Drop the oldest messages until the estimate fits `maxTokens`. The head (every
- * message before the first assistant reply — the bootstrap: the system prompt
- * and the Session's opening) and the last assistant turn always stay; the kept
- * tail never starts with an orphaned tool result. A short note says how many
- * messages were removed.
- *
- * A budget too small for the head and the last turn returns those, over budget:
- * the transform never drops the bootstrap, and never cuts the turn the model is
- * about to answer.
- */
-export function trimToTokenBudget(messages: readonly Message[], maxTokens: number): Message[] {
-  return trimToTokenBudgetWithCount(messages, maxTokens).messages;
-}
-
-/** `trimToTokenBudget`, also saying how many messages the budget forced out. */
-export function trimToTokenBudgetWithCount(
-  messages: readonly Message[],
-  maxTokens: number,
-): { messages: Message[]; dropped: number } {
-  const list = Array.isArray(messages) ? messages : [];
-  if (!(maxTokens > 0) || list.length < 3) return { messages: [...list], dropped: 0 };
-  const sizes = list.map((message) => estimateMessageTokens(message));
-  const total = sizes.reduce((sum, size) => sum + size, 0);
-  if (total <= maxTokens) return { messages: [...list], dropped: 0 };
-
-  const headEnd = list.findIndex((message) => message?.role === "assistant");
-  if (headEnd <= 0) return { messages: [...list], dropped: 0 };
-  const headSize = sizes.slice(0, headEnd).reduce((sum, size) => sum + size, 0);
-
-  // Latest point the kept tail may start at: the last assistant message.
-  let latestStart = list.length - 1;
-  for (let index = list.length - 1; index >= headEnd; index -= 1) {
-    if (list[index]?.role === "assistant") {
-      latestStart = index;
-      break;
-    }
-  }
-  let budget = maxTokens - headSize - COMPACTION_NOTE_RESERVE_TOKENS;
-  let start = list.length;
-  while (start - 1 >= headEnd && (start > latestStart || budget - (sizes[start - 1] ?? 0) >= 0)) {
-    start -= 1;
-    budget -= sizes[start] ?? 0;
-  }
-  // Never begin with a tool result whose call was dropped.
-  while (start < list.length && list[start]?.role === "toolResult") start += 1;
-  if (start <= headEnd) return { messages: [...list], dropped: 0 };
-  const dropped = start - headEnd;
-  const note = messagesDroppedNote(dropped, list[start]?.timestamp ?? Date.now());
-  return { messages: [...list.slice(0, headEnd), note, ...list.slice(start)], dropped };
 }
 
 /**
@@ -314,47 +195,100 @@ export interface TruncationOutcome {
   messages: Message[];
   /** How many messages the budget forced out. */
   dropped: number;
-  /** True when any tool result's body was replaced by the omitted note. */
+  /** True when any older interaction was reduced to its outline. */
   stripped: boolean;
 }
 
-/**
- * v1's transform, in one function: apply the heuristics, then fit the budget.
- * Pure: the input list and its messages are never mutated.
- */
-export function truncateMessages(messages: readonly Message[], maxTokens: number): TruncationOutcome {
-  const list = Array.isArray(messages) ? messages : [];
-  const keepReasoningFrom = previousSessionStartIndex(list);
-  const recentIds = lastTurnToolCallIds(list);
-  let stripped = false;
-  const heuristics = list.map((message, index) => {
-    let next: Message =
-      message?.role === "toolResult" && recentIds.has(message.toolCallId)
-        ? clipToolResultContent(message)
-        : stripToolResultContent(message);
-    if (message?.role === "toolResult" && next !== message) stripped = true;
-    next = stripAssistantToolArgs(next);
-    next = shrinkCompactionNote(next);
-    if (index < keepReasoningFrom) next = stripAssistantReasoning(next);
-    return next;
-  });
-  const trimmed = trimToTokenBudgetWithCount(heuristics, maxTokens);
-  return { messages: repairPairing(trimmed.messages), dropped: trimmed.dropped, stripped };
+/** An old interaction without its bulk: what was done, not what came back. */
+function outline(message: Message): Message {
+  return stripAssistantReasoning(stripAssistantToolArgs(stripToolResultContent(message)));
+}
+
+/** One interaction unit of the history while a truncation decides about it. */
+interface TruncationUnit {
+  messages: Message[];
+  tokens: number;
 }
 
 /**
- * The `truncation` Compaction strategy: v1's heuristics, the default of every
- * Slot. It never calls a compaction model.
+ * Fit `messages` into `maxTokens` (see the module comment). Pure: the input
+ * list and its messages are never mutated. A budget too small for the bootstrap
+ * and the newest turn returns those, over the budget.
  */
-export const truncationStrategy: CompactionStrategy = (
-  messages: readonly Message[],
-  budget,
-): CompactionResult => {
-  const outcome = truncateMessages(messages, budget.promptBudget);
-  return {
-    messages: outcome.messages,
-    notes: truncationNotes(outcome),
+export function truncateMessages(messages: readonly Message[], maxTokens: number): TruncationOutcome {
+  const historyStart = historyStartOf(messages);
+  if (historyStart === -1) return { messages: [...messages], dropped: 0, stripped: false };
+  const bootstrap = messages.slice(0, historyStart);
+  const units: TruncationUnit[] = interactionUnits(messages.slice(historyStart)).map((unit) => ({
+    messages: unit,
+    tokens: estimateMessagesTokens(unit),
+  }));
+  const target = Math.floor(maxTokens * TRUNCATION_TARGET_SHARE);
+
+  // How far the outlining and the dropping have come, in units, and the size of
+  // the context as it stands: the bootstrap, the note and the units so far.
+  let outlined = 0;
+  let dropped = 0;
+  let stripped = false;
+  let note: Message | null = null;
+  let size = estimateMessagesTokens(bootstrap);
+
+  const change = (unit: TruncationUnit, transform: (message: Message) => Message): boolean => {
+    const next = unit.messages.map(transform);
+    if (next.every((message, index) => message === unit.messages[index])) return false;
+    const tokens = estimateMessagesTokens(next);
+    // An outline that is no shorter than the original has nothing to offer.
+    if (tokens >= unit.tokens) return false;
+    size += tokens - unit.tokens;
+    unit.messages = next;
+    unit.tokens = tokens;
+    return true;
   };
+
+  /** Make the request fit that is sent when the context ends just before unit `end`. */
+  const fit = (end: number): void => {
+    if (size <= maxTokens) return;
+    let newest = end - 1;
+    while (newest > 0 && units[newest]?.messages[0]?.role !== "assistant") newest -= 1;
+    while (size > target && outlined < newest) {
+      if (change(units[outlined] as TruncationUnit, outline)) stripped = true;
+      outlined += 1;
+    }
+    if (size <= maxTokens) return;
+    change(units[newest] as TruncationUnit, (message) => clipToolResultContent(message));
+    if (size <= maxTokens) return;
+    while (size > target && dropped < newest) {
+      size -= (units[dropped] as TruncationUnit).tokens;
+      dropped += 1;
+      const gone = units.slice(0, dropped).reduce((sum, unit) => sum + unit.messages.length, 0);
+      size -= note === null ? 0 : estimateMessageTokens(note);
+      note = messagesDroppedNote(gone, units[dropped]?.messages[0]?.timestamp ?? 0);
+      size += estimateMessageTokens(note);
+    }
+  };
+
+  for (let index = 0; index < units.length; index += 1) {
+    const unit = units[index] as TruncationUnit;
+    // The Agent made a request before each of its turns; the first one carried
+    // the bootstrap alone, which is never compacted.
+    if (index > 0 && unit.messages[0]?.role === "assistant") fit(index);
+    size += unit.tokens;
+  }
+  fit(units.length);
+
+  const kept = units.slice(dropped);
+  const result = [...bootstrap, ...(note === null ? [] : [note]), ...kept.flatMap((unit) => unit.messages)];
+  return {
+    messages: repairPairing(result),
+    dropped: units.slice(0, dropped).reduce((sum, unit) => sum + unit.messages.length, 0),
+    stripped,
+  };
+}
+
+/** The `truncation` Compaction strategy. */
+export const truncationStrategy: CompactionStrategy = (messages: readonly Message[], budget): CompactionResult => {
+  const outcome = truncateMessages(messages, budget.promptBudget);
+  return { messages: outcome.messages, notes: truncationNotes(outcome) };
 };
 
 /** One line for the compaction log saying what the truncation did. */

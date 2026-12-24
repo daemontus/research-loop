@@ -16,14 +16,15 @@
  */
 import { useEffect, useRef } from "react";
 
-import type { EventServerFrame, EventView, FactoryEvent } from "./api.ts";
+import type { EventServerMessage, EventView, FactoryEvent } from "./api.ts";
 
 /** How the page's live connection is doing, for the status indicator. */
 export type ConnectionStatus = "connecting" | "live" | "reconnecting";
 
 /** Why the active view should refetch from REST. */
 export interface ResyncInfo {
-  reason: "reconnected" | "overflow" | "gap";
+  /** `subscribed`: the server started to send this view; what happened before that sent no event. */
+  reason: "reconnected" | "overflow" | "gap" | "subscribed";
 }
 
 const MIN_RETRY_MS = 400;
@@ -56,6 +57,7 @@ export class EventClient {
   #handlers: ClientHandlers;
   #eventListeners = new Set<EventListener>();
   #resyncListeners = new Set<ResyncListener>();
+  #subscribedListeners = new Set<(key: string) => void>();
   /** The views the page wants subscribed right now, with how many callers want each. */
   #wanted = new Map<string, { view: EventView; callers: number }>();
   /** The views sent to the current socket (reset on every reconnect). */
@@ -89,6 +91,14 @@ export class EventClient {
     this.#resyncListeners.add(listener);
     return () => {
       this.#resyncListeners.delete(listener);
+    };
+  }
+
+  /** Listen for the server's confirmation of a subscription, by the view's key. */
+  onSubscribed(listener: (key: string) => void): () => void {
+    this.#subscribedListeners.add(listener);
+    return () => {
+      this.#subscribedListeners.delete(listener);
     };
   }
 
@@ -200,9 +210,9 @@ export class EventClient {
   }
 
   #onFrame(text: string): void {
-    let frame: EventServerFrame;
+    let frame: EventServerMessage;
     try {
-      frame = JSON.parse(text) as EventServerFrame;
+      frame = JSON.parse(text) as EventServerMessage;
     } catch {
       return;
     }
@@ -229,7 +239,11 @@ export class EventClient {
       this.#emitResync({ reason: "overflow" });
       return;
     }
-    // `subscribed`, `unsubscribed` and `error` need no page action.
+    if (frame.type === "subscribed") {
+      const key = viewKeyOf(frame.view);
+      for (const listener of [...this.#subscribedListeners]) listener(key);
+    }
+    // `unsubscribed` and `error` need no page action.
   }
 
   #scheduleReconnect(): void {
@@ -246,8 +260,9 @@ export class EventClient {
 /**
  * Subscribe a view component to one view on the page's event client and keep
  * its handlers current across renders. The subscription is re-sent on
- * reconnect by the client; `onResync` is called after a reconnect, an overflow
- * or a frame gap so the view refetches what it missed over REST.
+ * reconnect by the client; `onResync` is called once the server confirmed the
+ * subscription and after a reconnect, an overflow or a frame gap, so the view
+ * refetches what it missed over REST.
  */
 export function useEventView(
   client: EventClient | null,
@@ -272,9 +287,13 @@ export function useEventView(
     const offResync = client.onResync((info) => {
       if (viewRef.current !== null) resyncRef.current(info, viewRef.current);
     });
+    const offSubscribed = client.onSubscribed((subscribed) => {
+      if (subscribed === key && viewRef.current !== null) resyncRef.current({ reason: "subscribed" }, viewRef.current);
+    });
     const offSubscribe = client.subscribe(current);
     return () => {
       offSubscribe();
+      offSubscribed();
       offEvent();
       offResync();
     };

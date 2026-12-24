@@ -316,8 +316,15 @@ git rev-parse HEAD`,
   // log is on 127.0.0.1.
   assert.deepEqual(
     fakeApi.requests.map((request) => `${request.method} ${request.path}`),
-    ["GET /repos/example/repo/pulls/1"],
-    "the Binding read the pull request through the API client, once",
+    [
+      "GET /repos/example/repo/pulls/1",
+      "GET /repos/example/repo/issues/1/comments",
+      "GET /repos/example/repo/pulls/1/reviews",
+      "GET /repos/example/repo/pulls/1/comments",
+      `GET /repos/example/repo/commits/${"0".repeat(40)}/check-runs`,
+      `GET /repos/example/repo/commits/${"0".repeat(40)}/status`,
+    ],
+    "the Binding read the pull request and what is on it through the API client, once",
   );
   assert.equal(fakeApi.requests[0]?.authorization, `Bearer ${SENTINEL}`);
   const githubLines = logs()

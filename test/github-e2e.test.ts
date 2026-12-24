@@ -516,7 +516,10 @@ test("an issue URL prompt is fetched from the fake GitHub API with the bot's tok
   const entries = await transcriptOf(daemon, session.id, "worker");
   const promptEntry = entries.find((entry) => entry.role === "user");
   assert.ok(promptEntry !== undefined);
-  assert.ok(textOf(promptEntry).includes("Work on GitHub issue #42 of example/project: Fix the widget"));
+  assert.ok(textOf(promptEntry).includes("Work on GitHub issue #42 of example/project."));
+  // This Project trusts nobody, so the issue's own words are quoted as data.
+  assert.ok(textOf(promptEntry).includes("\n> Fix the widget\n"));
+  assert.equal(session.issue, null, "an empty Sandbox holds no repository to open a pull request from");
   assert.ok(textOf(promptEntry).includes("Labels: bug, help wanted"));
   // The token is nowhere in the Session, the transcript or the log.
   assert.equal(JSON.stringify(entries).includes(SENTINEL), false);

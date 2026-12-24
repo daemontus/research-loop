@@ -319,6 +319,23 @@ test("launching in a Project applies its defaults, and what the launch names win
     "an explicit empty source is used instead of the Project's repository",
   );
 
+  // An exact launch adds nothing of the Project's: what it does not name is
+  // withheld. The identity's own token Secret still comes with the identity.
+  const exact = await launch({
+    project: "widget",
+    exact: true,
+    model: "faux/m1",
+    identity: "pat-a-mat-bot",
+    secrets: ["LAUNCH_KEY"],
+  });
+  assert.equal(exact.project, "widget", "the Session is still the Project's");
+  assert.deepEqual(exact.secrets, ["LAUNCH_KEY", "GH_TOKEN"], "the Project's Secret is withheld");
+  assert.deepEqual(exact.skills.map((skill) => skill.name), ["github"], "and so is its skill");
+  assert.deepEqual(exact.recipients, []);
+  assert.equal(exact.tokenBudget, null);
+  assert.equal(exact.limits.maxDepth, 6, "a limit left out is the daemon's default");
+  assert.equal(layerTrees(exact.id).some((tree) => fs.existsSync(path.join(tree, "README.md"))), false);
+
   // 3. Outside any Project a launch behaves as before: no project, no identity.
   const alone = await launch({ model: "faux/m1" });
   assert.equal(alone.project, null);
@@ -335,6 +352,11 @@ test("launching in a Project applies its defaults, and what the launch names win
     "unknown_identity",
   );
   await expectError(await postJson(`${daemon.url}/api/sessions`, daemon.token, { prompt: "x" }), 400, "invalid_request");
+  await expectError(
+    await postJson(`${daemon.url}/api/sessions`, daemon.token, { prompt: "x", project: "widget", exact: true }),
+    400,
+    "invalid_request",
+  );
   assert.equal(await sessionCount(daemon), before, "a refused launch creates no Session");
 });
 

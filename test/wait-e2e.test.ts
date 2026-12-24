@@ -280,7 +280,7 @@ test("a Subagent started in the background wakes a waiting orchestrator with its
         // 1: start the child in the background.
         {
           toolCalls: [
-            { id: "p1", name: "propose_subagent", arguments: { workflow: "one-shot", brief: "write notes.txt", wait: false } },
+            { id: "p1", name: "propose_subagent", arguments: { subagents: [{ workflow: "one-shot", brief: "write notes.txt" }], wait: false } },
           ],
         },
         // 2: wait for it to finish instead of burning tokens.

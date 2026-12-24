@@ -3,7 +3,7 @@
  *
  * Podman is the primary implementation (`podman.ts`); a Docker backend can sit
  * behind the same interface later. One Container serves one Agent while it is
- * active: its own mounts, `sleep infinity` as the main process, and one exec
+ * active: its own mounts, an idle main process, and one exec
  * per tool call.
  *
  * Containers see a clean environment: the daemon never passes its own
@@ -272,6 +272,12 @@ export interface ContainerRuntime {
   buildImage(request: ImageBuildRequest): Promise<ImageBuildResult>;
   /** Whether an image reference exists in the runtime's store. */
   imageExists(tag: string): Promise<boolean>;
+  /**
+   * Run one command in a throwaway Container of an image, with no mount and no
+   * network. Never throws: an image that cannot be started has a non-zero (or
+   * null) code. Absent on a runtime that cannot.
+   */
+  runOnce?(image: string, argv: readonly string[]): Promise<{ code: number | null; stdout: string }>;
   /** Create the handle for one Agent's Container. Nothing runs until `ensureStarted`. */
   create(spec: ContainerSpec): Container;
   /**

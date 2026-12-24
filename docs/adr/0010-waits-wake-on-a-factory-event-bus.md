@@ -68,3 +68,16 @@ a wait survives a restart.
   on either side of the bus.
 - A Session that is over keeps no waiter and no wake; the rows cascade with the
   Session, and a graceful shutdown keeps them for the resume.
+
+## Amendment: any event ends a wait
+
+A wait used to end only on an event kind it named. An Agent waiting for a review was
+then deaf to the human message or mention that said to stop waiting, and an Agent
+waiting for something that could no longer happen waited for ever.
+
+- **Any event for the Agent ends its wait**, whatever kinds it named. The kinds say
+  what the Agent expects, for the Dashboard and for the check below. A timer ends
+  only the wait that set it.
+- **A wait that nothing can end is refused** with a correction: no background Job
+  runs, no Subagent runs in the background, or no open Binding is watched, for each
+  kind named. A wait with a `timeout`, or for `human_message`, is always allowed.

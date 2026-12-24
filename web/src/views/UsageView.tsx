@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type JSX } from "react";
 
 import {
+  errorText,
   fetchTombstones,
   fetchUsage,
   type UsageReport,
@@ -83,7 +84,7 @@ export function UsageView({ token, events }: Props): JSX.Element {
         })
         .catch((cause: unknown) => {
           if (signal?.aborted === true) return;
-          setError(cause instanceof Error ? cause.message : String(cause));
+          setError(errorText(cause));
         });
     },
     [token],

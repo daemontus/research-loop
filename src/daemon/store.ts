@@ -20,6 +20,7 @@ import { Value } from "typebox/value";
 import {
   ConfigRecord,
   Plan as PlanSchema,
+  REASONING_LEVELS,
   TERMINAL_SESSION_STATUSES,
   UsageReport as UsageReportSchema,
   type BindingKind,
@@ -39,6 +40,8 @@ import {
   IssueSet as IssueSetSchema,
   Epic as EpicSchema,
   type Epic,
+  SessionIssue as SessionIssueSchema,
+  type SessionIssue,
   type IssueSet,
   type Plan,
   type ResolvedSlotBinding,
@@ -55,7 +58,7 @@ import { normalizeSessionLimits } from "../sessions/limits.ts";
 import { utcDayOf } from "../usage/cost.ts";
 
 /** Schema version written by this build. */
-export const SCHEMA_VERSION = 29;
+export const SCHEMA_VERSION = 31;
 
 export const MIGRATIONS: readonly string[] = [
   // 1: the configuration records and the Factory's own metadata.
@@ -580,7 +583,22 @@ export const MIGRATIONS: readonly string[] = [
   );
   CREATE INDEX mention_commands_session ON mention_commands(session_id);
   `,
-  // 27: what the GitHub poller has read, so that a restart goes on where the
+  // 27: what exactly made the Factory pause a Session, and the longer default
+  // throttle policy for Providers that still have the first one.
+  `
+  ALTER TABLE sessions ADD COLUMN pause_detail TEXT;
+  UPDATE providers
+     SET limits = json_set(limits, '$.throttle.maxMs', 300000, '$.throttle.maxRetries', 80)
+   WHERE json_extract(limits, '$.throttle.baseMs') = 1000
+     AND json_extract(limits, '$.throttle.maxMs') = 30000
+     AND json_extract(limits, '$.throttle.maxRetries') = 4;
+  `,
+  // 28: the GitHub issue a Session was started from and delivers as one pull
+  // request, as JSON (`SessionIssue`). NULL for every other Session.
+  `
+  ALTER TABLE sessions ADD COLUMN issue TEXT;
+  `,
+  // 29: what the GitHub poller has read, so that a restart goes on where the
   // last run stopped: one cursor per Binding (gone with it) and one per
   // repository and bot login (`mentionCursorKey`), as JSON (`src/github/diff.ts`).
   `
@@ -595,7 +613,7 @@ export const MIGRATIONS: readonly string[] = [
     updated_at TEXT NOT NULL
   );
   `,
-  // 28: mentions keyed by what they are. GitHub numbers conversation comments
+  // 30: mentions keyed by what they are. GitHub numbers conversation comments
   // and inline review comments separately, so `mention_commands`' comment id
   // could name two; `key` is `mentionKeyOf`. A row holds the whole event (JSON),
   // so one that is still `received` can be worked on again after a restart, with
@@ -631,7 +649,7 @@ export const MIGRATIONS: readonly string[] = [
     FROM mention_commands;
   DROP TABLE mention_commands;
   `,
-  // 29: a Binding is released when its Session ends (`released_at`): the row
+  // 31: a Binding is released when its Session ends (`released_at`): the row
   // stays, for the pull request links a Tombstone and an email name, and its
   // resource is free. So `bindings_resource` is about the unreleased ones only,
   // and it ignores case, as GitHub's owner and repository names do. Two rows
@@ -675,6 +693,8 @@ export interface SessionRow {
   paused: boolean;
   /** Why it is paused (ticket 15): `operator`, `disk_guard`, `token_budget`; null while it is not. */
   pauseReason: string | null;
+  /** What exactly made the Factory pause the Session; null when nothing more is known. */
+  pauseDetail: string | null;
   /** The email addresses the Session's notifications go to (ticket 15); empty when it has none. */
   recipients: string[];
   /** The Environment the Session was launched in (its id). */
@@ -693,6 +713,8 @@ export interface SessionRow {
   issueSet: IssueSet | null;
   /** The issue graph of an epic run (ticket 33), read from GitHub at launch; null for every other Session. */
   epic: Epic | null;
+  /** The GitHub issue the Session delivers as one pull request; null for every other Session. */
+  issue: SessionIssue | null;
   /** The Tiers defined at launch (ticket 20), by name. */
   tiers: Tier[];
   /** The Session's Subagents (ticket 20), in proposal order; their Agents are read from the agents table. */
@@ -1344,6 +1366,8 @@ export interface NewSession {
   tokenBudget?: number | null;
   /** The issue graph of an epic run (ticket 33), read from GitHub before the Session is recorded. */
   epic?: Epic | null;
+  /** The GitHub issue the Session delivers as one pull request. */
+  issue?: SessionIssue | null;
   /** The mention this Session is started for (`mentions.key`): linked to it in the same write. */
   mentionKey?: string;
 }
@@ -1378,6 +1402,7 @@ interface RawSession {
   status: string;
   paused: number;
   pause_reason: string | null;
+  pause_detail: string | null;
   recipients: string;
   environment: string;
   image: string | null;
@@ -1387,6 +1412,7 @@ interface RawSession {
   plan: string | null;
   issue_set: string | null;
   epic: string | null;
+  issue: string | null;
   tiers: string;
   subagents: string;
   options: string;
@@ -1688,7 +1714,7 @@ function toProviderModelRow(row: RawProviderModel): ProviderModelRow {
 }
 
 const SESSION_COLUMNS =
-  "SELECT id, workflow, prompt, model, project, identity, auto_approve_final, status, paused, pause_reason, recipients, environment, image, secrets, skills, bindings, plan, issue_set, epic, tiers, subagents, options, limits, token_budget, error, archived, archived_at, finished_at, created_at, updated_at";
+  "SELECT id, workflow, prompt, model, project, identity, auto_approve_final, status, paused, pause_reason, pause_detail, recipients, environment, image, secrets, skills, bindings, plan, issue_set, epic, issue, tiers, subagents, options, limits, token_budget, error, archived, archived_at, finished_at, created_at, updated_at";
 const GIT_IDENTITY_COLUMNS = "SELECT id, login, name, email, host, token_secret, created_at, updated_at";
 const PROJECT_COLUMNS =
   "SELECT id, name, repo_url, repo_branch, environment, workflow, model, bindings, skills, secrets, identity, recipients, allowlist, reply_to_mentions, options, limits, token_budget, created_at, updated_at";
@@ -1803,6 +1829,10 @@ function parseBindings(raw: string | null | undefined): ResolvedSlotBindingRow[]
           model: typeof compaction?.model === "string" ? compaction.model : null,
           options: plainNumberRecord(compaction?.options),
         },
+        // A binding recorded before reasoning could be set ran without it.
+        reasoning: (REASONING_LEVELS as readonly unknown[]).includes(record.reasoning)
+          ? (record.reasoning as ResolvedSlotBinding["reasoning"])
+          : "off",
       });
     }
     return out;
@@ -1854,6 +1884,17 @@ function parseEpic(raw: string | null | undefined): Epic | null {
     const parsed: unknown = JSON.parse(raw);
     if (!Value.Check(EpicSchema, parsed)) return null;
     return parsed;
+  } catch {
+    return null;
+  }
+}
+
+/** Parse the issue a Session delivers; anything unreadable is dropped rather than crashing the daemon. */
+function parseSessionIssue(raw: string | null | undefined): SessionIssue | null {
+  if (raw === null || raw === undefined || raw.trim() === "") return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Value.Check(SessionIssueSchema, parsed) ? parsed : null;
   } catch {
     return null;
   }
@@ -1954,6 +1995,7 @@ function toSessionRow(row: RawSession): SessionRow {
     status: row.status,
     paused: row.paused === 1,
     pauseReason: row.pause_reason ?? null,
+    pauseDetail: row.pause_detail ?? null,
     recipients: parseRecipients(row.recipients ?? "[]"),
     environment: row.environment ?? "default",
     image: row.image ?? null,
@@ -1963,6 +2005,7 @@ function toSessionRow(row: RawSession): SessionRow {
     plan: parsePlan(row.plan),
     issueSet: parseIssueSet(row.issue_set),
     epic: parseEpic(row.epic),
+    issue: parseSessionIssue(row.issue),
     tiers: parseTiers(row.tiers),
     subagents: parseSubagents(row.subagents),
     options: parseOptions(row.options),
@@ -2770,8 +2813,8 @@ export class FactoryStore {
           `INSERT INTO sessions
              (id, workflow, prompt, model, project, identity, auto_approve_final, status, paused, pause_reason,
               recipients, environment, image, secrets, skills, bindings, tiers, subagents, options, limits,
-              token_budget, epic, error, archived, archived_at, finished_at, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, NULL, 0, NULL, ?, ?, ?)`,
+              token_budget, epic, issue, error, archived, archived_at, finished_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, NULL, 0, NULL, ?, ?, ?)`,
         )
         .run(
           session.id,
@@ -2794,6 +2837,7 @@ export class FactoryStore {
           JSON.stringify(normalizeSessionLimits(session.limits)),
           session.tokenBudget ?? null,
           session.epic === undefined || session.epic === null ? null : JSON.stringify(session.epic),
+          session.issue === undefined || session.issue === null ? null : JSON.stringify(session.issue),
           finished,
           now,
           now,
@@ -3042,10 +3086,10 @@ export class FactoryStore {
   }
 
   /** Pause or resume a Session. The flag and its reason are durable: they survive a restart. */
-  setSessionPaused(id: string, paused: boolean, reason: string | null = null): void {
+  setSessionPaused(id: string, paused: boolean, reason: string | null = null, detail: string | null = null): void {
     this.#db
-      .prepare("UPDATE sessions SET paused = ?, pause_reason = ?, updated_at = ? WHERE id = ?")
-      .run(paused ? 1 : 0, paused ? reason : null, new Date().toISOString(), id);
+      .prepare("UPDATE sessions SET paused = ?, pause_reason = ?, pause_detail = ?, updated_at = ? WHERE id = ?")
+      .run(paused ? 1 : 0, paused ? reason : null, paused ? detail : null, new Date().toISOString(), id);
     this.#changed(id);
   }
 

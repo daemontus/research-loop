@@ -5,6 +5,7 @@ import {
   checkPodman,
   completeSetup,
   createProvider,
+  errorText,
   fetchCatalog,
   fetchEnvironments,
   fetchSetup,
@@ -70,7 +71,7 @@ export function SetupView({ token, onDone }: Props): JSX.Element {
         })
         .catch((cause: unknown) => {
           if (signal?.aborted === true) return;
-          setError(cause instanceof Error ? cause.message : String(cause));
+          setError(errorText(cause));
         });
       fetchCatalog(token, signal)
         .then((list) => {
@@ -113,7 +114,7 @@ export function SetupView({ token, onDone }: Props): JSX.Element {
         setPodman(report);
         setError(null);
       })
-      .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)))
+      .catch((cause: unknown) => setError(errorText(cause)))
       .finally(() => setBusy(false));
   }, [token]);
 
@@ -134,7 +135,7 @@ export function SetupView({ token, onDone }: Props): JSX.Element {
           );
           load();
         })
-        .catch((cause: unknown) => setProviderError(cause instanceof Error ? cause.message : String(cause)))
+        .catch((cause: unknown) => setProviderError(errorText(cause)))
         .finally(() => setBusy(false));
     },
     [apiKey, load, providerId, token],
@@ -157,7 +158,7 @@ export function SetupView({ token, onDone }: Props): JSX.Element {
         setBuildNotice(`Built ${target.name}. Sessions can now run in it.`);
         load();
       })
-      .catch((cause: unknown) => setBuildError(cause instanceof Error ? cause.message : String(cause)))
+      .catch((cause: unknown) => setBuildError(errorText(cause)))
       .finally(() => setBuilding(false));
   }, [load, target, token]);
 
@@ -170,7 +171,7 @@ export function SetupView({ token, onDone }: Props): JSX.Element {
           setError(null);
           onDone();
         })
-        .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)))
+        .catch((cause: unknown) => setError(errorText(cause)))
         .finally(() => setBusy(false));
     },
     [onDone, token],

@@ -18,6 +18,7 @@ import { WebSocketServer, type WebSocket } from "ws";
 import { errorMessage, FactoryError } from "../errors.ts";
 import type { EventSource } from "../github/event-source.ts";
 import { ARCHIVE_LIMITS } from "../sandbox/tar.ts";
+import { projectReadiness } from "../projects/readiness.ts";
 import type { Factory } from "../sessions/manager.ts";
 import { Factory as SessionFactory } from "../sessions/manager.ts";
 import { SecretFile } from "../secrets/secrets-file.ts";
@@ -704,6 +705,13 @@ async function handleProjects(
     return methodNotAllowed(res, req, pathname);
   }
 
+  // GET /api/projects/{id}/readiness: would a launch in the Project work now?
+  if (parts.length === 4 && parts[3] === "readiness") {
+    if (!READ_METHODS.has(method)) return methodNotAllowed(res, req, pathname);
+    sendJson(res, 200, await projectReadiness(projects.get(id), factory));
+    return;
+  }
+
   sendApiError(res, 404, "not_found", `no API route ${method} ${pathname}`);
 }
 
@@ -755,7 +763,7 @@ async function handleApi(
       return;
     }
     if (!READ_METHODS.has(method)) return methodNotAllowed(res, req, pathname);
-    sendJson(res, 200, factory.storageReport());
+    sendJson(res, 200, await factory.storageReport());
     return;
   }
 
@@ -852,6 +860,13 @@ async function handleApi(
   }
 
   if (parts[1] === "settings") {
+    // POST /api/settings/test-email: try the stored mail settings on the Operator's own address.
+    if (parts.length === 3 && parts[2] === "test-email") {
+      if (method !== "POST") return methodNotAllowed(res, req, pathname);
+      validateBody(SessionControlRequest, await readJsonBody(req));
+      sendJson(res, 200, await factory.notifications.sendTestEmail());
+      return;
+    }
     if (parts.length !== 2) {
       sendApiError(res, 404, "not_found", `no API route ${method} ${pathname}`);
       return;
@@ -1039,6 +1054,13 @@ async function handleApi(
         res.on("close", () => resolve());
         stream.pipe(res);
       });
+      return;
+    }
+
+    // /api/sessions/{id}/storage: what this one Session uses on disk.
+    if (parts.length === 4 && parts[3] === "storage") {
+      if (!READ_METHODS.has(method)) return methodNotAllowed(res, req, pathname);
+      sendJson(res, 200, await factory.sessionStorage(sessionId));
       return;
     }
 

@@ -3,6 +3,7 @@ import { useCallback, useEffect, useState, type FormEvent, type JSX } from "reac
 import {
   createSecret,
   deleteSecret,
+  errorText,
   fetchSecrets,
   setSecretValue,
   type Secret,
@@ -43,7 +44,7 @@ export function SecretsView({ token }: Props): JSX.Element {
         })
         .catch((cause: unknown) => {
           if (signal.aborted) return;
-          setError(cause instanceof Error ? cause.message : String(cause));
+          setError(errorText(cause));
         });
     },
     [token],
@@ -80,7 +81,7 @@ export function SecretsView({ token }: Props): JSX.Element {
           setSecrets((current) => [...(current ?? []).filter((entry) => entry.name !== secret.name), secret]);
           reload(`Stored ${secret.name}. Its value is not shown again.`);
         })
-        .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)))
+        .catch((cause: unknown) => setError(errorText(cause)))
         .finally(() => setBusy(false));
     },
     [newName, newValue, reload, token],
@@ -99,7 +100,7 @@ export function SecretsView({ token }: Props): JSX.Element {
           setSecrets((current) => (current ?? []).map((entry) => (entry.name === name ? secret : entry)));
           reload(`Replaced the value of ${name}.`);
         })
-        .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)))
+        .catch((cause: unknown) => setError(errorText(cause)))
         .finally(() => setBusy(false));
     },
     [drafts, reload, token],
@@ -120,7 +121,7 @@ export function SecretsView({ token }: Props): JSX.Element {
           setSecrets((current) => (current ?? []).filter((entry) => entry.name !== name));
           reload(`Deleted ${name}. A Session that was granted it gets no value for it any more.`);
         })
-        .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)))
+        .catch((cause: unknown) => setError(errorText(cause)))
         .finally(() => setBusy(false));
     },
     [reload, token],

@@ -43,6 +43,7 @@ import { FactoryStore, type SessionRow } from "../src/daemon/store.ts";
 import { FactoryError } from "../src/errors.ts";
 import { Factory } from "../src/sessions/manager.ts";
 import { removeTestHome, waitFor } from "./helpers/daemon.ts";
+import { THIRD_REQUEST_OVER, measureOpening, windowAbove } from "./helpers/opening-size.ts";
 import {
   assistantMessage,
   FauxCompactionModel,
@@ -73,10 +74,11 @@ const fakeRuntime: ContainerRuntime = {
   removeSessionContainers: async () => [],
 };
 
-/** The pinned window: a 7 000-token prompt budget (8 000 minus a 1 000-token output reserve). */
-const CONTEXT_WINDOW = 8000;
-const MAX_OUTPUT = 1000;
-const PROMPT_BUDGET = CONTEXT_WINDOW - MAX_OUTPUT;
+/** The pinned window: the measured opening request plus room for the first long turn, not for the second. */
+const { contextWindow: CONTEXT_WINDOW, maxTokens: MAX_OUTPUT, promptBudget: PROMPT_BUDGET } = windowAbove(
+  await measureOpening(),
+  THIRD_REQUEST_OVER,
+);
 
 /** The two windows' answers: 4 interactions with windowSize 2 → (i0, i1) then (i2, i3). */
 const WINDOW_ONE_ANSWER = JSON.stringify({
@@ -97,7 +99,7 @@ const WINDOW_TWO_ANSWER = JSON.stringify({
 });
 
 /**
- * The script: a long text turn (so the third request is over the 7 000-token
+ * The script: a long text turn (so the third request is over the
  * budget), a second text turn, the submission, the reviewer's acceptance and
  * the compaction model's own turns under `worker:compaction` — one per window.
  */
@@ -164,7 +166,7 @@ async function closeHarness(t: { after: (fn: () => void | Promise<void>) => void
   });
 }
 
-/** Price faux/m1 and pin its context window: prompt budget 7 000. */
+/** Price faux/m1 and pin its context window: the measured prompt budget. */
 function pinFauxModel(factory: Factory, pin: { contextWindow?: number; maxTokens?: number } = {}): void {
   factory.providers.ensureBuiltinProviders();
   factory.providers.putModel("faux", "m1", {

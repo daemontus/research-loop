@@ -92,3 +92,15 @@ compaction is allowed to change.
   Session's other usage rows.
 - Ticket 11's agent page has a Compaction panel; ticket 15 can notify on a
   compaction from the `compaction` event if a later ticket wants to.
+
+## Amendment: truncation forgets gradually, and an overflow is recovered
+
+- The `truncation` strategy emptied every tool result but the newest turn's as soon as
+  the budget was crossed, and did so again on every later request. It now outlines the
+  oldest interactions first, down to 60 % of the budget. Compaction is still recomputed
+  for every request and never stored; the strategy replays the conversation's requests,
+  so the prefix stays the same between two compactions.
+- The estimate can be too low. When the Provider refuses a request because the context
+  is too long, the runtime compacts once more against 70 % of the budget and repeats
+  the request: the one case in which a request is compacted twice. Each compaction
+  still starts from the full transcript, never from a strategy's own output.

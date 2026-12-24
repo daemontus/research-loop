@@ -9,6 +9,9 @@
  * - the trigger (does this request need a compaction?), the strategies (does
  *   the result fit?) and the tests all call the same two functions, so the
  *   numbers a test computes are the numbers the Factory uses;
+ * - an image counts as a flat `IMAGE_TOKENS`, whatever its file size: a Provider
+ *   prices an image by its dimensions, and its base64 text would count a
+ *   screenshot as hundreds of thousands of tokens;
  * - it does not depend on what a Provider reported as `usage` (a Provider
  *   reports nothing before the first answer, and the faux Provider's numbers
  *   are scripted), so the decision is the same on every run.
@@ -29,6 +32,9 @@
  */
 /** The counting rule: characters of JSON per token. */
 export const CHARS_PER_TOKEN = 4;
+
+/** What one image is estimated to cost: about what Providers charge for a full-size screenshot. */
+export const IMAGE_TOKENS = 1600;
 
 /** The context window assumed when a model's metadata says nothing (pi-ai's own faux default). */
 export const DEFAULT_CONTEXT_WINDOW = 128_000;
@@ -78,12 +84,19 @@ export function contextBudgetFor(model: {
 /** How many tokens one message is estimated to take. */
 export function estimateMessageTokens(message: unknown): number {
   let chars = 0;
+  let images = 0;
   try {
-    chars = JSON.stringify(message)?.length ?? 0;
+    const text = JSON.stringify(message, (_key, value: unknown) => {
+      const block = value as { type?: unknown; data?: unknown } | null;
+      if (typeof block !== "object" || block?.type !== "image" || typeof block.data !== "string") return value;
+      images += 1;
+      return { ...block, data: "" };
+    });
+    chars = text?.length ?? 0;
   } catch {
     chars = 0;
   }
-  return Math.ceil(chars / CHARS_PER_TOKEN);
+  return Math.ceil(chars / CHARS_PER_TOKEN) + images * IMAGE_TOKENS;
 }
 
 /** How many tokens a message list is estimated to take: the sum of its messages. */

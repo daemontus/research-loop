@@ -5,9 +5,8 @@
  *
  * An Environment is a Dockerfile plus an agent-facing description and its Cache
  * paths (`src/environments/service.ts`, ticket 08). The **default** Environment
- * is seeded when the Factory starts: a small Debian image with bash and
- * coreutils, which is all an Environment has to provide. It is the Environment
- * a launch that names none runs in.
+ * is seeded when the Factory starts: a small Debian image with bash, coreutils,
+ * git and gh. It is the Environment a launch that names none runs in.
  *
  * The Dockerfile is a plain file in the data directory
  * (`<data dir>/environments/<id>/Dockerfile`) so the Operator can read or diff
@@ -27,6 +26,18 @@ export const ENVIRONMENT_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,63}$/;
 
 /** The default Environment's Dockerfile. */
 export const DEFAULT_ENVIRONMENT_DOCKERFILE = `# pat-a-mat default Environment.
+# bash and coreutils are all an Environment has to provide; git and gh are what
+# an Agent needs to work on a GitHub repository.
+FROM debian:stable-slim
+LABEL pat-a-mat.environment="default"
+RUN apt-get update \\
+ && apt-get install -y --no-install-recommends git gh ca-certificates \\
+ && rm -rf /var/lib/apt/lists/*
+RUN echo "pat-a-mat default Environment" > /etc/pat-a-mat-environment
+`;
+
+/** The Dockerfile seeded before git and gh were in it: a copy nobody edited is upgraded at start. */
+const FORMER_DEFAULT_DOCKERFILE = `# pat-a-mat default Environment.
 # bash and coreutils are all an Environment has to provide.
 FROM debian:stable-slim
 LABEL pat-a-mat.environment="default"
@@ -35,6 +46,11 @@ RUN echo "pat-a-mat default Environment" > /etc/pat-a-mat-environment
 
 /** The description an Agent sees: it is injected into the system prompt. */
 export const DEFAULT_ENVIRONMENT_DESCRIPTION =
+  "Debian slim with bash and coreutils, git and gh (the GitHub CLI). /sandbox is the Sandbox and /scratch is this " +
+  "Agent's own scratch space.";
+
+/** The description seeded with the former Dockerfile. */
+export const FORMER_DEFAULT_DESCRIPTION =
   "Debian slim with bash and coreutils. /sandbox is the Sandbox and /scratch is this Agent's own scratch space.";
 
 /** Where an Environment's directory lives under the data directory. */
@@ -77,4 +93,12 @@ export function writeEnvironmentDockerfile(home: string): { dir: string; dockerf
   }
   const content = existing ?? DEFAULT_ENVIRONMENT_DOCKERFILE;
   return { dir, dockerfile, hash: environmentHash(content) };
+}
+
+/** Replace the default Dockerfile when it is still the former one, unedited. True when it was. */
+export function upgradeEnvironmentDockerfile(home: string): boolean {
+  const file = environmentDockerfilePath(home);
+  if (fs.readFileSync(file, "utf8") !== FORMER_DEFAULT_DOCKERFILE) return false;
+  fs.writeFileSync(file, DEFAULT_ENVIRONMENT_DOCKERFILE, { mode: 0o600 });
+  return true;
 }

@@ -70,6 +70,7 @@ function outcome(overrides: Partial<SubagentOutcome> & { id: string }): Subagent
     conflictPaths: [],
     conflictReport: null,
     error: null,
+    pullRequest: null,
     ...overrides,
   };
 }
@@ -121,7 +122,7 @@ test("parseSubagentProposals reads the single form and the batch form, and refus
     assert.equal(parsed.ok, false, `expected a refusal for ${JSON.stringify(params)}`);
     return parsed.ok ? "" : parsed.reason;
   };
-  assert.match(reasonOf({}), /workflow.*brief.*subagents/s);
+  assert.match(reasonOf({}), /subagents: \[\{ workflow, brief, tier\? \}/);
   assert.match(reasonOf({ workflow: "one-shot", brief: "x", subagents: [{ workflow: "one-shot", brief: "y" }] }), /not both/);
   assert.match(reasonOf({ subagents: [] }), /list at least one Subagent/);
   assert.match(
@@ -232,7 +233,6 @@ test("a refused proposal batch changes nothing and gets a Correction, and a vali
   const state = newControlState();
   const tools = bindControlTools(MULTI_TASK_DEFINITION.controlTools, {
     slot: "orchestrator",
-    role: "orchestrator",
     state,
     toolCallsInCurrentTurn: () => 1,
     validateTool: (tool, params) => {
@@ -1088,7 +1088,7 @@ test("orchestratorWrites survives a restart: the resumed Session keeps its optio
   const fix = fixture(t, "pat-a-mat-ow-resume-", {
     agents: {
       orchestrator: [
-        { toolCalls: [{ name: "propose_subagent", arguments: { workflow: "one-shot", brief: "write child.txt" } }] },
+        { toolCalls: [{ name: "propose_subagent", arguments: { subagents: [{ workflow: "one-shot", brief: "write child.txt" }] } }] },
         {
           toolCalls: [
             { name: "submit_result", arguments: { summary: "done", report: "The orchestrator wrote orch.txt in its own Overlay." } },
@@ -1246,9 +1246,11 @@ function fakeEffects(options: {
       effects.push({ effect: "installSkill", args: [proposal] });
       return { ok: true, name: proposal.name, description: "a skill" };
     },
+    runningSubagents: () => [],
     savePlan: async (plan) => {
       effects.push({ effect: "savePlan", args: [plan] });
     },
+    issue: null,
     saveIssueSet: async () => {},
     epic: { graph: () => null, validateStart: () => null, bindingOf: () => null },
     skillLookup: (name) => {

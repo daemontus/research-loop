@@ -1050,29 +1050,3 @@ export function parseWatchReference(
       "inside a Project, #<number>.",
   };
 }
-
-/** Most of an issue body a composed prompt carries (the rest is clipped with a note). */
-export const MAX_ISSUE_BODY_CHARS = 20_000;
-
-/**
- * The task prompt composed from a GitHub issue (ticket 30). Every part the
- * Factory fetched is in it: the repository, the number, the title, the URL,
- * the author, the labels and the body, in that order, so an Agent (and the
- * Operator reading the transcript) sees what was asked for on the tracker.
- */
-export function composeIssuePrompt(issue: GitHubIssue): string {
-  const body = issue.body.trim();
-  const clipped =
-    body.length > MAX_ISSUE_BODY_CHARS
-      ? `${body.slice(0, MAX_ISSUE_BODY_CHARS)}\n\n[the rest of the issue description was clipped: ${body.length - MAX_ISSUE_BODY_CHARS} characters]`
-      : body;
-  const lines = [
-    `Work on GitHub issue #${issue.number} of ${issue.owner}/${issue.repo}: ${issue.title}`,
-    issue.url,
-    `Opened by: ${issue.author === "" ? "(unknown)" : issue.author}`,
-    `Labels: ${issue.labels.length === 0 ? "(none)" : issue.labels.join(", ")}`,
-    "",
-    clipped === "" ? "(the issue has no description)" : clipped,
-  ];
-  return lines.join("\n");
-}

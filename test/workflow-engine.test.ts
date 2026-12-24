@@ -24,7 +24,13 @@ import { test } from "node:test";
 import { Type } from "typebox";
 
 import { DEFAULT_SESSION_LIMITS, WORKFLOW_NAMES } from "../src/schema.ts";
-import { bindControlTools, newControlState, type ControlToolSpec, type Handoff } from "../src/sessions/control-tools.ts";
+import {
+  bindControlTools,
+  newControlState,
+  offeredControlTools,
+  type ControlToolSpec,
+  type Handoff,
+} from "../src/sessions/control-tools.ts";
 import {
   nudgeMessage,
   runWorkflow,
@@ -185,9 +191,11 @@ function fakeHost(options: {
         effects.push({ effect: "installSkill", args: [proposal] });
         return options.installSkill?.(proposal) ?? { ok: true, name: proposal.name, description: "a skill" };
       },
+      runningSubagents: () => [],
       savePlan: async (plan) => {
         effects.push({ effect: "savePlan", args: [plan] });
       },
+      issue: null,
       saveIssueSet: async () => {},
       epic: { graph: () => null, validateStart: () => null, bindingOf: () => null },
       skillLookup: (name) => {
@@ -454,9 +462,8 @@ test("the control-tool binder refuses every illegal move with a Correction: tool
   state.legal = ["build_done"];
   let callsInTurn = 1;
   let validated: Array<{ tool: string; params: Record<string, unknown> }> = [];
-  const tools = bindControlTools(PROBE_TOOLS, {
+  const tools = bindControlTools(offeredControlTools(PROBE_TOOLS, { role: "worker", has: { epic: false, issue: false, "git-identity": false } }), {
     slot: "builder",
-    role: "worker",
     state,
     toolCallsInCurrentTurn: () => callsInTurn,
     onIllegal: (detail) => illegal.push(detail),
@@ -474,13 +481,8 @@ test("the control-tool binder refuses every illegal move with a Correction: tool
   const textOfResult = (result: { content: Array<{ type: string; text?: string }> }): string =>
     result.content.map((block) => block.text ?? "").join("");
 
-  // Wrong Role: the orchestrator's tool, called by the builder (a worker).
-  const wrongRole = await invoke("check_ok", { verdict: "x" });
-  assert.equal(wrongRole.isError, true);
-  assert.match(textOfResult(wrongRole), /^Correction: /);
-  assert.match(textOfResult(wrongRole), /check_ok belongs to the orchestrator Role; you are the worker \(Slot builder\)\./);
-  assert.match(textOfResult(wrongRole), /Nothing changed, and the Session has not moved on\./);
-  assert.match(textOfResult(wrongRole), /Legal control tools for you now: build_done\./);
+  // A tool of another Role is not offered, so it cannot be called.
+  assert.equal(byName.has("check_ok"), false);
 
   // Wrong state: a tool the builder has, but it is not legal in this state.
   state.status = "checker_checking";
@@ -488,6 +490,7 @@ test("the control-tool binder refuses every illegal move with a Correction: tool
   state.legal = ["check_ok"];
   const wrongState = await invoke("build_done", { note: "x" });
   assert.match(textOfResult(wrongState), /^Correction: build_done is not a legal control tool in the state checker_checking\./);
+  assert.match(textOfResult(wrongState), /Nothing changed, and the Session has not moved on\./);
   assert.match(textOfResult(wrongState), /Legal control tools for you now: check_ok\./);
 
   // Not the Slot's turn: the checker is acting.
@@ -524,7 +527,7 @@ test("the control-tool binder refuses every illegal move with a Correction: tool
   const twice = await invoke("build_done", { note: "good" });
   assert.equal(twice.isError, true);
   assert.match(textOfResult(twice), /^Correction: you already called build_done in this turn; a turn takes one control tool call\./);
-  assert.equal(illegal.length, 6, "every illegal move was reported to the callback");
+  assert.equal(illegal.length, 5, "every illegal move was reported to the callback");
   assert.ok(validated.length > 0, "the state's validation ran");
 });
 
@@ -550,7 +553,6 @@ test("every control tool in a turn that calls more than one tool is refused with
   state.legal = ["build_done", "build_abandon"];
   const tools = bindControlTools(TWO_TOOLS, {
     slot: "builder",
-    role: "worker",
     state,
     toolCallsInCurrentTurn: () => callsInTurn,
     onIllegal: (detail) => illegal.push(detail),
@@ -599,8 +601,9 @@ test("the nudge names the state and the legal control tools", () => {
   assert.equal(
     nudgeMessage("worker_working", [SUBMIT_RESULT, PROPOSE_SKILL_INSTALL]),
     "You ended your turn without calling a control tool, so nothing was handed over and the Session has not moved " +
-      "on (state: worker_working). Call exactly one control tool now: submit_result or propose_skill_install. It must " +
-      "be the only tool call in its turn.",
+      "on (state: worker_working). If your work is not finished, carry on with your tools. If it is finished, call " +
+      "submit_result or propose_skill_install, as the only tool call in its turn. If you are waiting for " +
+      "something, call `wait`.",
   );
 });
 
@@ -664,7 +667,7 @@ test("the registry holds the built-in Workflows and agrees with the API schema's
   assert.equal(withProbe.get("probe"), probeWorkflow);
 });
 
-test("ONE_SHOT_CONTROL_TOOLS declares the six control tools with their Roles", () => {
+test("ONE_SHOT_CONTROL_TOOLS declares the six control tools and the delivery's with their Roles", () => {
   assert.deepEqual(
     ONE_SHOT_CONTROL_TOOLS.map((tool) => [tool.name, [...tool.roles]]),
     [
@@ -674,6 +677,7 @@ test("ONE_SHOT_CONTROL_TOOLS declares the six control tools with their Roles", (
       [PROPOSE_SKILL_INSTALL, ["worker"]],
       [APPROVE_SKILL_INSTALL, ["reviewer"]],
       [REJECT_SKILL_INSTALL, ["reviewer"]],
+      ["finish_issue", ["worker"]],
     ],
   );
 });

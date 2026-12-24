@@ -476,11 +476,10 @@ test("illegal and unusable skill control-tool calls get corrections and change n
   assert.deepEqual(finished.skills, [{ name: "alpha", contentHash: alpha.contentHash }], "nothing was installed");
 
   const worker = await transcriptOf(daemon, sessionId, "worker");
-  // Every illegal call is an error tool result whose text starts with "Correction:".
+  // The other Role's tool is not offered; a refused proposal of its own is a "Correction:".
   const approveAttempt = toolResults(worker, "approve_skill_install")[0];
   assert.ok(approveAttempt !== undefined && isErrorResult(approveAttempt));
-  assert.match(textOf(approveAttempt), /^Correction: /);
-  assert.match(textOf(approveAttempt), /belongs to the reviewer Role/);
+  assert.match(textOf(approveAttempt), /approve_skill_install not found/);
   const proposals = toolResults(worker, "propose_skill_install");
   assert.equal(proposals.length, 3, "three proposals were refused, none handed over");
   for (const proposal of proposals) assert.equal(isErrorResult(proposal), true, textOf(proposal));
@@ -502,8 +501,7 @@ test("illegal and unusable skill control-tool calls get corrections and change n
   );
   const reviewerProposal = toolResults(reviewer, "propose_skill_install")[0];
   assert.ok(reviewerProposal !== undefined && isErrorResult(reviewerProposal));
-  assert.match(textOf(reviewerProposal), /^Correction: /);
-  assert.match(textOf(reviewerProposal), /belongs to the worker Role/);
+  assert.match(textOf(reviewerProposal), /propose_skill_install not found/);
   // All failed attempts stayed inside the first phase: one task message, no skill messages.
   assert.deepEqual(
     worker.filter((entry) => entry.role === "user").map((entry) => entry.purpose),

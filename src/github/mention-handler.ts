@@ -35,6 +35,7 @@ import { issueUrlOf, pullUrlOf, type GitHubApiClient } from "./api.ts";
 import { isTransientGitHubError, type BindingService, type MentionSink } from "./bindings.ts";
 import { mentionKeyOf, type BindingGitHubEvent, type MentionGitHubEvent, type MentionSource } from "./event-source.ts";
 import type { GitIdentitiesService } from "./identity.ts";
+import type { IssueOrigin } from "./issue-session.ts";
 import {
   mentionReplyText,
   mentionRoutedText,
@@ -59,6 +60,9 @@ export const MENTION_RETRY_DELAYS_MS: readonly number[] = [
 /** How long a shutdown waits for a mention that is being worked on. */
 const CLOSE_PATIENCE_MS = 5_000;
 
+/** How the reason of a launch that was refused begins; the reply says it in its own words. */
+const LAUNCH_REFUSED = "the launch was refused: ";
+
 /** What `MentionHandler` needs from the Factory. */
 export interface MentionHost {
   store: FactoryStore;
@@ -69,7 +73,7 @@ export interface MentionHost {
   secrets: SecretsService;
   bindings: BindingService;
   /** Launch the Session of one mention. `origin.mentionKey` is stored with the Session, in one write. */
-  launch: (request: LaunchSessionRequest, origin: { mentionKey: string }) => Promise<Session>;
+  launch: (request: LaunchSessionRequest, origin: IssueOrigin & { mentionKey: string }) => Promise<Session>;
   abort: (sessionId: string) => Promise<unknown>;
   /** Pass a text to an Agent as a human message; the answer is the message's id. */
   sendMessage: (sessionId: string, agent: string, text: string) => string;
@@ -335,7 +339,7 @@ export class MentionHandler implements MentionSink {
     }
     const { project } = this.#host.projects.forRepository(event.owner, event.repo);
     await this.#settle(event, "failed", detail, {
-      reply: project === null ? null : { project, problem: { kind: "launch-failed", reason: detail } },
+      reply: project === null ? null : { project, problem: { kind: "launch-failed", reason: detail.replace(LAUNCH_REFUSED, "") } },
     });
   }
 
@@ -511,11 +515,15 @@ export class MentionHandler implements MentionSink {
           workflow: command.workflow as WorkflowName,
           prompt: command.instructions,
         },
-        { mentionKey: row.key },
+        {
+          url: issueUrlOf(event.owner, event.repo, event.number),
+          from: event.actor === null ? "an unknown author" : `@${event.actor}`,
+          mentionKey: row.key,
+        },
       );
     } catch (error) {
       if (isPassing(error)) throw error;
-      throw new Error(`the launch was refused: ${errorMessage(error)}`);
+      throw new Error(`${LAUNCH_REFUSED}${errorMessage(error)}`);
     }
     await this.#bindStarted(event, session.id);
   }

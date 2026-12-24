@@ -479,7 +479,7 @@ test("archive removes Layers, caches, scratch and the /skills view, keeps transc
   assert.deepEqual(factory.sessionHazards(seeded.id), { repos: [], hasHazards: false });
 
   // The storage report agrees: no Layers, and the archived flag is set.
-  const storage = factory.storageReport().sessions.find((entry) => entry.sessionId === seeded.id);
+  const storage = (await factory.storageReport()).sessions.find((entry) => entry.sessionId === seeded.id);
   assert.ok(storage !== undefined);
   assert.equal(storage.archived, true);
   assert.deepEqual(storage.layers, []);
@@ -656,7 +656,7 @@ test("a Session that is not finished cannot be archived, deleted or purged", asy
   assert.equal(factory.getSession(seeded.id).status, "awaiting_final_approval");
 });
 
-test("the storage report measures free space, the data directory, each Session and each Layer", (t) => {
+test("the storage report measures free space, the data directory, each Session and each Layer", async (t) => {
   const mechanisms = retentionMechanismsOk();
   if (!mechanisms.ok) {
     t.skip(mechanisms.reason);
@@ -668,7 +668,7 @@ test("the storage report measures free space, the data directory, each Session a
   const seeded = seedRetentionSession(home, { fixture, checkpoint: true });
   const { factory, store } = factoryOf(t, home);
 
-  const report = factory.storageReport();
+  const report = await factory.storageReport();
   assert.equal(report.filesystem.path, fs.realpathSync(home));
   assert.ok(report.filesystem.totalBytes > 0);
   assert.ok(report.filesystem.freeBytes > 0, "the data filesystem reports its free space");
@@ -771,7 +771,7 @@ test("the storage report measures free space, the data directory, each Session a
   const orphanDir = path.join(home, "sessions", "ses_orphaned");
   fs.mkdirSync(path.join(orphanDir, "caches"), { recursive: true });
   fs.writeFileSync(path.join(orphanDir, "caches", "junk.bin"), Buffer.alloc(512, 1));
-  const second = factory.storageReport();
+  const second = await factory.storageReport();
   const missing = second.sessions.find((entry) => entry.sessionId === "ses_neverseented");
   assert.ok(missing !== undefined, "a Session with no directory is still listed");
   assert.equal(missing.totalBytes, 0);

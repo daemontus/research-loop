@@ -158,7 +158,8 @@ test("images are tagged by content hash, reused when unchanged, rebuilt on edit 
   const api = `${daemon.url}/api/environments`;
   const sessions = `${daemon.url}/api/sessions`;
 
-  const base = "FROM debian:stable-slim\nRUN echo one > /etc/pat-a-mat-probe\n";
+  // Its own content every time: the host may still hold the image of an earlier run.
+  const base = `FROM debian:stable-slim\nRUN echo ${Date.now()} > /etc/pat-a-mat-probe\n`;
   const created = await postJson(api, daemon.token, {
     id: "mini",
     name: "Mini",

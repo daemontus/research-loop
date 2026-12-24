@@ -2,12 +2,14 @@ import { useCallback, useEffect, useRef, useState, type FormEvent, type JSX } fr
 
 import {
   createSecret,
+  errorText,
   fetchSettings,
   saveSettings,
   setSecretValue,
   type Settings,
   type SmtpSettings,
 } from "../api.ts";
+import { MailCheck } from "./MailCheck.tsx";
 
 interface Props {
   token: string;
@@ -95,7 +97,7 @@ export function SettingsView({ token, onOpenSetup }: Props): JSX.Element {
         })
         .catch((cause: unknown) => {
           if (signal.aborted) return;
-          setError(cause instanceof Error ? cause.message : String(cause));
+          setError(errorText(cause));
         });
     },
     [applySmtp, token],
@@ -175,7 +177,7 @@ export function SettingsView({ token, onOpenSetup }: Props): JSX.Element {
         })
         .catch((cause: unknown) => {
           setSaved(false);
-          setError(cause instanceof Error ? cause.message : String(cause));
+          setError(errorText(cause));
         })
         .finally(() => setBusy(false));
     },
@@ -419,6 +421,7 @@ export function SettingsView({ token, onOpenSetup }: Props): JSX.Element {
           </p>
         ) : null}
       </section>
+      <MailCheck token={token} unsaved={edited.current} />
       {onOpenSetup === undefined ? null : (
         <section className="panel">
           <h2>First-run setup</h2>

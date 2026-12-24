@@ -351,13 +351,10 @@ test("a one-shot Session runs end to end: tools in Containers, corrections, a nu
   );
   assert.equal(imageBlocks[1]?.data, png, "the base64 image survives the round trip out of the Container");
 
-  // The illegal control tool: a correction, no state change.
+  // A control tool of the reviewer's: the worker does not have it, no state change.
   const misuse = toolResults(worker, "accept_result")[0] as TranscriptEntry;
   assert.equal(isErrorResult(misuse), true);
-  assert.match(textOf(misuse), /Correction: accept_result belongs to the reviewer Role; you are the worker\./);
-  assert.match(textOf(misuse), /Nothing changed/);
-  // Ticket 10 added the worker's skill proposal to the legal list.
-  assert.match(textOf(misuse), /Legal control tools for you now: submit_result, propose_skill_install\./);
+  assert.match(textOf(misuse), /accept_result not found/);
 
   // The ported JSON-argument recovery: `artifacts` arrived as a string and was repaired.
   const submissions = toolResults(worker, "submit_result");
@@ -378,7 +375,7 @@ test("a one-shot Session runs end to end: tools in Containers, corrections, a nu
   assert.match(textOf(reviewer[1] as TranscriptEntry), /- Artifacts: notes\.txt, docs\/plan\.md/, "the recovered artifacts reach the reviewer");
   const nudge = reviewer.filter((entry) => entry.purpose === "nudge")[0] as TranscriptEntry;
   assert.match(textOf(nudge), /You ended your turn without calling a control tool/);
-  assert.match(textOf(nudge), /Call exactly one control tool now: accept_result or request_result_changes/);
+  assert.match(textOf(nudge), /call accept_result or request_result_changes, as the only tool call in its turn/);
 
   // The reviewer works in a fresh Review view: its writes succeed inside that
   // view and are discarded with it; its Notes persist across rounds; its own

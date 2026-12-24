@@ -24,7 +24,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import type { Plan } from "../src/schema.ts";
-import { bindControlTools, newControlState, type Handoff } from "../src/sessions/control-tools.ts";
+import { bindControlTools, newControlState, offeredControlTools, type Handoff } from "../src/sessions/control-tools.ts";
 import {
   nudgeMessage,
   runWorkflow,
@@ -161,11 +161,13 @@ function fakeHost(options: {
       runSubagent: async () => {
         throw new Error("this test's fake host has no Subagents");
       },
+      runningSubagents: () => [],
       savePlan: async (plan) => {
         effects.push({ effect: "savePlan", args: [plan === null ? null : plan.status] });
         // A snapshot: the Workflow mutates its own data as it goes.
         plans.push(plan === null ? null : (JSON.parse(JSON.stringify(plan)) as Plan));
       },
+      issue: null,
       saveIssueSet: async () => {},
       epic: { graph: () => null, validateStart: () => null, bindingOf: () => null },
     },
@@ -963,9 +965,8 @@ test("the control-tool binder refuses illegal moves in the planned one-shot stat
     planOf([{ id: "t1", status: "done" }, { id: "t2", status: "in_progress" }, { id: "t3", status: "pending" }], "approved"),
   );
   let callsInTurn = 1;
-  const tools = bindControlTools(PLANNED_ONE_SHOT_CONTROL_TOOLS, {
+  const tools = bindControlTools(offeredControlTools(PLANNED_ONE_SHOT_CONTROL_TOOLS, { role: "worker", has: { epic: false, issue: false, "git-identity": false } }), {
     slot: "worker",
-    role: "worker",
     state,
     toolCallsInCurrentTurn: () => callsInTurn,
     onIllegal: (detail) => illegal.push(detail),
@@ -988,14 +989,18 @@ test("the control-tool binder refuses illegal moves in the planned one-shot stat
   const textOf = (result: { content: Array<{ type: string; text?: string }> }): string =>
     result.content.map((block) => block.text ?? "").join("");
 
-  // The worker's state is the Plan phase: the reviewer's tool is the wrong Role.
+  // The reviewer's tools are not offered to the worker at all.
+  assert.equal(byName.has(APPROVE_PLAN), false);
+  assert.equal(byName.has(REQUEST_TASK_CHANGES), false);
+
+  // The worker's state is the Plan phase: completing a task is not legal in it.
   state.status = "worker_planning";
   state.activeSlot = "worker";
   state.legal = [BEGIN_PLAN, ADD_PLAN_TASKS, SUBMIT_PLAN];
-  const wrongRole = await invoke(APPROVE_PLAN, { feedback: "yes" });
-  assert.equal(wrongRole.isError, true);
-  assert.match(textOf(wrongRole), /^Correction: approve_plan belongs to the reviewer Role; you are the worker\./);
-  assert.match(textOf(wrongRole), /Legal control tools for you now: begin_plan, add_plan_tasks, submit_plan\./);
+  const tooEarly = await invoke(COMPLETE_TASK, { task: "t1", report: "done" });
+  assert.equal(tooEarly.isError, true);
+  assert.match(textOf(tooEarly), /^Correction: complete_task is not a legal control tool in the state worker_planning\./);
+  assert.match(textOf(tooEarly), /Legal control tools for you now: begin_plan, add_plan_tasks, submit_plan\./);
 
   // add_plan_tasks after submit_plan: the Session is in the reviewer's state,
   // so it is not the worker's turn at all.
@@ -1072,8 +1077,9 @@ test("the nudge names the planned one-shot state and its legal control tools", (
   assert.equal(
     nudgeMessage("worker_planning", [BEGIN_PLAN, ADD_PLAN_TASKS, SUBMIT_PLAN]),
     "You ended your turn without calling a control tool, so nothing was handed over and the Session has not moved " +
-      "on (state: worker_planning). Call exactly one control tool now: begin_plan or add_plan_tasks or submit_plan. " +
-      "It must be the only tool call in its turn.",
+      "on (state: worker_planning). If your work is not finished, carry on with your tools. If it is finished, call " +
+      "begin_plan or add_plan_tasks or submit_plan, as the only tool call in its turn. If you are waiting for " +
+      "something, call `wait`.",
   );
 });
 
@@ -1109,6 +1115,7 @@ test("the planned one-shot Workflow is registered, its Slots are the one-shot's,
       [PROPOSE_PLAN_AMENDMENT, ["worker"]],
       [APPROVE_AMENDMENT, ["reviewer"]],
       [REJECT_AMENDMENT, ["reviewer"]],
+      ["finish_issue", ["worker"]],
     ],
   );
 });

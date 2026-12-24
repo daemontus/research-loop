@@ -18,12 +18,12 @@
  * `GIT_TERMINAL_PROMPT=0`, a failing `GIT_ASKPASS`/`SSH_ASKPASS`, an empty
  * global git config and a timeout.
  */
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 
 import { errorMessage } from "../errors.ts";
-import { isWithin } from "./format.ts";
+import { copyDirAttributes, copyFile, copySymlink, isWithin } from "./format.ts";
 import { removeTree } from "./fuse.ts";
 import { ARCHIVE_LIMITS, extractTarFile } from "./tar.ts";
 import { SandboxError, type SandboxSource } from "./types.ts";
@@ -46,12 +46,16 @@ export interface SourceOptions {
   /** The Operator's Import roots, as configured in settings (validated again here). */
   importRoots?: readonly string[];
   log?: (line: string) => void;
-  /** Ticket 30's credential seam; unused by this build. */
+  /** The Git identity's credentials, for a clone. */
   credentials?: CloneCredentials;
+  /** Default `CLONE_TIMEOUT_MS`. */
+  cloneTimeoutMs?: number;
+  /** Stops a clone (`cloneSource` only). */
+  signal?: AbortSignal;
 }
 
-/** How long a clone may take before it is killed. */
-export const CLONE_TIMEOUT_MS = 60_000;
+/** How long a clone may take before it is killed: a large repository takes minutes. */
+export const CLONE_TIMEOUT_MS = 20 * 60_000;
 
 /** A branch name a clone may check out: no leading dash, no `..`, no whitespace. */
 const BRANCH_PATTERN = /^(?!-)[A-Za-z0-9._/-]{1,200}$/;
@@ -217,65 +221,150 @@ export function validateCloneBranch(raw: string): string {
   return branch;
 }
 
-function cloneInto(url: string, branch: string | undefined, tree: string, options: SourceOptions): void {
+/** What a clone runs, checked before git sees any of it. */
+function cloneCommand(
+  url: string,
+  branch: string | undefined,
+  tree: string,
+  options: SourceOptions,
+): { args: string[]; cwd: string; env: NodeJS.ProcessEnv; what: string } {
   const repo = validateCloneUrl(url);
   const ref = branch === undefined ? undefined : validateCloneBranch(branch);
   const credentialConfig = (options.credentials?.config ?? []).flatMap((entry) => ["-c", entry]);
-  const args = [
-    // A cloned repository's hooks are not ours to run; clone runs post-checkout.
-    "-c",
-    "core.hooksPath=/dev/null",
-    "-c",
-    "advice.detachedHead=false",
-    ...credentialConfig,
-    "clone",
-    "--quiet",
-    // Copy objects instead of hard-linking them: the Layer must not share
-    // inodes with the repository it was cloned from.
-    "--no-local",
-    ...(ref === undefined ? [] : ["--branch", ref]),
-    "--",
-    repo,
-    tree,
-  ];
-  fs.mkdirSync(path.dirname(tree), { recursive: true, mode: 0o700 });
-  const result = spawnSync("git", args, {
-    cwd: path.dirname(tree),
-    encoding: "utf8",
+  const cwd = path.dirname(tree);
+  fs.mkdirSync(cwd, { recursive: true, mode: 0o700 });
+  return {
+    args: [
+      // A cloned repository's hooks are not ours to run; clone runs post-checkout.
+      "-c",
+      "core.hooksPath=/dev/null",
+      "-c",
+      "advice.detachedHead=false",
+      ...credentialConfig,
+      "clone",
+      "--quiet",
+      // Copy objects instead of hard-linking them: the Layer must not share
+      // inodes with the repository it was cloned from.
+      "--no-local",
+      ...(ref === undefined ? [] : ["--branch", ref]),
+      "--",
+      repo,
+      tree,
+    ],
+    cwd,
     env: cloneEnv(options.credentials?.env),
-    timeout: CLONE_TIMEOUT_MS,
-    maxBuffer: 4 * 1024 * 1024,
-  });
-  if (result.error !== undefined) {
-    removeTree(tree);
-    const code = (result.error as NodeJS.ErrnoException).code;
-    if (code === "ENOENT") {
+    what: `${repo}${ref === undefined ? "" : ` (branch ${ref})`}`,
+  };
+}
+
+interface CloneResult {
+  /** Why git did not run to its end, by its error code; null when it did. */
+  error: { code: string; message: string } | null;
+  status: number | null;
+  stderr: string;
+}
+
+/** Turn a finished clone into nothing, or into the error the launch answers. */
+function settleClone(what: string, tree: string, result: CloneResult, options: SourceOptions): void {
+  if (result.error === null && result.status === 0) {
+    options.log?.(`sandbox: cloned ${what} into the base Layer`);
+    return;
+  }
+  removeTree(tree);
+  if (result.error !== null) {
+    if (result.error.code === "ENOENT") {
       throw new SandboxError("git_unavailable", "a clone source needs a `git` binary on the host PATH");
     }
-    if (code === "ETIMEDOUT") {
+    if (result.error.code === "ETIMEDOUT") {
       throw new SandboxError(
         "invalid_source",
-        `the clone of ${repo} did not finish within ${CLONE_TIMEOUT_MS / 1000} s and was stopped`,
+        `the clone of ${what} did not finish within ${cloneTimeoutMs(options) / 1000} s and was stopped`,
       );
     }
-    throw new SandboxError("invalid_source", `the clone of ${repo} could not start: ${result.error.message}`);
+    throw new SandboxError("invalid_source", `the clone of ${what} did not run: ${result.error.message}`);
   }
-  if (result.status !== 0) {
-    removeTree(tree);
-    const detail = (result.stderr ?? "")
-      .split("\n")
-      .map((line) => line.trim())
-      .filter((line) => line !== "" && !line.startsWith("Cloning into"))
-      .join("; ")
-      .slice(0, 500);
-    throw new SandboxError(
-      "invalid_source",
-      `the clone of ${repo}${ref === undefined ? "" : ` (branch ${ref})`} failed: ${detail === "" ? `git exited with ${String(result.status)}` : detail}`,
-    );
-  }
-  options.log?.(
-    `sandbox: cloned ${repo}${ref === undefined ? "" : ` (branch ${ref})`} into the base Layer`,
+  const detail = result.stderr
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line !== "" && !line.startsWith("Cloning into"))
+    .join("; ")
+    .slice(0, 500);
+  throw new SandboxError(
+    "invalid_source",
+    `the clone of ${what} failed: ${detail === "" ? `git exited with ${String(result.status)}` : detail}`,
   );
+}
+
+function cloneTimeoutMs(options: SourceOptions): number {
+  return options.cloneTimeoutMs ?? CLONE_TIMEOUT_MS;
+}
+
+function cloneInto(url: string, branch: string | undefined, tree: string, options: SourceOptions): void {
+  const command = cloneCommand(url, branch, tree, options);
+  const result = spawnSync("git", command.args, {
+    cwd: command.cwd,
+    encoding: "utf8",
+    env: command.env,
+    timeout: cloneTimeoutMs(options),
+    maxBuffer: 4 * 1024 * 1024,
+  });
+  const error = result.error as NodeJS.ErrnoException | undefined;
+  settleClone(
+    command.what,
+    tree,
+    {
+      error: error === undefined ? null : { code: error.code ?? "", message: error.message },
+      status: result.status,
+      stderr: result.stderr ?? "",
+    },
+    options,
+  );
+}
+
+/** Clone a repository into a Layer's tree without holding the event loop. */
+export async function cloneSource(
+  source: Extract<SandboxSource, { kind: "clone" }>,
+  tree: string,
+  options: SourceOptions = {},
+): Promise<void> {
+  const command = cloneCommand(source.url, source.branch, tree, options);
+  const result = await new Promise<CloneResult>((resolve) => {
+    let stopped: { code: string; message: string } | null = null;
+    let stderr = "";
+    // Its own process group: git's transport helpers must stop with it.
+    const child = spawn("git", command.args, {
+      cwd: command.cwd,
+      env: command.env,
+      stdio: ["ignore", "ignore", "pipe"],
+      detached: true,
+    });
+    const stop = (code: string, message: string): void => {
+      stopped ??= { code, message };
+      try {
+        if (child.pid !== undefined) process.kill(-child.pid, "SIGKILL");
+      } catch {
+        // already gone
+      }
+    };
+    const onAbort = (): void => stop("ABORT_ERR", "it was stopped");
+    const timer = setTimeout(() => stop("ETIMEDOUT", "timed out"), cloneTimeoutMs(options));
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+    if (options.signal?.aborted === true) onAbort();
+    const settle = (value: CloneResult): void => {
+      clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onAbort);
+      resolve(value);
+    };
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk: string) => {
+      if (stderr.length < 64 * 1024) stderr += chunk;
+    });
+    child.on("error", (error: NodeJS.ErrnoException) =>
+      settle({ error: { code: error.code ?? "", message: error.message }, status: null, stderr }),
+    );
+    child.on("close", (status) => settle({ error: stopped, status, stderr }));
+  });
+  settleClone(command.what, tree, result, options);
 }
 
 // ---------------------------------------------------------------------------
@@ -367,11 +456,12 @@ function copyHostPath(requested: string, tree: string, options: SourceOptions): 
       if (st.isDirectory()) {
         fs.mkdirSync(dest, { mode: 0o700 });
         copy(source, dest, rel);
+        copyDirAttributes(dest, st);
         fs.chmodSync(dest, (st.mode & 0o777) | 0o700);
         continue;
       }
       if (st.isFile()) {
-        fs.copyFileSync(source, dest);
+        copyFile(source, dest, st);
         fs.chmodSync(dest, st.mode & 0o777);
         continue;
       }
@@ -392,7 +482,7 @@ function copyHostPath(requested: string, tree: string, options: SourceOptions): 
               "a host-path import never follows a link out of the Import root",
           );
         }
-        fs.symlinkSync(target, dest);
+        copySymlink(source, dest, st);
         continue;
       }
       throw new SandboxError(

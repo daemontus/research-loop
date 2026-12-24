@@ -118,7 +118,8 @@ One function each, in `src/compaction/tokens.ts`:
 - `estimateMessageTokens(message)` = `ceil(JSON.stringify(message).length / 4)`;
   `estimateMessagesTokens(list)` = their sum. It is deliberately a
   character-based estimate: it does not depend on what a Provider reported, so
-  the trigger, the strategy and a test compute the same numbers.
+  the trigger, the strategy and a test compute the same numbers. An image counts
+  a flat `IMAGE_TOKENS` (1600), not the length of its base64.
 - `contextBudgetFor({ contextWindow, maxTokens })`:
   `outputReserve = min(maxTokens, floor(contextWindow / 4))` and
   `promptBudget = contextWindow - outputReserve`. Missing or non-positive
@@ -147,6 +148,9 @@ Provider limits) and **before** the model request:
   (ticket 29): then the next request starts from the fresh context, because
   the framework replaced the Agent's conversation with it (see "The
   `handoff-restart` strategy" below);
+- when the Provider answers that the context does not fit after all (the estimate
+  was too low), the runtime compacts once more with `overflowed: true` in the
+  request context, against 70 % of the budget, and repeats the request;
 - a strategy that throws is logged and the request goes out uncompacted: a
   compaction never fails a Session.
 
@@ -707,26 +711,28 @@ the handoff.
 
 ## The `truncation` strategy (the default)
 
-v1's heuristics, ported from `v1/agent/lib/context-compaction.mjs`:
+It calls no model. It forgets the oldest detail first, and only as much as it has
+to. A context over `promptBudget` is reduced to `TRUNCATION_TARGET_SHARE` (60 %)
+of it, stopping as soon as that is reached:
 
-1. every tool result's body becomes `TOOL_OUTPUT_OMITTED`, except the results of
-   the **most recent assistant turn**, which are kept and clipped to
-   `RECENT_TOOL_RESULT_MAX_CHARS` (8000 characters);
-2. long strings inside tool-call arguments are cut at `MAX_TOOL_ARG_STRING`
-   (500 characters) with `TOOL_ARGS_OMITTED` appended;
-3. an earlier compaction note is shrunk to its marker line;
-4. thinking is dropped from every session older than the previous one (after
-   the last compaction marker);
-5. the oldest messages are dropped until the estimate fits, keeping the
-   bootstrap and the last assistant turn, and never letting the kept tail start
-   with an orphaned tool result; a note (`MESSAGES_DROPPED_PREFIX`) says how
-   many went;
-6. `repairPairing` as a last pass.
+1. **Outline** the oldest interactions, one at a time: the bodies of their tool
+   results become `TOOL_OUTPUT_OMITTED`, strings in tool-call arguments are cut at
+   `MAX_TOOL_ARG_STRING` (500 characters), and thinking is dropped. The Agent still
+   sees what it did and can run a tool again.
+2. If the request still does not fit, **clip** the newest turn's tool results to
+   `RECENT_TOOL_RESULT_MAX_CHARS` (8000 characters).
+3. If it still does not fit, **drop** the oldest interactions; a note
+   (`MESSAGES_DROPPED_PREFIX`) says how many messages went.
 
-Two differences from v1: the budget is in tokens (one rule, above) and the
-compaction note lives in the transformed request only, never in the transcript
-— so a v2 compaction's input is the full transcript, there is never a marker in
-it, and rule 4 drops nothing (the whole history is "the previous session").
+The bootstrap and the newest turn always stay.
+
+It reduces to a share of the budget, not to the budget, because a request that only
+just fits makes the next one compact again, and each compaction changes the prefix
+the Provider has cached. A compaction is recomputed from the full transcript for
+every request and never stored (ADR-0011), so the strategy **replays** the
+conversation's requests: what an earlier request forgot stays forgotten, and nothing
+more is, until the budget is reached again. Between two compactions the prefix is
+therefore the same, and a restarted Factory computes the same one.
 
 ## Comparing the strategies (R3)
 

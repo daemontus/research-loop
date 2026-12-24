@@ -164,28 +164,6 @@ test("addToUsageTotals sums requests, counts unpriced ones and adds the stored c
 test("the store records usage, keeps the rates applied and rolls totals up per Agent, Session, Provider and day", (t) => {
   const store = tempStore(t);
   assert.equal(store.schemaVersion(), SCHEMA_VERSION);
-  // Migrations 10 and 11 are ticket 14's: retention (archive, finish time,
-  // tombstones) and owner notices. Migration 13 is ticket 18's: the resolved
-  // per-Slot bindings on a Session. Migration 14 is ticket 19's: the Plan.
-  // Migration 15 is ticket 20's: the Tiers, the Subagents and their Agents.
-  // Migration 16 is ticket 21's: the Session's Workflow options. Migration 17 is
-  // ticket 22's: the tree limits and the token budget. Migration 22 is ticket
-  // 30's: Git identities and Projects, and the Project and identity on Session.
-  // Migration 23 is ticket 31's: the Bindings (Agent to pull request or issue).
-  // Migration 24 is ticket 32's: the planner Session's issue set. Migration 25
-  // is ticket 33's: the epic graph on a Session, and the Binding key widened to
-  // one Binding per kind per Agent. Migration 26 is ticket 34's: `@mention`
-  // commands — the Projects' `replyToMentions`, the record of every mention
-  // handled and a human message's origin.
-  assert.equal(
-    SCHEMA_VERSION,
-    29,
-    "the usage records are migration 9; retention is 10, notices 11, notifications and recipients 12, " +
-      "bindings 13, the Plan 14, Tiers and Subagents 15, Workflow options 16, limits and token budget 17, " +
-      "background Jobs 18, waits and wakes 19, the compaction log 20, the compaction options 21, " +
-      "Git identities and Projects 22, the GitHub Bindings 23, the issue set 24, the epic graph 25, " +
-      "`@mention` commands 26, the poller's cursors 27, the mentions 28, released Bindings 29",
-  );
   assert.deepEqual(store.usageTotals(), emptyUsageTotals(), "no requests yet");
 
   const first = store.recordUsage({

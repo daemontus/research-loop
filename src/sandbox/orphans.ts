@@ -215,6 +215,14 @@ export function cleanupOrphanViews(
     });
     const root = sandboxStoreRoot(resolved, sessionId);
     if (!fs.existsSync(root)) continue;
+    const sessionDir = path.join(sessionsDir, sessionId);
+    if (!fs.existsSync(storeFilePath(root)) && safeCount(sessionDir) === 1) {
+      // A launch that died while its source was copied: `store.json` and
+      // everything else of a Session are written after that.
+      removeTree(sessionDir);
+      log?.(`removed ${sessionDir}: its launch never finished`);
+      continue;
+    }
     const summary = cleanupSandboxStore(root, {
       keepOverlays: keep.has(sessionId),
       keepPaths,

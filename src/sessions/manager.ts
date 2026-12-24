@@ -42,7 +42,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import type { AgentTool } from "@earendil-works/pi-agent-core";
-import { normalizeContext } from "@earendil-works/pi-ai";
+import { clampThinkingLevel, normalizeContext } from "@earendil-works/pi-ai";
 import type { AssistantMessage, Message, ToolResultMessage } from "@earendil-works/pi-ai";
 
 import type {
@@ -67,7 +67,7 @@ import { NESTED_PODMAN_CONFIG, PodmanRuntime, containerName } from "../container
 import type { CacheMount, Container, ContainerRuntime, EnvironmentImage } from "../container/types.ts";
 import { prepareHarnessHelpers, nestedPodmanConfigFile, type HarnessHelpers } from "../environments/harness-helpers.ts";
 import { EnvironmentService } from "../environments/service.ts";
-import { isDerivedPath, measureDir } from "../sandbox/format.ts";
+import { measureDir } from "../sandbox/format.ts";
 import { SessionCaches, derivedPathsOf, ensureCacheMountPoints } from "./caches.ts";
 import { systemPromptFor } from "./environment-prompt.ts";
 import type {
@@ -91,12 +91,13 @@ import { containerWithSecretEnv, secretEnvOf } from "../secrets/exec-env.ts";
 import { Redactor, type SecretValue } from "../secrets/redact.ts";
 import { SecretFile } from "../secrets/secrets-file.ts";
 import { SecretsService } from "../secrets/service.ts";
-import { PiAgentRuntime } from "../runtime/pi-agent-runtime.ts";
+import { PiAgentRuntime, isFailedTurn } from "../runtime/pi-agent-runtime.ts";
 import type { AgentConversation, AgentRuntime, ResolvedModel, RunOutcome } from "../runtime/types.ts";
 import { removeTree, unmountViewsUnder } from "../sandbox/fuse.ts";
 import { cleanupOrphanViews } from "../sandbox/orphans.ts";
 import {
   createSandbox,
+  createSandboxAsync,
   openSandbox,
   sandboxStoreRoot,
   storeFilePath,
@@ -152,6 +153,7 @@ import {
   type SandboxSourceSpec,
   type ResolvedSlotBinding,
   type Session,
+  type SessionIssue,
   type SessionLimits,
   type SlotBinding,
   type SlotBindings,
@@ -159,6 +161,7 @@ import {
   type Subagent,
   type Tier,
   type TierSlotBinding,
+  type SessionStorage,
   type StorageReport,
   type Tombstone,
   type TranscriptEntry,
@@ -209,7 +212,9 @@ import { JobWatcher, type WatchedJob } from "../jobs/watcher.ts";
 import {
   bindControlTools,
   newControlState,
+  offeredControlTools,
   type ControlState,
+  type ControlToolSeat,
   type Handoff,
   type SleepPreparation,
 } from "./control-tools.ts";
@@ -218,6 +223,7 @@ import {
   WAIT_TOOL_NAME,
   childFinishedWakeText,
   parseWaitArgs,
+  type WaitRequest,
   planWait,
   timerWakeText,
   waitAcceptedText,
@@ -239,7 +245,7 @@ import { NotificationService, type RaiseNotificationInput } from "../notificatio
 import type { MailTransport } from "../notifications/mail.ts";
 import { normalizeEmailRecipients } from "../notifications/recipients.ts";
 import { IdleMonitor } from "./idle.ts";
-import { AgentDefinitionService } from "../agents/definitions.ts";
+import { AgentDefinitionService, DEFAULT_REASONING } from "../agents/definitions.ts";
 import { GitIdentitiesService, type ResolvedGitIdentity } from "../github/identity.ts";
 import { ProjectsService } from "../projects/service.ts";
 import { cloneCredentialsFor } from "../github/credential-helper.ts";
@@ -247,7 +253,6 @@ import {
   GITHUB_API_URL_ENV,
   GitHubApiClient,
   GitHubApiError,
-  composeIssuePrompt,
   parseGitHubRepo,
   parseIssueReference,
   parseWatchReference,
@@ -257,12 +262,16 @@ import {
 import { BindingService, sameResource } from "../github/bindings.ts";
 import type { EventSource } from "../github/event-source.ts";
 import { eventSourceFromEnv } from "../github/fake-event-source.ts";
+import { composeIssuePrompt } from "../github/issue-prompt.ts";
+import { clonedBranch, isCloneOf, sessionIssueOf, type IssueOrigin } from "../github/issue-session.ts";
 import { MentionHandler } from "../github/mention-handler.ts";
+import { isAllowlisted } from "../github/watch.ts";
 import { PollingEventSource, type AccessProblem } from "../github/poller.ts";
 import { accessProblemText, checkGitIdentity, githubStatus } from "../github/status.ts";
 import { watchControlTool } from "./watch.ts";
 import {
   MAX_NUDGES,
+  MAX_PHASE_REQUESTS,
   effectiveSlot,
   nudgeMessage,
   runWorkflow,
@@ -276,7 +285,6 @@ import { INTEGRATION_TIER, MULTI_TASK_WORKFLOW } from "../workflows/multi-task.t
 import { parseIssueStarts } from "../workflows/epic-start.ts";
 import { buildEpic, epicIssueOf, parseEpicLabel } from "../epic/graph.ts";
 import { conflictEntries, renderConflictReport } from "../sandbox/conflicts.ts";
-import { ignoreRulesOfLayers } from "../sandbox/gitignore.ts";
 import type {
   EpicHost,
   SkillProposal,
@@ -361,6 +369,8 @@ interface RunScope {
   /** null for the Session's own Workflow run; the Subagent's id for a child. */
   id: string | null;
   workflow: RegisteredWorkflow;
+  /** The GitHub issue this run delivers as one pull request; null for every other run. */
+  issue: SessionIssue | null;
   /** What each of this run's Slots runs with. */
   slots: Map<string, RunningSlot>;
   /** Each Slot's Agent of this run, by Slot id. */
@@ -442,7 +452,7 @@ interface RunningSession {
    * 25: `propose_subagent` with `wait: false`). They are followed so that a
    * Session cannot complete out from under a running child.
    */
-  background: Set<Promise<unknown>>;
+  background: Map<Promise<unknown>, { parent: string | null; ids: readonly string[] }>;
   /**
    * Set when the Session's own run is over and its background Subagents must
    * stop with it: `#checkStopped` then ends them like a Factory shutdown does.
@@ -552,6 +562,7 @@ function newRunScope(
   slots: Map<string, RunningSlot>,
   data: unknown,
   prompt: string,
+  issue: SessionIssue | null,
 ): RunScope {
   return {
     id,
@@ -561,6 +572,7 @@ function newRunScope(
     overlays: new Map(),
     data,
     prompt,
+    issue,
     replayedHandoff: false,
     lastAgent: null,
   };
@@ -595,7 +607,11 @@ function scopedNameOf(scopeId: string | null, name: string): string {
  * (ticket 20). `conflictReport` is the both-versions text of a Conflict
  * (ticket 21), read from the Session's data directory by the caller.
  */
-function outcomeOfSubagent(record: Subagent, conflictReport: string | null = null): SubagentOutcome {
+function outcomeOfSubagent(
+  record: Subagent,
+  conflictReport: string | null,
+  pullRequest: BindingRow | null,
+): SubagentOutcome {
   const status: SubagentOutcome["status"] =
     record.status === "completed" ? "completed" : record.status === "aborted" ? "aborted" : "failed";
   return {
@@ -612,6 +628,7 @@ function outcomeOfSubagent(record: Subagent, conflictReport: string | null = nul
     conflictPaths: [...record.conflictPaths],
     conflictReport: record.integration === "conflict" ? conflictReport : null,
     error: record.error,
+    pullRequest: pullRequest === null ? null : toWorkflowBinding(pullRequest),
   };
 }
 
@@ -696,6 +713,8 @@ export interface FactoryOptions {
    * setting, not an environment variable and not an API field.
    */
   freeSpace?: FreeSpaceProbe;
+  /** How many model requests one phase may make before the Operator is asked (default `MAX_PHASE_REQUESTS`). */
+  maxPhaseRequests?: number;
   /** How often the disk guard looks at free space once started (default 30 s). */
   diskGuardIntervalMs?: number;
   /**
@@ -765,7 +784,11 @@ function resolveCompactionModel(
  * throws, which the compaction provider treats as a failed compaction (the
  * request then goes out uncompacted).
  */
-function compactionModelHandle(resolved: ResolvedModel): {
+function compactionModelHandle(
+  resolved: ResolvedModel,
+  /** Stays the same for the Agent, so the Provider can cache what its compactions have in common. */
+  conversationId: string,
+): {
   providerId: string;
   modelId: string;
   spec: string;
@@ -784,6 +807,7 @@ function compactionModelHandle(resolved: ResolvedModel): {
         messages: [...request.messages],
       });
       const stream = await resolved.streamSimple(resolved.model, context, {
+        sessionId: conversationId,
         ...(options?.signal === undefined ? {} : { signal: options.signal }),
         ...(request.maxOutputTokens === undefined ? {} : { maxTokens: request.maxOutputTokens }),
       });
@@ -956,6 +980,7 @@ function toSession(
     status: row.status as SessionStatus,
     paused: row.paused,
     pauseReason: row.pauseReason as Session["pauseReason"],
+    pauseDetail: row.pauseDetail,
     recipients: row.recipients,
     archived: row.archived,
     archivedAt: row.archivedAt,
@@ -974,6 +999,7 @@ function toSession(
     plan: row.plan,
     issueSet: row.issueSet,
     epic: row.epic,
+    issue: row.issue,
     tiers: row.tiers,
     options: { ...row.options },
     subagents,
@@ -1215,17 +1241,6 @@ export function interruptedToolResult(call: OpenToolCall): ToolResultMessage {
   };
 }
 
-/**
- * An assistant turn the model never finished: a failed or aborted request
- * carries no text and no tool calls, so it is no turn of the conversation.
- */
-function isFailedTurn(message: Message): boolean {
-  if (message.role !== "assistant") return false;
-  const assistant = message as AssistantMessage;
-  if (assistant.stopReason !== "error" && assistant.stopReason !== "aborted") return false;
-  return assistant.content.every((block) => block.type === "text" && block.text === "");
-}
-
 /** The last entry of a phase that is an actual message (failed requests are skipped). */
 function effectiveTail(entries: readonly TranscriptEntry[]): TranscriptEntry | undefined {
   for (let index = entries.length - 1; index >= 0; index -= 1) {
@@ -1292,13 +1307,10 @@ export function inspectPhase(
   // opening message, the turns it answered and the nudges it was given.
   const start = handoffs.length === 0 ? 0 : (handoffs[handoffs.length - 1] as number) + 1;
   const phase = entries.slice(start);
-  let delivered = false;
-  let nudges = 0;
-  for (const entry of phase) {
-    if (entry.role !== "user" || entry.source !== "factory") continue;
-    if (entry.purpose === spec.purpose) delivered = true;
-    else if (entry.purpose === "nudge") nudges += 1;
-  }
+  const delivered = phase.some(
+    (entry) => entry.role === "user" && entry.source === "factory" && entry.purpose === spec.purpose,
+  );
+  const nudges = nudgesSinceProgress(phase);
   if (!delivered) return { handoff: null, next: "send", nudges: 0 };
   const tail = effectiveTail(phase);
   if (tail === undefined || tail.role === "user") return { handoff: null, next: "continue", nudges };
@@ -1323,6 +1335,25 @@ export function inspectPhase(
   return { handoff: null, next: "continue", nudges };
 }
 
+/**
+ * How many nudges in a row an Agent has been given without doing any work in
+ * between. A tool call that succeeded is work, so an Agent that needs an
+ * occasional nudge over a long task never runs out of them.
+ */
+export function nudgesSinceProgress(phase: readonly TranscriptEntry[]): number {
+  let nudges = 0;
+  for (let index = phase.length - 1; index >= 0; index -= 1) {
+    const entry = phase[index] as TranscriptEntry;
+    if (entry.role === "toolResult" && (entry.message as ToolResultMessage).isError !== true) break;
+    if (entry.role === "user" && entry.source === "factory" && entry.purpose === "nudge") nudges += 1;
+  }
+  return nudges;
+}
+
+function tooManyRequests(slot: string, requests: number): string {
+  return `${slot} made ${requests} model requests without handing anything over`;
+}
+
 /** The Factory: everything the daemon does with Sessions. */
 export class Factory {
   #home: string;
@@ -1334,6 +1365,7 @@ export class Factory {
   #log: (line: string) => void;
   #running = new Map<string, RunningSession>();
   #closed = false;
+  #shutdown = new AbortController();
   #settings: SettingsService;
   #uploads: UploadStore;
   #environments: EnvironmentService;
@@ -1375,6 +1407,9 @@ export class Factory {
    * Factory shutdown, or the end of the Session calls its resolver.
    */
   #sleepers = new Map<string, () => void>();
+  /** How many model requests one phase may make before the Operator is asked (`MAX_PHASE_REQUESTS`). */
+  #maxPhaseRequests: number;
+
   constructor(options: FactoryOptions) {
     this.#home = path.resolve(options.home);
     this.#store = options.store;
@@ -1392,6 +1427,7 @@ export class Factory {
       this.#store.setChangeListener((sessionId) => this.#sessionChanged(sessionId));
     }
     this.#runtime = options.runtime ?? new PiAgentRuntime();
+    this.#maxPhaseRequests = options.maxPhaseRequests ?? MAX_PHASE_REQUESTS;
     this.#containers = options.containers ?? new PodmanRuntime({ env: this.#env, log: this.#log });
     this.#providers =
       options.providers ??
@@ -1445,7 +1481,12 @@ export class Factory {
       onBelow: () => this.#pauseAllForDiskGuard(),
       log: this.#log,
     });
-    this.#storage = new StorageService({ home: this.#home, store: this.#store, log: this.#log });
+    this.#storage = new StorageService({
+      home: this.#home,
+      store: this.#store,
+      isOver: isTerminalStatus,
+      log: this.#log,
+    });
     this.#uploads = new UploadStore(this.#home);
     this.#environments =
       options.environments ??
@@ -1943,8 +1984,15 @@ export class Factory {
     return this.#diskGuardCap === null ? chosen : Math.min(chosen, this.#diskGuardCap);
   }
 
+  /** `GET /api/sessions/{id}/storage`: what one Session uses on disk. */
+  async sessionStorage(sessionId: string): Promise<SessionStorage> {
+    const row = this.#store.getSession(sessionId);
+    if (row === null) throw notFound(`no Session ${sessionId}`);
+    return await this.#storage.sessionStorage(row);
+  }
+
   /** `GET /api/storage`: free space, the guard, the data directory and every Session with its Layers. */
-  storageReport(): StorageReport {
+  async storageReport(): Promise<StorageReport> {
     let freeBytes = this.#diskGuard.freeBytes ?? 0;
     let totalBytes = this.#diskGuard.totalBytes ?? 0;
     try {
@@ -1953,7 +2001,7 @@ export class Factory {
     } catch (error) {
       this.#log(`storage: free space could not be read: ${errorMessage(error)}`);
     }
-    return this.#storage.report({
+    return await this.#storage.report({
       freeBytes,
       totalBytes,
       guard: {
@@ -2301,6 +2349,7 @@ export class Factory {
    * with no store (one that never got to run) is fine; nothing here throws.
    */
   #dropSandbox(sessionId: string): void {
+    this.#storage.forget(sessionId);
     const root = sandboxStoreRoot(this.#home, sessionId);
     try {
       if (fs.existsSync(storeFilePath(root))) {
@@ -2330,6 +2379,7 @@ export class Factory {
 
   /** Remove a Session's whole directory and report the bytes it freed. */
   #removeSessionDir(sessionId: string): number {
+    this.#storage.forget(sessionId);
     const dir = path.join(this.#home, "sessions", sessionId);
     let bytes = 0;
     try {
@@ -2881,10 +2931,11 @@ export class Factory {
   // -- Waits and the event bus (ticket 25) ---------------------------------
 
   /**
-   * One event on the bus (ticket 25): does any Agent wait for it? Only the
-   * Agent named by the event can be woken by it, and only while its durable
-   * wait names that kind. Everything else about an event is delivered by the
-   * ordinary paths: a Job's completion message by `#pendingJobNotice`, a human
+   * One event on the bus (ticket 25): is the Agent it names waiting? Then the
+   * wait is over, whichever kinds it named: every event carries something the
+   * Agent is owed (a message, a review, a finished Job), and an Agent that
+   * slept through it could sleep for ever. Everything else about an event is
+   * delivered by the ordinary paths: a Job's completion message by `#pendingJobNotice`, a human
    * message by `#pendingHumanMessage`, a Subagent's outcome at the next turn
    * boundary.
    */
@@ -2892,7 +2943,9 @@ export class Factory {
     const running = this.#running.get(event.sessionId);
     if (running === undefined || running.closed || running.aborted || running.stopping) return;
     const wait = this.#store.getAgentWait(event.sessionId, event.agent);
-    if (wait === null || !wait.kinds.includes(event.kind)) return;
+    if (wait === null) return;
+    // A timer belongs to the wait that set it.
+    if (event.kind === "timer" && event.ref !== wait.waitId) return;
     this.#wakeWaiter(running, wait, event);
   }
 
@@ -2956,6 +3009,40 @@ export class Factory {
       });
     }
     return null;
+  }
+
+  /**
+   * Why a `wait` would never end by itself, or null when one of the things it
+   * waits for can still happen. The Operator can always send a message, so only
+   * a wait that names nothing possible is refused.
+   */
+  #hopelessWait(running: RunningSession, slot: string, request: WaitRequest): string | null {
+    const possible = (kind: WaitEventKind): boolean => {
+      switch (kind) {
+        case "timer":
+        case "human_message":
+          return true;
+        case "job_completed":
+          return (
+            this.#store.listRunningJobs(running.id).some((job) => job.slot === slot) ||
+            this.#pendingJobNotice(running, slot) !== null
+          );
+        case "child_finished":
+          return running.background.size > 0 || this.#pendingWaitWake(running, slot) !== null;
+        default:
+          return this.#store
+            .listBindings({ sessionId: running.id })
+            .some((binding) => binding.agent === slot && binding.state === "open");
+      }
+    };
+    if (request.kinds.some(possible)) return null;
+    const why: string[] = [];
+    if (request.kinds.includes("job_completed")) why.push("you have no background Job running");
+    if (request.kinds.includes("child_finished")) why.push("you have no Subagent running in the background");
+    if (request.kinds.some((kind) => kind.startsWith("github_"))) {
+      why.push("you watch no open pull request or issue (call `watch` first)");
+    }
+    return `nothing you want to wait for can happen: ${why.join("; ")}. Carry on with your work, or give a \`timeout\`.`;
   }
 
   /** Release one waiting Agent's resolver, if it is waiting. */
@@ -3360,14 +3447,68 @@ export class Factory {
     return null;
   }
 
-  /** Throw when a `send` of an Agent failed or was aborted (the Agent's phase fails with it). */
-  #checkOutcome(agent: AgentRun, outcome: RunOutcome): void {
-    if (outcome.reason === "error") {
-      throw new Error(`${agent.slot}: the model request failed: ${outcome.error ?? "unknown error"}`);
+  /**
+   * Run one Agent's conversation until its turn ends or the request cap cuts it
+   * off. A model request the Provider refused or failed does not end anything:
+   * the Session is paused with the Provider's own words, and once the Operator
+   * resumes it the same request is made again.
+   */
+  async #converse(running: RunningSession, agent: AgentRun, run: () => Promise<RunOutcome>): Promise<RunOutcome> {
+    let next = run;
+    for (;;) {
+      const outcome = await next();
+      this.#checkStopped(running);
+      if (outcome.reason === "aborted") throw new Error(`${agent.slot}: the model request was aborted`);
+      if (outcome.reason !== "error") return outcome;
+      const error = outcome.error ?? "unknown error";
+      if (outcome.internal === true) throw new Error(`${agent.slot}: the conversation broke: ${error}`);
+      await this.#pauseUntilResumed(running, agent, "provider_unavailable", `${agent.slot}: ${error}`);
+      next = () => agent.conversation.continue();
     }
-    if (outcome.reason === "aborted") {
-      throw new Error(`${agent.slot}: the model request was aborted`);
+  }
+
+  /**
+   * Pause a Session because it needs the Operator, and park this Agent until it
+   * is resumed. Nothing is thrown away: the Overlays, the conversation and the
+   * Workflow's state stay, and the pause survives a restart like any other.
+   */
+  async #pauseUntilResumed(
+    running: RunningSession,
+    agent: AgentRun,
+    reason: "provider_unavailable" | "agent_stuck",
+    detail: string,
+  ): Promise<void> {
+    // The detail is stored, shown and mailed: a Secret's value must not be in it.
+    const safe = this.#secrets.redactAll(detail);
+    // Another Agent (or the Operator) may have paused the Session already; its
+    // reason stands, and this Agent simply tries again after the resume.
+    if (!running.gate.paused) {
+      this.#log(`session ${running.id}: pausing for the Operator (${reason}): ${safe}`);
+      this.#store.setSessionPaused(running.id, true, reason, safe);
+      running.gate.pause();
+      this.#notify({
+        kind: "session_blocked",
+        dedupeKey: `session_blocked:${running.id}:${reason}:${agent.entries.length}`,
+        sessionId: running.id,
+        reason,
+        detail: safe,
+        message:
+          `The Session is paused: ${safe}. ` +
+          (reason === "provider_unavailable"
+            ? "Check the Provider's key, credit and model, then resume it: the Agent repeats the failed request."
+            : "Read the Agent's transcript, send it a message if it needs help, then resume it.") +
+          " No work was lost.",
+      });
     }
+    this.#setAgentIdle(running, agent, true);
+    try {
+      await running.gate.pass(new AbortController().signal);
+    } catch (error) {
+      this.#checkStopped(running);
+      throw error;
+    }
+    this.#checkStopped(running);
+    this.#setAgentIdle(running, agent, false);
   }
 
   /** Publish a Session's current record to the live-event sink (ticket 11). */
@@ -3393,48 +3534,38 @@ export class Factory {
    * that fails is a `400` on the launch request and leaves no Session, no
    * Sandbox and no leftover upload behind.
    *
-   * `origin.mentionKey` names the mention this launch answers: the Session and
-   * the mention's link to it are stored in one write.
+   * `origin` is the issue a mention was written on: the prompt is then what its
+   * author asked for, and the issue itself is fetched beside it. The Session and
+   * the link of that mention (`origin.mentionKey`) to it are stored in one write.
    */
-  async launch(request: LaunchSessionRequest, origin: { mentionKey?: string } = {}): Promise<Session> {
-    if (this.#closed) throw conflict("shutting_down", "the Factory is shutting down and cannot launch a Session");
-    // The disk guard (ticket 14): while free space is below the threshold the
-    // guard has paused every Session and a new launch is refused, so a Factory
-    // that is out of disk cannot be asked to fill it up again. Checked here —
-    // and re-read once, as launching is a cheap moment to look — so the answer
-    // is `409 disk_guard_active` rather than a Session that cannot run.
-    if (this.#diskGuard.armed) this.#diskGuard.check();
-    if (this.#diskGuard.active) {
-      throw conflict(
-        "disk_guard_active",
-        `free disk space is below the disk guard's threshold (${this.#settings.diskGuardFreeBytes()} bytes), so ` +
-          "the guard has paused every Session and refuses new launches. Free some space; the guard clears itself " +
-          "when free space recovers, and Sessions you want to continue are resumed by the Operator",
-      );
-    }
+  async launch(request: LaunchSessionRequest, origin: IssueOrigin | null = null): Promise<Session> {
+    this.#requireLaunchPossible();
     // The Project this launch is in (ticket 30), when it names one: its
     // defaults fill every field the launch leaves out. A Project's records
     // were checked when it was written and are checked again here, so a Secret
     // or a skill deleted since then is the same `400` any launch would give.
     const project = request.project === undefined ? null : this.#projects.requireForLaunch(request.project);
+    // An `exact` launch is taken as it is: the Session is still in its Project,
+    // and none of the Project's defaults is added to what the launch names.
+    const defaults = request.exact === true ? null : project;
     // The Git identity the Session acts as (ticket 30): the launch's own
     // (`null` meaning none even when the Project names one), else the
     // Project's. Its token Secret is granted to the Session, so its value is on
     // every tool exec and redacted everywhere, and the bundled `github` skill
     // is attached.
-    const identityRef = request.identity !== undefined ? request.identity : (project?.identity ?? null);
+    const identityRef = request.identity !== undefined ? request.identity : (defaults?.identity ?? null);
     const resolvedIdentity = identityRef === null ? null : this.#requireIdentity(identityRef);
     const identity = resolvedIdentity === null ? null : resolvedIdentity.identity;
     // The model: the launch's, else the Project's. Every Slot gets it unless
     // its binding or its Agent definition names one.
-    const model = request.model ?? project?.model ?? null;
+    const model = request.model ?? defaults?.model ?? null;
     if (model === null) {
       throw invalid(
         "the launch names no model: give `model` (`<provider>/<model>`), or launch in a Project that has a default " +
           "model",
       );
     }
-    const workflowName: string = request.workflow ?? (project?.workflow as string | null) ?? ONE_SHOT_WORKFLOW;
+    const workflowName: string = request.workflow ?? (defaults?.workflow as string | null) ?? ONE_SHOT_WORKFLOW;
     const workflow = this.#workflows.get(workflowName);
     if (workflow === null) {
       throw invalid(
@@ -3453,6 +3584,15 @@ export class Factory {
           "one with `identity`, or launch in a Project that has one",
       );
     }
+
+    // Whose issues are instructions rather than untrusted data: the Project's
+    // Allowlist, and the bot itself (a planner Session's issues were reviewed
+    // and approved before it created them).
+    const trustsIssueAuthor = (author: string): boolean =>
+      isAllowlisted(author, [
+        ...(project?.allowlist ?? []),
+        ...(resolvedIdentity === null ? [] : [resolvedIdentity.login]),
+      ]);
 
     // An epic run (ticket 33): the launch's `epic` names the GitHub label
     // `epic/<slug>` whose open issues this Session runs. The Workflow, the
@@ -3490,6 +3630,7 @@ export class Factory {
         );
       }
       epic = await this.#readEpic(parsedEpic, repoRef, resolvedIdentity.token);
+      epic.issues = epic.issues.map((entry) => ({ ...entry, trusted: trustsIssueAuthor(entry.author) }));
     }
 
     // The Secrets the Operator grants to this Session, checked before anything
@@ -3497,7 +3638,7 @@ export class Factory {
     // and no Sandbox behind. Only the names are kept. A Project's grants come
     // first (the union), then the launch's own, then the identity's token.
     const grantNames = [
-      ...(project?.secrets ?? []),
+      ...(defaults?.secrets ?? []),
       ...(request.secrets ?? []),
       ...(resolvedIdentity === null ? [] : [resolvedIdentity.tokenSecret]),
     ];
@@ -3507,7 +3648,7 @@ export class Factory {
     // that is not a plain email address is `400 invalid_recipient` before
     // anything is created; no Operator address and no list means no email.
     const recipientsInput =
-      request.recipients ?? (project !== null && project.recipients.length > 0 ? project.recipients : undefined);
+      request.recipients ?? (defaults !== null && defaults.recipients.length > 0 ? defaults.recipients : undefined);
     const recipients = normalizeEmailRecipients(recipientsInput, this.#settings.operatorEmail());
 
     // The per-Slot bindings (ticket 18), resolved and validated before anything
@@ -3521,7 +3662,7 @@ export class Factory {
     // itself (per Slot, the launch's binding replaces the Project's whole
     // binding): the two binding sets merged, the Project's underneath.
     const mergedBindings: SlotBindings = {
-      ...(project?.bindings ?? {}),
+      ...(defaults?.bindings ?? {}),
       ...(request.bindings ?? {}),
     };
     // The skills: the union of the Project's, the launch's and each Slot's
@@ -3529,7 +3670,7 @@ export class Factory {
     // with a Git identity.
     const mergedSkills: string[] = [];
     for (const name of [
-      ...(project?.skills ?? []),
+      ...(defaults?.skills ?? []),
       ...(request.skills ?? []),
       ...(resolvedIdentity === null ? [] : [GITHUB_SKILL_NAME]),
     ]) {
@@ -3543,21 +3684,21 @@ export class Factory {
       model,
       bindings: mergedBindings,
       skills: mergedSkills,
-      ...(request.environment === undefined && project?.environment !== null && project?.environment !== undefined
-        ? { environment: project.environment }
+      ...(request.environment === undefined && defaults?.environment !== null && defaults?.environment !== undefined
+        ? { environment: defaults.environment }
         : {}),
     };
-    const options = resolveWorkflowOptions(workflow, { ...(project?.options ?? {}), ...(request.options ?? {}) });
+    const options = resolveWorkflowOptions(workflow, { ...(defaults?.options ?? {}), ...(request.options ?? {}) });
     // The tree limits and the token budget (ticket 22) are checked before
     // anything exists: a value that is not a positive whole number (or null for
     // unlimited) is a `400 invalid_request`, leaving no Session, no Sandbox and
     // no consumed upload behind. A Project's limits apply field by field under
     // the launch's own.
-    const limitsOutcome = resolveSessionLimits({ ...(project?.limits ?? {}), ...(request.limits ?? {}) });
+    const limitsOutcome = resolveSessionLimits({ ...(defaults?.limits ?? {}), ...(request.limits ?? {}) });
     if (!limitsOutcome.ok) throw invalid(limitsOutcome.reason);
     const limits = limitsOutcome.limits;
     const budgetOutcome = resolveTokenBudget(
-      request.tokenBudget !== undefined ? request.tokenBudget : (project?.tokenBudget ?? null),
+      request.tokenBudget !== undefined ? request.tokenBudget : (defaults?.tokenBudget ?? null),
     );
     if (!budgetOutcome.ok) throw invalid(budgetOutcome.reason);
     const tokenBudget = budgetOutcome.tokenBudget;
@@ -3570,20 +3711,36 @@ export class Factory {
     // repository (with its base branch when it names one).
     const source: SandboxSourceSpec | undefined =
       request.source ??
-      (project === null
+      (defaults === null
         ? undefined
-        : { kind: "clone", url: project.repo.url, ...(project.repo.branch === null ? {} : { branch: project.repo.branch }) });
+        : { kind: "clone", url: defaults.repo.url, ...(defaults.repo.branch === null ? {} : { branch: defaults.repo.branch }) });
 
     // An **issue URL as the prompt** (ticket 30): a prompt that is a GitHub
     // issue reference is fetched through the GitHub API client — with the
     // Session's identity token — and becomes the task prompt. A prompt that
     // merely mentions an issue is a task, not a reference. A fetch that fails
     // is an error here, before anything is created.
-    const issueReference = parseIssueReference(request.prompt, { repo: project?.repo ?? null });
+    const issueReference = parseIssueReference(origin?.url ?? request.prompt, { repo: project?.repo ?? null });
     let prompt = request.prompt;
     if (issueReference !== null) {
-      prompt = composeIssuePrompt(await this.#fetchIssue(issueReference, resolvedIdentity));
+      const text = await this.#fetchIssue(issueReference, resolvedIdentity);
+      prompt = composeIssuePrompt(text, {
+        trusted: trustsIssueAuthor(text.author),
+        ...(origin === null ? {} : { instructions: { from: origin.from, text: request.prompt } }),
+      });
     }
+    // A Session started from an issue delivers it as one pull request when it
+    // can: its Workflow has that phase, it acts as a Git identity, and its
+    // Sandbox is a clone of the repository the issue is in.
+    const delivers =
+      issueReference !== null &&
+      epic === null &&
+      workflow.deliversIssue === true &&
+      resolvedIdentity !== null &&
+      resolvedIdentity.token !== null &&
+      source?.kind === "clone" &&
+      isCloneOf(source.url, issueReference);
+    let issue: SessionIssue | null = null;
 
     // The Session's `/skills` view holds every skill any Slot was given: the
     // launch's own skills and each Slot's definition defaults (or binding
@@ -3609,15 +3766,34 @@ export class Factory {
             token: resolvedIdentity.token,
           });
     try {
-      createSandbox(
+      const sandbox = await createSandboxAsync(
         {
           root: sandboxStoreRoot(this.#home, sessionId),
           source: this.#sandboxSourceOf(source),
           importRoots: this.#settings.importRoots(),
           ...(cloneCredentials === undefined ? {} : { credentials: cloneCredentials }),
         },
-        { log: this.#log, derivedPaths: derivedPathsForSlots(slots) },
+        { log: this.#log, derivedPaths: derivedPathsForSlots(slots), signal: this.#shutdown.signal },
       );
+      // A clone can take many minutes: look again before the Session exists.
+      this.#requireLaunchPossible();
+      if (epic !== null || (delivers && issueReference !== null)) {
+        // The branch the pull requests go into: the one the clone was asked
+        // for, else the repository's default, which a fresh clone is on.
+        const baseBranch =
+          (source?.kind === "clone" ? source.branch : undefined) ??
+          clonedBranch(sandbox.lowersOf(sandbox.stack().reverse()));
+        if (epic !== null && baseBranch !== null) epic.baseBranch = baseBranch;
+        if (delivers && issueReference !== null) {
+          if (baseBranch === null) {
+            throw invalid(
+              `the clone of ${source.url} is on no branch, so there is nothing a pull request for ` +
+                `${issueReference.url} could go into: name the Project's base branch`,
+            );
+          }
+          issue = sessionIssueOf(issueReference, sessionId, baseBranch);
+        }
+      }
       // The Session's `/skills` view: one copy of each chosen skill in
       // `<home>/sessions/<sessionId>/skills`, bound read-only into every
       // Agent's Container at `/skills` (ticket 10).
@@ -3650,7 +3826,8 @@ export class Factory {
         limits,
         tokenBudget,
         epic,
-        ...(origin.mentionKey === undefined ? {} : { mentionKey: origin.mentionKey }),
+        issue,
+        ...(origin?.mentionKey === undefined ? {} : { mentionKey: origin.mentionKey }),
       });
       for (const binding of bindings) {
         this.#store.createAgent({
@@ -3676,6 +3853,7 @@ export class Factory {
         `${project === null ? "" : `, project ${project.id}`}` +
         `${identity === null ? "" : `, identity ${identity.id}`}` +
         `${issueReference === null ? "" : `, prompt from ${issueReference.url}`}` +
+        `${issue === null ? "" : `, delivered from ${issue.branch} into ${issue.baseBranch}`}` +
         `${epic === null ? "" : `, epic ${epic.label} (${epic.issues.length} open issue${epic.issues.length === 1 ? "" : "s"})`}` +
         `${grants.length === 0 ? "" : `, Secrets granted: ${grants.join(", ")}`}` +
         `${verifiedSkills.length === 0 ? "" : `, skills: ${verifiedSkills.map((skill) => skill.name).join(", ")}`}` +
@@ -3688,6 +3866,25 @@ export class Factory {
     );
     this.#startRun(sessionId, new SessionGate(false), slots, grants);
     return this.getSession(sessionId);
+  }
+
+  /** Refuse a launch while the Factory shuts down or the disk is nearly full. */
+  #requireLaunchPossible(): void {
+    if (this.#closed) throw conflict("shutting_down", "the Factory is shutting down and cannot launch a Session");
+    // The disk guard (ticket 14): while free space is below the threshold the
+    // guard has paused every Session and a new launch is refused, so a Factory
+    // that is out of disk cannot be asked to fill it up again. Checked here —
+    // and re-read once, as launching is a cheap moment to look — so the answer
+    // is `409 disk_guard_active` rather than a Session that cannot run.
+    if (this.#diskGuard.armed) this.#diskGuard.check();
+    if (this.#diskGuard.active) {
+      throw conflict(
+        "disk_guard_active",
+        `free disk space is below the disk guard's threshold (${this.#settings.diskGuardFreeBytes()} bytes), so ` +
+          "the guard has paused every Session and refuses new launches. Free some space; the guard clears itself " +
+          "when free space recovers, and Sessions you want to continue are resumed by the Operator",
+      );
+    }
   }
 
   /**
@@ -3821,6 +4018,7 @@ export class Factory {
         skills,
         allowedTools: allowedToolsFor(effectiveSlot(slot, options), slot, definition, options),
         compaction,
+        reasoning: binding?.reasoning ?? definition.reasoning ?? DEFAULT_REASONING[slot.role],
       };
       bindings.push(resolvedBinding);
       slots.set(slot.id, { binding: resolvedBinding, environment: resolved.environment, image: resolved.image });
@@ -4060,7 +4258,9 @@ export class Factory {
     const live = this.#running.get(sessionId)?.store ?? null;
     if (live !== null) {
       try {
-        return { ...exportSandbox(live), filename };
+        const exported = exportSandbox(live);
+        this.#storage.forget(sessionId);
+        return { ...exported, filename };
       } catch (error) {
         // A run that finished between the two lines closed its store; a fresh
         // handle on the same root exports the same Layers.
@@ -4072,7 +4272,9 @@ export class Factory {
     }
     const store = openSandbox({ root }, { log: this.#log });
     try {
-      return { ...exportSandbox(store), filename };
+      const exported = exportSandbox(store);
+      this.#storage.forget(sessionId);
+      return { ...exported, filename };
     } finally {
       store.close();
     }
@@ -4270,6 +4472,7 @@ export class Factory {
         allowedTools,
         // A pre-ticket-18 Session predates compaction too: its Slots truncate.
         compaction: { strategy: DEFAULT_COMPACTION_STRATEGY, model: null, options: {} },
+        reasoning: "off",
       };
     });
   }
@@ -4480,6 +4683,8 @@ export class Factory {
    */
   async close(): Promise<void> {
     this.#closed = true;
+    // A clone of a launch that is still under way.
+    this.#shutdown.abort();
     // No idle timer may fire while the Factory stops: every Container goes with
     // its run, and the next start recovers the Sessions from their transcripts.
     this.#idle.close();
@@ -4547,7 +4752,7 @@ export class Factory {
       caches: null,
       grants: [...grants],
       identityId: null,
-      background: new Set(),
+      background: new Map(),
       stopping: false,
       done: Promise.resolve(),
     };
@@ -4638,7 +4843,7 @@ export class Factory {
       this.#checkStopped(running);
       // Nothing of a previous run's per-Agent caches may survive into this one.
       caches.discardAgents();
-      const rootScope = newRunScope(null, workflow, running.slots, workflow.initialData(), row.prompt);
+      const rootScope = newRunScope(null, workflow, running.slots, workflow.initialData(), row.prompt, row.issue);
       running.scopes.set(null, rootScope);
       // Each persistent Slot works in its own Overlay over the Sandbox stack
       // (a resumed Session re-attaches the same Overlay, upper directory
@@ -4679,6 +4884,7 @@ export class Factory {
             // The Slot's persistent Overlay view; a scratch or review Slot's
             // Container is pointed at the phase's view before its turn.
             sandboxHost: overlay === undefined ? path.join(root, "views", "pending") : overlay.view,
+            stack: overlay?.stack ?? null,
             ...(notesHost === undefined ? {} : { notesHost }),
             definitionBody: this.#definitionBody(binding.definition),
             skillsListing: slotSkillListing(binding, bindings, sessionSkills),
@@ -4707,7 +4913,7 @@ export class Factory {
         );
         running.stopping = true;
         this.#releaseSleepers(running);
-        await waitAtMost(Promise.allSettled([...running.background]).then(() => undefined), 10_000);
+        await waitAtMost(Promise.allSettled([...running.background.keys()]).then(() => undefined), 10_000);
         running.stopping = false;
       }
       // The Containers go first, then every persistent Overlay (of the
@@ -4725,7 +4931,7 @@ export class Factory {
         }
       }
       running.notes.clear();
-      sandbox.flatten();
+      await sandbox.flattenAsync();
       sandbox.close();
       completed = true;
       for (const agent of rootScope.agents.values()) {
@@ -4822,6 +5028,7 @@ export class Factory {
       } catch (error) {
         this.#log(`session ${sessionId}: could not clean up its Cache path overlays: ${errorMessage(error)}`);
       }
+      this.#storage.forget(sessionId);
       // A wait, and a wake that is still owed, belongs to the Session's run: it
       // goes when the Session is over for good. A graceful shutdown keeps both,
       // so the restarted Factory puts the Agent back on the bus (ticket 25) —
@@ -4939,6 +5146,7 @@ export class Factory {
     if (sandbox === null) throw new Error(`the Session ${sessionId} has no Sandbox store open`);
     return {
       epic: this.#epicHost(running, scope),
+      issue: scope.issue,
       options: running.options,
       limits: this.#limitsOf(running),
       log: (line) => this.#log(`session ${sessionId}${scope.id === null ? "" : `: ${scope.id}`}: ${line}`),
@@ -4958,7 +5166,7 @@ export class Factory {
         if (sandbox.checkpointForKey(overlay, options.key) === null) {
           await agent.container.remove();
         }
-        const checkpoint = sandbox.checkpoint(overlay, { label: options.label, key: options.key });
+        const checkpoint = await sandbox.checkpointAsync(overlay, { label: options.label, key: options.key });
         if (scope.id !== null) {
           this.#updateSubagent(running, scope.id, (record) => {
             if (!record.checkpoints.includes(checkpoint.id)) {
@@ -5024,44 +5232,8 @@ export class Factory {
       runSubagents: async (requests) => await this.#runSubagents(running, scope, requests),
       startSubagents: (requests) => this.#startSubagents(running, scope, requests),
       subagentOutcomes: () => this.#subagentOutcomes(running, scope),
+      runningSubagents: () => this.#runningSubagents(running, scope),
     };
-  }
-
-  /**
-   * The predicate an Integration excludes paths with (ticket 21): the Session's
-   * Cache paths (`isDerivedPath`), and every file matched by a `.gitignore` of
-   * a repository in the Sandbox — a repository's build output — evaluated
-   * against the tree the Checkpoint would leave behind (the Sandbox stack with
-   * the Checkpoint on top) so a `.gitignore` the Checkpoint itself adds,
-   * changes or deletes counts too.
-   *
-   * The store leaves excluded paths out of the Conflict check **and** out of
-   * the Layer it integrates: they never reach the Sandbox's Layers or a
-   * flattened Sandbox, and a dropped deletion can never remove a file.
-   */
-  #integrationExclude(
-    running: RunningSession,
-    checkpointId: string,
-    changedPaths: number,
-  ): (path: string, isDirectory: boolean) => boolean {
-    const derived = running.derivedPaths;
-    const sandbox = running.store;
-    let matcher: ((path: string, isDirectory: boolean) => boolean) | null = null;
-    if (changedPaths > 0 && sandbox !== null) {
-      try {
-        // Top first, as `readStackPath` takes a stack: the Checkpoint on top of the Sandbox as it stands.
-        const lowers = sandbox.lowersOf([...sandbox.stack(), checkpointId].reverse());
-        const ignore = ignoreRulesOfLayers(lowers);
-        matcher = (path, isDirectory) => ignore.isIgnored(path, isDirectory);
-      } catch (error) {
-        this.#log(
-          `session ${running.id}: could not read the .gitignore rules of the Sandbox for Checkpoint ${checkpointId}: ` +
-            `${errorMessage(error)}; only Cache paths are excluded from this Integration`,
-        );
-      }
-    }
-    return (path: string, isDirectory: boolean): boolean =>
-      isDerivedPath(path, derived) || (matcher !== null && matcher(path, isDirectory));
   }
 
   /**
@@ -5084,10 +5256,12 @@ export class Factory {
         `the ${scope.workflow.name} Workflow asked to integrate the Slot ${JSON.stringify(slotId)}, which has no persistent Overlay`,
       );
     }
+    const caches = running.caches;
+    // Whether the Sandbox ends up as exactly what this Agent saw, build output included.
+    let asIs = overlay.checkpoints.length > 0;
     for (const checkpointId of overlay.checkpoints) {
-      const checkpoint = sandbox.checkpointInfo(checkpointId);
-      const exclude = this.#integrationExclude(running, checkpointId, checkpoint.changes.length);
-      const result = sandbox.integrate(checkpoint, { exclude });
+      const result = await sandbox.integrateAsync(checkpointId, { freshTimes: caches !== null && !caches.empty });
+      asIs &&= result.status === "applied" && result.asIs;
       if (result.status === "conflict") {
         if (scope.id === null) {
           throw new Error(
@@ -5112,6 +5286,17 @@ export class Factory {
           if (record.integration === "none") record.integration = "applied";
         });
       }
+    }
+    const agent = scope.agents.get(slotId);
+    if (!asIs || agent === undefined || caches === null || caches.empty) return;
+    // The accepted Agent's Cache paths serve the Agents after it. A Job still
+    // writing there keeps them its own.
+    if (this.#hasLiveJobs(sessionId, agent.slot)) return;
+    try {
+      await agent.container.remove();
+      await caches.promote(agent.slot, sandbox.stack());
+    } catch (error) {
+      this.#log(`session ${sessionId}: could not share the Cache paths of ${agent.slot}: ${errorMessage(error)}`);
     }
   }
 
@@ -5325,7 +5510,7 @@ export class Factory {
     }
     if (isTerminalStatus(row.status)) return;
     this.#log(`session ${sessionId}: ${phrase}; blocking the Session for the Operator`);
-    this.#store.setSessionPaused(sessionId, true, "review_limit");
+    this.#store.setSessionPaused(sessionId, true, "review_limit", phrase);
     running.gate.pause();
     this.#notify({
       kind: "session_blocked",
@@ -5462,6 +5647,12 @@ export class Factory {
         // with neither truncates (ticket 26).
         compaction: sessionSlot?.compaction ??
           sessionRole?.compaction ?? { strategy: DEFAULT_COMPACTION_STRATEGY, model: null, options: {} },
+        reasoning:
+          tierBinding?.reasoning ??
+          sessionSlot?.reasoning ??
+          sessionRole?.reasoning ??
+          definition.reasoning ??
+          DEFAULT_REASONING[slot.role],
       };
       bindings.push(resolved);
       slots.set(slot.id, {
@@ -5565,7 +5756,7 @@ export class Factory {
     return ids.map((id) => {
       const record = running.subagents.find((entry) => entry.id === id);
       if (record === undefined) throw new Error(`the Subagent ${id} disappeared from the Session`);
-      return outcomeOfSubagent(record, readConflictReport(this.#home, running.id, id));
+      return this.#outcomeOf(running.id, record);
     });
   }
 
@@ -5615,11 +5806,18 @@ export class Factory {
         this.#log(
           `session ${running.id}: the background Subagents ${ids.join(", ")} stopped: ${errorMessage(error)}`,
         );
+        // Their parent may be waiting for them: tell it how far each one got.
+        if (parentAgent === null) return;
+        for (const id of ids) {
+          const record = running.subagents.find((entry) => entry.id === id);
+          if (record === undefined) continue;
+          this.#childFinished(running, parentAgent, this.#outcomeOf(running.id, record));
+        }
       })
       .finally(() => {
         running.background.delete(task);
       });
-    running.background.add(task);
+    running.background.set(task, { parent: parentScope.id, ids });
     return ids;
   }
 
@@ -5637,7 +5835,24 @@ export class Factory {
           record.parent === scope.id &&
           (record.status === "completed" || record.status === "failed" || record.status === "aborted"),
       )
-      .map((record) => outcomeOfSubagent(record, readConflictReport(this.#home, running.id, record.id)));
+      .map((record) => this.#outcomeOf(running.id, record));
+  }
+
+  /**
+   * The Subagents one run started in the background that are not over: those
+   * still running, and those whose batch is, so that their work is not in the
+   * Sandbox yet.
+   */
+  #runningSubagents(running: RunningSession, scope: RunScope): string[] {
+    return [...running.background.values()].filter((batch) => batch.parent === scope.id).flatMap((batch) => batch.ids);
+  }
+
+  #outcomeOf(sessionId: string, record: Subagent): SubagentOutcome {
+    return outcomeOfSubagent(
+      record,
+      readConflictReport(this.#home, sessionId, record.id),
+      this.#store.getBindingForAgent(sessionId, agentKeyOf(record.id, "worker"), "pr"),
+    );
   }
 
   /**
@@ -5779,7 +5994,7 @@ export class Factory {
       this.#log(`session ${sessionId}: Subagent ${id} failed: ${bindingFailure}`);
       return;
     }
-    const scope = newRunScope(id, childWorkflow, slots, childWorkflow.initialData(), brief);
+    const scope = newRunScope(id, childWorkflow, slots, childWorkflow.initialData(), brief, request.issue ?? null);
     running.scopes.set(id, scope);
     const effects = this.#scopeEffects(running, scope);
     // The child Workflow's Slots as this Session's options select them (ticket
@@ -5816,6 +6031,7 @@ export class Factory {
           prompt: brief,
           data: scope.data,
           sandboxHost: overlay === undefined ? path.join(root, "views", "pending") : overlay.view,
+          stack: overlay?.stack ?? null,
           ...(notesHost === undefined ? {} : { notesHost }),
           definitionBody: this.#definitionBody(slotRun.binding.definition),
           skillsListing: slotSkillListing(slotRun.binding, bindings, sessionSkills),
@@ -6021,6 +6237,8 @@ export class Factory {
     const notesName = request.notes === undefined ? undefined : scopedNameOf(scope.id, request.notes);
     const review = sandbox.openReviewView(checkpointId, notesName === undefined ? {} : { notes: notesName });
     await agent.container.remove();
+    // The next round's Checkpoint holds only work done after this round.
+    running.caches?.showStack(agent.slot, review.stack, { grows: true });
     this.#pointSandboxAt(agent, review.view, agent.environment);
     return {
       release: async (): Promise<void> => {
@@ -6046,8 +6264,10 @@ export class Factory {
   ): Promise<{ release: () => Promise<void> }> {
     const sandbox = running.store;
     if (sandbox === null) throw new Error(`the Session ${running.id} has no Sandbox store open`);
-    const overlay = sandbox.openOverlay(options);
+    // Both views in one go: the stack must not move on between them.
     await agent.container.remove();
+    const overlay = sandbox.openOverlay(options);
+    running.caches?.showStack(agent.slot, overlay.stack);
     this.#pointSandboxAt(agent, overlay.view, agent.environment, readOnly);
     return {
       release: async (): Promise<void> => {
@@ -6255,6 +6475,8 @@ export class Factory {
       prompt: string;
       data: unknown;
       sandboxHost: string;
+      /** The Layers `sandboxHost` shows; null when each phase opens its own view. */
+      stack: readonly string[] | null;
       notesHost?: string;
       definitionBody: string | null;
       skillsListing: readonly SkillListing[];
@@ -6276,7 +6498,7 @@ export class Factory {
     const agentDir = path.join(this.#home, "sessions", sessionId, "agents", slot);
     fs.mkdirSync(agentDir, { recursive: true, mode: 0o700 });
     // This Agent's own Cache path views, over the Session's shared caches.
-    const agentCaches = caches.openAgent(slot, environment.cachePaths);
+    const agentCaches = caches.openAgent(slot, environment.cachePaths, { image: image.tag, stack: input.stack });
     // The mount point of each cache view has to exist in the Sandbox view: the
     // mount itself is what the Agent writes into, and the store leaves a Cache
     // path out of its changes, Checkpoints and flatten.
@@ -6356,14 +6578,12 @@ export class Factory {
     // Session state, and everything after it — with the pre-handoff history
     // left in the file and out of the model's context (`replayedEntries`).
     const entries: TranscriptEntry[] = [...transcript.existing];
-    const history: Message[] = replayedEntries(entries).map((entry) => entry.message as Message);
-    // A failed or aborted turn (a request that failed or was cut off while the
-    // Factory stopped) is recorded in the transcript for the record, but it is
-    // no turn of the conversation: pi cannot continue a conversation whose
-    // last message is an assistant failure, and the model must not be shown a
-    // half-answer it never finished. The transcript keeps the entry; the
-    // replayed history leaves it out.
-    while (history.length > 0 && isFailedTurn(history[history.length - 1] as Message)) history.pop();
+    // A failed or aborted answer is in the transcript for the record, but it is
+    // no turn of the conversation: the running Agent dropped it and made the
+    // request again, so the replayed history leaves it out as well.
+    const history: Message[] = replayedEntries(entries)
+      .map((entry) => entry.message as Message)
+      .filter((message) => !isFailedTurn(message));
     for (const call of openToolCalls(history)) {
       const message = interruptedToolResult(call);
       const interrupted = transcript.append({ source: "tool", message });
@@ -6400,9 +6620,9 @@ export class Factory {
       return identityEnv === null ? base : { ...base, ...identityEnv };
     };
     const agentToolsContainer = containerWithSecretEnv(container, execEnv);
-    // The Agent definition's allowed tools filter the generic tools; the
-    // Workflow's control tools are always offered (an illegal one is refused
-    // with a correction when it is called).
+    // The Agent definition's allowed tools filter the generic tools, never the
+    // control tools: those are the Workflow's of this Agent's Role that this run
+    // can use, and an illegal one is refused with a correction when it is called.
     const allowed = new Set(binding.allowedTools);
     // The Job tools (ticket 24) and `bash`'s `background` option act on this
     // Agent's own Jobs. They are part of every Agent's tool set — an Agent
@@ -6415,6 +6635,7 @@ export class Factory {
     });
     const genericTools = makeGenericTools({
       container: agentToolsContainer,
+      supportsImage: model.model.input.includes("image"),
       log: this.#log,
       redact: (): Redactor => new Redactor(grantedSecrets()),
       background: async (input): Promise<string> => {
@@ -6422,6 +6643,12 @@ export class Factory {
         return this.#startedJobText(job);
       },
     }).filter((tool) => allowed.has(tool.name));
+    const toolSeat: ControlToolSeat = {
+      role,
+      has: { epic: effects.epic.graph() !== null, issue: effects.issue !== null, "git-identity": running.identityId !== null },
+    };
+    const workflowTools = offeredControlTools(workflow.controlTools, toolSeat);
+    const watchTools = offeredControlTools([watchControlTool()], toolSeat);
     const tools: AgentTool[] = [
       ...jobTools,
       ...genericTools,
@@ -6429,9 +6656,8 @@ export class Factory {
       // of every Role may wait in every state, and a wait never hands anything
       // over. It is bound through the same binder, so the alone-in-turn rule is
       // the control tools' own.
-      ...bindControlTools([...workflow.controlTools, waitControlTool(), watchControlTool()], {
+      ...bindControlTools([...workflowTools, waitControlTool(), ...watchTools], {
         slot,
-        role,
         state: control,
         toolCallsInCurrentTurn: () => conversationRef.current?.toolCallsInCurrentTurn() ?? 0,
         onIllegal: ({ tool, reason }) => this.#log(`session ${sessionId}: ${slot} called ${tool} illegally: ${reason}`),
@@ -6448,6 +6674,8 @@ export class Factory {
         prepareSleep: (params) => {
           const parsed = parseWaitArgs(params);
           if (!parsed.ok) return { reason: parsed.reason };
+          const hopeless = this.#hopelessWait(running, slot, parsed.request);
+          if (hopeless !== null) return { reason: hopeless };
           control.wait = planWait(parsed.request);
           return { accepted: waitAcceptedText(parsed.request) };
         },
@@ -6457,8 +6685,8 @@ export class Factory {
         prepareSubscribe: (params) => this.#bindWatch(running, slot, params),
       }),
     ];
-    // The system prompt: the definition's body plus the Environment and the
-    // Slot's skills. A recovered Agent keeps the prompt in its transcript.
+    // The system prompt: the definition's body, then what the Factory knows of
+    // the seat, the Environment and the Slot's skills. A recovered Agent keeps the prompt in its transcript.
     const replayedPrompt = systemPromptOf(entries[0]);
     let systemPrompt: string;
     if (replayedPrompt !== null) {
@@ -6470,12 +6698,17 @@ export class Factory {
             "and the Agent has no system prompt in its transcript yet",
         );
       }
-      systemPrompt = systemPromptFor(input.definitionBody, environment, input.skillsListing);
+      systemPrompt = systemPromptFor(input.definitionBody, environment, input.skillsListing, {
+        seat: { workflow: workflow.name, slot: slotSpec, controlTools: workflowTools, allowedTools: binding.allowedTools },
+        watch: watchTools.length > 0,
+      });
     }
     const conversation = this.#runtime.open({
       slot,
       systemPrompt,
       model,
+      conversationId: agentRow.id,
+      reasoning: clampThinkingLevel(model.model, binding.reasoning),
       tools,
       // Compaction (ticket 26): the Slot's strategy and budget, asked before
       // every model request. It changes what is sent, never the transcript.
@@ -6587,11 +6820,20 @@ export class Factory {
     // the recovered binding's, so only the registered strategy is given them.
     const options = registered === null ? {} : binding.compaction.options;
     const budget = contextBudgetFor(model.model);
+    if ((this.#providers.modelMetadata(model.provider, model.modelId)?.contextWindow ?? null) === null) {
+      this.#log(
+        `session ${sessionId}: nothing says how large the context window of ${model.spec} is; assuming ` +
+          `${budget.contextWindow} tokens (set it under Providers)`,
+      );
+    }
     const spec = binding.compaction.model;
     const compactionModel =
       spec === null
         ? undefined
-        : compactionModelHandle(resolveCompactionModel(spec, { slot, env: this.#env, providers: this.#providers }));
+        : compactionModelHandle(
+            resolveCompactionModel(spec, { slot, env: this.#env, providers: this.#providers }),
+            `${agentRow.id}-compaction`,
+          );
     // Ticket 29: a strategy that restarts the Agent in a fresh context writes
     // its handoff note with the Agent's **own** model when the Slot named no
     // compaction model, and is given the Session state to put in the fresh
@@ -6600,7 +6842,10 @@ export class Factory {
     const handoff = registered?.handoff === true;
     const agentModel =
       handoff && spec === null
-        ? compactionModelHandle(resolveCompactionModel(model.spec, { slot, env: this.#env, providers: this.#providers }))
+        ? compactionModelHandle(
+            resolveCompactionModel(model.spec, { slot, env: this.#env, providers: this.#providers }),
+            `${agentRow.id}-compaction`,
+          )
         : undefined;
     const sessionState = handoff
       ? (): string => this.#handoffState(sessionId, slot, agentRow.role as AgentRole, agentRow.id)
@@ -6876,20 +7121,17 @@ export class Factory {
         const notice = this.#pendingJobNotice(running, agent.slot);
         if (notice === null) break;
         this.#log(`session ${sessionId}: delivering the completion message of ${notice.id} to ${agent.slot}`);
-        const noticeOutcome = await agent.conversation.send(this.#jobNoticeText(notice), {
-          purpose: "job-completed",
-          jobId: notice.id,
-        });
-        this.#checkStopped(running);
-        this.#checkOutcome(agent, noticeOutcome);
+        await this.#converseToTurnEnd(running, agent, () =>
+          agent.conversation.send(this.#jobNoticeText(notice), { purpose: "job-completed", jobId: notice.id }),
+        );
       }
-      const outcome = await agent.conversation.send(humanMessageText(message.text, message.origin), {
-        purpose: "human",
-        source: "operator",
-        humanMessageId: message.id,
-      });
-      this.#checkStopped(running);
-      this.#checkOutcome(agent, outcome);
+      await this.#converseToTurnEnd(running, agent, () =>
+        agent.conversation.send(humanMessageText(message.text, message.origin), {
+          purpose: "human",
+          source: "operator",
+          humanMessageId: message.id,
+        }),
+      );
     } finally {
       running.active = null;
       state.handoff = null;
@@ -6901,6 +7143,20 @@ export class Factory {
         this.#store.setAgentStatus(sessionId, agent.slot, "idle");
       }
       this.#setAgentIdle(running, agent, true);
+    }
+  }
+
+  /** `#converse`, carrying on past the request cap until the Agent ends its turn or is stuck. */
+  async #converseToTurnEnd(running: RunningSession, agent: AgentRun, run: () => Promise<RunOutcome>): Promise<void> {
+    let outcome = await this.#converse(running, agent, run);
+    let requests = outcome.turns;
+    while (outcome.reason === "request-cap") {
+      if (requests >= this.#maxPhaseRequests) {
+        await this.#pauseUntilResumed(running, agent, "agent_stuck", tooManyRequests(agent.slot, requests));
+        requests = 0;
+      }
+      outcome = await this.#converse(running, agent, () => agent.conversation.continue());
+      requests += outcome.turns;
     }
   }
 
@@ -6932,8 +7188,9 @@ export class Factory {
       sandbox.openNotes(notesName);
       running.notes.add(notesName);
     }
-    const overlay = sandbox.openOverlay({ label: "operator message" });
     await agent.container.remove();
+    const overlay = sandbox.openOverlay({ label: "operator message" });
+    running.caches?.showStack(agent.slot, overlay.stack);
     // A read-only Slot keeps its read-only view for the turn: the Operator's
     // message never turns an orchestrator into a writer.
     this.#pointSandboxAt(agent, overlay.view, agent.environment, agent.spec.overlay === "read-only");
@@ -6991,7 +7248,10 @@ export class Factory {
     // What the loop does first: the opening message, a nudge, or continuing
     // the conversation the transcript already holds.
     let step: PhaseStep;
-    let nudges = inspection.nudges;
+    // Where the count of nudges starts: a resume after a pause for a stuck
+    // Agent gives it a fresh set of them.
+    let nudgesFrom = 0;
+    let requests = 0;
     if (inspection.next === "continue") {
       step = { kind: "continue" };
     } else if (inspection.next === "wait") {
@@ -7000,13 +7260,15 @@ export class Factory {
       // tool — it is never nudged for it.
       step = { kind: "resume-wait" };
     } else if (inspection.next === "nudge") {
-      if (nudges >= MAX_NUDGES) {
-        throw new Error(
-          `${agent.slot} ended ${nudges + 1} turns without calling a control tool (legal control tools: ${legal.join(", ")})`,
-        );
-      }
+      // An Agent that had used up its nudges was paused for the Operator. The
+      // pause gate still holds it if the Session was not resumed.
+      if (inspection.nudges >= MAX_NUDGES) nudgesFrom = agent.entries.length;
       this.#log(`session ${running.id}: nudging ${agent.slot} (its turn ended without a control tool)`);
-      step = { kind: "send", text: nudgeMessage(status, legal), purpose: "nudge" };
+      step = this.#boundaryStep(running, agent) ?? {
+        kind: "send",
+        text: nudgeMessage(status, legal),
+        purpose: "nudge",
+      };
     } else {
       step = { kind: "send", text: spec.opening(), purpose };
     }
@@ -7053,19 +7315,20 @@ export class Factory {
           step = await this.#putToWait(running, agent, step.wait, spec);
           continue;
         }
-        const outcome =
-          step.kind === "continue"
-            ? await agent.conversation.continue()
-            : await agent.conversation.send(step.text, {
-                purpose: step.purpose,
-                ...(step.humanMessageId === undefined
+        const send: PhaseStep = step;
+        const outcome = await this.#converse(running, agent, () =>
+          send.kind === "continue"
+            ? agent.conversation.continue()
+            : agent.conversation.send(send.text, {
+                purpose: send.purpose,
+                ...(send.humanMessageId === undefined
                   ? {}
-                  : { source: "operator" as const, humanMessageId: step.humanMessageId }),
-                ...(step.jobId === undefined ? {} : { jobId: step.jobId }),
-                ...(step.waitWakeId === undefined ? {} : { waitWakeId: step.waitWakeId }),
-              });
-        this.#checkStopped(running);
-        this.#checkOutcome(agent, outcome);
+                  : { source: "operator" as const, humanMessageId: send.humanMessageId }),
+                ...(send.jobId === undefined ? {} : { jobId: send.jobId }),
+                ...(send.waitWakeId === undefined ? {} : { waitWakeId: send.waitWakeId }),
+              }),
+        );
+        requests += outcome.turns;
         if (state.handoff !== null) {
           recorded = state.handoff;
           break;
@@ -7095,11 +7358,31 @@ export class Factory {
           step = boundary;
           continue;
         }
-        nudges += 1;
-        if (nudges > MAX_NUDGES) {
-          throw new Error(
-            `${agent.slot} ended ${nudges} turns without calling a control tool (legal control tools: ${legal.join(", ")})`,
-          );
+        const nudges = nudgesSinceProgress(agent.entries.slice(nudgesFrom));
+        const stuck =
+          requests >= this.#maxPhaseRequests
+            ? tooManyRequests(agent.slot, requests)
+            : outcome.reason !== "request-cap" && nudges >= MAX_NUDGES
+              ? `${agent.slot} ended ${nudges + 1} turns without calling a control tool (legal control tools: ${legal.join(", ")})`
+              : null;
+        if (stuck !== null) {
+          // A Subagent's parent decides what to do about it; the Session's own
+          // Agents have nobody above them but the Operator.
+          if (spec.scopeId !== null) throw new Error(stuck);
+          await this.#pauseUntilResumed(running, agent, "agent_stuck", stuck);
+          nudgesFrom = agent.entries.length;
+          requests = 0;
+          // The Operator may have answered with a message: it goes first.
+          const owed = this.#boundaryStep(running, agent);
+          if (owed !== null) {
+            step = owed;
+            continue;
+          }
+        }
+        if (outcome.reason === "request-cap") {
+          // Cut off in the middle of its work: nothing is wrong, it carries on.
+          step = { kind: "continue" };
+          continue;
         }
         this.#log(`session ${running.id}: nudging ${agent.slot} (its turn ended without a control tool)`);
         step = { kind: "send", text: nudgeMessage(status, legal), purpose: "nudge" };

@@ -76,6 +76,7 @@ export type {
 export {
   effectiveSlot,
   MAX_NUDGES,
+  MAX_PHASE_REQUESTS,
   nudgeMessage,
   runWorkflow,
   slotOverlayFor,

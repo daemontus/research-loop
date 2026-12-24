@@ -18,7 +18,7 @@ import type { Api, Message, Model } from "@earendil-works/pi-ai";
 import type { StreamFn } from "@earendil-works/pi-agent-core";
 
 import type { CompactionProvider } from "../compaction/types.ts";
-import type { TranscriptPurpose, TranscriptSource } from "../schema.ts";
+import type { ReasoningLevel, TranscriptPurpose, TranscriptSource } from "../schema.ts";
 
 /** The model an Agent runs on, resolved from a model string. */
 export interface ResolvedModel {
@@ -102,16 +102,27 @@ export interface SendOptions {
 }
 
 /** Why a run of the loop ended. */
-export type RunStop = "stopped" | "error" | "aborted";
+export type RunStop = "stopped" | "error" | "aborted" | "request-cap";
 
 /** What one `send` did. */
 export interface RunOutcome {
-  /** `stopped` when the Agent finished its turn normally. */
+  /**
+   * `stopped` when the Agent finished its turn normally, `request-cap` when the
+   * run was cut off mid-work after its last allowed model request (`continue()`
+   * carries on from there).
+   */
   reason: RunStop;
   /** Model requests made during this run. */
   turns: number;
   /** The model or transport error, when `reason` is `error` or `aborted`. */
   error?: string;
+  /**
+   * True when the failure is not the Provider's (the Factory's own code threw
+   * during the run): retrying the model request cannot help.
+   */
+  internal?: boolean;
+  /** True when the Provider refused the request because the context did not fit its window. */
+  contextOverflow?: boolean;
 }
 
 /** What the runtime is asked about immediately before a model request. */
@@ -127,6 +138,13 @@ export interface OpenConversationOptions {
   slot: string;
   systemPrompt: string;
   model: ResolvedModel;
+  /**
+   * An opaque id that stays the same for the whole life of this conversation,
+   * restarts included: Providers route and cache prompts by it.
+   */
+  conversationId?: string;
+  /** How much the model should reason; `off` (the default) asks for none. */
+  reasoning?: ReasoningLevel;
   tools: AgentTool[];
   /**
    * Messages replayed from the Agent's durable log, to rehydrate a
@@ -175,7 +193,9 @@ export interface AgentConversation {
    * adding a message: the run picks up where it stopped — after a Factory
    * restart (ticket 04) or after a tool call that was reported as interrupted.
    * The last message of the conversation must be a Factory message or a tool
-   * result (the message the model has not answered yet).
+   * result (the message the model has not answered yet). An answer whose model
+   * request failed or was cut off is dropped first: none of its tool calls ran,
+   * so the request is simply made again.
    */
   continue(): Promise<RunOutcome>;
   /** Abort the run in progress, if any. */

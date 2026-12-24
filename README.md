@@ -229,7 +229,7 @@ nested-rootless-Podman flag. Images are tagged by the Dockerfile's content hash
 Dockerfile reuses its own; `POST /api/environments/{id}/build` streams the build log.
 Harness helpers (a static `rg`) are mounted read-only into every Container, so an image
 needs only bash and coreutils. The built-in `default` **Environment** (a small Debian
-image) is built on the first launch that needs it and reused after that. See
+image with `git` and `gh`) is built on the first launch that needs it and reused after that. See
 [`docs/v2/api.md`](docs/v2/api.md).
 
 ### Git identities, Projects and the `github` skill
@@ -433,11 +433,16 @@ stderr, and the exit code is 1.
 One command per suite:
 
 ```bash
-npm test                 # pat-a-mat (v2): builds the Dashboard, then node --test over test/*.test.ts
+npm run test:unit        # the fast loop: no Podman, no daemon, no browser (needs fuse-overlayfs)
+npm run test:e2e         # the rest: builds the Dashboard, then real daemons, Containers and Chromium
+npm test                 # both of the above in one run
 cd v1 && npm install && npm test    # frozen v1: 229 tests
 ```
 
-`npm test` at the root runs Node's own test runner over the TypeScript tests. The
+The scripts run Node's own test runner over the TypeScript tests (`scripts/v2/run-tests.ts`;
+add `--list` to see a group's files). A test file belongs to `test:e2e` when it starts a
+daemon, names Podman or drives a browser, and to `test:unit` otherwise; CI runs the two as
+separate jobs. The
 end-to-end tests start a real `pat-a-mat serve` on a free port with a temporary data
 directory, run real rootless Podman **Containers**, and use pi-ai's faux provider — no
 real LLM, no API keys. The run's global setup (`test/global-setup.ts`) builds the three

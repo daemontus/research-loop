@@ -671,7 +671,7 @@ test("an issue that can never start (a cycle, an outside blocker) is refused by 
   assert.match(opening, /Issues that can never start in this run: #2, #3, #5\./);
 });
 
-test("a blocker whose pull request is still open is refused by name; an epic whose orchestrator submits leaves the open pull requests to the human", async (t) => {
+test("a blocker whose pull request is still open is refused by name, and so is a result handed over while an issue worker still waits", async (t) => {
   const h = await harness(t, {
     issues: [
       { number: 1, title: "Store the commits", labels: ["epic/m3-github"] },
@@ -699,9 +699,21 @@ test("a blocker whose pull request is still open is refused by name; an epic who
             },
           ],
         },
+        // Refused: #1's worker is still running. Its outcome ends this wait.
+        { toolCalls: [{ name: "wait", arguments: { for: ["child_finished"] } }] },
+        {
+          toolCalls: [
+            { name: "submit_result", arguments: { summary: "A was merged", report: "Issue #1 was merged; #2 can start in a new run." } },
+          ],
+        },
       ],
       reviewer: [reviewerAccepts()],
-      "sa-1.worker": [accepted("Store the commits", "Store the commits."), watchPr(1), waitForMerge],
+      "sa-1.worker": [
+        accepted("Store the commits", "Store the commits."),
+        watchPr(1),
+        waitForMerge,
+        finish("Store the commits merged", `Pull request ${prUrl(1)} was merged.`),
+      ],
       "sa-1.reviewer": [reviewerAccepts()],
     },
   });
@@ -717,6 +729,27 @@ test("a blocker whose pull request is still open is refused by name; an epic who
   // The Operator asks the orchestrator whether #2 can go; the pull request is
   // still open, so the Factory refuses it.
   h.factory.sendHumanMessage(session.id, "orchestrator", "Can issue #2 start now?");
+  const early = await waitFor(
+    "the early result to be refused",
+    async () =>
+      (h.transcripts(session.id)["orchestrator"] ?? []).find(
+        (entry) => entry.role === "toolResult" && isError(entry) && /^Correction: sa-1 is still running/.test(textOf(entry)),
+      ) ?? null,
+    { timeoutMs: 120_000 },
+  );
+  assert.match(textOf(early), /wait \{ "for": \["child_finished"\] \}/);
+  assert.equal(h.factory.getSession(session.id).status, "orchestrator_working", "nothing was handed over");
+  assert.equal(h.bindings(session.id).find((entry) => entry.id === binding.id)?.state, "open");
+  h.events.emit(
+    githubEvent({
+      kind: "merged",
+      id: "merged",
+      bindingId: binding.id,
+      sessionId: session.id,
+      agent: "sa-1.worker",
+      url: prUrl(1),
+    }),
+  );
   const done = await waitFor(
     "the epic Session to complete",
     async () => {
@@ -733,21 +766,10 @@ test("a blocker whose pull request is still open is refused by name; an epic who
     refusals.some((text) => /is still open\. The human merges pull requests — the Factory never does/.test(text)),
     `the still-open blocker was refused by name: ${JSON.stringify(refusals)}`,
   );
-  // The pull request is left for the human: it is still bound and still open,
-  // and nothing merged it.
-  const after = h.bindings(session.id).find((entry) => entry.id === binding.id);
-  assert.equal(after?.state, "open", "the pull request is still open, for the human to merge");
-  // The Session is over, so the issue worker that was still waiting for the
-  // merge was stopped with it: its record keeps the state it was in, and the
-  // Binding stays open for the human (nothing wakes a finished Session again).
   assert.deepEqual(
     done.subagents.map((subagent) => `${subagent.id}:${subagent.status}`),
-    ["sa-1:issue_pull_request"],
-    "the waiting issue worker was stopped with the Session, its record as it was",
-  );
-  assert.deepEqual(
-    done.agents.map((agent) => `${agent.slot}:${agent.status}`),
-    ["orchestrator:done", "reviewer:done"],
+    ["sa-1:completed"],
+    "no issue worker was stopped half-way",
   );
   assert.deepEqual(
     h.api.requests.filter((request) => request.method !== "GET"),
@@ -763,10 +785,13 @@ test("an issue another Session's Agent is bound to is refused by name: at most o
       { number: 2, title: "Show the commits", labels: ["epic/m3-github"] },
     ],
   });
-  // Another Session (a one-shot one) whose worker took issue #2 first.
+  // Another Session (a one-shot one) whose worker took issue #2 first and still works on it.
   const other = writeScript(h.dir, "faux-other.json", {
     agents: {
-      worker: [{ toolCalls: [{ name: "submit_result", arguments: { summary: "done", report: "done" } }] }],
+      worker: [
+        { toolCalls: [{ name: "wait", arguments: { for: ["human_message"] } }] },
+        { toolCalls: [{ name: "submit_result", arguments: { summary: "done", report: "done" } }] },
+      ],
       reviewer: [{ toolCalls: [{ name: "accept_result", arguments: { feedback: "ok", verification: [] } }] }],
     },
   });
@@ -779,14 +804,7 @@ test("an issue another Session's Agent is bound to is refused by name: at most o
     autoApproveFinal: true,
     source: { kind: "empty" },
   });
-  await waitFor(
-    "the other Session to finish",
-    async () => {
-      const current = h.factory.getSession(otherSession.id);
-      return current.status === "completed" ? current : null;
-    },
-    { timeoutMs: 60_000 },
-  );
+  await waitForWaiting(h, otherSession.id, "worker", 60_000);
   const bound = await h.factory.createBinding(otherSession.id, "worker", {
     github: "issue",
     ref: "https://github.com/example/project/issues/2",
@@ -989,14 +1007,14 @@ test("nothing in the code path merges a pull request: no client method, no merge
   );
   assert.match(skill, /## Agents never merge/);
   // And the Factory's own records: a merged Binding is only ever set by a
-  // GitHub event (`#onGitHubEvent`), never by the Factory merging something.
+  // GitHub event (`BindingService`), never by the Factory merging something.
   const manager = fs.readFileSync(path.join(REPO_ROOT, "src", "sessions", "manager.ts"), "utf8");
-  const mergeWrites = [...manager.matchAll(/updateBinding\([^)]*state:\s*"merged"/g)];
+  const bindings = fs.readFileSync(path.join(REPO_ROOT, "src", "github", "bindings.ts"), "utf8");
+  const mergeWrites = [...(manager + bindings).matchAll(/updateBinding\([^)]*state:\s*"merged"/g)];
   assert.equal(mergeWrites.length, 0, "no code path sets a Binding to merged by itself: a GitHub event does");
-  const onGitHubEvent = manager.slice(manager.indexOf("#onGitHubEvent(event: GitHubEvent)"));
   assert.match(
-    onGitHubEvent.slice(0, 1200),
-    /event\.kind === "merged"/,
+    bindings,
+    /event\.kind === "merged"[^{]*\{\s*this\.#store\.updateBinding\(binding\.id, \{ state: event\.kind \}\)/,
     "the merged state comes from the EventSource's merged event",
   );
 });
