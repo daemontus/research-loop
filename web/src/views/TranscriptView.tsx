@@ -26,6 +26,7 @@ import {
 } from "../api.ts";
 import { formatCostMicros, formatTokens } from "../cost.ts";
 import { useLiveRecord } from "../hooks.ts";
+import { appendEntries } from "../transcript-entries.ts";
 import { useEventView, type EventClient, type ResyncInfo } from "../events.ts";
 import { entryRoleTitle, isTerminalStatus, readMessage, skipsSessionPage } from "../format.ts";
 import { SessionControls } from "./SessionControls.tsx";
@@ -246,6 +247,8 @@ export function TranscriptView({
   const hasOlderRef = useRef(false);
   const loadedRef = useRef(false);
   const loadingOlderRef = useRef(false);
+  /** The catch-up that is running, if any. */
+  const catchingUpRef = useRef<{ again: boolean } | null>(null);
   const partialRef = useRef<PartialMessage | null>(null);
   /** Bumped on every slot change or reload so a stale response is ignored. */
   const generationRef = useRef(0);
@@ -341,44 +344,44 @@ export function TranscriptView({
       loadedRef.current = true;
       setLoading(false);
       setLoaded(true);
-      // Anything appended between the page snapshot and this point arrives as
-      // an event or was missed while loading: catch up from the cursor once.
-      let last = page.entries.at(-1)?.seq ?? 0;
-      for (;;) {
-        const extra = await fetchTranscript(token, sessionId, slot, { after: last, limit: CATCH_UP_PAGE }, signal);
-        if (generationRef.current !== generation) return;
-        if (extra.entries.length === 0) break;
-        const fresh = extra.entries.filter((entry) => entry.seq > last);
-        if (fresh.length === 0) break;
-        commitEntries([...entriesRef.current, ...fresh]);
-        last = fresh.at(-1)?.seq ?? last;
-        if (!extra.hasMore) break;
-      }
     },
     [commitEntries, sessionId, slot, token],
   );
 
-  /** After a reconnect, a dropped burst or a frame gap: read what is newer than the last entry held. */
+  /**
+   * Read what is newer than the last entry held: once the first page is shown,
+   * and after a reconnect, a dropped burst or a gap. One read runs at a time; a
+   * call made meanwhile makes it read once more.
+   */
   const catchUp = useCallback(async (): Promise<void> => {
     if (!loadedRef.current) return;
+    if (catchingUpRef.current !== null) {
+      catchingUpRef.current.again = true;
+      return;
+    }
+    const run = { again: true };
+    catchingUpRef.current = run;
     const generation = generationRef.current;
     try {
-      for (let guard = 0; guard < 400; guard += 1) {
-        const last = entriesRef.current.at(-1)?.seq ?? 0;
-        const page = await fetchTranscript(token, sessionId, slot, { after: last, limit: CATCH_UP_PAGE });
-        if (generationRef.current !== generation) return;
-        if (page.lastSeq < last) {
-          // The transcript shrank under us (a truncation): start again from its newest page.
-          await loadInitial(new AbortController().signal);
-          return;
+      while (run.again) {
+        run.again = false;
+        for (;;) {
+          const last = entriesRef.current.at(-1)?.seq ?? 0;
+          const page = await fetchTranscript(token, sessionId, slot, { after: last, limit: CATCH_UP_PAGE });
+          if (generationRef.current !== generation) return;
+          if (page.lastSeq < last) {
+            // The transcript shrank under us (a truncation): start again from its newest page.
+            await loadInitial(new AbortController().signal);
+            return;
+          }
+          commitEntries(appendEntries(entriesRef.current, page.entries));
+          if (page.entries.length === 0 || !page.hasMore) break;
         }
-        const fresh = page.entries.filter((entry) => entry.seq > last);
-        if (fresh.length === 0) return;
-        commitEntries([...entriesRef.current, ...fresh]);
-        if (!page.hasMore) return;
       }
     } catch (cause) {
-      setError(errorText(cause));
+      if (generationRef.current === generation) setError(errorText(cause));
+    } finally {
+      if (catchingUpRef.current === run) catchingUpRef.current = null;
     }
   }, [commitEntries, loadInitial, sessionId, slot, token]);
 
@@ -467,16 +470,20 @@ export function TranscriptView({
     refreshSession();
     refreshJobs(controller.signal);
     refreshCompactions(controller.signal);
-    loadInitial(controller.signal).catch((cause: unknown) => {
-      if (controller.signal.aborted) return;
-      setError(errorText(cause));
-      setLoading(false);
-    });
+    loadInitial(controller.signal)
+      // What was appended while the page loaded was not applied as an event.
+      .then(() => catchUp())
+      .catch((cause: unknown) => {
+        if (controller.signal.aborted) return;
+        setError(errorText(cause));
+        setLoading(false);
+      });
     return () => {
       controller.abort();
       generationRef.current += 1;
+      catchingUpRef.current = null;
     };
-  }, [loadInitial, refreshJobs, refreshCompactions, refreshSession]);
+  }, [catchUp, loadInitial, refreshJobs, refreshCompactions, refreshSession]);
 
   useEventView(
     events,
