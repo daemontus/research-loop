@@ -4,18 +4,20 @@ import {
   errorText,
   fetchSession,
   fetchStorage,
-  setTokenBudget,
   type Session,
   type SessionLimits,
   type SessionStorage,
   type StorageReport,
 } from "../api.ts";
 import { costLabel, formatTokens, requestsLabel, tokenBreakdown, tokensLabel } from "../cost.ts";
+import { useLiveRecord } from "../hooks.ts";
 import { useEventView, type EventClient, type ResyncInfo } from "../events.ts";
 import { formatBytes, isTerminalStatus, reviewSummary, skipsSessionPage, timeLabel } from "../format.ts";
+import { BudgetForm } from "./BudgetForm.tsx";
 import { IssueSetView } from "./IssueSetView.tsx";
 import { PlanView } from "./PlanView.tsx";
 import { SessionControls } from "./SessionControls.tsx";
+import { SessionOutcome } from "./SessionOutcome.tsx";
 import { SessionRetention } from "./SessionRetention.tsx";
 import { SubagentTree } from "./SubagentTree.tsx";
 import { TaskTree } from "./TaskTree.tsx";
@@ -67,71 +69,24 @@ function limitValue(value: number | null): string {
   return value === null ? "unlimited" : String(value);
 }
 
-/**
- * Why the Session is blocked, in the page's words (ticket 22). The notification
- * that went out carries the exact numbers; the record itself holds the reason
- * and the usage totals, so the page states those.
- */
-function blockedNote(session: Session): string {
-  switch (session.pauseReason) {
-    case "token_budget":
-      return (
-        `Blocked: the Session reached its token budget — ${formatTokens(session.usage.tokens.total)} tokens used` +
-        `${session.tokenBudget === null ? "" : ` of ${formatTokens(session.tokenBudget)}`}. ` +
-        "Raise the budget below to let it carry on, or abort it."
-      );
-    case "review_limit":
-      return (
-        "Blocked: the reviewer rejected the work as often as this Session's maxReviewRejections limit allows, " +
-        "so the Factory paused it instead of looping again. Resume it to let the work go on, or abort it."
-      );
-    case "disk_guard":
-      return "Blocked: the disk guard paused it because free disk space fell below the threshold. Resume it once there is space again.";
-    case "provider_unavailable":
-      return (
-        `Blocked: a model request failed${session.pauseDetail === null ? "" : ` (${session.pauseDetail})`}. Check the ` +
-        "Provider's key, credit and model, then resume: the Agent repeats the request and no work is lost."
-      );
-    case "agent_stuck":
-      return (
-        `Blocked: ${session.pauseDetail ?? "an Agent stopped making progress"}. Read its transcript, send it a ` +
-        "message if it needs help, then resume."
-      );
-    default:
-      return "Blocked: the Factory paused this Session.";
-  }
-}
-
 export function SessionView({ token, sessionId, events, onOpenTranscript, onBack, onNotice }: Props): JSX.Element {
-  const [session, setSession] = useState<Session | null>(null);
+  const record = useLiveRecord<Session>();
+  const { value: session, answer, clear } = record;
   const [error, setError] = useState<string | null>(null);
-  /** The token budget the Operator is typing to raise (ticket 22); empty means no budget at all. */
-  const [budgetDraft, setBudgetDraft] = useState("");
-  const [budgetBusy, setBudgetBusy] = useState(false);
-  /**
-   * How many `session` events this page has applied. A REST answer that was
-   * asked for before an event arrived is older than the event: applying it
-   * would put the page back a step (`setTokenBudget` and a resumed run's
-   * events race exactly so).
-   */
-  const sessionEvents = useRef(0);
   /** What this Session and each of its Layers uses on disk (ticket 14), from `GET /api/storage`. */
   const [storage, setStorage] = useState<SessionStorage | null>(null);
   const storageTimer = useRef<number | null>(null);
 
   const refresh = useCallback(
     (signal?: AbortSignal) => {
-      fetchSession(token, sessionId, signal)
-        .then((result) => {
-          setSession(result);
-          setError(null);
-        })
+      answer(fetchSession(token, sessionId, signal))
+        .then(() => setError(null))
         .catch((cause: unknown) => {
           if (signal?.aborted === true) return;
           setError(errorText(cause));
         });
     },
-    [sessionId, token],
+    [answer, sessionId, token],
   );
 
   /** Fetch the Session's disk breakdown again, at most once per 200 ms. */
@@ -155,7 +110,7 @@ export function SessionView({ token, sessionId, events, onOpenTranscript, onBack
   // refetched when the Session changes.
   useEffect(() => {
     const controller = new AbortController();
-    setSession(null);
+    clear();
     setError(null);
     setStorage(null);
     refresh(controller.signal);
@@ -172,7 +127,7 @@ export function SessionView({ token, sessionId, events, onOpenTranscript, onBack
       if (storageTimer.current !== null) window.clearTimeout(storageTimer.current);
       storageTimer.current = null;
     };
-  }, [refresh, sessionId, token]);
+  }, [clear, refresh, sessionId, token]);
 
   useEventView(
     events,
@@ -184,10 +139,16 @@ export function SessionView({ token, sessionId, events, onOpenTranscript, onBack
         return;
       }
       if (event.kind !== "session" || event.session.id !== sessionId) return;
-      sessionEvents.current += 1;
-      setSession(event.session);
+      // Measuring disk use walks the Session's directory, and a running Session
+      // sends an event per model request: measure again only on a state change.
+      const moved =
+        session === null ||
+        session.status !== event.session.status ||
+        session.paused !== event.session.paused ||
+        session.archived !== event.session.archived;
+      record.event(event.session);
       setError(null);
-      scheduleStorageRefresh();
+      if (moved) scheduleStorageRefresh();
     },
     (_info: ResyncInfo) => {
       refresh();
@@ -226,10 +187,11 @@ export function SessionView({ token, sessionId, events, onOpenTranscript, onBack
               <SessionControls
                 token={token}
                 session={session}
-                onChange={(next) => setSession(next)}
+                onAnswer={answer}
                 onError={(message) => setError(message)}
               />
             )}
+            <SessionOutcome token={token} session={session} onAnswer={answer} />
             <dl className="facts">
               <dt>Workflow</dt>
               <dd>{session.workflow}</dd>
@@ -283,11 +245,6 @@ export function SessionView({ token, sessionId, events, onOpenTranscript, onBack
                 ))}
               </ul>
             </section>
-            {session.error !== null ? (
-              <p className="error" role="alert">
-                {session.error}
-              </p>
-            ) : null}
 
             <h3>Limits and budget</h3>
             <section className="limits" data-testid="session-limits">
@@ -312,60 +269,9 @@ export function SessionView({ token, sessionId, events, onOpenTranscript, onBack
                   {formatTokens(session.usage.tokens.total)} tokens used so far
                 </span>
               </p>
-              {session.paused && session.pauseReason !== null && session.pauseReason !== "operator" ? (
-                <p className="warning" role="note" data-testid="session-blocked-reason" data-reason={session.pauseReason}>
-                  {blockedNote(session)}
-                </p>
-              ) : null}
-              {!session.archived && !isTerminalStatus(session.status) ? (
-                <form
-                  className="raise-budget"
-                  onSubmit={(event) => {
-                    event.preventDefault();
-                    const trimmedBudget = budgetDraft.trim();
-                    let next: number | null = null;
-                    if (trimmedBudget !== "") {
-                      const parsed = Number(trimmedBudget);
-                      if (!Number.isInteger(parsed) || parsed < 1) {
-                        setError("The token budget must be a whole number of at least 1 token, or empty for none.");
-                        return;
-                      }
-                      next = parsed;
-                    }
-                    setBudgetBusy(true);
-                    const eventsBefore = sessionEvents.current;
-                    setTokenBudget(token, sessionId, next)
-                      .then((updated) => {
-                        // A `session` event that arrived while the request was
-                        // in flight is newer than this answer: the page keeps it.
-                        if (sessionEvents.current === eventsBefore) setSession(updated);
-                        setError(null);
-                        setBudgetDraft("");
-                      })
-                      .catch((cause: unknown) => setError(errorText(cause)))
-                      .finally(() => setBudgetBusy(false));
-                  }}
-                >
-                  <label htmlFor="raise-budget-input">Raise the token budget</label>
-                  <input
-                    id="raise-budget-input"
-                    data-testid="raise-budget-input"
-                    name="tokenBudget"
-                    type="number"
-                    min={1}
-                    placeholder="empty = no budget"
-                    value={budgetDraft}
-                    onChange={(event) => setBudgetDraft(event.target.value)}
-                  />
-                  <button type="submit" data-testid="raise-budget" disabled={budgetBusy}>
-                    {budgetBusy ? "Saving…" : "Set budget"}
-                  </button>
-                  <p className="muted">
-                    Raising the budget above the tokens the Session has used clears a token-budget block and the
-                    Session carries on. Empty removes the budget altogether.
-                  </p>
-                </form>
-              ) : null}
+              {session.archived || isTerminalStatus(session.status) || session.pauseReason === "token_budget" ? null : (
+                <BudgetForm token={token} sessionId={sessionId} onAnswer={answer} />
+              )}
             </section>
 
             <h3>Usage and cost</h3>
@@ -507,7 +413,7 @@ export function SessionView({ token, sessionId, events, onOpenTranscript, onBack
               token={token}
               session={session}
               onArchived={(next) => {
-                setSession(next);
+                record.event(next);
                 scheduleStorageRefresh();
               }}
               onRemoved={(action, tombstone) => {

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, type JSX } from "react";
 
+import { pauseAdvice, pauseLabel, pauseWhy } from "../../../src/notifications/pause-text.ts";
 import { fetchSessions, fetchStorage, fetchTombstones, type Session, type SessionStorage } from "../api.ts";
 import { costLabel, sumUsage, tokensLabel } from "../cost.ts";
 import { useEventView, type EventClient } from "../events.ts";
@@ -7,6 +8,7 @@ import { activeAgentsLabel, formatBytes, progressLabel, statusLabel, timeLabel }
 import { Problems } from "../forms/fields.tsx";
 import { LaunchForm } from "../forms/LaunchForm.tsx";
 import { useResource } from "../hooks.ts";
+import { failureLine, isBlocked } from "./SessionOutcome.tsx";
 
 interface Props {
   token: string;
@@ -192,7 +194,7 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
                   </span>
                   {session.paused ? (
                     <span className="badge status-paused" data-testid="session-paused">
-                      paused
+                      {pauseLabel(session.pauseReason)}
                     </span>
                   ) : null}
                   {session.archived ? (
@@ -205,6 +207,16 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
                     </span>
                   ) : null}
                 </div>
+                {failureLine(session) === null ? null : (
+                  <p className="error session-row-error" data-testid="session-row-error">
+                    {failureLine(session)}
+                  </p>
+                )}
+                {isBlocked(session) ? (
+                  <p className="warning session-row-error" data-testid="session-row-blocked">
+                    Blocked: {pauseWhy(session.pauseReason)}. {pauseAdvice(session.pauseReason)}
+                  </p>
+                ) : null}
                 <dl className="session-row-facts">
                   <dt>Progress</dt>
                   <dd data-testid="session-progress">{progressLabel(session)}</dd>

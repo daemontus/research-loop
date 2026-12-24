@@ -626,6 +626,15 @@ Sandbox source may copy from. There is no environment override for the grace
 period: this API (and the Settings page of the Dashboard) is the one place it
 is configured.
 
+### `POST /api/settings/test-email` — try the mail settings
+
+Sends one short email to the Operator's own address with the **stored** SMTP
+settings and waits for the mail server's answer. `200` in every case:
+`{ "status": "sent" | "failed" | "skipped", "recipients": ["you@example.com"],
+"error": null }`, where `error` says what is missing in the settings (`skipped`)
+or what the server answered (`failed`). It is not a notification: nothing is
+recorded.
+
 ### `POST /api/sessions` and `recipients` (ticket 15)
 
 `LaunchSessionRequest.recipients` is an optional array of **at most 20 plain
@@ -2630,12 +2639,16 @@ is **derived, never stored**:
   own pause is not a block and is not in the inbox. GitHub has no inbox item of
   its own: a waiting or watch-bound Agent is not a blocked Session (a `pr_ready`
   notification is an email and a browser notification, not an inbox item).
+- `failed:<sessionId>` — a **failed Session** (`kind: "session_failed"`) with the
+  start of its error, until the Operator dismisses it (which marks its
+  `session_failed` notification read) or the Session is archived, deleted or
+  purged. `dismissible: true`.
 - `notice:<noticeId>` — an **owner notice** (the disk guard's, a crash's) until
   the Operator dismisses it. `dismissible: true`.
 
 `count` is the number of items — what the Dashboard's header badge shows.
 
-**Clearing.** Because every item is derived, it clears itself when the
+**Clearing.** An approval or a blocked item clears itself when the
 condition ends: giving Final approval, aborting, deleting or purging the
 Session clears an approval item; resuming the Session clears a blocked one;
 archiving, deleting or purging clears everything about that Session (a Session
@@ -2643,10 +2656,10 @@ that is over is never an actionable item). Nothing is cached, so **no stale
 item can survive a restart**: a fresh `GET /api/inbox` after a restart lists
 exactly what needs the Operator then.
 
-- `POST /api/inbox/{id}/dismiss` — dismiss an owner notice (`notice:<id>` in
-  the path, URL-encoded). `200` `{ id, dismissed: true, dismissedAt }`;
-  dismissing twice is a no-op and keeps the first `dismissedAt`. A **derived**
-  item cannot be dismissed: `409 invalid_state` ("it clears when the Session is
+- `POST /api/inbox/{id}/dismiss` — dismiss an owner notice (`notice:<id>`) or a
+  failed Session (`failed:<sessionId>`), URL-encoded in the path. `200` `{ id, dismissed: true, dismissedAt }`;
+  dismissing twice is a no-op and keeps the first `dismissedAt`. A Final approval
+  or a blocked Session cannot be dismissed: `409 invalid_state` ("it clears when the Session is
   approved, resumed, archived, deleted or purged"). An unknown id is `404
   not_found`. `POST /api/notices/{id}/read` still works for an owner notice's
   own id.
@@ -2693,7 +2706,11 @@ that fails to start leaves none behind:
   the Session (`#/sessions/{id}`) or the inbox. A browser without the
   `Notification` API, or one that refused permission, simply shows none: real
   OS notifications are the browser's job.
-- The **Settings page** has the notification email section: the Operator's
+- **Why a Session failed or is blocked** is on every page it can open on (its
+  Session page and each transcript page), with what to do next and, for a
+  token-budget block, the budget form; the overview shows the first line.
+- The **Settings page** can send a test email and lists the notifications that
+  were not emailed, with the reason. Its notification email section has: the Operator's
   address, the Gmail preset button, the server, port, TLS mode, username, From
   address, a write-only app-password field and the "Send notification email"
   switch.

@@ -844,6 +844,13 @@ async function handleApi(
   }
 
   if (parts[1] === "settings") {
+    // POST /api/settings/test-email: try the stored mail settings on the Operator's own address.
+    if (parts.length === 3 && parts[2] === "test-email") {
+      if (method !== "POST") return methodNotAllowed(res, req, pathname);
+      validateBody(SessionControlRequest, await readJsonBody(req));
+      sendJson(res, 200, await factory.notifications.sendTestEmail());
+      return;
+    }
     if (parts.length !== 2) {
       sendApiError(res, 404, "not_found", `no API route ${method} ${pathname}`);
       return;

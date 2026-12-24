@@ -27,6 +27,7 @@ import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
+import { pauseAdvice, pauseLabel, pauseWhy } from "../src/notifications/pause-text.ts";
 import { FactoryStore } from "../src/daemon/store.ts";
 import { FactoryError } from "../src/errors.ts";
 import {
@@ -652,6 +653,69 @@ test("the needs-you inbox lists Final approvals and blocked Sessions and clears 
   assert.equal(factory.notices({ unreadOnly: true }).length, 0);
   assert.equal(factory.notices().length, 1, "the notice record stays, marked read");
   assert.equal(toNotification(store.getNotification(notice.id) ?? fail()).readAt !== null, true);
+});
+
+test("a failed Session stays in the needs-you inbox until it is dismissed, archived or gone", async (t) => {
+  const home = path.join(tempDir(t, "pat-a-mat-ntf-failed-"), "home");
+  fs.mkdirSync(home, { recursive: true });
+  const store = new FactoryStore(path.join(home, "factory.db"));
+  const factory = new Factory({ home, store, log: () => {} });
+  t.after(async () => {
+    await factory.close();
+    store.close();
+  });
+  const failed = (id: string, error: string): void => {
+    store.createSession({ id, workflow: "one-shot", prompt: `Session ${id}`, model: "faux/m1", autoApproveFinal: false, status: "worker_working" });
+    store.setSessionStatus(id, "failed", error);
+    factory.notifications.raise({ kind: "session_failed", sessionId: id, dedupeKey: `session_failed:${id}`, reason: error });
+  };
+  failed("ses_one", "the clone failed:\nfatal: repository not found");
+  failed("ses_two", "");
+  const items = factory.inbox().items;
+  assert.equal(items.length, 2);
+  const one = items.find((item) => item.sessionId === "ses_one");
+  assert.equal(one?.id, "failed:ses_one");
+  assert.equal(one?.kind, "session_failed");
+  assert.equal(one?.dismissible, true);
+  assert.match(one?.text ?? "", /failed: the clone failed: fatal: repository not found/);
+
+  assert.equal(factory.dismissInboxItem("failed:ses_one").dismissed, true);
+  assert.deepEqual(factory.inbox().items.map((item) => item.id), ["failed:ses_two"]);
+  assert.throws(() => factory.dismissInboxItem("failed:ses_nope"), /no inbox item/);
+});
+
+test("the test email goes to the Operator's address and reports how it went", async (t) => {
+  const home = path.join(tempDir(t, "pat-a-mat-ntf-test-"), "home");
+  fs.mkdirSync(home, { recursive: true });
+  const store = new FactoryStore(path.join(home, "factory.db"));
+  const transport = new RecordingMailTransport();
+  const factory = new Factory({ home, store, log: () => {}, mailTransport: transport });
+  t.after(async () => {
+    await factory.close();
+    store.close();
+  });
+  assert.equal((await factory.notifications.sendTestEmail()).status, "skipped", "no Operator address yet");
+  factory.settings.update({ smtp: { operatorEmail: "owner@example.com", from: "owner@example.com" } });
+  assert.deepEqual(await factory.notifications.sendTestEmail(), {
+    status: "sent",
+    recipients: ["owner@example.com"],
+    error: null,
+  });
+  assert.deepEqual(transport.sent.map((mail) => mail.to), [["owner@example.com"]]);
+  transport.failWith = "535 bad credentials";
+  const refused = await factory.notifications.sendTestEmail();
+  assert.equal(refused.status, "failed");
+  assert.match(refused.error ?? "", /535 bad credentials/);
+  assert.equal(factory.notificationList().length, 0, "a test email is not a notification");
+});
+
+test("every pause reason has words, an unknown one included", () => {
+  for (const reason of ["disk_guard", "review_limit", "something_new"]) {
+    assert.match(pauseLabel(reason), /^paused/);
+    assert.ok(pauseWhy(reason).length > 0);
+    assert.match(pauseAdvice(reason), /resume/i);
+  }
+  assert.equal(pauseLabel("something_new"), "paused (something new)");
 });
 
 function fail(): never {

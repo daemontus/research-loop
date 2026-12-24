@@ -33,6 +33,8 @@ test("the Dashboard registers a Git identity (token write-only), edits a Project
     agents: {
       worker: [{ toolCalls: [{ name: "submit_result", arguments: { summary: "done", report: "Done." } }] }],
       reviewer: [{ toolCalls: [{ name: "accept_result", arguments: { feedback: "fine" } }] }],
+      // The Project binds a Compaction strategy that uses a model.
+      "worker:compaction": [{ text: "nothing to summarise" }],
     },
   });
   const daemon = await startDaemonProcess({ env: { PAT_A_MAT_FAUX_SCRIPT: script } });
@@ -221,7 +223,10 @@ test("the Dashboard registers a Git identity (token write-only), edits a Project
     async () => {
       const response = await getJson(`${daemon.url}/api/sessions`, daemon.token);
       const sessions = (response.body as { sessions: unknown[] }).sessions;
-      return sessions.length === 0 ? null : sessionOf(sessions[0]);
+      if (sessions.length > 0) return sessionOf(sessions[0]);
+      const refused = page.locator('p.error[role="alert"]');
+      if ((await refused.count()) > 0) assert.fail(`the launch was refused: ${await refused.first().textContent()}`);
+      return null;
     },
     { timeoutMs: 60_000 },
   );

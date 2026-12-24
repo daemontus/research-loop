@@ -83,3 +83,34 @@ export function useAction(): Action {
   }, []);
   return { busy, error, run, fail: setError };
 }
+
+/**
+ * A record that both REST answers and live events update. An answer that was
+ * asked for before an event arrived is older than the event: applying it would
+ * put the page back a step, so `answer` drops it.
+ */
+export function useLiveRecord<T>(): {
+  value: T | null;
+  /** A live event's record: always the newest. */
+  event: (next: T) => void;
+  /** A request's record: applied unless an event arrived while it was in flight. */
+  answer: (request: Promise<T>) => Promise<void>;
+  clear: () => void;
+} {
+  const [value, setValue] = useState<T | null>(null);
+  const events = useRef(0);
+  const event = useCallback((next: T): void => {
+    events.current += 1;
+    setValue(next);
+  }, []);
+  const answer = useCallback(async (request: Promise<T>): Promise<void> => {
+    const before = events.current;
+    const next = await request;
+    if (events.current === before) setValue(next);
+  }, []);
+  const clear = useCallback((): void => {
+    events.current += 1;
+    setValue(null);
+  }, []);
+  return { value, event, answer, clear };
+}
