@@ -233,7 +233,10 @@ because the top Layer's directory entry would shadow the other's mode.
 base is not a prefix of the stack (for example after `flatten` or `archive`)
 cannot be fast-forwarded and comes back as a Conflict naming its changed
 paths. Integrating a Checkpoint that is already in the stack is `applied` and
-changes nothing.
+changes nothing. When paths are left out, the stack holds a filtered copy (or
+nothing) instead of the Checkpoint; `integratedAs` on the Checkpoint's record
+says which, so the next round's Checkpoint, whose base names the first one, and
+a replay after a restart both find it.
 
 **Cache paths and `.gitignore`** (ADR-0003: they never take part in
 Integration): the store provides the hook — `exclude: (path) => boolean` keeps
@@ -274,8 +277,8 @@ can reach a Layer:
 
 - The Factory mounts a per-Agent `fuse-overlayfs` **cache view** at each Cache
   path inside the Agent's Container (see
-  `src/sessions/caches.ts`): lower = the Session's shared cache directory,
-  upper = that Agent's own cache upper. The cache directories are under
+  `src/sessions/caches.ts`): lower = the Session's newest fitting **generation**
+  (below), upper = that Agent's own cache upper. The cache directories are under
   `<data dir>/sessions/<sessionId>/caches/` — **outside** the Sandbox store, so
   `usage()` never counts them and no copy, Checkpoint or export ever sees them.
 - A bind mount needs a mount point, so the Factory creates the mount point
@@ -296,9 +299,37 @@ contain nothing of it, and `integrate` never conflicts over it. The measured
 behaviour is asserted in `test/environments-cache.test.ts` (four levels: the
 cache views, the store, a live Session, and a crash with a cache view mounted).
 
+**Generations.** When an Agent's Checkpoints are integrated, its cache upper is
+moved to `caches/shared/gen-<n>/` and becomes the top lower directory of the
+Agents that start later, so the second Subagent does not build everything again.
+A directory never changes once it is a lower one, and no two Agents' output is
+ever mixed: a generation is the exact list of directories one accepted Agent
+saw. Build tools trust mtimes, so a generation is used only where output cannot
+look newer than a source it was not built from:
+
+- An Agent's cache is promoted only when the Sandbox ends up exactly as that
+  Agent saw it: no path left out, no Conflict, and nothing integrated beside it.
+  Of a parallel batch, that is the first Subagent.
+- A generation serves only a view whose stack starts with the stack it was
+  promoted with, and only an Agent with the same image.
+- When a Session has Cache paths, a Checkpoint that was overtaken by another is
+  integrated with fresh mtimes (`integrateAsync(…, { freshTimes: true })`).
+- An Agent whose view moves on to another stack (a read-only Slot between two
+  phases) loses what it built itself. A reviewer keeps it between review rounds.
+- An Agent with a running Job keeps its cache to itself.
+
+More than 10 directories are merged into a new one off the event loop; the old
+ones may still be mounted, so they stay until the Session ends. Generations
+are never shared between Sessions: what an Agent downloads or builds could then
+reach a Session whose work nobody accepted it for. That is also why there is no
+package download cache per Environment. To have downloads reused within a
+Session, declare their directory a Cache path (e.g. `CARGO_HOME` in
+`/sandbox/.cargo`, Cache path `/sandbox/.cargo/registry`).
+
 The crash sweep also owns the cache directories: every Agent's cache view,
 upper and work directory is removed at recovery whether the Session is resumed
-or not (a cache belongs to the Agent that wrote it, never to a later run), and
+or not (a cache that was not promoted belongs to the Agent that wrote it, never
+to a later run), and
 a Session that is not resumed loses its shared caches too
 (`cleanupSessionCaches` in `src/sandbox/orphans.ts`).
 

@@ -186,14 +186,22 @@ export const STORE_WORK = {
     return { plan, ruleError };
   },
 
-  /** Copy the kept paths of a Checkpoint into a new Layer tree. */
+  /** Copy the kept paths of a Checkpoint into a new Layer tree; `touch` gives the files the current mtime. */
   filterLayer(
     source: string,
     tree: string,
     paths: readonly string[],
     layerId: string,
+    touch: boolean,
   ): { opaqueDirs: string[]; manifest: Manifest } {
     const copied = copyLayerPaths(source, tree, paths, layerId);
+    if (touch) {
+      const now = new Date();
+      for (const rel of paths) {
+        const file = path.join(tree, rel);
+        if (fs.lstatSync(file, { throwIfNoEntry: false })?.isFile() === true) fs.utimesSync(file, now, now);
+      }
+    }
     return { opaqueDirs: copied.opaqueDirs, manifest: manifestOf(tree) };
   },
 
@@ -213,6 +221,21 @@ export const STORE_WORK = {
       unmountView(view);
     }
     return { entries, changes: detectChanges(tree, [], derived), manifest: manifestOf(tree) };
+  },
+
+  /** Copy what a stack of directories (bottom first) shows into one plain tree. */
+  mergeTrees(trees: readonly string[], tmpDir: string, tree: string): void {
+    const view = path.join(tmpDir, "view");
+    try {
+      mountView(trees, path.join(tmpDir, "upper"), path.join(tmpDir, "work"), view);
+      try {
+        copyMergedView(view, tree);
+      } finally {
+        unmountView(view);
+      }
+    } finally {
+      removeTree(tmpDir);
+    }
   },
 
   remove(dirs: readonly string[]): void {

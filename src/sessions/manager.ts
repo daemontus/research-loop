@@ -5616,6 +5616,7 @@ export class Factory {
             // The Slot's persistent Overlay view; a scratch or review Slot's
             // Container is pointed at the phase's view before its turn.
             sandboxHost: overlay === undefined ? path.join(root, "views", "pending") : overlay.view,
+            stack: overlay?.stack ?? null,
             ...(notesHost === undefined ? {} : { notesHost }),
             definitionBody: this.#definitionBody(binding.definition),
             skillsListing: slotSkillListing(binding, bindings, sessionSkills),
@@ -5985,8 +5986,12 @@ export class Factory {
         `the ${scope.workflow.name} Workflow asked to integrate the Slot ${JSON.stringify(slotId)}, which has no persistent Overlay`,
       );
     }
+    const caches = running.caches;
+    // Whether the Sandbox ends up as exactly what this Agent saw, build output included.
+    let asIs = overlay.checkpoints.length > 0;
     for (const checkpointId of overlay.checkpoints) {
-      const result = await sandbox.integrateAsync(checkpointId);
+      const result = await sandbox.integrateAsync(checkpointId, { freshTimes: caches !== null && !caches.empty });
+      asIs &&= result.status === "applied" && result.asIs;
       if (result.status === "conflict") {
         if (scope.id === null) {
           throw new Error(
@@ -6011,6 +6016,17 @@ export class Factory {
           if (record.integration === "none") record.integration = "applied";
         });
       }
+    }
+    const agent = scope.agents.get(slotId);
+    if (!asIs || agent === undefined || caches === null || caches.empty) return;
+    // The accepted Agent's Cache paths serve the Agents after it. A Job still
+    // writing there keeps them its own.
+    if (this.#hasLiveJobs(sessionId, agent.slot)) return;
+    try {
+      await agent.container.remove();
+      await caches.promote(agent.slot, sandbox.stack());
+    } catch (error) {
+      this.#log(`session ${sessionId}: could not share the Cache paths of ${agent.slot}: ${errorMessage(error)}`);
     }
   }
 
@@ -6736,6 +6752,7 @@ export class Factory {
           prompt: brief,
           data: scope.data,
           sandboxHost: overlay === undefined ? path.join(root, "views", "pending") : overlay.view,
+          stack: overlay?.stack ?? null,
           ...(notesHost === undefined ? {} : { notesHost }),
           definitionBody: this.#definitionBody(slotRun.binding.definition),
           skillsListing: slotSkillListing(slotRun.binding, bindings, sessionSkills),
@@ -6941,6 +6958,8 @@ export class Factory {
     const notesName = request.notes === undefined ? undefined : scopedNameOf(scope.id, request.notes);
     const review = sandbox.openReviewView(checkpointId, notesName === undefined ? {} : { notes: notesName });
     await agent.container.remove();
+    // The next round's Checkpoint holds only work done after this round.
+    running.caches?.showStack(agent.slot, review.stack, { grows: true });
     this.#pointSandboxAt(agent, review.view, agent.environment);
     return {
       release: async (): Promise<void> => {
@@ -6966,8 +6985,10 @@ export class Factory {
   ): Promise<{ release: () => Promise<void> }> {
     const sandbox = running.store;
     if (sandbox === null) throw new Error(`the Session ${running.id} has no Sandbox store open`);
-    const overlay = sandbox.openOverlay(options);
+    // Both views in one go: the stack must not move on between them.
     await agent.container.remove();
+    const overlay = sandbox.openOverlay(options);
+    running.caches?.showStack(agent.slot, overlay.stack);
     this.#pointSandboxAt(agent, overlay.view, agent.environment, readOnly);
     return {
       release: async (): Promise<void> => {
@@ -7175,6 +7196,8 @@ export class Factory {
       prompt: string;
       data: unknown;
       sandboxHost: string;
+      /** The Layers `sandboxHost` shows; null when each phase opens its own view. */
+      stack: readonly string[] | null;
       notesHost?: string;
       definitionBody: string | null;
       skillsListing: readonly SkillListing[];
@@ -7196,7 +7219,7 @@ export class Factory {
     const agentDir = path.join(this.#home, "sessions", sessionId, "agents", slot);
     fs.mkdirSync(agentDir, { recursive: true, mode: 0o700 });
     // This Agent's own Cache path views, over the Session's shared caches.
-    const agentCaches = caches.openAgent(slot, environment.cachePaths);
+    const agentCaches = caches.openAgent(slot, environment.cachePaths, { image: image.tag, stack: input.stack });
     // The mount point of each cache view has to exist in the Sandbox view: the
     // mount itself is what the Agent writes into, and the store leaves a Cache
     // path out of its changes, Checkpoints and flatten.
@@ -7886,8 +7909,9 @@ export class Factory {
       sandbox.openNotes(notesName);
       running.notes.add(notesName);
     }
-    const overlay = sandbox.openOverlay({ label: "operator message" });
     await agent.container.remove();
+    const overlay = sandbox.openOverlay({ label: "operator message" });
+    running.caches?.showStack(agent.slot, overlay.stack);
     // A read-only Slot keeps its read-only view for the turn: the Operator's
     // message never turns an orchestrator into a writer.
     this.#pointSandboxAt(agent, overlay.view, agent.environment, agent.spec.overlay === "read-only");
