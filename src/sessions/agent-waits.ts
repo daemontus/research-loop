@@ -152,6 +152,9 @@ export class AgentWaits {
    * a wait that names nothing possible is refused.
    */
   hopelessWait(running: RunningSession, slot: string, request: WaitRequest): string | null {
+    // What already happened ends the wait at once, also when its source (a
+    // Binding, a Subagent) is over by now.
+    if (this.pendingWaitWake(running, slot) !== null) return null;
     const possible = (kind: WaitEventKind): boolean => {
       switch (kind) {
         case "timer":
@@ -163,7 +166,7 @@ export class AgentWaits {
             this.#host.pendingJobNotice(running, slot) !== null
           );
         case "child_finished":
-          return running.background.size > 0 || this.pendingWaitWake(running, slot) !== null;
+          return running.background.size > 0;
         default:
           return this.#store
             .listBindings({ sessionId: running.id })
