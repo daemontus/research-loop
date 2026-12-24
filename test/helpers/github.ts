@@ -36,7 +36,6 @@ import http from "node:http";
 import os from "node:os";
 import path from "node:path";
 
-import { REPO_ROOT } from "./daemon.ts";
 import { podman } from "./podman.ts";
 
 /** The image the test Environment builds on: Debian with git in it. */
@@ -823,67 +822,3 @@ export async function startFakeGitHub(options: {
 // ---------------------------------------------------------------------------
 // Recorded GitHub API responses (ticket 31's polling tests)
 // ---------------------------------------------------------------------------
-
-/** Where the recorded GitHub API responses live: one JSON file per endpoint answer. */
-export const GITHUB_FIXTURES_DIR = path.join(REPO_ROOT, "test", "fixtures", "github");
-
-/** One recorded API response. */
-export interface RecordedResponse {
-  status?: number;
-  headers?: Record<string, string>;
-  body: unknown;
-}
-
-/** One request the recorded API served. */
-export interface RecordedRequest {
-  method: string;
-  path: string;
-  query: URLSearchParams;
-  url: string;
-  authorization: string | null;
-}
-
-/** Load one recorded GitHub API answer (`test/fixtures/github/<name>.json`). */
-export function githubFixture(name: string): unknown {
-  const file = path.join(GITHUB_FIXTURES_DIR, `${name}.json`);
-  return JSON.parse(fs.readFileSync(file, "utf8")) as unknown;
-}
-
-/** A recorded response for one path, with the fixtures' JSON as its body. */
-export function recorded(body: unknown, extra: Omit<RecordedResponse, "body"> = {}): RecordedResponse {
-  return { ...extra, body };
-}
-
-/**
- * A scripted `fetch` that answers from recorded GitHub API responses and never
- * opens a socket: the polling `EventSource` is driven against **recorded API
- * responses** (ticket 31) by handing it a `GitHubApiClient` built with this
- * fetch. Anything the script does not answer is a `404`.
- */
-export function recordedGitHub(handler: (request: RecordedRequest) => RecordedResponse | null): {
-  fetch: typeof fetch;
-  requests: RecordedRequest[];
-} {
-  const requests: RecordedRequest[] = [];
-  const fakeFetch = async (input: string | URL | Request, init?: RequestInit): Promise<Response> => {
-    const raw = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
-    const url = new URL(raw);
-    const headers = new Headers(init?.headers);
-    const request: RecordedRequest = {
-      method: init?.method ?? "GET",
-      path: url.pathname,
-      query: url.searchParams,
-      url: raw,
-      authorization: headers.get("authorization"),
-    };
-    requests.push(request);
-    const answer = handler(request);
-    const status = answer?.status ?? (answer === null ? 404 : 200);
-    const body = answer === null ? { message: "Not Found" } : answer.body;
-    return new Response(JSON.stringify(body), {
-      status,
-      headers: { "Content-Type": "application/json", ...(answer?.headers ?? {}) },
-    });
-  };
-  return { fetch: fakeFetch as typeof fetch, requests };
-}

@@ -106,9 +106,8 @@ who decides whether it is a command, and what a comment can cause at most once.
 - Nested Agent keys work as they are: a mention on an issue an epic run owns
   finds the issue Binding and passes the message to its worker (`sa-N.worker`).
 - Nothing here contacts GitHub in a test: the fake `EventSource`, the loopback
-  fake GitHub API (which now accepts and records the reply's POST) and the
-  recorded API responses in `test/fixtures/github/` cover both the poller and
-  the Factory.
+  fake GitHub API (which now accepts and records the reply's POST) and a scripted
+  GitHub in memory cover both the poller and the Factory.
 
 ## Amendment: a mention is stored first, and worked on until it is settled
 

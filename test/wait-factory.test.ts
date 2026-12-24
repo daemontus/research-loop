@@ -19,13 +19,11 @@
  */
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import os from "node:os";
 import path from "node:path";
 import { test } from "node:test";
 
-import type { ContainerRuntime } from "../src/container/types.ts";
 import { FactoryStore } from "../src/daemon/store.ts";
-import { FAUX_SCRIPT_ENV, FAUX_TRACE_ENV } from "../src/models/faux.ts";
+import { FAUX_SCRIPT_ENV } from "../src/models/faux.ts";
 import { EventBus, WAIT_EVENT_KINDS, newWaitId } from "../src/sessions/bus.ts";
 import { bindControlTools, newControlState } from "../src/sessions/control-tools.ts";
 import { systemPromptFor, waitingSection } from "../src/sessions/environment-prompt.ts";
@@ -41,10 +39,10 @@ import {
   waitControlTool,
   waitDescription,
 } from "../src/sessions/wait.ts";
-import type { AgentRole, Environment, TranscriptEntry } from "../src/schema.ts";
+import type { Environment, TranscriptEntry } from "../src/schema.ts";
 import type { Message } from "@earendil-works/pi-ai";
 import { removeTestHome, waitFor } from "./helpers/daemon.ts";
-import { fakeRuntime, harness, oneShotScript, tempDir, textOf, transcriptLines, waitForAgentStatus } from "./helpers/factory.ts";
+import { fakeRuntime, harness, tempDir, textOf, transcriptLines, waitForAgentStatus } from "./helpers/factory.ts";
 import { readTrace } from "./helpers/session.ts";
 
 const ENVIRONMENT: Environment = {

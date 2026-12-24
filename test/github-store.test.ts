@@ -11,7 +11,9 @@ import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 
 import { FactoryStore, MIGRATIONS, SCHEMA_VERSION } from "../src/daemon/store.ts";
+import { BindingService } from "../src/github/bindings.ts";
 import { newRepositoryCursor, type BindingCursor } from "../src/github/diff.ts";
+import type { WatchTarget } from "../src/github/event-source.ts";
 import { mentionEvent } from "../src/github/fake-event-source.ts";
 
 function tempDir(t: { after: (fn: () => void) => void }): string {
@@ -154,4 +156,38 @@ test("a version 26 database keeps its Bindings and mentions, and frees what a fi
   assert.equal(store.getMention("comment:1")?.action, "started");
   assert.equal(store.getMention("comment:2")?.action, "failed", "its text was never stored, so it cannot be taken up");
   assert.deepEqual(store.listUnsettledMentions(), []);
+});
+
+test("a pull request watched as a draft is announced once, when it is ready for review", (t) => {
+  const store = openStore(t);
+  const { id } = bind(store, "bnd_1", "ses_a");
+  const raised: string[] = [];
+  const unused = {} as never;
+  const bindings = new BindingService({
+    store,
+    github: unused,
+    identities: unused,
+    projects: unused,
+    secrets: unused,
+    publish: () => {},
+    notify: (input) => raised.push(`${input.kind} ${input.dedupeKey}`),
+    log: () => {},
+  });
+  const target = { bindingId: id } as WatchTarget;
+  const look = (draft: boolean): void =>
+    bindings.observe(target, {
+      state: "open",
+      finishedAt: null,
+      draft,
+      title: "Fix the parser",
+      comments: [],
+      reviewComments: [],
+      reviews: [],
+      ci: null,
+    });
+  look(true);
+  assert.deepEqual(raised, []);
+  assert.equal(store.getBinding(id)?.title, "Fix the parser");
+  look(false);
+  assert.deepEqual(raised, ["pr_ready pr_ready:ses_a:7"]);
 });

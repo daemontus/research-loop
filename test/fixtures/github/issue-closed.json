@@ -1,9 +1,0 @@
-{
-  "number": 8,
-  "title": "Crash on empty input",
-  "body": "Run the tool with no arguments and it crashes.",
-  "state": "closed",
-  "labels": [{ "name": "bug" }],
-  "user": { "login": "octocat" },
-  "html_url": "https://github.com/example/project/issues/8"
-}

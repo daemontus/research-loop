@@ -6597,11 +6597,6 @@ of it. The handle is the **Project's** identity login, not the Session's own.
   from an **issue**; on a pull request with no Binding it does nothing (a
   mention on a pull request that *has* a Binding reaches its Agent as a
   message).
-- **A draft pull request becoming ready**: `pr_ready` is raised when the
-  Binding or a poll **observes** the pull request open and not a draft; a
-  `watch` made while it was a draft raises nothing until then, and nothing today
-  watches for the draft flag to change on an existing Binding (the poller's
-  `observe` callback is the seam that would).
 - **A webhook `EventSource`, or a GitHub App identity**: v2 polls (ADR-0004);
   the `EventSource` interface is what a later implementation replaces.
 - **Live GitHub events on the WebSocket**: no `github.*` event kind is
