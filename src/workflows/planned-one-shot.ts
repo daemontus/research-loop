@@ -57,7 +57,8 @@ import {
   taskById,
   type PlanOperation,
 } from "./plan.ts";
-import { requiredChanges, type OpeningMessage, type WorkflowDefinition } from "./index.ts";
+import { changesRequestedText, requiredChanges, type OpeningMessage, type WorkflowDefinition } from "./index.ts";
+import { requiredList, withReplaced } from "./review-loop.ts";
 import {
   afterAcceptance,
   deliverState,
@@ -132,11 +133,11 @@ export const PLANNED_ONE_SHOT_CONTROL_TOOLS: readonly ControlToolSpec[] = [
     label: "Add Plan Tasks",
     description:
       "Append one or more tasks to the Plan, in the order they will be carried out. Call it as many times as you " +
-      `like while the Plan is being collected, then finish with ${SUBMIT_PLAN}. Task ids must be unique in the Plan ` +
-      "and a Plan holds at most 20 tasks that are not done.",
+      `like while the Plan is being collected, then finish with ${SUBMIT_PLAN}. A task with the id of one already in ` +
+      "the Plan replaces it where it stands. A Plan holds at most 20 tasks that are not done.",
     roles: ["worker"],
     parameters: Type.Object({
-      tasks: Type.Array(PlanTaskInputSchema, { description: "the tasks to append, in order" }),
+      tasks: Type.Array(PlanTaskInputSchema, { description: "the tasks to append or replace, in order" }),
     }),
     accepted: `The tasks were added to the Plan. Add more with ${ADD_PLAN_TASKS}, or finish with ${SUBMIT_PLAN}.`,
   },
@@ -278,16 +279,6 @@ function textOf(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
 }
 
-/** The `required` list of a review handoff, as a Markdown list; `""` when empty. */
-function requiredList(value: unknown): string {
-  if (!Array.isArray(value)) return "";
-  const items = value
-    .map((item) => (typeof item === "string" ? item.trim() : ""))
-    .filter((item) => item !== "")
-    .map((item) => `- ${item}`);
-  return items.join("\n");
-}
-
 /** The artifacts list of a submission, as one line. */
 function artifactsList(value: unknown): string {
   if (!Array.isArray(value)) return "(none given)";
@@ -364,30 +355,20 @@ export function planCollectingMessage(plan: Plan): string {
     "",
     renderPlan(plan),
     "",
-    `Add more tasks with ${ADD_PLAN_TASKS}, or finish with ${SUBMIT_PLAN}. (${BEGIN_PLAN} starts the Plan over and ` +
-      "discards its tasks.)",
+    `Add more tasks with ${ADD_PLAN_TASKS}, or finish with ${SUBMIT_PLAN}. (A task with the id of one already here ` +
+      `replaces it; ${BEGIN_PLAN} starts the Plan over and discards its tasks.)`,
   ].join("\n");
 }
 
 /** The message that sends the Plan back with the reviewer's required changes. */
 export function planChangesRequestedMessage(plan: Plan | null, handoff: Handoff): string {
-  const feedback = textOf(handoff.params.feedback);
-  const required = requiredList(handoff.params.required);
-  return [
-    "The reviewer requested changes to your Plan.",
-    "",
-    "## Feedback",
-    feedback === "" ? "(no feedback given)" : feedback,
-    "",
-    "## Required changes",
-    required === "" ? "- (none listed)" : required,
-    "",
+  return changesRequestedText("The reviewer requested changes to your Plan.", handoff, [
     "## The Plan as it stands",
     plan === null ? "(no Plan yet)" : renderPlan(plan),
     "",
-    `Revise it: ${ADD_PLAN_TASKS} appends tasks, ${BEGIN_PLAN} starts the Plan over, and ${SUBMIT_PLAN} hands the ` +
+    `Revise it: ${ADD_PLAN_TASKS} appends tasks or replaces the one with the same id, ${BEGIN_PLAN} starts the Plan over, and ${SUBMIT_PLAN} hands the ` +
       "revised Plan to the reviewer again.",
-  ].join("\n");
+  ]);
 }
 
 /** The message that gives the reviewer the task and the Plan the worker submitted. */
@@ -447,22 +428,11 @@ export function workerTaskMessage(data: PlannedOneShotData, prompt: string): str
         finish,
       ].join("\n");
     case "task-changes": {
-      const handoff = data.taskChanges as Handoff;
-      const feedback = textOf(handoff.params.feedback);
-      const required = requiredList(handoff.params.required);
-      return [
-        `The reviewer requested changes to task ${task.id}.`,
-        "",
-        "## Feedback",
-        feedback === "" ? "(no feedback given)" : feedback,
-        "",
-        "## Required changes",
-        required === "" ? "- (none listed)" : required,
-        "",
+      return changesRequestedText(`The reviewer requested changes to task ${task.id}.`, data.taskChanges as Handoff, [
         taskBlock(task),
         "",
         `Fix what is required in /sandbox, then call ${COMPLETE_TASK} with the task's id "${task.id}" again.`,
-      ].join("\n");
+      ]);
     }
     case "amendment-approved":
       return [
@@ -795,12 +765,15 @@ export const PLANNED_ONE_SHOT_DEFINITION: WorkflowDefinition<PlannedOneShotData>
           const plan = data.plan as Plan;
           const checked = checkNewTasks(plan, handoff.params.tasks, ADD_PLAN_TASKS);
           if (checked.ok) {
-            plan.tasks = [...plan.tasks, ...checked.tasks.map((task) => ({ ...task, status: "pending" as const }))];
+            plan.tasks = withReplaced(
+              plan.tasks,
+              checked.tasks.map((task) => ({ ...task, status: "pending" as const })),
+            );
           }
           data.planningOpening = "collecting";
           await host.savePlan(plan);
           host.log(
-            `the worker added ${checked.ok ? checked.tasks.length : 0} task(s) to the Plan ` +
+            `the worker added or replaced ${checked.ok ? checked.tasks.length : 0} task(s) of the Plan ` +
               `(now ${plan.tasks.length}: ${plan.tasks.map((task) => task.id).join(", ")})`,
           );
           return "worker_planning";

@@ -55,7 +55,8 @@ import {
   recipeSteps,
   renderIssueSet,
 } from "./issue-set.ts";
-import { requiredChanges, type OpeningMessage, type WorkflowDefinition } from "./index.ts";
+import { changesRequestedText, requiredChanges, type OpeningMessage, type WorkflowDefinition } from "./index.ts";
+import { requiredList, withReplaced } from "./review-loop.ts";
 
 /** The planner Workflow's name. */
 export const PLANNER_WORKFLOW = "planner";
@@ -116,12 +117,12 @@ export const PLANNER_CONTROL_TOOLS: readonly ControlToolSpec[] = [
     description:
       "Append one or more issues to the set. Call it as many times as you like while the set is being collected, " +
       `then finish with ${SUBMIT_ISSUE_SET}. Every issue is a tracer-bullet slice with concrete acceptance ` +
-      "criteria; ids must be unique in the set and a set holds at most 20 issues. Name the issues of this set that " +
-      "block an issue with dependsOn — they are created before it and linked as native blocked-by edges. Nothing " +
+      "criteria; one with the id of an issue already in the set replaces it where it stands. A set holds at most 20 " +
+      "issues. Name the issues of this set that block an issue with dependsOn — they are created before it and linked as native blocked-by edges. Nothing " +
       "is created on GitHub until the reviewer approves the set.",
     roles: ["planner"],
     parameters: Type.Object({
-      issues: Type.Array(NewIssueSchema, { description: "the issues to append, in the order you want them created" }),
+      issues: Type.Array(NewIssueSchema, { description: "the issues to append or replace, in the order you want them created" }),
     }),
     accepted: `The issues were added to the set. Add more with ${ADD_ISSUES}, or finish with ${SUBMIT_ISSUE_SET}.`,
   },
@@ -192,16 +193,6 @@ function textOf(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
 }
 
-/** The `required` list of a review handoff, as a Markdown list; `""` when empty. */
-function requiredList(value: unknown): string {
-  if (!Array.isArray(value)) return "";
-  return value
-    .map((item) => (typeof item === "string" ? item.trim() : ""))
-    .filter((item) => item !== "")
-    .map((item) => `- ${item}`)
-    .join("\n");
-}
-
 /** How the planner's next visit to `planner_planning` opens. */
 type PlanningOpening = "new" | "collecting" | "changes-requested";
 
@@ -265,23 +256,14 @@ export function issueSetCollectingMessage(set: IssueSet): string {
 
 /** The message that sends the issue set back with the reviewer's required changes. */
 export function issueSetChangesRequestedMessage(set: IssueSet | null, handoff: Handoff): string {
-  const feedback = textOf(handoff.params.feedback);
-  const required = requiredList(handoff.params.required);
-  return [
-    "The reviewer requested changes to your issue set. **Nothing was created on GitHub.**",
-    "",
-    "## Feedback",
-    feedback === "" ? "(no feedback given)" : feedback,
-    "",
-    "## Required changes",
-    required === "" ? "- (none listed)" : required,
-    "",
+  return changesRequestedText("The reviewer requested changes to your issue set. **Nothing was created on GitHub.**", handoff, [
     "## The issue set as it stands",
     set === null ? "(no issue set yet)" : renderIssueSet(set),
     "",
-    `Revise it: ${BEGIN_ISSUE_SET} starts the set over at a new version, ${ADD_ISSUES} adds its issues, and ` +
+    `Revise it: ${BEGIN_ISSUE_SET} starts the set over at a new version, ${ADD_ISSUES} adds issues or ` +
+      `replaces the ones with the same id, and ` +
       `${SUBMIT_ISSUE_SET} hands the revised set to the reviewer again.`,
-  ].join("\n");
+  ]);
 }
 
 /** The message that gives the reviewer the issue set the planner submitted. */
@@ -628,15 +610,15 @@ export const PLANNER_DEFINITION: WorkflowDefinition<PlannerData> = {
           const set = data.issueSet as IssueSet;
           const checked = checkNewIssues(set, handoff.params.issues, ADD_ISSUES);
           if (checked.ok) {
-            set.issues = [
-              ...set.issues,
-              ...checked.issues.map((issue): IssueSetIssue => ({ ...issue, created: null })),
-            ];
+            set.issues = withReplaced(
+              set.issues,
+              checked.issues.map((issue): IssueSetIssue => ({ ...issue, created: null })),
+            );
           }
           data.planningOpening = "collecting";
           await host.saveIssueSet(set);
           host.log(
-            `the planner added ${checked.ok ? checked.issues.length : 0} issue(s) to the set ` +
+            `the planner added or replaced ${checked.ok ? checked.issues.length : 0} issue(s) of the set ` +
               `(now ${set.issues.length}: ${set.issues.map((issue) => issue.id).join(", ")})`,
           );
           return "planner_planning";

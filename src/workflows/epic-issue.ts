@@ -44,7 +44,7 @@ import {
   finishIssueTool,
   type DeliveryData,
 } from "./deliver.ts";
-import { requiredChanges, stringListParam, stringParam, type OpeningMessage, type WorkflowDefinition } from "./index.ts";
+import { changesRequestedText, requiredChanges, stringListParam, stringParam, type OpeningMessage, type WorkflowDefinition } from "./index.ts";
 
 /** The epic-issue Workflow's name. */
 export const EPIC_ISSUE_WORKFLOW = "epic-issue";
@@ -123,21 +123,10 @@ export function issueTaskMessage(prompt: string, issue: SessionIssue | null = nu
 
 /** The message that sends the worker back with the reviewer's required changes. */
 export function issueChangesRequestedMessage(handoff: Handoff): string {
-  const feedback = typeof handoff.params.feedback === "string" ? handoff.params.feedback : "";
-  const required = stringListParam(handoff.params.required);
-  const list = required.map((item) => `- ${item}`).join("\n");
-  return [
-    "The reviewer requested changes to your work on this issue.",
-    "",
-    "## Feedback",
-    feedback,
-    "",
-    "## Required changes",
-    list === "" ? "- (none listed)" : list,
-    "",
+  return changesRequestedText("The reviewer requested changes to your work on this issue.", handoff, [
     "Fix what is required in /sandbox (on the same branch), commit it, then call " +
       `${ISSUE_SUBMIT_RESULT} again with your updated report.`,
-  ].join("\n");
+  ]);
 }
 
 /** The message that gives the reviewer the issue and the worker's submission. */

@@ -335,8 +335,8 @@ test("the planned one-shot Workflow: a Plan in three chunks, approval, two tasks
   ]);
   assert.deepEqual(recorded.logs, [
     "the worker began a Plan: Ship the notes",
-    "the worker added 1 task(s) to the Plan (now 1: t1)",
-    "the worker added 1 task(s) to the Plan (now 2: t1, t2)",
+    "the worker added or replaced 1 task(s) of the Plan (now 1: t1)",
+    "the worker added or replaced 1 task(s) of the Plan (now 2: t1, t2)",
     "the worker submitted the Plan (2 tasks)",
     "the reviewer approved the Plan (2 tasks: t1, t2; the worker starts on t1)",
     "the worker completed task t1; froze Checkpoint L0001",
@@ -555,6 +555,26 @@ test("review rejections are counted per reviewed item, and start again when it i
   ]);
 });
 
+test("a task of a Plan sent back is replaced where it stands, without starting the Plan over", async () => {
+  const handoffs: Record<string, Handoff> = {
+    "worker_planning:worker:1": handoff(BEGIN_PLAN, { title: "Ship", summary: "Two tasks." }),
+    "worker_planning:worker:2": handoff(ADD_PLAN_TASKS, { tasks: [T1, T2] }),
+    "worker_planning:worker:3": handoff(SUBMIT_PLAN, {}),
+    "reviewer_plan_review:reviewer:1": handoff(REQUEST_PLAN_CHANGES, { feedback: "vague", required: ["say more in t1"] }),
+    "worker_planning:worker:4": handoff(ADD_PLAN_TASKS, {
+      tasks: [{ ...T1, title: "Say more" }, { ...T2, id: "t3" }],
+    }),
+  };
+  const recorded = fakeHost({ handoffs });
+  await assert.rejects(runWorkflow(PLANNED_ONE_SHOT_DEFINITION as WorkflowDefinition<unknown>, recorded.host), /no handoff/);
+  const plan = recorded.plans.at(-1);
+  assert.deepEqual(plan?.tasks.map((task) => `${task.id} ${task.title} ${task.status}`), [
+    "t1 Say more pending",
+    `t2 ${T2.title} pending`,
+    `t3 ${T2.title} pending`,
+  ]);
+});
+
 test("a recovery replay asks for the same phases and rebuilds the same Plan", async () => {
   const handoffs = happyPathHandoffs();
   const first = fakeHost({ handoffs });
@@ -668,14 +688,13 @@ test("a chunk of tasks is checked: ids, fields, duplicates and the task limit", 
   const draft = dataWith(planOf([{ id: "t1", status: "pending" }]));
   // No tasks at all.
   assert.equal(check("worker_planning", ADD_PLAN_TASKS, { tasks: [] }, draft), "add_plan_tasks needs at least one task.");
-  // A duplicate id, against the Plan and inside the chunk.
-  assert.equal(
-    check("worker_planning", ADD_PLAN_TASKS, { tasks: [{ ...T2, id: "t1" }] }, draft),
-    'the Plan already has a task with the id "t1" (or this chunk names it twice): task ids must be unique in a Plan.',
-  );
+  // The id of a task of the Plan replaces it, which never outgrows the Plan;
+  // the same id twice in one chunk is refused.
+  const full = dataWith(planOf(Array.from({ length: 20 }, (_, index) => ({ id: `x${index}`, status: "pending" as const }))));
+  assert.equal(check("worker_planning", ADD_PLAN_TASKS, { tasks: [{ ...T2, id: "x3" }] }, full), null);
   assert.equal(
     check("worker_planning", ADD_PLAN_TASKS, { tasks: [T2, { ...T2, title: "again" }] }, draft),
-    'the Plan already has a task with the id "t2" (or this chunk names it twice): task ids must be unique in a Plan.',
+    'add_plan_tasks names the task id "t2" twice: task ids must be unique in a Plan.',
   );
   // Malformed tasks.
   assert.match(

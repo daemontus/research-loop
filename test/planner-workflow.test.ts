@@ -558,11 +558,8 @@ test("the issue-set rules: a duplicate id, a blank field, an unknown dependency,
     (checkNewIssues(one, [], ADD_ISSUES) as { reason: string }).reason,
     /add_issues needs at least one issue in `issues`/,
   );
-  // A duplicate id: against the set and inside the chunk.
-  assert.match(
-    (checkNewIssues(one, [issue()], ADD_ISSUES) as { reason: string }).reason,
-    /the issue set already has an issue with the id "i1": issue ids must be unique in a set\./,
-  );
+  // The id of an issue of the set replaces it; the same id twice in one chunk is refused.
+  assert.equal(checkNewIssues(one, [issue({ title: "again" })], ADD_ISSUES).ok, true);
   assert.match(
     (checkNewIssues(one, [issue({ id: "i2" }), issue({ id: "i2" })], ADD_ISSUES) as { reason: string }).reason,
     /add_issues names the issue id "i2" twice/,
@@ -638,6 +635,11 @@ test("the issue-set rules: a duplicate id, a blank field, an unknown dependency,
   assert.equal(across.ok, false);
   assert.match((across as { reason: string }).reason, /issues "i1", "i3" are blocked by each other \(i1 is blocked by i3 is blocked by i1\)/);
 
+  // A replacement is ordered as the set would be with it: i1 no longer waits.
+  assert.equal(checkNewIssues(cyc, [issue({ id: "i1" }), issue({ id: "i3", dependsOn: ["i1"] })], ADD_ISSUES).ok, true);
+  const waiting = setOf([issue({ id: "i1" }), issue({ id: "i2", dependsOn: ["i1"] })]);
+  assert.equal(checkNewIssues(waiting, [issue({ id: "i1", dependsOn: ["i2"] })], ADD_ISSUES).ok, false);
+
   // The size limit: MAX_ISSUES issues, and one more.
   const many = Array.from({ length: MAX_ISSUES }, (_, index) => `x${index + 1}`);
   const full = setOf(many.map((id) => issue({ id })));
@@ -647,6 +649,7 @@ test("the issue-set rules: a duplicate id, a blank field, an unknown dependency,
   );
   const almost = setOf(many.slice(0, MAX_ISSUES - 1).map((id) => issue({ id })));
   assert.equal(checkNewIssues(almost, [issue({ id: "one-more" })], ADD_ISSUES).ok, true, "the last one fits");
+  assert.equal(checkNewIssues(full, [issue({ id: many[3] as string })], ADD_ISSUES).ok, true, "a replacement always fits");
 });
 
 test("dependencyOrder puts every blocker before the issues it blocks, keeps the planner's order otherwise, and names a cycle", () => {
