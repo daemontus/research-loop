@@ -106,7 +106,7 @@ test("many generations are merged into one directory, deletions included", async
 test("a Subagent starts from the build output of the one accepted before it", async (t) => {
   const dir = tempDir(t);
   const call = (name: string, args: Record<string, unknown>) => ({ toolCalls: [{ name, arguments: args }] });
-  const propose = (brief: string) => call("propose_subagent", { workflow: "one-shot", brief });
+  const propose = (brief: string) => call("propose_subagent", { subagents: [{ workflow: "one-shot", brief }] });
   const submit = call("submit_result", { summary: "done", report: "Done.", artifacts: [] });
   const accept = call("accept_result", { feedback: "good", verification: ["looked"] });
   const look = call("bash", { command: "echo [$(ls -A /sandbox/target)]" });
