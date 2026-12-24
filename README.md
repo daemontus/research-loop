@@ -34,6 +34,9 @@ repository root.
 
 ## Requirements
 
+- **Linux.** The daemon mounts every **Agent**'s view of the **Sandbox** on the host it runs
+  on. From a Mac, run it on a Linux host or in a Linux virtual machine and open the
+  Dashboard remotely; Podman for macOS alone is not enough.
 - **Node.js 22.18 or newer** (developed and tested on Node 26). The daemon is strict
   TypeScript that Node runs directly by stripping types — there is no build step and no
   bundler for it.
@@ -131,9 +134,8 @@ A fresh data directory has nothing configured, so the Dashboard opens the **setu
 (`#/setup`) instead of the overview. It walks through the four things a **Factory** needs:
 
 1. **Podman** — the Factory checks the host and lists every failure with what to do about
-   it (installing Podman per distro or `podman machine init`/`start` on macOS, subordinate
-   id ranges, `/dev/fuse` and `fuse-overlayfs`, the rootless storage directory). A failure
-   does not block anything: retry the check, or finish setup and fix it before the first
+   it (a host that is not Linux, installing Podman per distro, subordinate id ranges,
+   `/dev/fuse` and `fuse-overlayfs`, the rootless storage directory). A failure does not block anything: retry the check, or finish setup and fix it before the first
    Session.
 2. **The first Provider** — a catalog Provider and its API key. The key is write-only: it
    goes to the owner-only secrets file and the page only ever shows it masked.
