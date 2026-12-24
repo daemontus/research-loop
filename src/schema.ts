@@ -670,6 +670,16 @@ export const ResolvedCompactionBinding = Type.Object(
 );
 export type ResolvedCompactionBinding = Static<typeof ResolvedCompactionBinding>;
 
+/** How much a model is asked to reason before it answers; a model that has no such level gets the nearest it has. */
+export const REASONING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
+export type ReasoningLevel = (typeof REASONING_LEVELS)[number];
+export const ReasoningLevel = Type.Unsafe<ReasoningLevel>(
+  Type.Union(
+    REASONING_LEVELS.map((level) => Type.Literal(level)),
+    { $id: "ReasoningLevel" },
+  ),
+);
+
 /** One Slot binding as resolved at launch: what the Agent actually runs with (persisted on the Session). */
 export const ResolvedSlotBinding = Type.Object(
   {
@@ -686,6 +696,7 @@ export const ResolvedSlotBinding = Type.Object(
       description: "the generic tools the Slot's definition allows; the Workflow's control tools are added by the engine",
     }),
     compaction: ResolvedCompactionBinding,
+    reasoning: ReasoningLevel,
   },
   { $id: "ResolvedSlotBinding", additionalProperties: false },
 );
@@ -728,6 +739,7 @@ export const TierSlotBinding = Type.Object(
         description: "replaces the inherited skills for this Slot (the Session's launch skills are not added back)",
       }),
     ),
+    reasoning: Type.Optional(ReasoningLevel),
   },
   { $id: "TierSlotBinding", additionalProperties: false },
 );
@@ -1244,6 +1256,9 @@ export const AgentDefinition = Type.Object(
     environment: Type.Union([Type.String(), Type.Null()], {
       description: "optional default Environment id for a Slot binding that names none",
     }),
+    reasoning: Type.Union([ReasoningLevel, Type.Null()], {
+      description: "how much its model reasons; null = the Role's default (planners and reviewers `high`, others `off`)",
+    }),
     body: Type.String({ minLength: 1, description: "the Agent's system prompt (the Markdown body of the file)" }),
     bundled: Type.Boolean({ description: "true for a definition pat-a-mat ships; a bundled definition can be edited and reset but not deleted" }),
     createdAt: Type.String({ format: "date-time" }),
@@ -1285,6 +1300,7 @@ export const CreateAgentDefinitionRequest = Type.Object(
     allowedTools: Type.Optional(Type.Array(Type.String(), { maxItems: 20 })),
     model: Type.Optional(Type.Union([Type.String({ minLength: 1 }), Type.Null()])),
     environment: Type.Optional(Type.Union([Type.String({ minLength: 1, maxLength: 100 }), Type.Null()])),
+    reasoning: Type.Optional(Type.Union([ReasoningLevel, Type.Null()])),
     body: Type.String({ minLength: 1, maxLength: 200_000 }),
   },
   { $id: "CreateAgentDefinitionRequest", additionalProperties: false },
@@ -1300,6 +1316,7 @@ export const UpdateAgentDefinitionRequest = Type.Object(
     allowedTools: Type.Optional(Type.Array(Type.String(), { maxItems: 20 })),
     model: Type.Optional(Type.Union([Type.String({ minLength: 1 }), Type.Null()])),
     environment: Type.Optional(Type.Union([Type.String({ minLength: 1, maxLength: 100 }), Type.Null()])),
+    reasoning: Type.Optional(Type.Union([ReasoningLevel, Type.Null()])),
     body: Type.String({ minLength: 1, maxLength: 200_000 }),
   },
   { $id: "UpdateAgentDefinitionRequest", additionalProperties: false },
@@ -1326,6 +1343,7 @@ export const SlotBinding = Type.Object(
       }),
     ),
     compaction: Type.Optional(CompactionBinding),
+    reasoning: Type.Optional(ReasoningLevel),
   },
   { $id: "SlotBinding", additionalProperties: false },
 );
@@ -3593,10 +3611,6 @@ export const RequestBudget = Type.Object(
   { $id: "RequestBudget", additionalProperties: false },
 );
 export type RequestBudget = Static<typeof RequestBudget>;
-
-/** How much a model is asked to reason before it answers. */
-export const REASONING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
-export type ReasoningLevel = (typeof REASONING_LEVELS)[number];
 
 /**
  * Adaptive backoff on 429 and usage-limit errors: the delay doubles with every

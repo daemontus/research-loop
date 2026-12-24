@@ -55,6 +55,8 @@ import {
   type AgentRole,
   type CreateAgentDefinitionRequest,
   type UpdateAgentDefinitionRequest,
+  REASONING_LEVELS,
+  type ReasoningLevel,
 } from "../schema.ts";
 import { isValidSkillName } from "../skills/skill-files.ts";
 import { BUNDLED_AGENT_DEFINITIONS, type BundledAgentDefinition } from "./bundled.ts";
@@ -99,6 +101,18 @@ function invalidDefinition(id: string, detail: string): FactoryError {
   return new FactoryError(400, "invalid_agent_definition", `${fileLabel(id)}: ${detail}`);
 }
 
+/**
+ * How much the model of each Role reasons unless its definition or binding says
+ * otherwise. Planning and reviewing are short and decide what everything else
+ * costs; a worker makes hundreds of requests that mostly run tools.
+ */
+export const DEFAULT_REASONING: Readonly<Record<AgentRole, ReasoningLevel>> = {
+  planner: "high",
+  reviewer: "high",
+  orchestrator: "off",
+  worker: "off",
+};
+
 /** What a parsed definition file holds, before the service adds timestamps and the bundled flag. */
 export interface ParsedAgentDefinition {
   id: string;
@@ -108,10 +122,12 @@ export interface ParsedAgentDefinition {
   allowedTools: string[];
   model: string | null;
   environment: string | null;
+  /** How much its model reasons; null for the Role's default. */
+  reasoning: ReasoningLevel | null;
   body: string;
 }
 
-const KNOWN_KEYS = ["name", "role", "skills", "allowedTools", "model", "environment"] as const;
+const KNOWN_KEYS = ["name", "role", "skills", "allowedTools", "model", "environment", "reasoning"] as const;
 type FrontmatterKey = (typeof KNOWN_KEYS)[number];
 
 /** One frontmatter value as the strict parser reads it. */
@@ -328,7 +344,17 @@ export function parseAgentDefinitionText(
     }
   }
 
-  return { id, name, role: role as AgentRole, skills, allowedTools, model, environment, body };
+  const reasoningEntry = scalar("reasoning");
+  let reasoning: ReasoningLevel | null = null;
+  if (reasoningEntry !== null && reasoningEntry.value.trim() !== "") {
+    const value = reasoningEntry.value.trim();
+    if (!(REASONING_LEVELS as readonly string[]).includes(value)) {
+      throw where(`line ${reasoningEntry.line}: ${JSON.stringify(value)} is not one of ${REASONING_LEVELS.join(", ")}`);
+    }
+    reasoning = value as ReasoningLevel;
+  }
+
+  return { id, name, role: role as AgentRole, skills, allowedTools, model, environment, reasoning, body };
 }
 
 /** Render a definition file: canonical frontmatter, a blank line, the body. */
@@ -339,6 +365,7 @@ export function renderAgentDefinitionText(definition: {
   allowedTools: readonly string[];
   model: string | null;
   environment: string | null;
+  reasoning?: ReasoningLevel | null;
   body: string;
 }): string {
   const lines: string[] = ["---", `name: ${definition.name}`, `role: ${definition.role}`];
@@ -356,6 +383,9 @@ export function renderAgentDefinitionText(definition: {
   }
   if (definition.model !== null) lines.push(`model: ${definition.model}`);
   if (definition.environment !== null) lines.push(`environment: ${definition.environment}`);
+  if (definition.reasoning !== undefined && definition.reasoning !== null) {
+    lines.push(`reasoning: ${definition.reasoning}`);
+  }
   lines.push("---", "", definition.body.trim(), "");
   return lines.join("\n");
 }
@@ -627,7 +657,11 @@ export class AgentDefinitionService {
     if (body.length > MAX_AGENT_DEFINITION_BODY_LENGTH) {
       throw new FactoryError(400, "invalid_request", `the definition body is too long (at most ${MAX_AGENT_DEFINITION_BODY_LENGTH} characters)`);
     }
-    return { id: "", name, role: input.role, skills, allowedTools, model, environment, body };
+    const reasoning = input.reasoning ?? null;
+    if (reasoning !== null && !REASONING_LEVELS.includes(reasoning)) {
+      throw new FactoryError(400, "invalid_request", `reasoning must be one of ${REASONING_LEVELS.join(", ")}`);
+    }
+    return { id: "", name, role: input.role, skills, allowedTools, model, environment, reasoning, body };
   }
 
   #write(id: string, fields: ParsedAgentDefinition, verb: string): void {
@@ -680,6 +714,7 @@ export class AgentDefinitionService {
       allowedTools: parsed.allowedTools,
       model: parsed.model,
       environment: parsed.environment,
+      reasoning: parsed.reasoning,
       body: parsed.body,
       bundled: this.isBundled(id),
       createdAt: created,

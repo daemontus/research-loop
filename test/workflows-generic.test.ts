@@ -367,7 +367,7 @@ test("the probe Workflow runs through the Factory: an illegal control tool is co
   const nudges = checker.filter((entry) => entry.role === "user" && entry.purpose === "nudge");
   assert.equal(nudges.length, 1);
   assert.match(textOf(nudges[0] as TranscriptEntry), /state: checker_checking/);
-  assert.match(textOf(nudges[0] as TranscriptEntry), /Call exactly one control tool now: check_ok\./);
+  assert.match(textOf(nudges[0] as TranscriptEntry), /call check_ok, as the only tool call in its turn/);
   const checked = checker.find(
     (entry) => entry.role === "toolResult" && (entry.message as { toolName?: string }).toolName === "check_ok",
   );

@@ -153,7 +153,7 @@ upload and no Container.
 
 The `Session` records the **resolved bindings** in Slot order
 (`Session.bindings`: `slot`, `role`, `definition`, `model`, `environment`,
-`image`, `skills`, `allowedTools`). `Session.environment` and `Session.image`
+`image`, `skills`, `allowedTools`, `reasoning`). `Session.environment` and `Session.image`
 are the first Slot's (the `environment` and `image` the Session always
 reported); each Agent's own `model` is its Slot's effective model.
 
@@ -2922,6 +2922,7 @@ allowedTools:
   - read_file
 model: faux/m1
 environment: rust
+reasoning: high
 ---
 
 You are the reviewer Agent ...
@@ -2940,6 +2941,11 @@ You are the reviewer Agent ...
   Environment that is not there is the same `400` it would be from the launch
   itself (`provider_not_configured`, `unsupported_model`, `unknown_skill`,
   `unknown_environment`, `environment_not_built`).
+
+- `reasoning` is how much the model reasons before it answers: `off`, `minimal`,
+  `low`, `medium`, `high`, `xhigh` or `max`. Without it the Role decides: `high`
+  for a planner or reviewer, `off` for a worker or orchestrator. A Slot binding's
+  `reasoning` overrides both. A model without that level gets the nearest it has.
 
 **Bundled definitions.** Five ship with pat-a-mat: `worker` (General Worker),
 `reviewer` (General Reviewer, carrying v1's advisor doctrine ported to Notes
@@ -2964,15 +2970,15 @@ is reported as a problem too.
 | Route | Answer |
 | --- | --- |
 | `GET /api/agent-definitions` | `200 { definitions: [AgentDefinition], problems: [AgentDefinitionProblem] }` — bundled ones first in bundled order, then custom by id |
-| `POST /api/agent-definitions` | body `{ id?, name, role, skills?, allowedTools?, model?, environment?, body }` → `201 AgentDefinition`; `id` is derived from `name` when absent; a taken id is `409 already_exists` |
+| `POST /api/agent-definitions` | body `{ id?, name, role, skills?, allowedTools?, model?, environment?, reasoning?, body }` → `201 AgentDefinition`; `id` is derived from `name` when absent; a taken id is `409 already_exists` |
 | `GET /api/agent-definitions/{id}` | `200 AgentDefinition`; `404 not_found`; `400 invalid_agent_definition` for a malformed file |
 | `PUT /api/agent-definitions/{id}` | full replacement of the editable fields (a bundled one included) → `200 AgentDefinition` |
 | `DELETE /api/agent-definitions/{id}` | `204`; a bundled one is `409 bundled_definition` |
 | `POST /api/agent-definitions/{id}/reset` | restores a bundled definition to the shipped text → `200 AgentDefinition`; a custom one is `400 not_bundled` |
 
 `AgentDefinition` is `{ id, name, role, skills, allowedTools, model,
-environment, body, bundled, createdAt, updatedAt }` (`model` and `environment`
-are `null` when the file sets none).
+environment, reasoning, body, bundled, createdAt, updatedAt }` (`model`,
+`environment` and `reasoning` are `null` when the file sets none).
 
 ## The planned one-shot Workflow (ticket 19)
 

@@ -375,7 +375,7 @@ test("a one-shot Session runs end to end: tools in Containers, corrections, a nu
   assert.match(textOf(reviewer[1] as TranscriptEntry), /- Artifacts: notes\.txt, docs\/plan\.md/, "the recovered artifacts reach the reviewer");
   const nudge = reviewer.filter((entry) => entry.purpose === "nudge")[0] as TranscriptEntry;
   assert.match(textOf(nudge), /You ended your turn without calling a control tool/);
-  assert.match(textOf(nudge), /Call exactly one control tool now: accept_result or request_result_changes/);
+  assert.match(textOf(nudge), /call accept_result or request_result_changes, as the only tool call in its turn/);
 
   // The reviewer works in a fresh Review view: its writes succeed inside that
   // view and are discarded with it; its Notes persist across rounds; its own

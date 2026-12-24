@@ -649,6 +649,7 @@ export class ProviderService {
       stream: (requested, context, options) =>
         openAiCompletionsStreamSimple(requested as Model<"openai-completions">, context, {
           ...options,
+          ...conversationHeader(row.baseUrl, options?.sessionId),
           apiKey: key ?? undefined,
         }),
       limits,
@@ -763,6 +764,22 @@ function withMetadata(model: Model<Api>, metadata: ModelMetadata): Model<Api> {
         ? model.cost
         : { ...model.cost, ...metadata.cost },
   };
+}
+
+/**
+ * The header OpenCode routes a conversation by, so that its requests reach the
+ * same prompt cache. pi-ai adds it for its own `opencode` Provider only; an
+ * Operator may reach the same service through a custom endpoint.
+ */
+export function conversationHeader(
+  baseUrl: string | null,
+  conversationId: string | undefined,
+): { headers?: Record<string, string> } {
+  if (baseUrl === null || conversationId === undefined) return {};
+  const host = new URL(baseUrl).hostname;
+  return host === "opencode.ai" || host.endsWith(".opencode.ai")
+    ? { headers: { "x-opencode-session": conversationId } }
+    : {};
 }
 
 /** Build the pi-ai model descriptor of a custom OpenAI-compatible endpoint's model. */

@@ -61,13 +61,14 @@ const SAMPLE = {
   allowedTools: ["bash", "read_file"],
   model: "faux/m1",
   environment: "default",
+  reasoning: "medium" as const,
   body: "You review Rust.\n\nBe strict.",
 };
 
 test("the definition parser reads what the serializer writes, flow and block lists included", () => {
   const text = renderAgentDefinitionText(SAMPLE);
   assert.match(text, /^---\nname: Rust Reviewer\nrole: reviewer\nskills:\n  - alpha\n  - beta\n/);
-  assert.match(text, /allowedTools:\n  - bash\n  - read_file\nmodel: faux\/m1\nenvironment: default\n---\n\nYou review Rust\./);
+  assert.match(text, /allowedTools:\n  - bash\n  - read_file\nmodel: faux\/m1\nenvironment: default\nreasoning: medium\n---\n\nYou review Rust\./);
   assert.deepEqual(parseAgentDefinitionText("rust-reviewer", text), { id: "rust-reviewer", ...SAMPLE });
 
   // Flow lists and quoted scalars.
@@ -89,6 +90,7 @@ test("the definition parser reads what the serializer writes, flow and block lis
   assert.deepEqual(parsed.allowedTools, []);
   assert.equal(parsed.model, null);
   assert.equal(parsed.environment, null);
+  assert.equal(parsed.reasoning, null, "the Role's default");
   assert.equal(parsed.body, "Prompt body.");
 
   // Omitted allowedTools means every generic tool.
@@ -112,6 +114,7 @@ test("a malformed definition file reports the file and the line", () => {
     ["---\nname: X\nrole: worker\nskills: [Bad Name]\n---\n\nBody.", /line 4: "Bad Name" is not a safe skill name/],
     ["---\nname: X\nrole: worker\nmodel: has space\n---\n\nBody.", /line 4: .* is not a model string/],
     ["---\nname: X\nrole: worker\nenvironment: Not_An_Id\n---\n\nBody.", /line 4: .* is not an Environment id/],
+    ["---\nname: X\nrole: worker\nreasoning: lots\n---\n\nBody.", /line 4: "lots" is not one of off, minimal/],
   ];
   for (const [text, pattern] of cases) {
     assert.throws(

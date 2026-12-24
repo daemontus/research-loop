@@ -20,6 +20,7 @@ import { Value } from "typebox/value";
 import {
   ConfigRecord,
   Plan as PlanSchema,
+  REASONING_LEVELS,
   TERMINAL_SESSION_STATUSES,
   UsageReport as UsageReportSchema,
   type BindingKind,
@@ -1744,6 +1745,10 @@ function parseBindings(raw: string | null | undefined): ResolvedSlotBindingRow[]
           model: typeof compaction?.model === "string" ? compaction.model : null,
           options: plainNumberRecord(compaction?.options),
         },
+        // A binding recorded before reasoning could be set ran without it.
+        reasoning: (REASONING_LEVELS as readonly unknown[]).includes(record.reasoning)
+          ? (record.reasoning as ResolvedSlotBinding["reasoning"])
+          : "off",
       });
     }
     return out;

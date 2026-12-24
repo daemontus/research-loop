@@ -42,7 +42,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import type { AgentTool } from "@earendil-works/pi-agent-core";
-import { normalizeContext } from "@earendil-works/pi-ai";
+import { clampThinkingLevel, normalizeContext } from "@earendil-works/pi-ai";
 import type { AssistantMessage, Message, ToolResultMessage } from "@earendil-works/pi-ai";
 
 import type {
@@ -240,7 +240,7 @@ import { NotificationService, type RaiseNotificationInput } from "../notificatio
 import type { MailTransport } from "../notifications/mail.ts";
 import { normalizeEmailRecipients } from "../notifications/recipients.ts";
 import { IdleMonitor } from "./idle.ts";
-import { AgentDefinitionService } from "../agents/definitions.ts";
+import { AgentDefinitionService, DEFAULT_REASONING } from "../agents/definitions.ts";
 import { GitIdentitiesService, type ResolvedGitIdentity } from "../github/identity.ts";
 import { ProjectsService } from "../projects/service.ts";
 import { cloneCredentialsFor } from "../github/credential-helper.ts";
@@ -834,7 +834,11 @@ function resolveCompactionModel(
  * throws, which the compaction provider treats as a failed compaction (the
  * request then goes out uncompacted).
  */
-function compactionModelHandle(resolved: ResolvedModel): {
+function compactionModelHandle(
+  resolved: ResolvedModel,
+  /** Stays the same for the Agent, so the Provider can cache what its compactions have in common. */
+  conversationId: string,
+): {
   providerId: string;
   modelId: string;
   spec: string;
@@ -853,6 +857,7 @@ function compactionModelHandle(resolved: ResolvedModel): {
         messages: [...request.messages],
       });
       const stream = await resolved.streamSimple(resolved.model, context, {
+        sessionId: conversationId,
         ...(options?.signal === undefined ? {} : { signal: options.signal }),
         ...(request.maxOutputTokens === undefined ? {} : { maxTokens: request.maxOutputTokens }),
       });
@@ -4732,6 +4737,7 @@ export class Factory {
         skills,
         allowedTools: allowedToolsFor(effectiveSlot(slot, options), slot, definition, options),
         compaction,
+        reasoning: binding?.reasoning ?? definition.reasoning ?? DEFAULT_REASONING[slot.role],
       };
       bindings.push(resolvedBinding);
       slots.set(slot.id, { binding: resolvedBinding, environment: resolved.environment, image: resolved.image });
@@ -5172,6 +5178,7 @@ export class Factory {
         allowedTools,
         // A pre-ticket-18 Session predates compaction too: its Slots truncate.
         compaction: { strategy: DEFAULT_COMPACTION_STRATEGY, model: null, options: {} },
+        reasoning: "off",
       };
     });
   }
@@ -6363,6 +6370,12 @@ export class Factory {
         // with neither truncates (ticket 26).
         compaction: sessionSlot?.compaction ??
           sessionRole?.compaction ?? { strategy: DEFAULT_COMPACTION_STRATEGY, model: null, options: {} },
+        reasoning:
+          tierBinding?.reasoning ??
+          sessionSlot?.reasoning ??
+          sessionRole?.reasoning ??
+          definition.reasoning ??
+          DEFAULT_REASONING[slot.role],
       };
       bindings.push(resolved);
       slots.set(slot.id, {
@@ -7329,6 +7342,7 @@ export class Factory {
     });
     const genericTools = makeGenericTools({
       container: agentToolsContainer,
+      supportsImage: model.model.input.includes("image"),
       log: this.#log,
       redact: (): Redactor => new Redactor(grantedSecrets()),
       background: async (input): Promise<string> => {
@@ -7400,6 +7414,8 @@ export class Factory {
       slot,
       systemPrompt,
       model,
+      conversationId: agentRow.id,
+      reasoning: clampThinkingLevel(model.model, binding.reasoning),
       tools,
       // Compaction (ticket 26): the Slot's strategy and budget, asked before
       // every model request. It changes what is sent, never the transcript.
@@ -7511,11 +7527,20 @@ export class Factory {
     // the recovered binding's, so only the registered strategy is given them.
     const options = registered === null ? {} : binding.compaction.options;
     const budget = contextBudgetFor(model.model);
+    if ((this.#providers.modelMetadata(model.provider, model.modelId)?.contextWindow ?? null) === null) {
+      this.#log(
+        `session ${sessionId}: nothing says how large the context window of ${model.spec} is; assuming ` +
+          `${budget.contextWindow} tokens (set it under Providers)`,
+      );
+    }
     const spec = binding.compaction.model;
     const compactionModel =
       spec === null
         ? undefined
-        : compactionModelHandle(resolveCompactionModel(spec, { slot, env: this.#env, providers: this.#providers }));
+        : compactionModelHandle(
+            resolveCompactionModel(spec, { slot, env: this.#env, providers: this.#providers }),
+            `${agentRow.id}-compaction`,
+          );
     // Ticket 29: a strategy that restarts the Agent in a fresh context writes
     // its handoff note with the Agent's **own** model when the Slot named no
     // compaction model, and is given the Session state to put in the fresh
@@ -7524,7 +7549,10 @@ export class Factory {
     const handoff = registered?.handoff === true;
     const agentModel =
       handoff && spec === null
-        ? compactionModelHandle(resolveCompactionModel(model.spec, { slot, env: this.#env, providers: this.#providers }))
+        ? compactionModelHandle(
+            resolveCompactionModel(model.spec, { slot, env: this.#env, providers: this.#providers }),
+            `${agentRow.id}-compaction`,
+          )
         : undefined;
     const sessionState = handoff
       ? (): string => this.#handoffState(sessionId, slot, agentRow.role as AgentRole, agentRow.id)

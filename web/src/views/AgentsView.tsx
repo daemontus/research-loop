@@ -14,11 +14,14 @@ import {
   type AgentDefinitionProblem,
   type AgentRole,
   type Environment,
+  type ReasoningLevel,
   type Skill,
 } from "../api.ts";
 import { timeLabel } from "../format.ts";
 
 const ROLES: readonly AgentRole[] = ["worker", "reviewer", "orchestrator", "planner"];
+
+const REASONING_LEVELS: readonly ReasoningLevel[] = ["off", "minimal", "low", "medium", "high", "xhigh", "max"];
 
 /** The generic tools an Agent definition's `allowedTools` may list (the Workflow adds its control tools). */
 const GENERIC_TOOLS = ["bash", "read_file", "write_file", "edit_file", "list_dir", "grep", "read_image"] as const;
@@ -38,6 +41,8 @@ interface Draft {
   allowedTools: string[];
   model: string;
   environment: string;
+  /** Empty for the Role's default. */
+  reasoning: ReasoningLevel | "";
   body: string;
   bundled: boolean;
 }
@@ -52,6 +57,7 @@ function draftOf(definition: AgentDefinition): Draft {
     allowedTools: [...definition.allowedTools],
     model: definition.model ?? "",
     environment: definition.environment ?? "",
+    reasoning: definition.reasoning ?? "",
     body: definition.body,
     bundled: definition.bundled,
   };
@@ -67,6 +73,7 @@ function emptyDraft(): Draft {
     allowedTools: [...GENERIC_TOOLS],
     model: "",
     environment: "",
+    reasoning: "",
     body: "",
     bundled: false,
   };
@@ -174,6 +181,7 @@ export function AgentsView({ token }: Props): JSX.Element {
         allowedTools: draft.allowedTools,
         model: draft.model.trim() === "" ? null : draft.model.trim(),
         environment: draft.environment.trim() === "" ? null : draft.environment.trim(),
+        reasoning: draft.reasoning === "" ? null : draft.reasoning,
         body: draft.body,
       };
       const request =
@@ -375,6 +383,20 @@ export function AgentsView({ token }: Props): JSX.Element {
               {draft.environment !== "" && !environments.some((entry) => entry.id === draft.environment) ? (
                 <option value={draft.environment}>{draft.environment}</option>
               ) : null}
+            </select>
+            <label htmlFor="agent-reasoning">Reasoning</label>
+            <select
+              id="agent-reasoning"
+              data-testid="agent-reasoning"
+              value={draft.reasoning}
+              onChange={(event) => setDraft({ ...draft, reasoning: event.target.value as ReasoningLevel | "" })}
+            >
+              <option value="">(the Role&apos;s default: high for planners and reviewers, otherwise off)</option>
+              {REASONING_LEVELS.map((level) => (
+                <option key={level} value={level}>
+                  {level}
+                </option>
+              ))}
             </select>
             <label htmlFor="agent-skills">Default skills</label>
             <p className="muted">Click a skill to toggle it: it is listed in the Slot&apos;s system prompt.</p>

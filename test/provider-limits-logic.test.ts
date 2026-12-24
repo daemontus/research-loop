@@ -31,6 +31,7 @@ import {
   retryAfterMs,
   sleep,
 } from "../src/providers/limits.ts";
+import { conversationHeader } from "../src/providers/service.ts";
 
 const MODEL = {
   id: "m1",
@@ -579,4 +580,11 @@ test("limiters are shared per Provider and follow a limits change", async () => 
   held.release();
   assert.equal(registry.has("p"), true);
   assert.deepEqual(fauxLimits().perModel, {});
+});
+
+test("a custom endpoint at OpenCode gets the header its prompt cache is found by, and no other endpoint does", () => {
+  assert.deepEqual(conversationHeader("https://opencode.ai/zen/go/v1", "agt_1"), { headers: { "x-opencode-session": "agt_1" } });
+  assert.deepEqual(conversationHeader("https://example.com/v1", "agt_1"), {});
+  assert.deepEqual(conversationHeader("https://notopencode.ai/v1", "agt_1"), {});
+  assert.deepEqual(conversationHeader("https://opencode.ai/zen/go/v1", undefined), {});
 });
