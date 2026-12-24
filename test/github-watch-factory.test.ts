@@ -603,7 +603,7 @@ test("a second Binding to the same pull request is rejected, by the tool as a Co
   assert.equal(h.factory.bindings().length, 1, "the refused POST stored nothing");
 });
 
-test("watch refuses cleanly without a Git identity, with a malformed reference and with the wrong kind", async (t) => {
+test("watch is not offered without a Git identity, and refuses a malformed reference and the wrong kind", async (t) => {
   const h = await harness(t);
   // A Session launched outside the Project: no identity, no token, no Project.
   const created = await h.launchOutside("no-identity", [
@@ -611,7 +611,7 @@ test("watch refuses cleanly without a Git identity, with a malformed reference a
     { text: "Submitting.", toolCalls: [{ name: "submit_result", arguments: { summary: "s", report: "r", artifacts: [] } }] },
   ]);
   const refusal = await waitFor(
-    "the watch without an identity to be refused",
+    "the watch without an identity to be answered",
     async () =>
       h
         .transcript(created)
@@ -623,8 +623,7 @@ test("watch refuses cleanly without a Git identity, with a malformed reference a
         ) ?? null,
     { timeoutMs: 30_000, intervalMs: 20 },
   );
-  assert.match(textOf(refusal), /^Correction: this Session has no Git identity with a token, so it cannot watch GitHub/);
-  assert.match(textOf(refusal), /Nothing changed, and the Session has not moved on\./);
+  assert.match(textOf(refusal), /^Tool watch not found/, "a Session that cannot watch is not offered the tool");
   assert.deepEqual(h.factory.bindings(), [], "no Binding was stored");
 
   // A malformed reference, and a URL of the other kind: both refused by the tool.

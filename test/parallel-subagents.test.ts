@@ -121,7 +121,7 @@ test("parseSubagentProposals reads the single form and the batch form, and refus
     assert.equal(parsed.ok, false, `expected a refusal for ${JSON.stringify(params)}`);
     return parsed.ok ? "" : parsed.reason;
   };
-  assert.match(reasonOf({}), /workflow.*brief.*subagents/s);
+  assert.match(reasonOf({}), /subagents: \[\{ workflow, brief, tier\? \}/);
   assert.match(reasonOf({ workflow: "one-shot", brief: "x", subagents: [{ workflow: "one-shot", brief: "y" }] }), /not both/);
   assert.match(reasonOf({ subagents: [] }), /list at least one Subagent/);
   assert.match(
