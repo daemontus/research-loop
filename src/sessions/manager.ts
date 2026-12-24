@@ -773,6 +773,7 @@ export class Factory {
         hopelessWait: (...args) => this.#waits.hopelessWait(...args),
         bindWatch: (...args) => this.#bindWatch(...args),
         sessionChanged: (...args) => this.#sessionChanged(...args),
+        messageWaits: (...args) => this.#phases.messageWaits(...args),
         identityExecEnv: (...args) => this.#identityExecEnv(...args),
       },
     );
@@ -1277,9 +1278,8 @@ export class Factory {
    * - an Agent parked at `awaiting_final_approval` **wakes at once**: it runs a
    *   turn with the message (a Factory message with purpose `human`, source
    *   `operator`) and the Session returns to waiting for Final approval;
-   * - an Agent in a phase gets it at its **next turn boundary**: after the turn
-   *   in progress ends and after the phase's opening message has been sent,
-   *   before any nudge;
+   * - an Agent in a phase gets it **before its next model request**: the answer
+   *   in progress and its tool calls are finished first, nothing is cut short;
    * - a **paused** Session delivers nothing until it is resumed.
    *
    * A terminal Session (`completed`, `failed` or `aborted`) takes no message:

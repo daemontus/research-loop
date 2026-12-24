@@ -50,6 +50,11 @@ export interface PhaseRunnerDeps {
   maxPhaseRequests: number;
 }
 
+/** The run ended in the middle of the Agent's work: it carries on, nothing is wrong. */
+function isCutOff(outcome: RunOutcome): boolean {
+  return outcome.reason === "request-cap" || outcome.reason === "interrupted";
+}
+
 /** Drives an Agent from the opening of a phase to its handoff. */
 export class PhaseRunner {
   readonly #store: FactoryStore;
@@ -475,16 +480,34 @@ export class PhaseRunner {
     });
   }
 
-  /** `#converse`, carrying on past the request cap until the Agent ends its turn or is stuck. */
+  /**
+   * Whether a message from a person or an event on GitHub waits for an Agent. It
+   * goes in between two steps of the Agent's work: the Agent may be going the wrong
+   * way, and its turn can last for hours. What the Agent started itself (a Job, a
+   * Subagent) waits for the end of the turn. A paused Session delivers nothing.
+   */
+  messageWaits(running: RunningSession, slot: string): boolean {
+    if (running.gate.paused) return false;
+    return (
+      this.#store.pendingHumanMessages(running.id).some((message) => message.slot === slot) ||
+      this.#store.pendingWaitWakes(running.id, slot).some((wake) => wake.kind.startsWith("github_"))
+    );
+  }
+
+  /**
+   * `#converse`, carrying on past the request cap, and with every message that
+   * arrives on the way, until the Agent ends its turn or is stuck.
+   */
   async #converseToTurnEnd(running: RunningSession, agent: AgentRun, run: () => Promise<RunOutcome>): Promise<void> {
     let outcome = await this.#converse(running, agent, run);
     let requests = outcome.turns;
-    while (outcome.reason === "request-cap") {
+    while (isCutOff(outcome)) {
       if (requests >= this.#maxPhaseRequests) {
         await this.#pauseUntilResumed(running, agent, "agent_stuck", tooManyRequests(agent.slot, requests));
         requests = 0;
       }
-      outcome = await this.#converse(running, agent, () => agent.conversation.continue());
+      const step = (outcome.reason === "interrupted" ? this.boundaryStep(running, agent) : null) ?? { kind: "continue" as const };
+      outcome = await this.#converse(running, agent, () => this.#take(agent, step));
       requests += outcome.turns;
     }
   }
@@ -680,7 +703,7 @@ export class PhaseRunner {
         const stuck =
           requests >= this.#maxPhaseRequests
             ? tooManyRequests(agent.slot, requests)
-            : outcome.reason !== "request-cap" && nudges >= MAX_NUDGES
+            : !isCutOff(outcome) && nudges >= MAX_NUDGES
               ? `${agent.slot} ended ${nudges + 1} turns without calling a control tool (legal control tools: ${legal.join(", ")})`
               : null;
         if (stuck !== null) {
@@ -698,7 +721,7 @@ export class PhaseRunner {
             continue;
           }
         }
-        if (outcome.reason === "request-cap") {
+        if (isCutOff(outcome)) {
           // Cut off in the middle of its work: nothing is wrong, it carries on.
           step = { kind: "continue" };
           continue;

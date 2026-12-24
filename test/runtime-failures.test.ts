@@ -41,7 +41,10 @@ interface Opened {
 }
 
 /** A conversation whose model answers with `script`, one entry per request. */
-function open(script: AssistantMessage[], options: { maxRequestsPerRun?: number; compaction?: boolean } = {}): Opened {
+function open(
+  script: AssistantMessage[],
+  options: { maxRequestsPerRun?: number; compaction?: boolean; interrupt?: () => boolean } = {},
+): Opened {
   const records: RecordedMessage[] = [];
   const requests: Message[][] = [];
   const compactions: CompactionRequestContext[] = [];
@@ -75,6 +78,7 @@ function open(script: AssistantMessage[], options: { maxRequestsPerRun?: number;
     systemPrompt: "You are the worker.",
     model: { spec: "faux/m1", provider: "faux", modelId: "m1", model: MODEL, streamSimple },
     tools: [echo],
+    ...(options.interrupt === undefined ? {} : { interrupt: options.interrupt }),
     onMessage: (record) => records.push(record),
     ...(options.compaction === true ? { compaction } : {}),
   });
@@ -122,4 +126,19 @@ test("the request cap says so when there is more to do, and only then", async ()
   });
   assert.deepEqual(await conversation.send("go", { purpose: "task" }), { reason: "request-cap", turns: 2 });
   assert.deepEqual(await conversation.continue(), { reason: "stopped", turns: 2 }, "the last turn ended by itself");
+});
+
+test("an interrupt ends the run after the tool calls of the current answer, and the message goes in before the next request", async () => {
+  let waiting = true;
+  const { conversation, requests, records } = open([echoCall(), echoCall(), fauxAssistantMessage("done")], {
+    interrupt: () => waiting,
+  });
+  assert.deepEqual(await conversation.send("go", { purpose: "task" }), { reason: "interrupted", turns: 1 });
+  assert.equal(records.at(-1)?.message.role, "toolResult", "the tool call was not cut off");
+  waiting = false;
+  assert.deepEqual(await conversation.send("the other way", { purpose: "human" }), { reason: "stopped", turns: 2 });
+  assert.match(JSON.stringify(requests[1]), /the other way/);
+
+  const last = open([fauxAssistantMessage("done")], { interrupt: () => true });
+  assert.equal((await last.conversation.send("go", { purpose: "task" })).reason, "stopped", "there is nothing to interrupt");
 });

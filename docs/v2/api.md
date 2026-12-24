@@ -809,13 +809,16 @@ When it is delivered:
   carried on after it. An event on a pull request or issue the Agent watches wakes
   it in the same way, unless it is the end of it.
 - An Agent in a **phase** (`worker_working`, `reviewer_reviewing`,
-  `reviewer_skill_review`) gets the message at its **next turn boundary**:
-  after the turn in progress ends and after the phase's opening message has
-  been delivered, and **before** any nudge. A human turn is not a nudge and does
+  `reviewer_skill_review`) gets the message **before its next model request**:
+  the answer in progress and its tool calls are finished first, nothing is cut
+  short, and the message goes in after them (and **before** any nudge). The same
+  holds for an event on GitHub the Agent watches. A human turn is not a nudge and does
   not count towards `MAX_NUDGES`; if the turn still ends without a legal
   control tool, the Agent is nudged as usual. A message that arrives while the
   Agent's phase ends with a control handoff stays pending for the Agent's next
-  turn (the next phase, or the wake at `awaiting_final_approval`).
+  turn (the next phase, or the wake at `awaiting_final_approval`). One long tool
+  call, such as a Subagent the Agent waits for in place, holds a message up until
+  it ends.
 - A **paused** Session delivers nothing: the message stays pending until the
   Session is resumed (`POST /api/sessions/{id}/resume`), and then follows the
   rules above.
@@ -4338,7 +4341,10 @@ carries `waitWakeId`, the id of the wake it delivers.
 **Order at a turn boundary** (`Factory.#boundaryStep`), after a turn ends and
 before the next model request: a wake the Agent is owed (oldest first) → a Job's
 own completion message (ticket 24) → a human message (ticket 12) → a nudge.
-None of the first three is a nudge or counts as one. **A wait is not entered
+None of the first three is a nudge or counts as one. A human message or a GitHub
+event does not wait for the end of the turn: it ends the run after the tool calls of
+the current answer (`PhaseRunner.messageWaits`), and the turn goes on after it; what
+else is owed goes in with it, in the same order. **A wait is not entered
 while something is already owed to the Agent**: a message that arrived while the
 Agent's turn was running is delivered first, and the Agent may wait again after
 it (`state.wait` is dropped). The replayed path reads it the same way, which is
@@ -5730,8 +5736,8 @@ bus under the kind the Agent `wait`s for:
 | `merged`, `closed` | `github_state` |
 
 A comment that arrives while the Agent is in the middle of a turn is **not
-lost**: the wake row stays pending and `#boundaryStep` delivers it at the
-Agent's next turn boundary (purpose `wait-wake`, `waitWakeId` on the entry). The
+lost**: the wake row stays pending and `boundaryStep` delivers it before the
+Agent's next model request (purpose `wait-wake`, `waitWakeId` on the entry). The
 bot's own comments and reviews (`actor` = the Session's identity login) are
 never woken for.
 
@@ -6389,7 +6395,7 @@ unclosed fence is **not a command** — nothing is started.
 | The comment | What the Factory does |
 | --- | --- |
 | a command on an issue of a Project with **no Binding**, from an allowlisted user | starts a Session through `Factory.launch` — the Project's defaults, the named Workflow, the issue and the instructions as the prompt — and binds the Session's **first Slot** to the issue (`worker` for `one-shot`, `planned-one-shot` and `epic-issue`; `orchestrator` for `multi-task`, and the worker of its delivering Subagent while there is one; `planner` for `planner`) |
-| a mention on an issue or pull request that **has a Binding**, from an allowlisted user | passed to the bound Agent as a **human message** (`origin: "github"`): it wakes a waiting Agent, reaches a working one at its next turn boundary and wakes one parked at Final approval — never a second Session, whatever the comment says |
+| a mention on an issue or pull request that **has a Binding**, from an allowlisted user | passed to the bound Agent as a **human message** (`origin: "github"`): it wakes a waiting Agent, reaches a working one before its next model request and wakes one parked at Final approval — never a second Session, whatever the comment says |
 | a mention on a bound resource, from someone **not** on the Allowlist | ticket 31's untrusted-comment rule, unchanged: the wake marks it `UNTRUSTED` and fences it |
 | a mention from someone not on the Allowlist (or under an **empty** Allowlist) on an unbound resource | never a command: nothing is started, passed on or replied to |
 | an unknown Workflow, or a command that cannot be read | never a command: nothing is started |

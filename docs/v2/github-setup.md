@@ -575,7 +575,7 @@ has **no Binding**:
 | What the comment is | What the Factory does |
 | --- | --- |
 | `@<bot> <workflow> "<instructions>"` on an unbound issue of a Project, from an allowlisted user, with a Workflow this build runs | starts a Session through the same launch the API uses (the Project's defaults, the named Workflow, the issue and the instructions as its prompt) and **binds the Session's first Agent to the issue** — `worker` for the `one-shot`, `planned-one-shot` and `epic-issue` Workflows, `orchestrator` for `multi-task`, `planner` for `planner` |
-| a mention on an issue or pull request that **has a Binding**, from an allowlisted user — in its conversation or in an **inline review comment** of the pull request | **passed to the bound Agent as a message** (a human message, so it wakes a waiting Agent and reaches a working one at its next turn boundary) — never a second Session, whatever the comment says |
+| a mention on an issue or pull request that **has a Binding**, from an allowlisted user — in its conversation or in an **inline review comment** of the pull request | **passed to the bound Agent as a message** (a human message, so it wakes a waiting Agent and reaches a working one before its next step) — never a second Session, whatever the comment says |
 | a mention on a bound resource, from someone **not** on the Allowlist | ticket 31's untrusted-comment rule is unchanged: the wake marks it `UNTRUSTED`, fenced, and not a command (an inline review comment is worded as one) |
 | a mention from someone not on the Allowlist, on an **unbound** issue | never a command: nothing is started |
 | a Workflow name that does not exist, or a command that cannot be read | never a command: nothing is started |

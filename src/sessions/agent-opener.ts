@@ -176,6 +176,7 @@ export interface AgentOpenerHost {
   hopelessWait(running: RunningSession, slot: string, request: WaitRequest): string | null;
   bindWatch(running: RunningSession, slot: string, params: Record<string, unknown>): Promise<SleepPreparation>;
   sessionChanged(sessionId: string): void;
+  messageWaits(running: RunningSession, slot: string): boolean;
   identityExecEnv(running: RunningSession): Record<string, string> | null;
 }
 
@@ -551,6 +552,9 @@ export class AgentOpener {
       onDelta: (delta) => {
         this.#events?.transcriptDelta({ sessionId, slot, ...delta });
       },
+      // A person's message, or an event on what the Agent watches, goes in
+      // before its next model request.
+      interrupt: () => this.#host.messageWaits(running, slot),
       // Every model request of the Session passes the pause gate here; the
       // Provider's limits are taken after it, inside the resolved model's
       // stream function, and released when the stream settles.

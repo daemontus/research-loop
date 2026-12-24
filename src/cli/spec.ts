@@ -238,7 +238,7 @@ export const COMMANDS: readonly CliCommandSpec[] = [
     variadic: true,
     options: [],
     notes: [
-      "The message is stored first and delivered when the Agent can take it: an Agent waiting at awaiting_final_approval wakes at once, one in a phase gets it at its next turn boundary, and a paused Session delivers nothing until it is resumed.",
+      "The message is stored first and delivered when the Agent can take it: an Agent waiting at awaiting_final_approval wakes at once, one in a phase gets it before its next model request, and a paused Session delivers nothing until it is resumed.",
       "Prints `sent <message id> to <session id>/<slot>: delivered=<yes|no>` (`delivered=no` means the message is still pending); with --json the HumanMessage record.",
     ],
     daemon: true,

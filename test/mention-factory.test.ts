@@ -1617,3 +1617,92 @@ test("a review whose inline comments name the bot is one human message with all 
   assert.equal(h.store.getMention("review:77")?.action, "routed");
   assert.equal(h.store.getMention("review_comment:5001")?.action, "routed");
 });
+
+/** Work that takes a moment: a tool call after a slow answer. */
+const slowStep = (text: string): unknown => ({
+  text,
+  delayMs: 600,
+  toolCalls: [{ name: "list_dir", arguments: { path: "." } }],
+});
+
+/** What an Agent read and answered, in order: the purpose of each message to it, the text of each answer. */
+function conversationOf(h: Harness, sessionId: string): string[] {
+  return h
+    .transcript(sessionId)
+    .filter((entry) => entry.role === "user" || entry.role === "assistant")
+    .map((entry) => (entry.role === "user" ? `[${String(entry.purpose)}]` : textOf(entry)));
+}
+
+async function waitForAnswerInProgress(h: Harness, sessionId: string, role: string, count: number): Promise<void> {
+  await waitFor(
+    `${String(count)} ${role} entries`,
+    async () => (h.transcript(sessionId).filter((entry) => entry.role === role).length === count ? true : null),
+    { timeoutMs: 15_000, intervalMs: 10 },
+  );
+}
+
+test("a plain comment, a mention and an Operator's message reach a busy Agent before its next step, not at the end of its turn", async (t) => {
+  const h = await harness(t);
+  const sessionId = await h.launch([
+    slowStep("step 1"),
+    slowStep("step 2"),
+    slowStep("step 3"),
+    slowStep("step 4"),
+    { text: "submitting", toolCalls: [{ name: "submit_result", arguments: { summary: "done", report: "Done." } }] },
+  ]);
+  const { binding } = await h.factory.createBinding(sessionId, "worker", { github: "issue", ref: ISSUE_URL });
+  await waitForAnswerInProgress(h, sessionId, "user", 1);
+  h.events.emit(
+    githubEvent({
+      kind: "comment",
+      id: "comment:1701",
+      bindingId: binding.id,
+      sessionId,
+      agent: "worker",
+      url: `${ISSUE_URL}#issuecomment-1701`,
+      actor: "octocat",
+      body: "Not that file.",
+    }),
+  );
+  await waitForAnswerInProgress(h, sessionId, "assistant", 1);
+  await waitForAnswerInProgress(h, sessionId, "user", 2);
+  emit(h, { commentId: 1702, owner: "example", repo: "project", number: 12, actor: "octocat", body: "@pat-a-mat-bot and add a test" });
+  await waitForAnswerInProgress(h, sessionId, "user", 3);
+  h.factory.sendHumanMessage(sessionId, "worker", "Keep it short.");
+  await waitFor(
+    "the Session to wait for Final approval",
+    async () => (h.store.getSession(sessionId)?.status === "awaiting_final_approval" ? true : null),
+    { timeoutMs: 30_000, intervalMs: 20 },
+  );
+  assert.deepEqual(conversationOf(h, sessionId), [
+    "[task]",
+    "step 1",
+    "[wait-wake]",
+    "step 2",
+    "[human]",
+    "step 3",
+    "[human]",
+    "step 4",
+    "submitting",
+  ]);
+});
+
+test("a second message reaches an Agent that is busy with the first one at Final approval", async (t) => {
+  const h = await harness(t);
+  const sessionId = await atFinalApproval(h, [slowStep("looking"), slowStep("still looking"), { text: "answered both" }]);
+  const before = conversationOf(h, sessionId).length;
+  h.factory.sendHumanMessage(sessionId, "worker", "Why this way?");
+  await waitFor(
+    "the first message to be read",
+    async () => (conversationOf(h, sessionId).length === before + 1 ? true : null),
+    { timeoutMs: 15_000, intervalMs: 10 },
+  );
+  h.factory.sendHumanMessage(sessionId, "worker", "And is it tested?");
+  await waitFor(
+    "the answer",
+    async () => (conversationOf(h, sessionId).at(-1) === "answered both" ? true : null),
+    { timeoutMs: 15_000, intervalMs: 20 },
+  );
+  assert.deepEqual(conversationOf(h, sessionId).slice(before), ["[human]", "looking", "[human]", "still looking", "answered both"]);
+  assert.equal(h.store.getSession(sessionId)?.status, "awaiting_final_approval");
+});

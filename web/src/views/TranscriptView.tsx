@@ -679,8 +679,8 @@ export function TranscriptView({
             <form className="human-message" onSubmit={sendHuman}>
               <label htmlFor="human-message-text">Message this Agent</label>
               <p className="muted">
-                A human message wakes the Agent when it is waiting and stops nothing: its Container starts again with
-                the same mounts when its next tool call needs one. Files survive; processes do not.
+                A busy Agent reads your message before its next step, a waiting one wakes for it. If its Container was
+                stopped, it starts again with the same mounts. Files survive; processes do not.
               </p>
               <textarea
                 id="human-message-text"

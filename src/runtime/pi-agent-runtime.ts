@@ -107,8 +107,8 @@ class PiAgentConversation implements AgentConversation {
    * handoff point.
    */
   #handoff: { messages: Message[]; priorLength: number } | null = null;
-  /** True when the run in progress was ended by the request cap with work still to do. */
-  #capped = false;
+  /** Why the run in progress was ended with work still to do, or null. */
+  #cutOff: "request-cap" | "interrupted" | null = null;
   /** True when the last request did not fit the model's context window: the next one is compacted harder. */
   #overflowed = false;
   #canCompact: boolean;
@@ -192,9 +192,11 @@ class PiAgentConversation implements AgentConversation {
         return { context: { ...request.context, messages: [...pending.messages, ...appended] } };
       },
       finishTurn: ({ message }) => {
-        if (this.#requests < this.#maxRequestsPerRun) return undefined;
         // Only a turn that called tools has more to do; any other one ends anyway.
-        this.#capped = message.content.some((block) => block.type === "toolCall");
+        if (!message.content.some((block) => block.type === "toolCall")) return undefined;
+        if (options.interrupt?.() === true) this.#cutOff = "interrupted";
+        else if (this.#requests >= this.#maxRequestsPerRun) this.#cutOff = "request-cap";
+        else return undefined;
         return { action: "end" };
       },
     });
@@ -342,7 +344,7 @@ class PiAgentConversation implements AgentConversation {
     let shrunk = false;
     let next = start;
     for (;;) {
-      this.#capped = false;
+      this.#cutOff = null;
       try {
         await next();
       } catch (error) {
@@ -360,7 +362,7 @@ class PiAgentConversation implements AgentConversation {
         return { reason: "aborted", turns: this.#requests, error: errorText(last) };
       }
       if (last?.stopReason !== "error") {
-        return { reason: this.#capped ? "request-cap" : "stopped", turns: this.#requests };
+        return { reason: this.#cutOff ?? "stopped", turns: this.#requests };
       }
       // The failed answer stays in the transcript and leaves the conversation:
       // none of its tool calls ran, so the request can be made again.

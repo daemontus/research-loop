@@ -102,14 +102,15 @@ export interface SendOptions {
 }
 
 /** Why a run of the loop ended. */
-export type RunStop = "stopped" | "error" | "aborted" | "request-cap";
+export type RunStop = "stopped" | "error" | "aborted" | "request-cap" | "interrupted";
 
 /** What one `send` did. */
 export interface RunOutcome {
   /**
    * `stopped` when the Agent finished its turn normally, `request-cap` when the
-   * run was cut off mid-work after its last allowed model request (`continue()`
-   * carries on from there).
+   * run was cut off mid-work after its last allowed model request, `interrupted`
+   * when it was cut off mid-work because `interrupt` asked for it (`continue()`
+   * carries on from there in both cases).
    */
   reason: RunStop;
   /** Model requests made during this run. */
@@ -164,6 +165,12 @@ export interface OpenConversationOptions {
    * and Provider limits (ticket 05). Throwing ends the run with an error.
    */
   beforeRequest?: (context: BeforeRequestContext, signal: AbortSignal) => Promise<void> | void;
+  /**
+   * Asked after every model answer whose tool calls are done: true ends the run
+   * there (`interrupted`), so that the caller can put a message in before the
+   * next model request.
+   */
+  interrupt?: () => boolean;
   /**
    * How the tool calls of one assistant message run. `parallel` — the default
    * since ticket 23 — starts every call of the turn before awaiting any and

@@ -581,7 +581,7 @@ export class MentionHandler implements MentionSink {
 
   /**
    * Pass an allowlisted mention to the bound Agent as a **human message**, so it
-   * reaches one that works at its next turn boundary and wakes one that waits or
+   * reaches one that works before its next model request and wakes one that waits or
    * is parked at Final approval. A Binding whose resource has ended takes none: on
    * a closed issue the mention waits, on a pull request it is refused, never
    * silently.
