@@ -3,6 +3,7 @@ import { useCallback, useEffect, useMemo, useState, type FormEvent, type JSX } f
 import {
   createProject,
   deleteProject,
+  errorText,
   fetchAgentDefinitions,
   fetchEnvironments,
   fetchGitIdentities,
@@ -15,10 +16,10 @@ import {
   type Environment,
   type GitIdentity,
   type Project,
-  type ProjectInput,
+  type CreateProjectRequest,
   type Secret,
   type Skill,
-  type SlotBindingRequest,
+  type SlotBinding,
   type WorkflowInfo,
 } from "../api.ts";
 import { timeLabel } from "../format.ts";
@@ -106,7 +107,7 @@ function draftOf(project: Project): ProjectDraft {
 }
 
 /** Turn a draft into the API request; a number that is not a positive whole number is refused here. */
-function requestOf(draft: ProjectDraft): ProjectInput {
+function requestOf(draft: ProjectDraft): CreateProjectRequest {
   const number = (label: string, text: string): number | null | undefined => {
     if (text.trim() === "") return undefined;
     if (text.trim() === "unlimited" || text.trim() === "none") return null;
@@ -116,7 +117,7 @@ function requestOf(draft: ProjectDraft): ProjectInput {
     }
     return value;
   };
-  const limits: NonNullable<ProjectInput["limits"]> = {};
+  const limits: NonNullable<CreateProjectRequest["limits"]> = {};
   const maxDepth = number("The maximum depth", draft.maxDepth);
   if (maxDepth !== undefined) limits.maxDepth = maxDepth;
   const maxActive = number("The maximum concurrent active Agents", draft.maxActive);
@@ -125,7 +126,7 @@ function requestOf(draft: ProjectDraft): ProjectInput {
   if (maxTotal !== undefined) limits.maxTotalSpawned = maxTotal;
   const maxReview = number("The maximum review rejections", draft.maxReview);
   if (maxReview !== undefined) limits.maxReviewRejections = maxReview;
-  const bindings: Record<string, SlotBindingRequest> = {};
+  const bindings: Record<string, SlotBinding> = {};
   for (const [slot, binding] of Object.entries(draft.slots)) {
     if (binding.definition === "") continue;
     bindings[slot] = {
@@ -144,7 +145,7 @@ function requestOf(draft: ProjectDraft): ProjectInput {
     ...(draft.name.trim() === "" ? {} : { name: draft.name.trim() }),
     repo: { url: draft.repoUrl.trim(), branch: draft.repoBranch.trim() === "" ? null : draft.repoBranch.trim() },
     environment: draft.environment === "" ? null : draft.environment,
-    workflow: draft.workflow === "" ? null : (draft.workflow as ProjectInput["workflow"]),
+    workflow: draft.workflow === "" ? null : (draft.workflow as CreateProjectRequest["workflow"]),
     model: draft.model.trim() === "" ? null : draft.model.trim(),
     identity: draft.identity === "" ? null : draft.identity,
     skills: draft.skills,
@@ -191,7 +192,7 @@ export function ProjectsView({ token }: Props): JSX.Element {
         })
         .catch((cause: unknown) => {
           if (signal.aborted) return;
-          setError(cause instanceof Error ? cause.message : String(cause));
+          setError(errorText(cause));
         });
     },
     [token],
@@ -261,11 +262,11 @@ export function ProjectsView({ token }: Props): JSX.Element {
       setBusy(true);
       setError(null);
       setNotice(null);
-      let input: ProjectInput;
+      let input: CreateProjectRequest;
       try {
         input = requestOf(draft);
       } catch (cause: unknown) {
-        setError(cause instanceof Error ? cause.message : String(cause));
+        setError(errorText(cause));
         setBusy(false);
         return;
       }
@@ -278,7 +279,7 @@ export function ProjectsView({ token }: Props): JSX.Element {
           setEditing(null);
           reload(editing === null ? `Created the Project ${project.id}.` : `Saved the Project ${project.id}.`);
         })
-        .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)))
+        .catch((cause: unknown) => setError(errorText(cause)))
         .finally(() => setBusy(false));
     },
     [draft, editing, reload, token],
@@ -298,7 +299,7 @@ export function ProjectsView({ token }: Props): JSX.Element {
           }
           reload(`Deleted the Project ${id}. Sessions launched in it keep their record.`);
         })
-        .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)))
+        .catch((cause: unknown) => setError(errorText(cause)))
         .finally(() => setBusy(false));
     },
     [editing, reload, token],

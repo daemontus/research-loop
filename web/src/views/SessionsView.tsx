@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type ChangeEvent, type FormEvent, type JSX } from "react";
 
 import {
+  errorText,
   fetchAgentDefinitions,
   fetchCompactionStrategies,
   fetchEnvironments,
@@ -8,8 +9,8 @@ import {
   fetchProjects,
   fetchProviders,
   fetchSecrets,
-  fetchSettings,
   fetchSessions,
+  fetchSettings,
   fetchSkills,
   fetchStorage,
   fetchTombstones,
@@ -28,10 +29,11 @@ import {
   type SessionLimitsRequest,
   type SessionStorage,
   type Skill,
-  type SlotBindingRequest,
+  type SlotBinding,
   type StorageReport,
   type Tombstone,
   type WorkflowInfo,
+  type WorkflowName,
 } from "../api.ts";
 import { costLabel, sumUsage, tokensLabel } from "../cost.ts";
 import { useEventView, type EventClient } from "../events.ts";
@@ -127,7 +129,7 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
    * the Slot-binding defaults can apply them however late the definitions
    * arrive (ticket 30).
    */
-  const projectBindings = useRef<Record<string, SlotBindingRequest>>({});
+  const projectBindings = useRef<Record<string, SlotBinding>>({});
   const [sourceKind, setSourceKind] = useState<SourceKind>("empty");
   const [cloneUrl, setCloneUrl] = useState("");
   const [cloneBranch, setCloneBranch] = useState("");
@@ -182,7 +184,7 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
         })
         .catch((cause: unknown) => {
           if (signal?.aborted === true) return;
-          setError(cause instanceof Error ? cause.message : String(cause));
+          setError(errorText(cause));
         });
     },
     [token],
@@ -382,7 +384,7 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
         const chosen = valid
           ? (prev as { definition: string }).definition
           : validWanted
-            ? (wanted as SlotBindingRequest).definition
+            ? (wanted as SlotBinding).definition
             : (definitions.find((entry) => entry.id === preferred && entry.role === slot.role)?.id ??
               definitions.find((entry) => entry.role === slot.role)?.id ??
               "");
@@ -570,7 +572,7 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
       })
       .catch((cause: unknown) => {
         setPromptFile(null);
-        setLaunchError(cause instanceof Error ? cause.message : String(cause));
+        setLaunchError(errorText(cause));
       });
   }, []);
 
@@ -647,7 +649,7 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
           }
           budget = value;
         }
-        const bindings: Record<string, SlotBindingRequest> = {};
+        const bindings: Record<string, SlotBinding> = {};
         for (const slot of selectedWorkflow?.slots ?? []) {
           const draft = slotBindings[slot.id];
           if (draft === undefined || draft.definition === "") continue;
@@ -688,7 +690,7 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
           model: trimmedModel,
           ...(projectId === "" ? {} : { project: projectId }),
           identity: identityId === "" ? null : identityId,
-          ...(selectedWorkflow === null ? {} : { workflow: selectedWorkflow.name }),
+          ...(selectedWorkflow === null ? {} : { workflow: selectedWorkflow.name as WorkflowName }),
           ...(Object.keys(bindings).length === 0 ? {} : { bindings }),
           source,
           environment: environmentId,
@@ -719,7 +721,7 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
           onOpen(session);
         })
         .catch((cause: unknown) => {
-          setLaunchError(cause instanceof Error ? cause.message : String(cause));
+          setLaunchError(errorText(cause));
         })
         .finally(() => setBusy(false));
     },

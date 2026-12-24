@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState, type JSX } from "react";
 
 import {
+  errorText,
   fetchSession,
   fetchStorage,
   setTokenBudget,
@@ -117,7 +118,7 @@ export function SessionView({ token, sessionId, events, onOpenTranscript, onBack
         })
         .catch((cause: unknown) => {
           if (signal?.aborted === true) return;
-          setError(cause instanceof Error ? cause.message : String(cause));
+          setError(errorText(cause));
         });
     },
     [sessionId, token],
@@ -331,7 +332,7 @@ export function SessionView({ token, sessionId, events, onOpenTranscript, onBack
                         setError(null);
                         setBudgetDraft("");
                       })
-                      .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)))
+                      .catch((cause: unknown) => setError(errorText(cause)))
                       .finally(() => setBudgetBusy(false));
                   }}
                 >

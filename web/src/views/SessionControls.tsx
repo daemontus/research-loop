@@ -2,6 +2,7 @@ import { useCallback, useState, type JSX } from "react";
 
 import {
   abortSession,
+  errorText,
   fetchSessionExport,
   giveFinalApproval,
   pauseSession,
@@ -43,7 +44,7 @@ export function SessionControls({ token, session, onChange, onError, className }
           onChange(result);
           onError(null);
         })
-        .catch((cause: unknown) => onError(cause instanceof Error ? cause.message : String(cause)))
+        .catch((cause: unknown) => onError(errorText(cause)))
         .finally(() => setBusy(false));
     },
     [onChange, onError, sessionId, token],
@@ -64,7 +65,7 @@ export function SessionControls({ token, session, onChange, onError, className }
         window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
         onError(null);
       })
-      .catch((cause: unknown) => onError(cause instanceof Error ? cause.message : String(cause)))
+      .catch((cause: unknown) => onError(errorText(cause)))
       .finally(() => setBusy(false));
   }, [onError, sessionId, token]);
 

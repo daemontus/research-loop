@@ -12,6 +12,7 @@ import {
 import { useVirtualizer } from "@tanstack/react-virtual";
 
 import {
+  errorText,
   fetchCompactions,
   fetchJobs,
   fetchSession,
@@ -54,10 +55,6 @@ type Row =
 interface PartialMessage {
   text: string;
   thinking: string;
-}
-
-function errorText(cause: unknown): string {
-  return cause instanceof Error ? cause.message : String(cause);
 }
 
 /** One transcript entry: who said it, which tool it was, and its content. */

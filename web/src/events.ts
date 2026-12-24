@@ -16,7 +16,7 @@
  */
 import { useEffect, useRef } from "react";
 
-import type { EventServerFrame, EventView, FactoryEvent } from "./api.ts";
+import type { EventServerMessage, EventView, FactoryEvent } from "./api.ts";
 
 /** How the page's live connection is doing, for the status indicator. */
 export type ConnectionStatus = "connecting" | "live" | "reconnecting";
@@ -200,9 +200,9 @@ export class EventClient {
   }
 
   #onFrame(text: string): void {
-    let frame: EventServerFrame;
+    let frame: EventServerMessage;
     try {
-      frame = JSON.parse(text) as EventServerFrame;
+      frame = JSON.parse(text) as EventServerMessage;
     } catch {
       return;
     }

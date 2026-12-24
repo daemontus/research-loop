@@ -4,6 +4,7 @@ import {
   buildEnvironment,
   createEnvironment,
   deleteEnvironment,
+  errorText,
   fetchEnvironments,
   updateEnvironment,
   type Environment,
@@ -80,7 +81,7 @@ export function EnvironmentsView({ token }: Props): JSX.Element {
         })
         .catch((cause: unknown) => {
           if (signal.aborted) return;
-          setError(cause instanceof Error ? cause.message : String(cause));
+          setError(errorText(cause));
         });
     },
     [token],
@@ -153,7 +154,7 @@ export function EnvironmentsView({ token }: Props): JSX.Element {
           load(controller.signal);
         })
         .catch((cause: unknown) => {
-          setError(cause instanceof Error ? cause.message : String(cause));
+          setError(errorText(cause));
         })
         .finally(() => setBusy(false));
     },
@@ -175,7 +176,7 @@ export function EnvironmentsView({ token }: Props): JSX.Element {
         load(controller.signal);
       })
       .catch((cause: unknown) => {
-        setError(cause instanceof Error ? cause.message : String(cause));
+        setError(errorText(cause));
       })
       .finally(() => setBusy(false));
   }, [draft.id, load, token]);
@@ -199,7 +200,7 @@ export function EnvironmentsView({ token }: Props): JSX.Element {
         load(reload.signal);
       })
       .catch((cause: unknown) => {
-        setError(cause instanceof Error ? cause.message : String(cause));
+        setError(errorText(cause));
       })
       .finally(() => setBuilding(false));
   }, [draft.id, force, load, token]);
