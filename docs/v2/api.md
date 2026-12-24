@@ -5195,6 +5195,15 @@ launch leaves out takes the Project's default:
 | `tokenBudget` | the launch's value (including an explicit `null` = no budget), else the Project's, else none |
 | `source` | the launch's source, else **a `clone` of the Project's repository** (with its `branch` when it names one); an explicit `{ "kind": "empty" }` stays empty |
 
+The unions suit a caller that adds to a Project's defaults. A caller that has
+already shown them to the Operator sends **`exact: true`**: the Session is still
+in the Project (its `project`, an issue reference as the prompt, an `epic`), and
+**none of the Project's defaults is added** — a Secret or a skill the launch does
+not name is withheld, and any other field left out gets the default of a launch
+outside any Project (an empty Sandbox when there is no `source`). The identity's
+token Secret and the `github` skill still follow from the `identity` the launch
+names. The Dashboard's launch form always launches this way.
+
 A launch that cannot be used is refused **before anything is created**: `400
 unknown_project`, `unknown_identity`, `identity_without_token` (the identity's
 Secret is gone), and every error the fields' own rules give.
