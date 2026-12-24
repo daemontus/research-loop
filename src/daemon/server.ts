@@ -30,6 +30,7 @@ import {
   CreateBindingRequest,
   CreateEnvironmentRequest,
   CreateProviderRequest,
+  CheckGitIdentityRequest,
   CreateGitIdentityRequest,
   CreateProjectRequest,
   CreateSecretRequest,
@@ -578,6 +579,7 @@ async function handleSkills(
  *   GET    /api/git-identities/{id}      -> 200 GitIdentity
  *   PUT    /api/git-identities/{id}      -> 200 GitIdentity   (body UpdateGitIdentityRequest)
  *   DELETE /api/git-identities/{id}      -> 204
+ *   POST   /api/git-identities/{id}/check -> 200 GitIdentityCheck   (body CheckGitIdentityRequest)
  *
  * No response ever carries a token: `tokenSecret` names the Secret it lives in
  * and `hasToken` says whether it is there.
@@ -613,6 +615,12 @@ async function handleGitIdentities(
   }
 
   const id = decodeSegment(parts[2] ?? "");
+  if (parts.length === 4 && parts[3] === "check") {
+    if (method !== "POST") return methodNotAllowed(res, req, pathname);
+    const request = validateBody(CheckGitIdentityRequest, await readJsonBody(req));
+    sendJson(res, 200, await factory.checkGitIdentity(id, request.project));
+    return;
+  }
   if (parts.length === 3) {
     if (READ_METHODS.has(method)) {
       sendJson(res, 200, identities.get(id));
@@ -970,6 +978,32 @@ async function handleApi(
       return;
     }
     return methodNotAllowed(res, req, pathname);
+  }
+
+  // /api/mentions: the mentions of the bot on GitHub and what came of each,
+  // newest first. `?sessionId=` narrows it to one Session's.
+  if (parts[1] === "mentions" && parts.length === 2) {
+    if (!READ_METHODS.has(method)) return methodNotAllowed(res, req, pathname);
+    const sessionId = url.searchParams.get("sessionId");
+    const limit = url.searchParams.get("limit");
+    if (limit !== null && !/^[1-9][0-9]{0,2}$/.test(limit)) {
+      sendApiError(res, 400, "invalid_request", "`limit` must be a number from 1 to 999");
+      return;
+    }
+    sendJson(res, 200, {
+      mentions: factory.mentionList({
+        ...(sessionId === null ? {} : { sessionId }),
+        ...(limit === null ? {} : { limit: Number(limit) }),
+      }),
+    });
+    return;
+  }
+
+  // /api/github/status: what the Factory reads on GitHub, per Git identity.
+  if (parts[1] === "github" && parts[2] === "status" && parts.length === 3) {
+    if (!READ_METHODS.has(method)) return methodNotAllowed(res, req, pathname);
+    sendJson(res, 200, factory.githubStatus());
+    return;
   }
 
   if (parts[1] === "sessions") {

@@ -12,6 +12,8 @@ export interface IssueOrigin {
   url: string;
   /** The person who asked for it, as the prompt names them (`@login`). */
   from: string;
+  /** The stored mention (`mentionKeyOf`) the Session is started for, linked to it as it is recorded. */
+  mentionKey?: string;
 }
 
 /**

@@ -545,6 +545,12 @@ export interface FakeGitHub {
    * rest of the API keeps working. `after` lets that many requests through first.
    */
   errors: Map<string, number | { status: number; after: number }>;
+  /**
+   * Canned answers for any other GET, by path: comments, reviews, check runs.
+   * What an issue or pull request the fake knows has none of is an empty list,
+   * as GitHub answers it.
+   */
+  answers: Map<string, unknown>;
   /** The bearer token every request must carry; anything else is answered `401`. */
   token: string;
   close(): Promise<void>;
@@ -574,6 +580,22 @@ export async function startFakeGitHub(options: {
   const issues = new Map<string, FakeIssue>();
   const pulls = new Map<string, FakePull>();
   const errors = new Map<string, number | { status: number; after: number }>();
+  const answers = new Map<string, unknown>();
+  /** The answer for something that exists and has nothing on it, or null. */
+  const emptyAnswer = (pathname: string): unknown => {
+    if (pathname === "/user") return { login: "pat-a-mat-bot" };
+    const parts = pathname.split("/");
+    if (parts[1] !== "repos") return null;
+    const key = `${parts[2] ?? ""}/${parts[3] ?? ""}#${parts[5] ?? ""}`;
+    const rest = parts.slice(4).join("/");
+    if (rest === "") return { private: false, permissions: { push: true } };
+    if (rest === "issues/comments" || rest === "pulls/comments") return [];
+    if (/^issues\/\d+\/comments$/.test(rest)) return issues.has(key) || pulls.has(key) ? [] : null;
+    if (/^pulls\/\d+\/(comments|reviews)$/.test(rest)) return pulls.has(key) ? [] : null;
+    if (/^commits\/[^/]+\/check-runs$/.test(rest)) return { total_count: 0, check_runs: [] };
+    if (/^commits\/[^/]+\/status$/.test(rest)) return { state: "pending", total_count: 0, statuses: [] };
+    return null;
+  };
   for (const issue of options.issues ?? []) {
     issues.set(`${issue.owner ?? "example"}/${issue.repo ?? "project"}#${issue.number}`, issue);
   }
@@ -619,6 +641,14 @@ export async function startFakeGitHub(options: {
       res.writeHead(failure, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ message: "the fake GitHub API was asked to fail this call" }));
       return;
+    }
+    if (method === "GET") {
+      const answer = answers.get(url.pathname) ?? emptyAnswer(url.pathname);
+      if (answer !== null) {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify(answer));
+        return;
+      }
     }
     // POST /repos/<o>/<r>/issues/<n>/comments: a comment is posted (ticket 34).
     // It is recorded — body and all — and answered with the comment GitHub
@@ -779,6 +809,7 @@ export async function startFakeGitHub(options: {
     issues,
     pulls,
     errors,
+    answers,
     token: options.token,
     close: async () => {
       await new Promise<void>((resolve) => {

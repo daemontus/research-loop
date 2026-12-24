@@ -24,8 +24,11 @@
  *   a Project, an unknown Workflow and a malformed command start nothing;
  * - an untrusted mention on a bound resource keeps ticket 31's untrusted
  *   comment rule, and the comment's own Binding event is not delivered twice;
- * - a mention on a Session that is over, or on a Binding that is finished, is
- *   refused and logged — and replied to when the Project asks for replies;
+ * - a mention on an issue whose Session is over starts a new Session; one on a
+ *   Binding that is finished is refused and logged, and replied to when the
+ *   Project asks for replies;
+ * - a mention is taken up again after a passing error and after a restart, and
+ *   never ends with two Sessions;
  * - `replyToMentions` is off by default; on, it posts **one** polite reply per
  *   comment — an unknown Workflow's reply names the Workflows that exist — and
  *   a replay after a restart posts nothing more;
@@ -119,7 +122,7 @@ interface Harness {
 
 async function harness(
   t: { after: (fn: () => Promise<void> | void) => void },
-  options: { allowlist?: string[]; replyToMentions?: boolean; model?: string | null } = {},
+  options: { allowlist?: string[]; replyToMentions?: boolean; model?: string | null; retryDelaysMs?: number[] } = {},
 ): Promise<Harness> {
   // One `after` hook owns the whole tear-down (close the Factory, then remove
   // the directory): a separate directory hook would run before the Factory
@@ -151,6 +154,7 @@ async function harness(
     containers: fakeRuntime,
     githubApiUrl: api.baseUrl,
     eventSource: events,
+    ...(options.retryDelaysMs === undefined ? {} : { mentionRetryDelaysMs: options.retryDelaysMs }),
     log: (line: string) => logs.push(line),
   });
   factory.providers.ensureBuiltinProviders();
@@ -361,8 +365,12 @@ test("a mention command starts a Session with the Project's defaults, bound to i
   // The launch and then the Binding read the issue through the one GitHub API
   // client, with the identity's token, from the loopback fake and nowhere else.
   assert.deepEqual(
-    h.api.requests.slice(0, 2).map((request) => `${request.method} ${request.path}`),
-    ["GET /repos/example/project/issues/12", "GET /repos/example/project/issues/12"],
+    h.api.requests.slice(0, 3).map((request) => `${request.method} ${request.path}`),
+    [
+      "GET /repos/example/project/issues/12",
+      "GET /repos/example/project/issues/12",
+      "GET /repos/example/project/issues/12/comments",
+    ],
   );
   assert.equal(h.api.requests[0]?.authorization, `Bearer ${TOKEN}`);
   assert.equal(h.logs.some((line) => line.includes("api.github.com")), false, "no request went to GitHub");
@@ -374,7 +382,7 @@ test("a mention command starts a Session with the Project's defaults, bound to i
 
   // The daemon log says what it did, and the record says started.
   await waitForLog(h, /started Session \S+ \(one-shot\) bound to .*issues\/12 as the worker/, "the start log line");
-  const record = h.store.getMentionCommand(500);
+  const record = h.store.getMention("comment:500");
   assert.equal(record?.action, "started");
   assert.equal(record?.sessionId, session.id);
   assert.equal(record?.actor, "octocat");
@@ -424,7 +432,7 @@ test("two mentions of one unbound issue — the same comment twice, or two comme
   h.setScript(writeQuickScript(h, "faux-mention-duplicates.json"));
 
   // Two different comments on the same unbound issue, delivered together:
-  // the first holds the issue while it launches, the second starts nothing.
+  // the second waits for the first, and then meets its Binding.
   emit(h, {
     commentId: 501,
     owner: "example",
@@ -447,12 +455,15 @@ test("two mentions of one unbound issue — the same comment twice, or two comme
     async () => h.store.getBindingByResource("github.com", "example", "project", "issue", 12),
     { timeoutMs: 30_000, intervalMs: 20 },
   );
-  const refused = await waitForLog(h, /a Session is already being started for example\/project#12/, "the racing mention");
-  assert.match(refused, /mention:502/);
+  await waitFor(
+    "the second mention to be passed to the bound Agent",
+    async () => (h.store.getMention("comment:502")?.action === "routed" ? true : null),
+    { timeoutMs: 30_000, intervalMs: 20 },
+  );
   assert.equal(h.sessions().length, 1, "one Session, never two");
   assert.equal(h.store.listBindings({ sessionId: session.id }).length, 1, "one Binding");
-  assert.equal(h.store.getMentionCommand(501)?.action, "started");
-  assert.equal(h.store.getMentionCommand(502)?.action, "ignored");
+  assert.equal(h.store.getMention("comment:501")?.action, "started");
+  assert.equal(h.store.getMention("comment:502")?.sessionId, session.id);
 
   // The same comment delivered again (a re-poll) does nothing at all.
   emit(h, {
@@ -478,14 +489,20 @@ test("two mentions of one unbound issue — the same comment twice, or two comme
   });
   await waitFor(
     "the third mention to be routed",
-    async () => (h.store.getMentionCommand(503)?.action === "routed" ? true : null),
+    async () => (h.store.getMention("comment:503")?.action === "routed" ? true : null),
     { timeoutMs: 30_000, intervalMs: 20 },
   );
   assert.equal(h.sessions().length, 1, "no second Session for a bound issue");
   assert.equal(h.store.listBindings({ sessionId: session.id }).length, 1, "and no second Binding");
   const messages = h.factory.humanMessages(session.id, "worker");
-  assert.equal(messages.length, 1, "the third mention reached the bound Agent as a message");
-  assert.equal(messages[0]?.origin, "github");
+  assert.deepEqual(
+    messages.map((message) => [message.origin, /And another thing/.test(message.text), /Something else entirely/.test(message.text)]),
+    [
+      ["github", true, false],
+      ["github", false, true],
+    ],
+    "the second and the third mention reached the bound Agent, in order",
+  );
 });
 
 // ---------------------------------------------------------------------------
@@ -567,9 +584,9 @@ test("a mention on the bound issue and on the bound pull request reaches the Age
   // path is the one delivery.
   assert.equal(h.sessions().length, 1);
   assert.equal(h.store.listWaitWakes(sessionId).length, 0, "no wait wake for a routed mention");
-  assert.equal(h.store.getMentionCommand(600)?.action, "routed");
-  assert.equal(h.store.getMentionCommand(600)?.sessionId, sessionId);
-  assert.equal(h.store.getMentionCommand(601)?.action, "routed");
+  assert.equal(h.store.getMention("comment:600")?.action, "routed");
+  assert.equal(h.store.getMention("comment:600")?.sessionId, sessionId);
+  assert.equal(h.store.getMention("comment:601")?.action, "routed");
   assert.equal(h.api.comments.length, 0, "a routed mention is answered in the Session, not on GitHub");
 
   // The worker submits after the second mention, its reviewer accepts, and the
@@ -614,7 +631,7 @@ test("a mention on an epic issue worker's Binding is routed to the nested Agent 
   });
   await waitFor(
     "the mention to be routed to the nested Agent",
-    async () => (h.store.getMentionCommand(700)?.action === "routed" ? true : null),
+    async () => (h.store.getMention("comment:700")?.action === "routed" ? true : null),
     { timeoutMs: 30_000, intervalMs: 20 },
   );
   const messages = h.factory.humanMessages(sessionId, "sa-1.worker");
@@ -626,7 +643,7 @@ test("a mention on an epic issue worker's Binding is routed to the nested Agent 
   assert.deepEqual(h.factory.humanMessages(sessionId, "worker"), []);
   assert.equal(h.sessions().length, 1);
   assert.equal(h.store.listBindings().length, 1);
-  assert.equal(h.store.getMentionCommand(700)?.sessionId, sessionId);
+  assert.equal(h.store.getMention("comment:700")?.sessionId, sessionId);
 });
 
 // ---------------------------------------------------------------------------
@@ -649,7 +666,7 @@ test("a user not on the Allowlist is never a command, and an empty Allowlist tru
   assert.equal(h.sessions().length, 0, "nothing was started");
   assert.equal(h.store.listBindings().length, 0, "no Binding");
   assert.equal(h.api.requests.length, 0, "no GitHub call at all — and no reply, because the Project's replyToMentions is off");
-  assert.equal(h.store.getMentionCommand(800)?.action, "ignored");
+  assert.equal(h.store.getMention("comment:800")?.action, "ignored");
 
   // An empty Allowlist trusts nobody: even octocat's command starts nothing.
   h.updateProject({ allowlist: [] });
@@ -677,7 +694,7 @@ test("a user not on the Allowlist is never a command, and an empty Allowlist tru
   });
   await waitFor(
     "the bot's own mention to be ignored",
-    async () => (h.store.getMentionCommand(802)?.detail === "the comment is the bot's own" ? true : null),
+    async () => (h.store.getMention("comment:802")?.detail === "the comment is the bot's own" ? true : null),
     { timeoutMs: 30_000, intervalMs: 20 },
   );
   assert.equal(h.sessions().length, 0);
@@ -716,7 +733,7 @@ test("a mention that does not name the bot handle, or is on a repository that is
   assert.equal(h.store.listBindings().length, 0);
   assert.equal(h.api.comments.length, 0, "a repository that is not a Project is never replied to");
   assert.equal(h.api.requests.length, 0, "and nothing is read about it");
-  assert.equal(h.store.getMentionCommand(901)?.action, "ignored");
+  assert.equal(h.store.getMention("comment:901")?.action, "ignored");
 });
 
 test("an unknown Workflow and a malformed command start nothing; with replyToMentions on they get one helpful reply per comment", async (t) => {
@@ -734,7 +751,7 @@ test("an unknown Workflow and a malformed command start nothing; with replyToMen
   assert.match(unknown, /not a command/);
   assert.equal(h.sessions().length, 0);
   assert.equal(h.api.comments.length, 0, "replyToMentions is off: nothing is posted");
-  assert.equal(h.store.getMentionCommand(1000)?.action, "ignored");
+  assert.equal(h.store.getMention("comment:1000")?.action, "ignored");
 
   // Turned on: the same kind of mention gets one polite reply naming the
   // Workflows that exist and the syntax.
@@ -761,8 +778,8 @@ test("an unknown Workflow and a malformed command start nothing; with replyToMen
     assert.match(reply?.body ?? "", new RegExp(`\`${name}\``), `the reply names the ${name} Workflow`);
   }
   assert.match(reply?.body ?? "", /@pat-a-mat-bot <workflow> "<instructions>"/);
-  assert.equal(h.store.getMentionCommand(1001)?.action, "replied");
-  assert.equal(h.store.getMentionCommand(1001)?.replyCommentId, reply?.id);
+  assert.equal(h.store.getMention("comment:1001")?.action, "replied");
+  assert.equal(h.store.getMention("comment:1001")?.replyCommentId, reply?.id);
   assert.equal(h.sessions().length, 0, "a reply is not a Session");
   // The reply went through the one API client, as the identity's token, with
   // the comment as its JSON body.
@@ -830,8 +847,8 @@ test("an unknown Workflow and a malformed command start nothing; with replyToMen
   await waitForLog(h, /mention:1001 .*was handled already/, "the replayed mention after a restart");
   assert.equal(h.api.comments.length, 3, "a restart does not re-reply");
   assert.equal(h.sessions().length, 0);
-  assert.equal(h.store.getMentionCommand(1001)?.action, "replied", "the record survived the restart");
-  assert.equal(h.store.getMentionCommand(1001)?.replyCommentId, reply?.id);
+  assert.equal(h.store.getMention("comment:1001")?.action, "replied", "the record survived the restart");
+  assert.equal(h.store.getMention("comment:1001")?.replyCommentId, reply?.id);
 });
 
 test("a mention on an unbound pull request is not a command, and starts nothing", async (t) => {
@@ -902,7 +919,7 @@ test("an untrusted mention on a bound resource keeps ticket 31's untrusted comme
   assert.match(text, /--- begin untrusted comment \(author: mallory\) ---/);
   assert.match(text, /--- end untrusted comment ---/);
   assert.equal(h.store.listWaitWakes(sessionId).length, 1, "one wake, keyed by the comment");
-  assert.equal(h.store.getMentionCommand(1200)?.action, "routed");
+  assert.equal(h.store.getMention("comment:1200")?.action, "routed");
   assert.equal(h.api.comments.length, 0, "an untrusted mention is never replied to");
   assert.equal(h.factory.humanMessages(sessionId, "worker").length, 0, "not a human message: it is not trusted");
   assert.equal(h.sessions().length, 1, "and it started nothing");
@@ -942,39 +959,22 @@ test("an untrusted mention on a bound resource keeps ticket 31's untrusted comme
   assert.equal(h.store.listWaitWakes(sessionId).length, 1, "and it is one wake");
 });
 
-test("a mention on a Session that is over, or on a Binding that is finished, is refused and logged — and replied to when the Project asks", async (t) => {
+test("a mention on an issue whose Session is over starts a new Session; the old one takes no message", async (t) => {
   const h = await harness(t);
   const sessionId = await h.launch([
     { text: "Waiting.", toolCalls: [{ name: "wait", arguments: { for: ["human_message"] } }] },
   ]);
   const { binding } = await h.factory.createBinding(sessionId, "worker", { github: "issue", ref: ISSUE_URL });
+  assert.equal(binding.releasedAt, null);
   await waitFor(
     "the worker to wait",
     async () => (h.store.getAgent(sessionId, "worker")?.status === "waiting" ? true : null),
     { timeoutMs: 30_000, intervalMs: 20 },
   );
-  // The Operator aborts the Session: it is terminal, and takes no more messages.
   await h.factory.abort(sessionId);
-  assert.equal(h.factory.getSession(sessionId).status, "aborted");
+  assert.notEqual(h.factory.bindings(sessionId)[0]?.releasedAt, null, "the Session gave the issue back");
 
-  emit(h, {
-    commentId: 1300,
-    owner: "example",
-    repo: "project",
-    number: 12,
-    actor: "octocat",
-    body: "@pat-a-mat-bot carry on please",
-  });
-  const over = await waitForLog(h, /mention:1300 .*is over \(aborted\): there is nobody to pass a message to/, "the refusal");
-  assert.match(over, /github mention mention:1300/);
-  assert.equal(h.store.getMentionCommand(1300)?.action, "refused");
-  assert.equal(h.store.getMentionCommand(1300)?.sessionId, sessionId);
-  assert.equal(h.factory.humanMessages(sessionId, "worker").length, 0, "a terminal Session takes no message");
-  assert.equal(h.sessions().length, 1, "and no second Session is started");
-  assert.equal(h.api.comments.length, 0, "replyToMentions is off: nothing is posted");
-
-  // With replies on, the refusal is a polite comment: the Session is over.
-  h.updateProject({ replyToMentions: true });
+  h.setScript(writeQuickScript(h, "faux-mention-again.json"));
   emit(h, {
     commentId: 1301,
     owner: "example",
@@ -983,15 +983,26 @@ test("a mention on a Session that is over, or on a Binding that is finished, is 
     actor: "octocat",
     body: '@pat-a-mat-bot one-shot "Start again"',
   });
-  await waitFor("the reply for a finished Session", async () => (h.api.comments.length === 1 ? true : null), {
-    timeoutMs: 30_000,
-    intervalMs: 20,
-  });
-  assert.match(h.api.comments[0]?.body ?? "", /The Session bound to this issue is over \(aborted\), so there is nobody left to pass a message to\./);
-  assert.equal(h.store.getMentionCommand(1301)?.action, "replied");
+  const started = await waitFor(
+    "the mention to start a Session",
+    async () => {
+      const mention = h.store.getMention("comment:1301");
+      return mention?.action === "started" ? mention.sessionId : null;
+    },
+    { timeoutMs: 30_000, intervalMs: 20 },
+  );
+  assert.notEqual(started, sessionId);
+  assert.equal(h.sessions().length, 2);
+  assert.equal(h.store.getBindingByResource("github.com", "example", "project", "issue", 12)?.sessionId, started);
+  assert.equal(h.factory.humanMessages(sessionId, "worker").length, 0);
+});
 
-  // A Binding that is finished (its pull request merged or closed) is refused
-  // the same way: the Binding's state is the first rule.
+test("a mention on a Binding that is finished is refused and logged — and replied to when the Project asks", async (t) => {
+  const h = await harness(t, { replyToMentions: true });
+  const sessionId = await h.launch([
+    { text: "Waiting.", toolCalls: [{ name: "wait", arguments: { for: ["human_message"] } }] },
+  ]);
+  const { binding } = await h.factory.createBinding(sessionId, "worker", { github: "issue", ref: ISSUE_URL });
   h.store.updateBinding(binding.id, { state: "closed" });
   emit(h, {
     commentId: 1302,
@@ -1003,12 +1014,13 @@ test("a mention on a Session that is over, or on a Binding that is finished, is 
   });
   const finished = await waitForLog(h, /mention:1302 .*is finished \(closed\)/, "the finished-Binding refusal");
   assert.match(finished, /there is nobody to pass a message to/);
-  await waitFor("the reply for a finished Binding", async () => (h.api.comments.length === 2 ? true : null), {
-    timeoutMs: 30_000,
-    intervalMs: 20,
-  });
-  assert.match(h.api.comments[1]?.body ?? "", /The Agent bound to this resource has finished \(it was closed\)/);
-  assert.equal(h.store.getMentionCommand(1302)?.action, "replied");
+  await waitFor(
+    "the reply for a finished Binding",
+    async () => (h.store.getMention("comment:1302")?.action === "replied" ? true : null),
+    { timeoutMs: 30_000, intervalMs: 20 },
+  );
+  assert.match(h.api.comments[0]?.body ?? "", /The Agent bound to this resource has finished \(it was closed\)/);
+  assert.equal(h.factory.humanMessages(sessionId, "worker").length, 0);
 });
 
 test("a refused launch leaves no Session, no Binding and no Sandbox, and the refusal is logged and replied to", async (t) => {
@@ -1034,16 +1046,16 @@ test("a refused launch leaves no Session, no Binding and no Sandbox, and the ref
     [],
     "no Session directory, so no Sandbox and no stray clone",
   );
-  assert.equal(h.store.getMentionCommand(1400)?.action, "replied", "the refusal was answered politely");
+  assert.equal(h.store.getMention("comment:1400")?.action, "replied", "the refusal was answered politely");
   assert.match(h.api.comments[0]?.body ?? "", /The command was read, and I could not start a Session for it: the launch names no model/);
 });
 
 test("a Session that was launched but cannot be bound to its issue is aborted rather than left unattached", async (t) => {
-  const h = await harness(t, { replyToMentions: true });
+  const h = await harness(t, { replyToMentions: true, retryDelaysMs: [10] });
   h.setScript(writeQuickScript(h, "faux-mention-bind-fail.json"));
-  // GitHub answers the launch, which reads the issue for the prompt, and then
-  // answers 500 when the Binding reads it.
-  h.api.errors.set("GET /repos/example/project/issues/12", { status: 500, after: 1 });
+  // GitHub answers 500 for the issue's comments: only the Binding reads them, so
+  // the launch runs and the Binding is what fails.
+  h.api.errors.set("GET /repos/example/project/issues/12/comments", 500);
   emit(h, {
     commentId: 1500,
     owner: "example",
@@ -1061,14 +1073,15 @@ test("a Session that was launched but cannot be bound to its issue is aborted ra
   // so a slow host cannot see the row mid-way.
   await waitFor(
     "the mention record to say it was replied to",
-    async () => (h.store.getMentionCommand(1500)?.action === "replied" ? true : null),
+    async () => (h.store.getMention("comment:1500")?.action === "replied" ? true : null),
     { timeoutMs: 30_000, intervalMs: 20 },
   );
   const sessions = h.sessions();
-  assert.equal(sessions.length, 1, "the Session was launched");
+  assert.equal(sessions.length, 1, "the Session was launched, and the second try launched no other");
+  assert.equal(h.store.getMention("comment:1500")?.attempts, 1);
   assert.equal(sessions[0]?.status, "aborted", "and then aborted: it is not left running unattached");
   assert.equal(h.store.listBindings().length, 0, "no Binding was made");
-  assert.equal(h.store.getMentionCommand(1500)?.action, "replied");
+  assert.equal(h.store.getMention("comment:1500")?.action, "replied");
   assert.equal(h.api.comments.length, 1, "one polite reply");
   assert.match(
     h.api.comments[0]?.body ?? "",
@@ -1125,7 +1138,7 @@ test("a mention in an inline review comment on a bound pull request reaches its 
   });
   await waitFor(
     "the mention record of the inline review comment",
-    async () => (h.store.getMentionCommand(3001)?.action === "routed" ? true : null),
+    async () => (h.store.getMention("review_comment:3001")?.action === "routed" ? true : null),
     { timeoutMs: 30_000, intervalMs: 20 },
   );
   await waitFor(
@@ -1174,7 +1187,7 @@ test("a mention in an inline review comment on a bound pull request reaches its 
   const text = wake.text;
   assert.match(text, /^## New inline review comment on https:\/\/github\.com\/example\/project\/pull\/1 from @mallory — UNTRUSTED/);
   assert.match(text, /--- begin untrusted comment \(author: mallory\) ---/);
-  assert.equal(h.store.getMentionCommand(3002)?.action, "routed");
+  assert.equal(h.store.getMention("review_comment:3002")?.action, "routed");
   assert.equal(h.factory.humanMessages(sessionId, "worker").length, 1, "an untrusted mention is not a human message");
   assert.equal(h.sessions().length, 1, "and nothing was started");
 });
@@ -1233,9 +1246,105 @@ test("the comment a mention replaces is skipped by the Project's bot handle, not
   });
   await waitFor(
     "the mention to be routed to the worker",
-    async () => (h.store.getMentionCommand(4001)?.action === "routed" ? true : null),
+    async () => (h.store.getMention("comment:4001")?.action === "routed" ? true : null),
     { timeoutMs: 30_000, intervalMs: 20 },
   );
   assert.equal(h.factory.humanMessages(sessionId, "worker").length, 1, "one delivery: the human message");
   assert.equal(h.store.listWaitWakes(sessionId).length, 0, "and no comment wake beside it");
+});
+
+test("a mention that met a passing GitHub error is tried again and ends with one bound Session", async (t) => {
+  const h = await harness(t, { retryDelaysMs: [200, 200, 200, 200, 200, 200, 200] });
+  h.setScript(writeQuickScript(h, "faux-mention-retry.json"));
+  h.api.errors.set("GET /repos/example/project/issues/12", 502);
+  emit(h, { commentId: 1600, owner: "example", repo: "project", number: 12, actor: "octocat", body: '@pat-a-mat-bot one-shot "Add it"' });
+  await waitForLog(h, /mention comment:1600 .*it is tried again in/, "the first failed try");
+  const waiting = h.factory.mentionList()[0];
+  assert.equal(waiting?.action, "received");
+  assert.equal(waiting?.attempts, 1);
+  assert.notEqual(waiting?.nextAttemptAt, null);
+  h.api.errors.clear();
+  await waitFor(
+    "the mention to be settled",
+    async () => (h.store.getMention("comment:1600")?.action === "started" ? true : null),
+    { timeoutMs: 30_000, intervalMs: 20 },
+  );
+  assert.equal(h.sessions().length, 1);
+  assert.equal(h.store.listBindings().length, 1);
+  assert.equal(h.factory.mentionList({ sessionId: h.sessions()[0]?.id })[0]?.text, '@pat-a-mat-bot one-shot "Add it"');
+});
+
+test("a mention the last run recorded and did not settle is taken up after a restart", async (t) => {
+  const h = await harness(t);
+  h.setScript(writeQuickScript(h, "faux-mention-resume.json"));
+  // Recorded, and the daemon died before it did anything about it.
+  const event = mentionEvent({ commentId: 1700, owner: "example", repo: "project", number: 12, actor: "octocat", body: '@pat-a-mat-bot one-shot "Add it"' });
+  assert.notEqual(h.store.claimMention("comment:1700", event), null);
+  assert.equal(h.sessions().length, 0);
+  await h.restart();
+  await waitFor(
+    "the mention to be settled",
+    async () => (h.store.getMention("comment:1700")?.action === "started" ? true : null),
+    { timeoutMs: 30_000, intervalMs: 20 },
+  );
+  assert.equal(h.sessions().length, 1);
+  assert.equal(h.store.listBindings().length, 1);
+});
+
+test("a mention whose Session was launched and not bound before a restart gets the same Session bound, not a second one", async (t) => {
+  const h = await harness(t, { retryDelaysMs: [600_000] });
+  h.setScript(
+    writeScript(h.dir, "faux-mention-half.json", {
+      agents: {
+        worker: Array.from({ length: 3 }, () => ({ toolCalls: [{ name: "wait", arguments: { for: ["human_message"] } }] })),
+        reviewer: [{ toolCalls: [{ name: "accept_result", arguments: { feedback: "ok", verification: [] } }] }],
+      },
+    }),
+  );
+  h.api.errors.set("GET /repos/example/project/issues/12/comments", 502);
+  emit(h, { commentId: 1800, owner: "example", repo: "project", number: 12, actor: "octocat", body: '@pat-a-mat-bot one-shot "Add it"' });
+  await waitForLog(h, /mention comment:1800 .*it is tried again in/, "the failed Binding");
+  const [session] = h.sessions();
+  assert.equal(h.store.getMention("comment:1800")?.sessionId, session?.id, "the Session is stored with its mention");
+  h.api.errors.clear();
+  await h.restart();
+  await waitFor(
+    "the mention to be settled",
+    async () => (h.store.getMention("comment:1800")?.action === "started" ? true : null),
+    { timeoutMs: 30_000, intervalMs: 20 },
+  );
+  assert.deepEqual(h.sessions().map((entry) => entry.id), [session?.id]);
+  assert.equal(h.store.listBindings()[0]?.sessionId, session?.id);
+});
+
+test("a review whose inline comments name the bot is one human message with all of it", async (t) => {
+  const h = await harness(t);
+  const sessionId = await h.launch([
+    { text: "Waiting.", toolCalls: [{ name: "wait", arguments: { for: ["human_message"] } }] },
+    { text: "Waiting again.", toolCalls: [{ name: "wait", arguments: { for: ["human_message"] } }] },
+  ]);
+  const { binding } = await h.factory.createBinding(sessionId, "worker", { github: "pr", ref: PR_URL });
+  const inline = (id: number, line: number, body: string) => ({ id, path: "src/a.ts", line, inReplyToId: null, url: `${PR_URL}#discussion_r${String(id)}`, body });
+  h.events.emit({
+    ...githubEvent({ kind: "review", id: "review:77", bindingId: binding.id, sessionId, agent: "worker", url: PR_URL, actor: "octocat", body: "Two things." }),
+    reviewState: "CHANGES_REQUESTED",
+    comments: [inline(5001, 3, "@pat-a-mat-bot rename this"), inline(5002, 9, "and this")],
+  });
+  // The repository's list shows the inline comment as a mention of its own.
+  emit(h, { commentId: 5001, owner: "example", repo: "project", number: 1, resourceKind: "pr", commentKind: "review", actor: "octocat", body: "@pat-a-mat-bot rename this" });
+  const messages = await waitFor(
+    "the review to reach the worker",
+    async () => {
+      const found = h.factory.humanMessages(sessionId, "worker");
+      return found.length > 0 ? found : null;
+    },
+    { timeoutMs: 30_000, intervalMs: 20 },
+  );
+  assert.equal(messages.length, 1);
+  assert.match(messages[0]?.text ?? "", /CHANGES_REQUESTED/);
+  assert.match(messages[0]?.text ?? "", /src\/a\.ts:3[\s\S]*rename this[\s\S]*src\/a\.ts:9[\s\S]*and this/);
+  assert.match(messages[0]?.text ?? "", /pulls\/1\/comments\/5001\/replies/);
+  assert.equal(h.store.listWaitWakes(sessionId).length, 0);
+  assert.equal(h.store.getMention("review:77")?.action, "routed");
+  assert.equal(h.store.getMention("review_comment:5001")?.action, "routed");
 });

@@ -357,17 +357,20 @@ test("every GitHub REST path and gh command in the guide is one the code or the 
     .filter((name) => name.endsWith(".ts"))
     .map((name) => fs.readFileSync(path.join(REPO_ROOT, "src", "workflows", name), "utf8"))
     .join("\n");
-  const api = fs.readFileSync(path.join(REPO_ROOT, "src", "github", "api.ts"), "utf8");
+  // The client writes a repository's prefix as `repoPath(owner, repo)`.
+  const api = fs
+    .readFileSync(path.join(REPO_ROOT, "src", "github", "api.ts"), "utf8")
+    .replaceAll("${repoPath(owner, repo)}", "/repos/{owner}/{repo}");
 
-  // REST paths: every `/repos/...` or `/notifications` the guide names.
+  // REST paths: every `/repos/...` the guide names.
   const guidesPaths = new Set<string>();
   for (const token of backticked(INLINE)) {
-    const match = /\/(?:repos\/[A-Za-z0-9_{}./-]+|notifications)/.exec(token);
+    const match = /\/repos\/[A-Za-z0-9_{}./-]+/.exec(token);
     if (match !== null) guidesPaths.add(match[0]);
   }
   assert.ok(guidesPaths.size >= 10, `the guide names the REST paths it derives permissions from (${guidesPaths.size})`);
   const normalised = [
-    ...[...api.matchAll(/[`"](\/(?:repos|notifications)[^`"]*)[`"]/g)].map((match) => restShape(match[1] as string)),
+    ...[...api.matchAll(/[`"](\/repos[^`"]*)[`"]/g)].map((match) => restShape(match[1] as string)),
     ...[...bundled.matchAll(/repos\/[^\s"'`)]+/g)].map((match) => restShape(match[0])),
     ...[...workflows.matchAll(/repos\/[^\s"'`)]+/g)].map((match) => restShape(match[0])),
     // The skill also names an endpoint by its tail alone (`.../dependencies/blocking`).
@@ -436,7 +439,7 @@ test("every pat-a-mat command and flag the guide prints is one the CLI declares"
 });
 
 test("the permission table names the permissions the code needs and says what cannot be verified from the code", () => {
-  const section = sectionOf("3. Create the fine-grained token");
+  const section = sectionOf("A fine-grained token");
   for (const permission of [
     "Metadata",
     "Contents",
@@ -445,13 +448,16 @@ test("the permission table names the permissions the code needs and says what ca
     "Checks",
     "Actions",
     "Commit statuses",
-    "Notifications",
   ]) {
     assert.ok(section.includes(`**${permission}**`), `the permission table names ${permission}`);
   }
   const cautions = section.match(/confirm in GitHub's UI/gi) ?? [];
-  assert.ok(cautions.length >= 2, "the two rows that cannot be verified from the code say so");
-  assert.match(section, /GET \/notifications/, "the Notifications row names the endpoint it comes from");
+  assert.ok(cautions.length >= 1, "the row that cannot be verified from the code says so");
+  const classic = sectionOf("A classic token");
+  assert.match(classic, /`repo`/);
+  assert.match(classic, /`notifications` is not needed/, "nothing the poller calls needs that scope");
+  const token = sectionOf("3. Create the token");
+  assert.match(token, /Unverified/, "what was not tried against real GitHub says so");
   assert.match(section, /dependencies\/blocked_by/, "the dependency rows name the endpoints they come from");
 });
 

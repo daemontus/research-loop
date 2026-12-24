@@ -430,7 +430,8 @@ In a Session with a Git identity every Agent also has the **`watch` control tool
   one pull request Binding and one issue Binding — and at most one Agent per
   pull request or issue) and returns the tool result; the Agent goes on in the
   same turn, normally with `wait { "for": ["github_comment", "github_review",
-  "github_ci", "github_state"] }`. A Workflow's `validate` and `transition` are
+  "github_ci", "github_state"] }`. The tool result also says what is there now
+  (CI, reviews, latest comments); only what comes later is a wake. A Workflow's `validate` and `transition` are
   never called for it.
 - **Its refusals are `Correction:`s** — a malformed reference,
   a pull request that already has an Agent — so a Workflow author needs no

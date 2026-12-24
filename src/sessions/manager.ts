@@ -130,7 +130,9 @@ import {
   type AgentStatus,
   type AgentSummary,
   type Binding,
-  type BindingState,
+  type GitHubStatusResponse,
+  type GitIdentityCheck,
+  type Mention,
   type Compaction,
   type CompactionBinding,
   type Epic,
@@ -258,28 +260,15 @@ import {
   type GitHubIssue,
   type IssueReference,
 } from "../github/api.ts";
-import {
-  PollingEventSource,
-  type BindingGitHubEvent,
-  type EventSource,
-  type GitHubEvent,
-  type MentionGitHubEvent,
-  type MentionSource,
-  type WatchObservation,
-  type WatchTarget,
-} from "../github/event-source.ts";
+import { BindingService, sameResource } from "../github/bindings.ts";
+import type { EventSource } from "../github/event-source.ts";
 import { eventSourceFromEnv } from "../github/fake-event-source.ts";
 import { composeIssuePrompt } from "../github/issue-prompt.ts";
 import { clonedBranch, isCloneOf, sessionIssueOf, type IssueOrigin } from "../github/issue-session.ts";
-import { githubWakeText, isAllowlisted, waitKindOfEvent, watchAcceptedText } from "../github/watch.ts";
-import {
-  mentionReplyText,
-  mentionRoutedText,
-  mentionsBot,
-  parseMentionCommand,
-  repoSlugOf,
-  type MentionReplyProblem,
-} from "../github/mention.ts";
+import { MentionHandler } from "../github/mention-handler.ts";
+import { isAllowlisted } from "../github/watch.ts";
+import { PollingEventSource, type AccessProblem } from "../github/poller.ts";
+import { accessProblemText, checkGitIdentity, githubStatus } from "../github/status.ts";
 import { watchControlTool } from "./watch.ts";
 import {
   MAX_NUDGES,
@@ -605,36 +594,6 @@ function isBusyStatus(status: string): boolean {
   return status === "working" || status === "queued" || status === "waiting";
 }
 
-/**
- * The Binding `comment` event a **mention** on a bound resource stands for
- * (ticket 34): what makes an untrusted mention keep ticket 31's
- * untrusted-comment rule. Its id is the comment's own (`comment:<id>`), so it
- * is the same wake the Binding's comment event would have recorded.
- */
-function derivedCommentEvent(binding: BindingRow, event: MentionGitHubEvent): BindingGitHubEvent {
-  // An inline review comment keeps its own identity: `review_comment:<id>`,
-  // worded as an inline review comment by `githubWakeText` — exactly the wake
-  // ticket 31's own event would have recorded.
-  const kind = event.commentKind === "review" ? "review_comment" : "comment";
-  return {
-    kind,
-    id: `${kind}:${String(event.commentId)}`,
-    bindingId: binding.id,
-    sessionId: binding.sessionId,
-    agent: binding.agent,
-    owner: event.owner,
-    repo: event.repo,
-    number: event.number,
-    url: binding.url,
-    actor: event.actor,
-    body: event.body,
-    reviewState: null,
-    ciStatus: null,
-    ciConclusion: null,
-    at: event.at,
-  };
-}
-
 /** The key a waiting Agent's wake resolver is filed under (ticket 25). */
 function sleeperKey(sessionId: string, slot: string): string {
   return `${sessionId}\u0000${slot}`;
@@ -783,36 +742,15 @@ export interface FactoryOptions {
    * environment variable and not an API field.
    */
   eventSource?: EventSource;
+  /** The delays before a mention that met a passing error is tried again (a test shortens them). */
+  mentionRetryDelaysMs?: readonly number[];
+  /** How often GitHub is polled (default a minute); a test polls more often. */
+  githubPollIntervalMs?: number;
   log?: (line: string) => void;
 }
 
 function newSessionId(): string {
   return `ses_${crypto.randomBytes(6).toString("hex")}`;
-}
-
-/** A fresh Binding id: `bnd_ab12cd34ef56` (ticket 31). */
-function newBindingId(): string {
-  return `bnd_${crypto.randomBytes(6).toString("hex")}`;
-}
-
-/** One Binding as the API reports it: the store's row is the schema's shape. */
-function toBinding(row: BindingRow): Binding {
-  return {
-    id: row.id,
-    sessionId: row.sessionId,
-    agent: row.agent,
-    host: row.host,
-    owner: row.owner,
-    repo: row.repo,
-    kind: row.kind,
-    number: row.number,
-    url: row.url,
-    title: row.title,
-    state: row.state,
-    createdAt: row.createdAt,
-    updatedAt: row.updatedAt,
-    finishedAt: row.finishedAt,
-  };
 }
 
 function newAgentId(): string {
@@ -1442,6 +1380,8 @@ export class Factory {
   #projects: ProjectsService;
   /** The GitHub REST client (ticket 30): the seam tickets 31–34 build on. */
   #github: GitHubApiClient;
+  #bindings: BindingService;
+  #mentions: MentionHandler;
   /** Where GitHub events come from (ticket 31): the polling source, or a test's fake one. */
   #eventSource: EventSource;
   #workflows: WorkflowRegistry;
@@ -1471,13 +1411,6 @@ export class Factory {
   #sleepers = new Map<string, () => void>();
   /** How many model requests one phase may make before the Operator is asked (`MAX_PHASE_REQUESTS`). */
   #maxPhaseRequests: number;
-  /**
-   * The issues a `@mention` Session is being launched for right now (ticket
-   * 34), keyed `<owner>/<repo>#<number>`: two mentions of one unbound issue
-   * that arrive together would otherwise both launch. The store's unique
-   * `bindings_resource` is the durable backstop; this is the first.
-   */
-  #mentionLaunches = new Set<string>();
 
   constructor(options: FactoryOptions) {
     this.#home = path.resolve(options.home);
@@ -1654,24 +1587,55 @@ export class Factory {
     // and unref'd so a wait pending for days never keeps the daemon alive).
     this.#bus = new EventBus({ log: this.#log });
     this.#bus.subscribe((event) => this.#onWaitEvent(event));
-    // GitHub events (ticket 31): the polling `EventSource`, unless a test
-    // handed in the fake one. It polls nothing until a Session's Agent has
-    // `watch`ed a pull request or issue, and it is stopped in `close()`.
+    // GitHub: the Bindings, the mentions, and the events that reach both. In
+    // production they are polled; a test hands in the fake source.
+    this.#bindings = new BindingService({
+      store: this.#store,
+      github: this.#github,
+      identities: this.#identities,
+      projects: this.#projects,
+      secrets: this.#secrets,
+      publish: (event) => this.#bus.publish(event),
+      notify: (input) => {
+        this.#notify(input);
+      },
+      log: this.#log,
+    });
+    this.#mentions = new MentionHandler(
+      {
+        store: this.#store,
+        github: this.#github,
+        identities: this.#identities,
+        projects: this.#projects,
+        workflows: this.#workflows,
+        secrets: this.#secrets,
+        bindings: this.#bindings,
+        launch: (request, origin) => this.launch(request, origin),
+        abort: (sessionId) => this.abort(sessionId),
+        sendMessage: (sessionId, agent, text) => this.sendHumanMessage(sessionId, agent, text, { origin: "github" }).id,
+        log: this.#log,
+      },
+      options.mentionRetryDelaysMs === undefined ? {} : { retryDelaysMs: options.mentionRetryDelaysMs },
+    );
+    this.#bindings.setMentionSink(this.#mentions);
     this.#eventSource =
       options.eventSource ??
       eventSourceFromEnv(this.#env, this.#log) ??
       new PollingEventSource({
-        targets: () => this.#watchTargets(),
         github: this.#github,
-        tokenFor: (target) => this.#tokenForTarget(target),
-        mentions: () => this.#mentionSources(),
-        observe: (target, observation) => {
-          this.#observeBinding(target, observation);
-        },
+        cursors: this.#store,
+        targets: () => this.#bindings.targets(),
+        mentions: () => this.#mentions.sources(),
+        observe: (target, snapshot) => this.#bindings.observe(target, snapshot),
+        onProblem: (problem) => this.#raiseGitHubAccessNotice(problem),
+        ...(options.githubPollIntervalMs === undefined ? {} : { intervalMs: options.githubPollIntervalMs }),
         log: this.#log,
       });
     try {
-      void this.#eventSource.start((event) => this.#onGitHubEvent(event));
+      void this.#eventSource.start((event) => {
+        if (event.kind === "mention") this.#mentions.receive(event);
+        else this.#bindings.receive(event);
+      });
     } catch (error) {
       this.#log(`github events: the ${this.#eventSource.name} EventSource could not start: ${errorMessage(error)}`);
     }
@@ -3281,294 +3245,51 @@ export class Factory {
 
   /** `GET /api/bindings`: every Binding, oldest first; one Session's when it names one. */
   bindings(sessionId?: string): Binding[] {
-    return this.#store
-      .listBindings(sessionId === undefined ? {} : { sessionId })
-      .map((row) => toBinding(row));
+    return this.#bindings.list(sessionId);
   }
 
-  /**
-   * The Bindings the `EventSource` polls: the ones whose pull request or issue
-   * is still open. A Binding the GitHub events marked `merged` or `closed` is
-   * finished and is not polled again.
-   */
-  #watchTargets(): WatchTarget[] {
-    return this.#store.listOpenBindings().map((row) => ({
-      bindingId: row.id,
-      sessionId: row.sessionId,
-      agent: row.agent,
-      owner: row.owner,
-      repo: row.repo,
-      kind: row.kind,
-      number: row.number,
-      url: row.url,
-    }));
-  }
-
-  /** The token the poller sends for one Binding's Session: its Git identity's, read fresh from the secrets file. */
-  #tokenForTarget(target: WatchTarget): string | null {
-    const row = this.#store.getSession(target.sessionId);
-    if (row === null || row.identity === null) return null;
-    const identity = this.#identities.resolve(row.identity);
-    return identity?.token ?? null;
-  }
-
-  /**
-   * What a poll observed about a watched resource (ticket 31): its title (kept
-   * on the Binding) and, for a pull request that is open and not a draft, the
-   * **"PR ready for review"** notification. The notification's dedupe key is
-   * `pr_ready:<sessionId>:<pull request number>`, so the same Session and pull
-   * request never notify twice — whether the Binding or a later poll observed
-   * it.
-   */
-  #observeBinding(target: WatchTarget, observation: WatchObservation): void {
-    const binding = this.#store.getBinding(target.bindingId);
-    if (binding === null) return;
-    if (observation.title !== "" && observation.title !== binding.title) {
-      this.#store.updateBinding(binding.id, { title: observation.title });
-    }
-    if (binding.kind !== "pr" || observation.state !== "open" || observation.draft) return;
-    this.#raisePrReady(binding.sessionId, binding.url, binding.number, observation.title || binding.title);
-  }
-
-  /**
-   * Raise the "pull request ready for review" notification (ticket 31): a pull
-   * request bound to a Session's Agent is **open and not a draft**. One per
-   * Session and pull request however often it is observed.
-   */
-  #raisePrReady(sessionId: string, url: string, number: number, title: string | null): void {
-    this.#notify({
-      kind: "pr_ready",
-      sessionId,
-      dedupeKey: `pr_ready:${sessionId}:${number}`,
-      lookUpResult: true,
-      message:
-        `Pull request ${url}${title === null || title === "" ? "" : ` (${title})`} is open and not a draft, so it ` +
-        "is ready for review. Review it on GitHub and merge it when it is right: the Agent never merges. It is " +
-        "woken by comments, reviews and CI results, and its Binding ends when the pull request is merged or closed.",
-    });
-  }
-
-  /**
-   * `watch`'s handler (ticket 31): the Factory's part of the control tool. A
-   * refusal comes back as a reason — the same `Correction:` an illegal control
-   * tool call gets — and nothing is stored.
-   */
-  async #bindWatch(running: RunningSession, slot: string, params: Record<string, unknown>): Promise<SleepPreparation> {
-    const outcome = await this.#bindResource(running.id, slot, params);
-    if (!outcome.ok) return { reason: outcome.message };
-    return { accepted: outcome.text };
-  }
-
-  /**
-   * Make the **Binding** of one Agent to one GitHub pull request or issue
-   * (ticket 31): what both the `watch` control tool and `POST /api/bindings`
-   * call, so the two can never disagree.
-   *
-   * It reads the reference (against the Session's Project's repository for the
-   * shorthand forms), fetches the resource through the GitHub API client with
-   * the Session's Git identity token, and stores the Binding. Two rules are the
-   * store's own keys: **at most one Agent per pull request or issue**
-   * (`already_bound`, `409`) and **one Binding per kind per Agent**
-   * (`agent_already_bound`, ticket 33: one pull request and one issue at most).
-   * Watching what this Agent already watches changes nothing and answers the
-   * same again. The result carries the text an Agent is told.
-   */
-  async #bindResource(
-    sessionId: string,
-    agent: string,
-    params: Record<string, unknown>,
-  ): Promise<
-    | { ok: true; binding: Binding; text: string; created: boolean }
-    | { ok: false; status: number; code: string; message: string }
-  > {
-    const rawKind = params.github;
-    if (rawKind !== "pr" && rawKind !== "issue") {
-      return {
-        ok: false,
-        status: 400,
-        code: "invalid_request",
-        message:
-          "`github` must be `pr` (a pull request) or `issue` (an issue); it was " + `${JSON.stringify(rawKind)}.`,
-      };
-    }
-    const rawRef = params.ref;
-    if (typeof rawRef !== "string") {
-      return {
-        ok: false,
-        status: 400,
-        code: "invalid_request",
-        message: "`ref` must be the pull request or issue to watch: its URL, `<owner>/<repo>#<n>` or `#<n>`.",
-      };
-    }
-    const sessionRow = this.#store.getSession(sessionId);
-    if (sessionRow === null) {
-      return { ok: false, status: 404, code: "not_found", message: `there is no Session ${sessionId}.` };
-    }
-    const project = sessionRow.project === null ? null : this.#projects.find(sessionRow.project);
-    const parsed = parseWatchReference(rawKind, rawRef, { repo: project?.repo ?? null });
-    if (!parsed.ok) return { ok: false, status: 400, code: "invalid_reference", message: parsed.reason };
-    const reference = parsed.reference;
-    const resolved = sessionRow.identity === null ? null : this.#identities.resolve(sessionRow.identity);
-    if (resolved === null || resolved.token === null) {
-      return {
-        ok: false,
-        status: 400,
-        code: "identity_required",
-        message:
-          "this Session has no Git identity with a token, so it cannot watch GitHub: launch it in a Project with a " +
-          "Git identity (or name one at launch).",
-      };
-    }
-    // The resource itself, through the one GitHub API client: a reference that
-    // names nothing is refused, not bound.
-    let title: string | null = null;
-    let state: BindingState = "open";
-    let draft = false;
-    const what = reference.kind === "pr" ? "pull request" : "issue";
-    try {
-      if (reference.kind === "pr") {
-        const pull = await this.#github.getPull(reference.owner, reference.repo, reference.number, {
-          token: resolved.token,
-        });
-        title = pull.title;
-        state = pull.merged ? "merged" : pull.state === "closed" ? "closed" : "open";
-        draft = pull.draft;
-      } else {
-        const issue = await this.#github.getIssue(reference.owner, reference.repo, reference.number, {
-          token: resolved.token,
-        });
-        title = issue.title;
-        state = issue.state === "closed" ? "closed" : "open";
-      }
-    } catch (error) {
-      if (error instanceof GitHubApiError) {
-        if (error.status === 404) {
-          return {
-            ok: false,
-            status: 400,
-            code: "binding_not_found",
-            message:
-              `the GitHub API answered 404 for the ${what} ${reference.url}: check the repository and the number, ` +
-              `and that the Git identity ${JSON.stringify(resolved.identity.id)} can read it.`,
-          };
-        }
-        return {
-          ok: false,
-          status: 502,
-          code: "github_api_error",
-          message: `the GitHub API answered ${error.status} for the ${what} ${reference.url}.`,
-        };
-      }
-      this.#log(`session ${sessionId}: the watch of ${reference.url} failed: ${errorMessage(error)}`);
-      return {
-        ok: false,
-        status: 502,
-        code: "github_api_error",
-        message: `the ${what} ${reference.url} could not be read.`,
-      };
-    }
-    const textFor = (binding: BindingRow, current: BindingState, isDraft: boolean): string =>
-      watchAcceptedText({
-        kind: reference.kind,
-        url: reference.url,
-        owner: reference.owner,
-        repo: reference.repo,
-        number: reference.number,
-        title: binding.title ?? title,
-        draft: isDraft,
-        state: current,
-      });
-    // The Agent's own Binding of this kind (ticket 33: one Binding per kind per
-    // Agent — an epic's issue worker holds its issue and its own pull request).
-    const mine = this.#store.getBindingForAgent(sessionId, agent, reference.kind);
-    if (
-      mine !== null &&
-      mine.host === DEFAULT_GITHUB_HOST &&
-      mine.owner === reference.owner &&
-      mine.repo === reference.repo &&
-      mine.kind === reference.kind &&
-      mine.number === reference.number
-    ) {
-      // Already bound to exactly this: nothing is stored, the same answer.
-      const current: BindingState = mine.state === "open" ? state : mine.state;
-      return { ok: true, binding: toBinding(mine), text: textFor(mine, current, draft), created: false };
-    }
-    const existing = this.#store.getBindingByResource(
-      DEFAULT_GITHUB_HOST,
-      reference.owner,
-      reference.repo,
-      reference.kind,
-      reference.number,
-    );
-    if (existing !== null) {
-      return {
-        ok: false,
-        status: 409,
-        code: "already_bound",
-        message:
-          `the ${what} ${reference.url} already has a Binding: at most one Agent is bound to a pull request or issue ` +
-          `(Session ${existing.sessionId}, Agent ${existing.agent}).`,
-      };
-    }
-    if (mine !== null) {
-      return {
-        ok: false,
-        status: 409,
-        code: "agent_already_bound",
-        message:
-          `this Agent is already bound to ${mine.url}: an Agent is responsible for one ` +
-          `${what} at a time (it may hold one pull request Binding and one issue Binding).`,
-      };
-    }
-    let binding: BindingRow;
-    try {
-      binding = this.#store.createBinding({
-        id: newBindingId(),
-        sessionId,
-        agent,
-        host: DEFAULT_GITHUB_HOST,
-        owner: reference.owner,
-        repo: reference.repo,
-        kind: reference.kind,
-        number: reference.number,
-        url: reference.url,
-        title,
-      });
-    } catch (error) {
-      // The store's unique key is the rule's last word: a race between two
-      // Sessions that watched the same pull request at once lands here.
-      this.#log(`session ${sessionId}: the Binding to ${reference.url} was not stored: ${errorMessage(error)}`);
-      return {
-        ok: false,
-        status: 409,
-        code: "already_bound",
-        message: `the ${what} ${reference.url} could not be bound: another Agent bound it first.`,
-      };
-    }
-    if (state !== "open") binding = this.#store.updateBinding(binding.id, { state }) ?? binding;
-    this.#log(
-      `session ${sessionId}: the ${agent} is bound to ${what} ${reference.url} ` +
-        `(Binding ${binding.id}, ${state}${draft ? ", a draft" : ""})`,
-    );
-    // "PR ready for review": the Binding observed it open and not a draft.
-    if (reference.kind === "pr" && state === "open" && !draft) {
-      this.#raisePrReady(sessionId, reference.url, reference.number, title);
-    }
-    return { ok: true, binding: toBinding(binding), text: textFor(binding, state, draft), created: true };
-  }
-
-  /**
-   * `POST /api/bindings` (ticket 31): bind one Agent of a Session to a GitHub
-   * pull request or issue, exactly as its `watch` control tool would.
-   */
+  /** `POST /api/bindings`: bind one Agent of a Session exactly as its `watch` control tool would. */
   async createBinding(
     sessionId: string,
     agent: string,
     params: Record<string, unknown>,
   ): Promise<{ binding: Binding; created: boolean }> {
-    const outcome = await this.#bindResource(sessionId, agent, params);
-    if (!outcome.ok) throw new FactoryError(outcome.status, outcome.code, outcome.message);
-    return { binding: outcome.binding, created: outcome.created };
+    return await this.#bindings.create(sessionId, agent, params);
+  }
+
+  /** `GET /api/mentions`: the mentions of the bot, newest first. */
+  mentionList(options: { sessionId?: string; limit?: number } = {}): Mention[] {
+    return this.#mentions.list(options);
+  }
+
+  /** `GET /api/github/status`: what is read on GitHub, per Git identity. */
+  githubStatus(): GitHubStatusResponse {
+    return githubStatus(this.#eventSource, this.#identities.list());
+  }
+
+  /** `POST /api/git-identities/{id}/check`: ask GitHub whether an identity works, in a Project when one is named. */
+  async checkGitIdentity(id: string, projectId?: string): Promise<GitIdentityCheck> {
+    const project = projectId === undefined ? null : this.#projects.get(projectId);
+    const { id: identityId } = this.#identities.get(id);
+    const resolved = this.#identities.resolve(identityId);
+    if (resolved === null) throw notFound(`no Git identity named ${JSON.stringify(id)}`);
+    return await checkGitIdentity(this.#github, resolved, project);
+  }
+
+  /** GitHub keeps refusing a token or a repository: the Owner is told, once per streak. */
+  #raiseGitHubAccessNotice(problem: AccessProblem): void {
+    this.#notify({
+      kind: "github_access",
+      dedupeKey: `github_access:${problem.identity.id}:${problem.repository ?? ""}:${problem.since}`,
+      sessionId: null,
+      detail: accessProblemText(problem),
+    });
+  }
+
+  /** `watch`'s handler: a refusal is the same `Correction:` an illegal control tool call gets, and stores nothing. */
+  async #bindWatch(running: RunningSession, slot: string, params: Record<string, unknown>): Promise<SleepPreparation> {
+    const outcome = await this.#bindings.bind(running.id, slot, params);
+    return outcome.ok ? { accepted: outcome.text } : { reason: outcome.message };
   }
 
   // -- Running an epic (ticket 33) ------------------------------------------
@@ -3729,531 +3450,6 @@ export class Factory {
   }
 
   /**
-   * One GitHub event from the `EventSource` (ticket 31): a comment, a review,
-   * a CI result, or the watched pull request being merged or closed.
-   *
-   * The event becomes a **wake owed to the bound Agent**: a durable
-   * `wait_wakes` row (keyed by the Binding's Agent and the event's own id, so
-   * an event can never be delivered twice) and a bus event of the kind a
-   * `wait` names, which wakes the Agent if it is waiting for it and otherwise
-   * delivers the message at the Agent's next turn boundary — nothing is lost
-   * when a comment arrives while the Agent is in the middle of a turn.
-   *
-   * The message is built here, because the **trust** rule is the Factory's:
-   * an author on the Session's Project Allowlist is a trusted message, anyone
-   * else is untrusted input the Agent may only reply to or report.
-   *
-   * A `merged` or `closed` event **finishes the Binding** (state, finishedAt)
-   * before the wake is recorded, so no further event is polled or delivered
-   * for it; the wake message says the Binding is over and tells the Agent to
-   * hand its result back. A **finished Binding ignores every later event**
-   * (whatever an `EventSource` delivers for it): its state is final — a
-   * `merged` Binding never becomes `closed` — and nothing wakes its Agent for
-   * a pull request or issue whose life is over.
-   */
-  #onGitHubEvent(event: GitHubEvent): void {
-    if (event.kind === "mention") return this.#onMentionEvent(event);
-    const binding = this.#store.getBinding(event.bindingId);
-    if (binding === null) return;
-    // A finished Binding (merged or closed) is history: an event that arrives
-    // for it afterwards — a stray comment, or a second state change for the
-    // same pull request — neither changes it again nor wakes its Agent.
-    if (binding.state !== "open") return;
-    const row = this.#store.getSession(binding.sessionId);
-    if (row === null) return;
-    const resolved = row.identity === null ? null : this.#identities.resolve(row.identity);
-    const login = resolved?.login ?? null;
-    // The bot's own comments and reviews are not news for it.
-    if (event.actor !== null && login !== null && event.actor.toLowerCase() === login.toLowerCase()) return;
-    if (event.kind === "merged" || event.kind === "closed") {
-      const next: BindingState = event.kind === "merged" ? "merged" : "closed";
-      this.#store.updateBinding(binding.id, { state: next });
-      this.#log(`session ${binding.sessionId}: the Binding ${binding.id} to ${binding.url} is finished (${next})`);
-    }
-    // A comment that names the bot handle is delivered by the **mention**
-    // path (ticket 34), never twice: `@pat-a-mat …` is a command or a message
-    // for the Agent, not a plain comment wake. The handle is the Project's
-    // identity login — the one `#handleMention` reads — not the Session's own
-    // identity, so a Session launched with an `identity` of its own neither
-    // gets a mention twice nor misses one. A Session outside a Project, or in
-    // one with no identity, has no handle and skips nothing.
-    const handle = this.#mentionHandleOf(row.project);
-    if (
-      handle !== null &&
-      (event.kind === "comment" || event.kind === "review_comment") &&
-      mentionsBot(event.body ?? "", handle)
-    ) {
-      return;
-    }
-    this.#wakeBindingAgent(binding, event);
-  }
-
-  /**
-   * Record the wake one **Binding** event owes its Agent and publish it on the
-   * bus (ticket 31): a durable `wait_wakes` row keyed by the Agent and the
-   * event's own id, so an event can never be delivered twice, and a bus event
-   * of the kind a `wait` names, which wakes a waiting Agent and otherwise
-   * delivers the message at its next turn boundary.
-   *
-   * The message is built here, because the **trust** rule is the Factory's: an
-   * author on the Session's Project Allowlist is a trusted message, anyone else
-   * is untrusted input the Agent may only reply to or report. Nothing is
-   * recorded for a Session that is over (archived or terminal).
-   */
-  #wakeBindingAgent(binding: BindingRow, event: BindingGitHubEvent): string | null {
-    const row = this.#store.getSession(binding.sessionId);
-    if (row === null) return null;
-    if (row.archived || isTerminalStatus(row.status)) return null;
-    const project = row.project === null ? null : this.#projects.find(row.project);
-    const allowlist = project?.allowlist ?? [];
-    const resolved = row.identity === null ? null : this.#identities.resolve(row.identity);
-    const login = resolved?.login ?? null;
-    const kind = waitKindOfEvent(event.kind);
-    const text = this.#secrets.redactAll(githubWakeText(event, { allowlist, login }));
-    const trusted = isAllowlisted(event.actor, allowlist);
-    this.#store.createWaitWake({
-      id: newWakeId(),
-      sessionId: binding.sessionId,
-      slot: binding.agent,
-      kind,
-      ref: event.id,
-      waitId: null,
-      text,
-      createdAt: new Date().toISOString(),
-    });
-    this.#log(
-      `session ${binding.sessionId}: github ${event.kind} ${event.id} on ${binding.url} for the ${binding.agent}` +
-        `${event.actor === null ? "" : ` (by @${event.actor}${trusted ? ", allowlisted" : ", untrusted"})`}` +
-        ` -> ${kind}`,
-    );
-    this.#bus.publish({ kind, sessionId: binding.sessionId, agent: binding.agent, ref: event.id });
-    return kind;
-  }
-
-  // -- `@mention` commands (ticket 34) --------------------------------------
-
-  /**
-   * The repositories whose **mentions** the poller reads (ticket 34): every
-   * Project's repository, with the login and the token of the Git identity the
-   * Project names. That login **is** the bot handle for that repository: a
-   * mention has to name it, and a Project that names no identity has no handle
-   * — so nothing of its repository is polled for mentions, and no mention on it
-   * is ever a command.
-   */
-  #mentionSources(): MentionSource[] {
-    const sources: MentionSource[] = [];
-    for (const project of this.#projects.list()) {
-      if (project.identity === null) continue;
-      const identity = this.#identities.resolve(project.identity);
-      if (identity === null || identity.token === null || identity.token === "") continue;
-      const slug = repoSlugOf(project.repo.url);
-      if (slug === null) continue;
-      sources.push({ owner: slug.owner, repo: slug.repo, login: identity.login, token: identity.token });
-    }
-    return sources;
-  }
-
-  /**
-   * The **bot handle** of a Project (ticket 34): the login of the Git identity
-   * the Project names — never some other stored identity — or null when the
-   * Project names none (or there is no Project). It is the one handle:
-   * `#handleMention` reads it to decide whether a comment names the bot, and
-   * `#onGitHubEvent` reads it to skip a Binding comment that the mention path
-   * delivers instead, so the two can never disagree.
-   */
-  #mentionHandleOf(projectId: string | null): string | null {
-    if (projectId === null) return null;
-    const project = this.#projects.find(projectId);
-    if (project === null || project.identity === null) return null;
-    const identity = this.#identities.resolve(project.identity);
-    return identity === null ? null : identity.login;
-  }
-
-  /**
-   * One GitHub **mention** of the bot (ticket 34): a comment on an issue or
-   * pull request whose text names the bot's login.
-   *
-   * The comment's own id is **claimed first**, in the store, with `INSERT OR
-   * IGNORE`: that claim is the rule that one comment is handled once — across a
-   * re-poll, a restart that replays the event file, and the two readers of a
-   * comment that names a bound resource. A claim that changes nothing means the
-   * comment was handled already: nothing is started, routed or replied to
-   * twice.
-   */
-  #onMentionEvent(event: MentionGitHubEvent): void {
-    const label = `${event.owner}/${event.repo}#${String(event.number)}`;
-    const claimed = this.#store.claimMentionCommand({
-      commentId: event.commentId,
-      mentionId: event.id,
-      owner: event.owner,
-      repo: event.repo,
-      number: event.number,
-      resourceKind: event.resourceKind,
-      actor: event.actor,
-    });
-    if (!claimed) {
-      this.#log(
-        `github mention ${event.id} on ${label} (comment ${String(event.commentId)}) was handled already: ` +
-          "nothing is started, routed or replied to twice",
-      );
-      return;
-    }
-    void this.#handleMention(event).catch((error) => {
-      const detail = errorMessage(error);
-      this.#log(`github mention ${event.id} on ${label} failed: ${detail}`);
-      this.#store.updateMentionCommand(event.commentId, { action: "failed", detail });
-    });
-  }
-
-  /**
-   * What one claimed mention comes to (ticket 34). In order:
-   *
-   * 1. the repository is not a Project (or more than one names it) — never a
-   *    command, and **no reply**: there is no Project whose `replyToMentions`
-   *    could ask for one;
-   * 2. the Project names no Git identity — it has no bot handle to be named;
-   * 3. the comment does not name that identity's login — not addressed to this
-   *    bot, ignored in silence (it may be a conversation between humans);
-   * 4. the comment is the bot's own — never a command;
-   * 5. the mention is on a resource that **has a Binding**: an allowlisted
-   *    author's mention is passed to the bound Agent as a message; anyone
-   *    else's keeps ticket 31's untrusted-comment rule;
-   * 6. the resource has no Binding: only an allowlisted author on an **issue**
-   *    of the Project can be a command. `@<bot> <workflow> "<instructions>"`
-   *    starts a Session bound to that issue; anything else — a user not on the
-   *    Allowlist (an empty Allowlist trusts nobody), an unknown Workflow, a
-   *    malformed command, a pull request — starts nothing and, when the Project
-   *    has `replyToMentions` on, gets one polite reply.
-   */
-  async #handleMention(event: MentionGitHubEvent): Promise<void> {
-    const label = `${event.owner}/${event.repo}#${String(event.number)}`;
-    const named = event.actor === null ? "an unknown author" : `@${event.actor}`;
-    const { project, ambiguous } = this.#projects.forRepository(event.owner, event.repo);
-    if (project === null) {
-      const detail =
-        ambiguous.length > 0
-          ? `the repository is named by more than one Project (${ambiguous.join(", ")}), so a mention there is not a command`
-          : "the repository is not a Project, so a mention there is never a command";
-      this.#log(
-        `github mention ${event.id} on ${label} by ${named}: ${detail}; nothing was started, passed on or replied`,
-      );
-      this.#store.updateMentionCommand(event.commentId, { action: "ignored", detail });
-      return;
-    }
-    const handle = this.#mentionHandleOf(project.id);
-    if (handle === null) {
-      const detail = `the Project ${JSON.stringify(project.id)} names no Git identity, so it has no bot handle for a mention to name`;
-      this.#log(`github mention ${event.id} on ${label} by ${named}: ${detail}; nothing was started or replied`);
-      this.#store.updateMentionCommand(event.commentId, { action: "ignored", detail });
-      return;
-    }
-    if (!mentionsBot(event.body, handle)) {
-      const detail = `the comment does not name @${handle}, the bot handle of the Project ${JSON.stringify(project.id)}`;
-      this.#log(`github mention ${event.id} on ${label} by ${named}: ${detail}; ignored`);
-      this.#store.updateMentionCommand(event.commentId, { action: "ignored", detail });
-      return;
-    }
-    if (event.actor !== null && event.actor.toLowerCase() === handle.toLowerCase()) {
-      const detail = "the comment is the bot's own";
-      this.#store.updateMentionCommand(event.commentId, { action: "ignored", detail });
-      return;
-    }
-    const allowlisted = isAllowlisted(event.actor, project.allowlist);
-    const binding = this.#store.getBindingByResource(
-      DEFAULT_GITHUB_HOST,
-      event.owner,
-      event.repo,
-      event.resourceKind,
-      event.number,
-    );
-    if (binding !== null) {
-      if (allowlisted) {
-        await this.#routeMentionToAgent(event, project, handle, binding, label);
-        return;
-      }
-      // Someone not on the Allowlist mentioned the bot on a resource that has a
-      // bound Agent: ticket 31's untrusted-comment rule, unchanged. The wake is
-      // keyed by the comment's own id, so it is the same wake the Binding's
-      // comment event would have recorded.
-      const wake = this.#wakeBindingAgent(binding, derivedCommentEvent(binding, event));
-      const detail =
-        wake === null
-          ? `the Session ${binding.sessionId} bound to ${binding.url} takes no more messages`
-          : `passed to the ${binding.agent} of Session ${binding.sessionId} as an untrusted comment (${wake})`;
-      this.#log(`github mention ${event.id} on ${label} by ${named}: ${detail}`);
-      this.#store.updateMentionCommand(event.commentId, {
-        action: wake === null ? "refused" : "routed",
-        sessionId: binding.sessionId,
-        detail,
-      });
-      return;
-    }
-    if (!allowlisted) {
-      const detail = `${named} is not on the Allowlist of the Project ${JSON.stringify(project.id)}, so the mention is not a command`;
-      this.#log(`github mention ${event.id} on ${label}: ${detail}`);
-      await this.#refuseMention(event, project, handle, "ignored", detail, { kind: "not-allowlisted", actor: event.actor });
-      return;
-    }
-    if (event.resourceKind === "pr") {
-      const detail =
-        "the mention is on a pull request with no Binding: a mention command starts a Session from an issue, and a " +
-        "pull request belongs to the Agent that opened it";
-      this.#log(`github mention ${event.id} on ${label} by ${named}: ${detail}; nothing was started`);
-      await this.#refuseMention(event, project, handle, "ignored", detail, { kind: "pull-request" });
-      return;
-    }
-    const parsed = parseMentionCommand(event.body, { botLogin: handle, workflows: this.#workflows.names() });
-    if (parsed.kind !== "command") {
-      const detail =
-        parsed.kind === "unknown-workflow"
-          ? `there is no Workflow ${JSON.stringify(parsed.workflow)}: this build runs ${this.#workflows.names().join(", ")}`
-          : parsed.kind === "malformed"
-            ? parsed.reason
-            : "the comment does not name the bot";
-      this.#log(`github mention ${event.id} on ${label} by ${named}: the mention is not a command: ${detail}`);
-      await this.#refuseMention(
-        event,
-        project,
-        handle,
-        "ignored",
-        detail,
-        parsed.kind === "unknown-workflow"
-          ? { kind: "unknown-workflow", workflow: parsed.workflow }
-          : { kind: "malformed", reason: parsed.kind === "malformed" ? parsed.reason : detail },
-      );
-      return;
-    }
-    await this.#startMentionSession(event, project, handle, parsed, label);
-  }
-
-  /**
-   * A mention that is not a command (ticket 34): logged, recorded, and — only
-   * when the Project has `replyToMentions` on — answered with one polite
-   * comment on GitHub. The comment's id was claimed before this ran, so a
-   * mention gets at most one reply, ever.
-   */
-  async #refuseMention(
-    event: MentionGitHubEvent,
-    project: { id: string; replyToMentions: boolean },
-    handle: string,
-    action: "ignored" | "refused" | "failed",
-    detail: string,
-    problem: MentionReplyProblem,
-  ): Promise<void> {
-    const replyCommentId =
-      project.replyToMentions ? await this.#replyToMention(event, handle, problem) : null;
-    this.#store.updateMentionCommand(event.commentId, {
-      action: replyCommentId === null ? action : "replied",
-      detail: replyCommentId === null ? detail : `${detail}; replied with comment ${String(replyCommentId)}`,
-      replyCommentId,
-    });
-  }
-
-  /** Post one polite reply on the issue or pull request the mention was on; null when it could not be posted. */
-  async #replyToMention(
-    event: MentionGitHubEvent,
-    handle: string,
-    problem: MentionReplyProblem,
-  ): Promise<number | null> {
-    const label = `${event.owner}/${event.repo}#${String(event.number)}`;
-    const { project } = this.#projects.forRepository(event.owner, event.repo);
-    const identity = project?.identity == null ? null : this.#identities.resolve(project.identity);
-    const token = identity?.token ?? null;
-    if (token === null) {
-      this.#log(`github mention ${event.id} on ${label}: no Git identity token to reply with`);
-      return null;
-    }
-    const text = this.#secrets.redactAll(
-      mentionReplyText(problem, { botLogin: handle, workflows: this.#workflows.names() }),
-    );
-    try {
-      const comment = await this.#github.createIssueComment(event.owner, event.repo, event.number, text, { token });
-      this.#log(
-        `github mention ${event.id} on ${label}: replied to comment ${String(event.commentId)} with comment ` +
-          `${String(comment.id)}`,
-      );
-      return comment.id;
-    } catch (error) {
-      this.#log(
-        `github mention ${event.id} on ${label}: the reply to comment ${String(event.commentId)} failed: ` +
-          `${errorMessage(error)}`,
-      );
-      return null;
-    }
-  }
-
-  /**
-   * Pass an allowlisted mention to the Agent a resource is bound to (ticket
-   * 34): a **human message** (`origin: "github"`) to the Binding's Agent, so it
-   * reaches an Agent that is working at its next turn boundary, wakes one that
-   * is waiting, and wakes one parked at Final approval — and never starts a
-   * second Session.
-   *
-   * A Binding that is finished (merged or closed), or a Session that is over
-   * (terminal or archived), takes no message: that is refused and logged, never
-   * silent, and the Project's `replyToMentions` adds one polite comment.
-   */
-  async #routeMentionToAgent(
-    event: MentionGitHubEvent,
-    project: { id: string; replyToMentions: boolean },
-    handle: string,
-    binding: BindingRow,
-    label: string,
-  ): Promise<void> {
-    const named = event.actor === null ? "an unknown author" : `@${event.actor}`;
-    if (binding.state !== "open") {
-      const detail = `the Binding of the ${binding.agent} to ${binding.url} is finished (${binding.state}): there is nobody to pass a message to`;
-      this.#log(`github mention ${event.id} on ${label} by ${named}: ${detail}`);
-      await this.#refuseMentionRefusal(event, project, handle, binding.sessionId, detail, {
-        kind: "finished-binding",
-        state: binding.state,
-      });
-      return;
-    }
-    const row = this.#store.getSession(binding.sessionId);
-    if (row === null) {
-      const detail = `the Session ${binding.sessionId} bound to ${binding.url} is gone`;
-      this.#log(`github mention ${event.id} on ${label} by ${named}: ${detail}`);
-      this.#store.updateMentionCommand(event.commentId, { action: "refused", sessionId: binding.sessionId, detail });
-      return;
-    }
-    if (row.archived || isTerminalStatus(row.status)) {
-      const state = row.archived ? "archived" : row.status;
-      const detail = `the Session ${row.id} bound to ${binding.url} is over (${state}): there is nobody to pass a message to`;
-      this.#log(`github mention ${event.id} on ${label} by ${named}: ${detail}`);
-      await this.#refuseMentionRefusal(event, project, handle, row.id, detail, {
-        kind: "session-finished",
-        status: state,
-      });
-      return;
-    }
-    if (this.#store.getAgent(row.id, binding.agent) === null) {
-      const detail = `the Session ${row.id} has no Agent ${JSON.stringify(binding.agent)} to pass a message to`;
-      this.#log(`github mention ${event.id} on ${label} by ${named}: ${detail}`);
-      await this.#refuseMentionRefusal(event, project, handle, row.id, detail, { kind: "session-finished", status: row.status });
-      return;
-    }
-    const parsed = parseMentionCommand(event.body, { botLogin: handle, workflows: this.#workflows.names() });
-    const text = this.#secrets.redactAll(
-      mentionRoutedText({
-        url: binding.url,
-        actor: event.actor,
-        body: event.body,
-        resourceKind: event.resourceKind === "pr" ? "pr" : "issue",
-        command: parsed.kind === "command" ? { workflow: parsed.workflow, instructions: parsed.instructions } : null,
-      }),
-    );
-    let message: HumanMessage;
-    try {
-      message = this.sendHumanMessage(row.id, binding.agent, text, { origin: "github" });
-    } catch (error) {
-      const detail = `the mention could not be passed to the ${binding.agent} of Session ${row.id}: ${errorMessage(error)}`;
-      this.#log(`github mention ${event.id} on ${label} by ${named}: ${detail}`);
-      this.#store.updateMentionCommand(event.commentId, { action: "refused", sessionId: row.id, detail });
-      return;
-    }
-    const detail = `passed to the ${binding.agent} of Session ${row.id} as a human message (${message.id})`;
-    this.#log(`github mention ${event.id} on ${label} by ${named}: ${detail}`);
-    this.#store.updateMentionCommand(event.commentId, { action: "routed", sessionId: row.id, detail });
-  }
-
-  /** A refusal of a routed mention: logged, recorded, and replied to when the Project asks for replies. */
-  async #refuseMentionRefusal(
-    event: MentionGitHubEvent,
-    project: { id: string; replyToMentions: boolean },
-    handle: string,
-    sessionId: string,
-    detail: string,
-    problem: MentionReplyProblem,
-  ): Promise<void> {
-    const replyCommentId = project.replyToMentions ? await this.#replyToMention(event, handle, problem) : null;
-    this.#store.updateMentionCommand(event.commentId, {
-      action: replyCommentId === null ? "refused" : "replied",
-      sessionId,
-      detail: replyCommentId === null ? detail : `${detail}; replied with comment ${String(replyCommentId)}`,
-      replyCommentId,
-    });
-  }
-
-  /**
-   * Start a Session from a `@mention` command on an unbound issue of a Project
-   * (ticket 34): through **`Factory.launch`**, as the Operator's own launch
-   * would be, so the Project's defaults (model, Environment, Workflow
-   * bindings, skills, Secrets, identity, recipients, limits and budget), the
-   * Workflow and the instructions are all validated before anything exists — a
-   * launch that cannot run leaves no Session, no Binding and no Sandbox.
-   *
-   * The new Session is then **bound to the issue** (`Factory.createBinding`),
-   * with the Agent key of the Workflow's **first Slot** — the Session's primary
-   * Agent (`worker` for the one-shot, planned one-shot and epic-issue
-   * Workflows, `orchestrator` for the multi-task, `planner` for the planner).
-   * That is the Agent a later mention on the issue is passed to. A Session that
-   * cannot be bound (GitHub refused, or another Agent holds the issue) is
-   * aborted rather than left running unattached.
-   */
-  async #startMentionSession(
-    event: MentionGitHubEvent,
-    project: { id: string; replyToMentions: boolean },
-    handle: string,
-    command: { workflow: string; instructions: string },
-    label: string,
-  ): Promise<void> {
-    const named = event.actor === null ? "an unknown author" : `@${event.actor}`;
-    const resourceKey = `${event.owner}/${event.repo}#${String(event.number)}`;
-    if (this.#mentionLaunches.has(resourceKey)) {
-      const detail = `a Session is already being started for ${resourceKey} by another mention: this mention starts nothing`;
-      this.#log(`github mention ${event.id} on ${label} by ${named}: ${detail}`);
-      this.#store.updateMentionCommand(event.commentId, { action: "ignored", detail });
-      return;
-    }
-    this.#mentionLaunches.add(resourceKey);
-    try {
-      const issueUrl = event.url;
-      let session: Session;
-      try {
-        session = await this.launch({
-          project: project.id,
-          workflow: command.workflow as WorkflowName,
-          prompt: command.instructions,
-        }, { url: issueUrl, from: named });
-      } catch (error) {
-        const reason = this.#secrets.redactAll(errorMessage(error));
-        const detail = `the launch was refused: ${reason}`;
-        this.#log(
-          `github mention ${event.id} on ${label} by ${named}: ${detail}; no Session, no Binding and no Sandbox was ` +
-            "left behind",
-        );
-        await this.#refuseMention(event, project, handle, "failed", detail, { kind: "launch-failed", reason });
-        return;
-      }
-      const workflow = this.#workflows.get(command.workflow);
-      const agent = workflow?.slots[0]?.id ?? "worker";
-      try {
-        const { binding } = await this.createBinding(session.id, agent, { github: "issue", ref: issueUrl });
-        const detail =
-          `started Session ${session.id} (${command.workflow}) bound to ${issueUrl} as the ${agent} ` +
-          `(Binding ${binding.id})`;
-        this.#log(`github mention ${event.id} on ${label} by ${named}: ${detail}`);
-        this.#store.updateMentionCommand(event.commentId, { action: "started", sessionId: session.id, detail });
-      } catch (error) {
-        const reason = this.#secrets.redactAll(errorMessage(error));
-        const detail = `the Session ${session.id} was launched and could not be bound to ${issueUrl}: ${reason}`;
-        this.#log(`github mention ${event.id} on ${label} by ${named}: ${detail}; the Session is aborted`);
-        try {
-          await this.abort(session.id);
-        } catch (abortError) {
-          this.#log(`session ${session.id}: the abort after a failed mention Binding failed: ${errorMessage(abortError)}`);
-        }
-        // The reply says what happened in full: the Session ran, could not be
-        // bound to the issue, and was aborted.
-        await this.#refuseMention(event, project, handle, "failed", detail, { kind: "launch-failed", reason: detail });
-      }
-    } finally {
-      this.#mentionLaunches.delete(resourceKey);
-    }
-  }
-
-  /**
    * Run one Agent's conversation until its turn ends or the request cap cuts it
    * off. A model request the Provider refused or failed does not end anything:
    * the Session is paused with the Provider's own words, and once the Operator
@@ -4341,7 +3537,8 @@ export class Factory {
    * Sandbox and no leftover upload behind.
    *
    * `origin` is the issue a mention was written on: the prompt is then what its
-   * author asked for, and the issue itself is fetched beside it.
+   * author asked for, and the issue itself is fetched beside it. The Session and
+   * the link of that mention (`origin.mentionKey`) to it are stored in one write.
    */
   async launch(request: LaunchSessionRequest, origin: IssueOrigin | null = null): Promise<Session> {
     this.#requireLaunchPossible();
@@ -4632,6 +3829,7 @@ export class Factory {
         tokenBudget,
         epic,
         issue,
+        ...(origin?.mentionKey === undefined ? {} : { mentionKey: origin.mentionKey }),
       });
       for (const binding of bindings) {
         this.#store.createAgent({
@@ -5096,6 +4294,15 @@ export class Factory {
    * transcript already holds the handoff of its phase does not repeat it.
    */
   async recover(): Promise<void> {
+    this.#mentions.hold();
+    try {
+      await this.#recoverSessions();
+    } finally {
+      this.#mentions.resume();
+    }
+  }
+
+  async #recoverSessions(): Promise<void> {
     const unfinished = this.#store.listSessions().filter((row) => !isTerminalStatus(row.status)).reverse();
     const unfinishedIds = new Set(unfinished.map((row) => row.id));
     // Background Jobs that were still running when the daemon stopped (ticket
@@ -5502,6 +4709,7 @@ export class Factory {
     } catch (error) {
       this.#log(`github events: the ${this.#eventSource.name} EventSource did not stop cleanly: ${errorMessage(error)}`);
     }
+    await this.#mentions.close();
     const running = [...this.#running.values()];
     for (const session of running) {
       session.closed = true;
@@ -6699,7 +5907,7 @@ export class Factory {
     const { bindings, slots } = this.#childBindings(row, childWorkflow, tierName);
     // A child that stands for a GitHub issue (ticket 33: an epic's issue
     // worker): its worker Agent is **bound to the issue** before its run
-    // starts, through the one `#bindResource` path `watch` uses, so the store's
+    // starts, through the one `BindingService.bind` path `watch` uses, so the store's
     // own keys stay the rule and a replay finds the Binding it already holds
     // without asking GitHub anything.
     //
@@ -6725,13 +5933,9 @@ export class Factory {
         } else {
           const reference = parsed.reference;
           const held = this.#store.getBindingForAgent(sessionId, agentKey, request.binding.github);
-          const same =
-            held !== null &&
-            held.owner === reference.owner &&
-            held.repo === reference.repo &&
-            held.number === reference.number;
+          const same = held !== null && sameResource(held, reference);
           if (!same) {
-            const outcome = await this.#bindResource(sessionId, agentKey, {
+            const outcome = await this.#bindings.bind(sessionId, agentKey, {
               github: request.binding.github,
               ref: reference.url,
             });

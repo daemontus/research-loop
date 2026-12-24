@@ -319,7 +319,15 @@ test("watch binds the Agent, a review comment wakes it as untrusted input, and t
   // identity's token, from the loopback fake and nowhere else.
   assert.deepEqual(
     h.api.requests.map((request) => `${request.method} ${request.path}`),
-    ["GET /repos/example/project/pulls/7"],
+    [
+      "GET /repos/example/project/pulls/7",
+      "GET /repos/example/project/issues/7/comments",
+      "GET /repos/example/project/pulls/7/reviews",
+      "GET /repos/example/project/pulls/7/comments",
+      `GET /repos/example/project/commits/${"0".repeat(40)}/check-runs`,
+      `GET /repos/example/project/commits/${"0".repeat(40)}/status`,
+    ],
+    "what is there now is read once: it is the answer and the place the first poll starts from",
   );
   assert.equal(h.api.requests[0]?.authorization, `Bearer ${TOKEN}`);
   assert.equal(h.logs.some((line) => line.includes("api.github.com")), false, "no request went to GitHub");
@@ -557,6 +565,7 @@ test("a second Binding to the same pull request is rejected, by the tool as a Co
   // Correction an illegal control tool call gets, and nothing is stored.
   const second = await h.launch("second", [
     { text: "Binding the same pull request.", toolCalls: [{ name: "watch", arguments: { github: "pr", ref: PR_URL } }] },
+    { text: "Waiting for somebody.", toolCalls: [{ name: "wait", arguments: { for: ["human_message"] } }] },
     {
       text: "Reporting that it is taken.",
       toolCalls: [{ name: "submit_result", arguments: { summary: "taken", report: "Already bound.", artifacts: [] } }],
@@ -584,11 +593,7 @@ test("a second Binding to the same pull request is rejected, by the tool as a Co
   assert.equal(h.factory.bindings().length, 1);
   assert.equal(h.factory.bindings()[0]?.id, binding.id);
   assert.equal(h.factory.bindings()[0]?.sessionId, first);
-  await waitFor(
-    "the second Session to report and finish",
-    async () => (h.store.getSession(second)?.status === "completed" ? true : null),
-    { timeoutMs: 30_000, intervalMs: 20 },
-  );
+  await waitForWaiting(h, second);
 
   // The same rule over the API: `POST /api/bindings` is `409 already_bound`.
   await assert.rejects(
@@ -601,6 +606,18 @@ test("a second Binding to the same pull request is rejected, by the tool as a Co
     },
   );
   assert.equal(h.factory.bindings().length, 1, "the refused POST stored nothing");
+
+  // A Session that is over can watch nothing, bound or not.
+  h.factory.sendHumanMessage(second, "worker", "Report, please.");
+  await waitFor(
+    "the second Session to report and finish",
+    async () => (h.store.getSession(second)?.status === "completed" ? true : null),
+    { timeoutMs: 30_000, intervalMs: 20 },
+  );
+  await assert.rejects(
+    async () => await h.factory.createBinding(second, "worker", { github: "pr", ref: PR_URL }),
+    (error: unknown) => (error as { code?: string }).code === "invalid_state",
+  );
 });
 
 test("watch is not offered without a Git identity, and refuses a malformed reference and the wrong kind", async (t) => {
@@ -703,7 +720,7 @@ test("an Agent holds one Binding per kind: a second pull request is refused, its
     7,
   );
   assert.equal(h.notifications(sessionId).filter((notification) => notification.kind === "pr_ready").length, 1);
-  const pulls = h.api.requests.filter((request) => request.path.startsWith("/repos/example/project/pulls/"));
+  const pulls = h.api.requests.filter((request) => /\/pulls\/\d+$/.test(request.path));
   assert.equal(pulls.length, 3, "the same pull request was read twice and the other one once; the issue was never read");
   const issueReads = h.api.requests.filter((request) => /\/issues\/\d+$/.test(request.path));
   assert.equal(
@@ -730,9 +747,7 @@ test("a draft pull request is bound without a ready-for-review notification, and
     .find((entry) => entry.role === "toolResult" && (entry.message as { toolName?: string }).toolName === "watch");
   const draftText = textOf(watchResult as TranscriptEntry);
   assert.match(draftText, /It is a draft, so it is not ready for review yet/);
-  // The text never promises a notification nothing raises for a draft.
-  assert.match(draftText, /no `pr_ready` notification is raised for a draft/);
-  assert.equal(draftText.includes("the Operator is notified when it is ready"), false);
+  assert.match(draftText, /Mark it ready yourself .* the Factory sees that and notifies the people who follow this Session/);
 
   // An issue: a Binding of kind issue, url and number from the reference.
   const issueSession = await h.launch("issue", [

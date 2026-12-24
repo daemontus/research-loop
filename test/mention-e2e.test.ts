@@ -526,15 +526,15 @@ test("an @mention command starts a bound Session, mentions on the bound issue an
   assert.equal(fakeApi.comments.length, 3, "the replay posted nothing");
 
   // The durable records: one row per comment, with what came of it.
-  assert.equal(store.getMentionCommand(1001)?.action, "started");
-  assert.equal(store.getMentionCommand(1001)?.sessionId, session.id);
-  assert.equal(store.getMentionCommand(1002)?.action, "routed");
-  assert.equal(store.getMentionCommand(1003)?.action, "routed");
-  assert.equal(store.getMentionCommand(1004)?.action, "ignored");
-  assert.equal(store.getMentionCommand(1005)?.action, "replied");
-  assert.equal(store.getMentionCommand(1006)?.action, "replied");
-  assert.equal(store.getMentionCommand(1007)?.action, "replied");
-  assert.equal(store.getMentionCommand(1007)?.replyCommentId, fakeApi.comments[2]?.id);
+  assert.equal(store.getMention("comment:1001")?.action, "started");
+  assert.equal(store.getMention("comment:1001")?.sessionId, session.id);
+  assert.equal(store.getMention("comment:1002")?.action, "routed");
+  assert.equal(store.getMention("comment:1003")?.action, "routed");
+  assert.equal(store.getMention("comment:1004")?.action, "ignored");
+  assert.equal(store.getMention("comment:1005")?.action, "replied");
+  assert.equal(store.getMention("comment:1006")?.action, "replied");
+  assert.equal(store.getMention("comment:1007")?.action, "replied");
+  assert.equal(store.getMention("comment:1007")?.replyCommentId, fakeApi.comments[2]?.id);
 
   // Nothing left loopback: every GitHub request the fake saw carried the bot's
   // token on 127.0.0.1, and the real API was never called.

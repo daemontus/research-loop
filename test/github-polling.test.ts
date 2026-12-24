@@ -1,186 +1,133 @@
 /**
- * Ticket 31: the GitHub `EventSource` and the polling implementation, against
- * **recorded API responses**.
- *
- * Nothing here opens a socket. The polling source is given a
- * `GitHubApiClient` whose `fetch` is a script that answers from
- * `test/fixtures/github/*.json` (recorded GitHub API responses) and records
- * every request it saw, and its clock and sleep are injected, so a cycle, a
- * rate-limit backoff and a whole loop run in no real time.
+ * The polling `EventSource`, cycle by cycle, against a small GitHub in memory
+ * (`test/helpers/github-world.ts`): no socket, an injected clock and sleep.
  *
  * What is proven here:
  *
- * - the first cycle of a Binding only seeds its cursors: a Binding never wakes
- *   its Agent for what was on the pull request before it;
- * - comments, inline review comments, reviews, CI results and a merge each
- *   become one event, once, with the id a wake is deduplicated by;
- * - a merged pull request is one `merged` event, not merged and closed;
- * - the notifications API gates the per-resource reads, and a pull request is
- *   read when anything in its repository has a notification (CI arrives under
- *   the check suite's own URL);
- * - a rate-limited response (403 with `x-ratelimit-remaining: 0`, or 429 with
- *   `retry-after`) backs the poller off without losing an event, a 403 that is
- *   not a rate limit does not, and a low remaining budget stretches the
- *   interval.
+ * - a Binding is told everything that happened after the state `watch` read,
+ *   once, whichever of the poller's requests it falls between, whatever the
+ *   ids of the different lists are, past the first page of a list, and after
+ *   a restart;
+ * - a cursor moves only after its events were recorded;
+ * - nothing calls `GET /notifications`;
+ * - CI is read from check runs and commit statuses, failures and re-runs
+ *   included, and a token that may not read one of them still gets the other;
+ * - a rate limit, a refused token or a missing repository of one identity does
+ *   not hold up another, and the Owner's notice is raised once per streak.
  */
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+import { GitHubApiClient, GitHubApiError, parseWatchReference, type GitHubRateLimit } from "../src/github/api.ts";
+import type { BindingCursor, RepositoryCursor } from "../src/github/diff.ts";
+import { baselineOf } from "../src/github/diff.ts";
+import type { BindingGitHubEvent, GitHubEvent, MentionSource, PollIdentity, WatchTarget } from "../src/github/event-source.ts";
 import {
-  GitHubApiClient,
-  GitHubApiError,
-  parseWatchReference,
-  type GitHubRateLimit,
-} from "../src/github/api.ts";
-import {
+  MAX_AUTH_BACKOFF_MS,
   MIN_POLL_INTERVAL_MS,
   POLL_INTERVAL_MS,
-  PollingEventSource,
   RATE_LIMIT_MARGIN_MS,
-  adaptiveDelayMs,
+  authBackoffMs,
   rateLimitBackoffMs,
-  type BindingGitHubEvent,
-  type GitHubEvent,
-  type WatchTarget,
-} from "../src/github/event-source.ts";
+  spreadDelayMs,
+} from "../src/github/poll-budget.ts";
+import { PollingEventSource, type AccessProblem, type CursorStore } from "../src/github/poller.ts";
+import { readResource } from "../src/github/snapshot.ts";
 import { GITHUB_WAIT_EVENT_KINDS, isAllowlisted, waitKindOfEvent } from "../src/github/watch.ts";
 import { WAIT_EVENT_KINDS } from "../src/sessions/bus.ts";
-import { githubFixture, recorded, recordedGitHub, type RecordedRequest, type RecordedResponse } from "./helpers/github.ts";
+import { GitHubWorld } from "./helpers/github-world.ts";
 
 const TOKEN = "ghp_T31recordedToken0123456789abcdefgh";
 const PR_URL = "https://github.com/example/project/pull/7";
 const ISSUE_URL = "https://github.com/example/project/issues/8";
+const BOT: PollIdentity = { id: "bot", login: "pat-a-mat-bot", token: TOKEN };
 
-const PR_TARGET: WatchTarget = {
-  bindingId: "bnd_000000000001",
-  sessionId: "ses_000000000001",
-  agent: "worker",
-  owner: "example",
-  repo: "project",
-  kind: "pr",
-  number: 7,
-  url: PR_URL,
-};
-
-const ISSUE_TARGET: WatchTarget = {
-  bindingId: "bnd_000000000002",
-  sessionId: "ses_000000000001",
-  agent: "sa-1.worker",
-  owner: "example",
-  repo: "project",
-  kind: "issue",
-  number: 8,
-  url: ISSUE_URL,
-};
-
-/** What the recorded GitHub answered with, cycle by cycle. */
-interface ApiState {
-  notifications: string;
-  notificationsError: { status: number; headers: Record<string, string>; body?: unknown } | null;
-  notificationsHeaders: Record<string, string>;
-  pull: string;
-  issue: string;
-  issueEvents: string;
-  issueComments: string;
-  reviewComments: string;
-  reviews: string;
-  checkRuns: string;
-}
-
-function newState(): ApiState {
+function target(kind: "pr" | "issue", number: number, identity: PollIdentity | null = BOT): WatchTarget {
   return {
-    notifications: "notifications-pull",
-    notificationsError: null,
-    notificationsHeaders: {},
-    pull: "pull-open",
-    issue: "issue-open",
-    issueEvents: "issue-events-labeled",
-    issueComments: "issue-comments-first",
-    reviewComments: "review-comments-none",
-    reviews: "reviews-none",
-    checkRuns: "check-runs-pending",
+    bindingId: `bnd_${kind}${String(number)}`,
+    sessionId: "ses_000000000001",
+    agent: "worker",
+    owner: "example",
+    repo: "project",
+    kind,
+    number,
+    url: `https://github.com/example/project/${kind === "pr" ? "pull" : "issues"}/${String(number)}`,
+    identity,
   };
 }
 
-/** The recorded GitHub API: answers from the fixtures the state names, per path. */
-function handlerFor(state: ApiState): (request: RecordedRequest) => RecordedResponse | null {
-  return (request) => {
-    const path = request.path;
-    if (path === "/notifications") {
-      if (state.notificationsError !== null) {
-        return {
-          status: state.notificationsError.status,
-          headers: state.notificationsError.headers,
-          body: state.notificationsError.body ?? { message: "API rate limit exceeded for user ID 1." },
-        };
-      }
-      return { ...recorded(githubFixture(state.notifications)), headers: state.notificationsHeaders };
-    }
-    if (path === "/repos/example/project/pulls/7") return recorded(githubFixture(state.pull));
-    if (path === "/repos/example/project/issues/8") return recorded(githubFixture(state.issue));
-    if (path === "/repos/example/project/issues/7/events") return recorded(githubFixture(state.issueEvents));
-    if (path === "/repos/example/project/issues/8/events") return recorded(githubFixture("issue-events-labeled"));
-    if (path === "/repos/example/project/issues/7/comments") return recorded(githubFixture(state.issueComments));
-    if (path === "/repos/example/project/issues/8/comments") return recorded(githubFixture(state.issueComments));
-    if (path === "/repos/example/project/pulls/7/comments") return recorded(githubFixture(state.reviewComments));
-    if (path === "/repos/example/project/pulls/7/reviews") return recorded(githubFixture(state.reviews));
-    if (path.endsWith("/check-runs")) return recorded(githubFixture(state.checkRuns));
-    return null;
-  };
+/** Cursors that outlive a poller, as the SQLite ones do. */
+class MemoryCursors implements CursorStore {
+  bindings = new Map<string, string>();
+  repositories = new Map<string, string>();
+  bindingCursor(id: string): BindingCursor | null {
+    const text = this.bindings.get(id);
+    return text === undefined ? null : (JSON.parse(text) as BindingCursor);
+  }
+  setBindingCursor(id: string, cursor: BindingCursor): void {
+    this.bindings.set(id, JSON.stringify(cursor));
+  }
+  repositoryCursor(key: string): RepositoryCursor | null {
+    const text = this.repositories.get(key);
+    return text === undefined ? null : (JSON.parse(text) as RepositoryCursor);
+  }
+  setRepositoryCursor(key: string, cursor: RepositoryCursor): void {
+    this.repositories.set(key, JSON.stringify(cursor));
+  }
 }
 
-/** A polling source over the recorded API, with a fake clock and a fake sleep. */
-function poller(state: ApiState, targets: WatchTarget[] = [PR_TARGET]) {
-  const fake = recordedGitHub(handlerFor(state));
-  const client = new GitHubApiClient({ baseUrl: "http://127.0.0.1:9", fetch: fake.fetch, log: () => {} });
-  const sleeps: number[] = [];
+/** A world with an open pull request 7 and an open issue 8, and a poller over it. */
+function setUp(options: { targets?: WatchTarget[]; mentions?: MentionSource[] } = {}) {
+  const world = new GitHubWorld();
+  world.pull(7);
+  world.issue(8);
+  const cursors = new MemoryCursors();
+  const targets = options.targets ?? [target("pr", 7)];
+  const problems: AccessProblem[] = [];
   const logs: string[] = [];
-  let now = Date.parse("2026-02-01T10:00:00Z");
-  const source = new PollingEventSource({
-    targets: () => targets,
-    github: client,
-    tokenFor: () => TOKEN,
-    clock: () => now,
-    sleep: async (ms: number) => {
-      sleeps.push(ms);
-    },
-    log: (line: string) => logs.push(line),
-  });
+  const client = (): GitHubApiClient => new GitHubApiClient({ baseUrl: "http://127.0.0.1:9", fetch: world.fetch });
+  const open = (sleep?: (ms: number) => Promise<void>): PollingEventSource =>
+    new PollingEventSource({
+      github: client(),
+      cursors,
+      targets: () => targets,
+      mentions: () => options.mentions ?? [],
+      onProblem: (problem) => problems.push(problem),
+      clock: () => world.now,
+      ...(sleep === undefined ? {} : { sleep }),
+      log: (line) => logs.push(line),
+    });
+  let source = open();
   return {
-    source,
-    requests: fake.requests,
-    sleeps,
+    world,
+    cursors,
+    targets,
+    problems,
     logs,
-    setNow: (iso: string): void => {
-      now = Date.parse(iso);
+    open,
+    get source() {
+      return source;
     },
-    advance: (ms: number): void => {
-      now += ms;
+    /** What `watch` does: read the resource and store where the Binding starts. */
+    watch: async (entry: WatchTarget = targets[0] as WatchTarget): Promise<void> => {
+      const snapshot = await readResource(client(), entry, { token: TOKEN });
+      cursors.setBindingCursor(entry.bindingId, baselineOf(snapshot));
+    },
+    /** A minute passes and the poller runs once. */
+    cycle: async (ms = POLL_INTERVAL_MS): Promise<BindingGitHubEvent[]> => {
+      world.advance(ms);
+      const events: GitHubEvent[] = [];
+      await source.pollOnce((event) => events.push(event));
+      return events.filter((event): event is BindingGitHubEvent => event.kind !== "mention");
+    },
+    restart: (): void => {
+      source = open();
     },
   };
 }
 
-/** Run one cycle and collect the events it delivered. */
-async function cycle(source: PollingEventSource): Promise<GitHubEvent[]> {
-  const events: GitHubEvent[] = [];
-  await source.pollOnce((event) => events.push(event));
-  return events;
-}
-
-/**
- * Run one cycle and collect the **Binding** events it delivered. This file's
- * targets-only pollers never read a mention (ticket 34's mention sweep is
- * `test/github-mention-polling.test.ts`), so a `mention` here would be a bug.
- */
-async function cycleBinding(source: PollingEventSource): Promise<BindingGitHubEvent[]> {
-  const events = await cycle(source);
-  assert.deepEqual(
-    events.filter((event) => event.kind === "mention"),
-    [],
-    "a poller with no mention sources delivers no mention event",
-  );
-  return events.filter((event): event is BindingGitHubEvent => event.kind !== "mention");
-}
+const kinds = (events: readonly BindingGitHubEvent[]): string[] => events.map((event) => event.kind);
+const HEAD = "a".repeat(40);
 
 // ---------------------------------------------------------------------------
 // The pure parts: rate limits, references, trust
@@ -225,39 +172,23 @@ test("rateLimitBackoffMs backs off on a rate-limited 403 or 429 and on nothing e
   assert.equal(rateLimitBackoffMs(new GitHubApiError(401, "the GitHub API answered 401"), now), null);
 });
 
-test("adaptiveDelayMs stretches the interval only when the remaining budget is low", () => {
+test("spreadDelayMs stretches the interval by what the cycles really cost", () => {
   const now = Date.parse("2026-02-01T10:00:00Z");
-  const reset = new Date(now + 600_000).toISOString();
-  const comfortable: GitHubRateLimit = { limit: 5000, remaining: 4990, resetAt: reset, retryAfterMs: null };
-  assert.equal(adaptiveDelayMs(comfortable, now, POLL_INTERVAL_MS), POLL_INTERVAL_MS, "plenty left: the plain interval");
-  // A tenth of the budget or less left: spread what remains until the reset —
-  // but never shorter than the interval itself, so 600 s / 100 requests (6 s)
-  // leaves the plain 60 s interval standing.
-  const low: GitHubRateLimit = { limit: 5000, remaining: 100, resetAt: reset, retryAfterMs: null };
-  assert.equal(adaptiveDelayMs(low, now, POLL_INTERVAL_MS), POLL_INTERVAL_MS, "6 s is shorter than the interval");
-  // Five requests of a 500-request budget: 600 s / 5 = one every 120 s.
-  assert.equal(
-    adaptiveDelayMs({ limit: 500, remaining: 5, resetAt: reset, retryAfterMs: null }, now, POLL_INTERVAL_MS),
-    120_000,
-    "600 s / 5 requests = one every 120 s",
-  );
-  const tiny: GitHubRateLimit = { limit: 5000, remaining: 1, resetAt: reset, retryAfterMs: null };
-  assert.equal(adaptiveDelayMs(tiny, now, POLL_INTERVAL_MS), 600_000, "one request left: wait for the reset");
-  // A tiny budget stretches at once: 600 s / 5 requests = one every 120 s.
-  assert.equal(
-    adaptiveDelayMs({ limit: 60, remaining: 5, resetAt: reset, retryAfterMs: null }, now, POLL_INTERVAL_MS),
-    120_000,
-  );
-  // A response without the headers, or with a reset in the past, changes nothing.
-  assert.equal(adaptiveDelayMs(null, now, POLL_INTERVAL_MS), POLL_INTERVAL_MS);
-  assert.equal(
-    adaptiveDelayMs({ limit: null, remaining: null, resetAt: null, retryAfterMs: null }, now, POLL_INTERVAL_MS),
-    POLL_INTERVAL_MS,
-  );
-  assert.equal(
-    adaptiveDelayMs({ limit: 5000, remaining: 1, resetAt: new Date(now - 1_000).toISOString(), retryAfterMs: null }, now, POLL_INTERVAL_MS),
-    POLL_INTERVAL_MS,
-  );
+  const limit = (remaining: number, seconds = 600): GitHubRateLimit => ({
+    limit: 5000,
+    remaining,
+    resetAt: new Date(now + seconds * 1000).toISOString(),
+    retryAfterMs: null,
+  });
+  assert.equal(spreadDelayMs(limit(4990), 10, now, POLL_INTERVAL_MS), POLL_INTERVAL_MS, "plenty left");
+  // 100 left, half of it the poller's: 5 cycles of 10 requests in 600 s.
+  assert.equal(spreadDelayMs(limit(100), 10, now, POLL_INTERVAL_MS), 120_000);
+  assert.equal(spreadDelayMs(limit(100), 1, now, POLL_INTERVAL_MS), POLL_INTERVAL_MS, "a cheap cycle stays at the interval");
+  assert.equal(spreadDelayMs(limit(5), 10, now, POLL_INTERVAL_MS), 600_000 + RATE_LIMIT_MARGIN_MS, "not one more cycle: the reset");
+  // Nothing was charged, nothing is known, or the window is over: the interval.
+  assert.equal(spreadDelayMs(limit(1), 0, now, POLL_INTERVAL_MS), POLL_INTERVAL_MS);
+  assert.equal(spreadDelayMs(null, 10, now, POLL_INTERVAL_MS), POLL_INTERVAL_MS);
+  assert.equal(spreadDelayMs(limit(1, -1), 10, now, POLL_INTERVAL_MS), POLL_INTERVAL_MS);
   // The default interval is the SPEC's 60 s.
   assert.equal(POLL_INTERVAL_MS, 60_000);
   assert.equal(MIN_POLL_INTERVAL_MS, 1_000);
@@ -320,464 +251,343 @@ test("a GitHub event kind maps to the wait kind that wakes an Agent, and the All
 });
 
 // ---------------------------------------------------------------------------
-// The polling source, cycle by cycle, against recorded API responses
+// A Binding: nothing is lost, nothing is told twice
 // ---------------------------------------------------------------------------
 
-test("the first cycle of a Binding only seeds its cursors and makes no wake out of what was already there", async () => {
-  const state = newState();
-  // A pull request that already has a comment, a review, an inline comment and
-  // a finished CI run on it before anything was bound.
-  state.issueComments = "issue-comments-second";
-  state.reviews = "reviews-changes-requested";
-  state.reviewComments = "review-comments-first";
-  state.checkRuns = "check-runs-failure";
-  const p = poller(state);
-  const events = await cycleBinding(p.source);
-  assert.deepEqual(events, [], "seeding emits nothing");
-  // The notifications API came first, then the resource and its events, the
-  // comments, the reviews and the head commit's checks.
-  assert.deepEqual(
-    p.requests.map((request) => request.path),
-    [
-      "/notifications",
-      "/repos/example/project/pulls/7",
-      "/repos/example/project/issues/7/events",
-      "/repos/example/project/issues/7/comments",
-      "/repos/example/project/pulls/7/comments",
-      "/repos/example/project/pulls/7/reviews",
-      "/repos/example/project/commits/abc123def4567890abc123def4567890abc123de/check-runs",
+test("a Binding hears only what came after `watch`, each once, and never through the notifications API", async () => {
+  const h = setUp();
+  h.world.comment(7, "alice", "before the watch");
+  h.world.review(7, "alice", { state: "APPROVED", body: "old" });
+  await h.watch();
+  assert.deepEqual(await h.cycle(), []);
+
+  const comment = h.world.comment(7, "alice", "Please rename it.");
+  const [event, ...rest] = await h.cycle();
+  assert.deepEqual(rest, []);
+  assert.equal(event?.kind, "comment");
+  assert.equal(event?.id, `comment:${String(comment.id)}`);
+  assert.equal(event?.actor, "alice");
+  assert.equal(event?.body, "Please rename it.");
+  assert.equal(event?.url, PR_URL);
+  assert.match(event?.commentUrl ?? "", /#issuecomment-\d+$/);
+  assert.deepEqual(await h.cycle(), []);
+  assert.equal(h.world.count(/notifications/), 0);
+});
+
+test("a comment and a CI failure between `watch` and the first poll are told by the first poll", async () => {
+  const h = setUp();
+  await h.watch();
+  h.world.comment(7, "alice", "right after");
+  h.world.checks(HEAD, { build: "failure" });
+  assert.deepEqual(kinds(await h.cycle()), ["comment", "ci"]);
+});
+
+test("an inline comment is told although its id is far below every conversation comment's", async () => {
+  const h = setUp();
+  await h.watch();
+  const conversation = h.world.comment(7, "alice", "a conversation comment");
+  assert.deepEqual(kinds(await h.cycle()), ["comment"]);
+  const { inline } = h.world.review(7, "bob", { inline: [{ path: "src/app.ts", line: 12, body: "Why?" }] });
+  assert.ok((inline[0]?.id ?? 0) < conversation.id);
+  const events = await h.cycle();
+  assert.deepEqual(kinds(events), ["review_comment"], "a single comment is a comment, not a review");
+  assert.equal(events[0]?.id, `review_comment:${String(inline[0]?.id)}`);
+  assert.equal(events[0]?.inline?.path, "src/app.ts");
+  assert.equal(events[0]?.inline?.line, 12);
+  assert.match(events[0]?.inline?.url ?? "", /#discussion_r\d+$/);
+});
+
+test("a review that was started early and submitted late has a lower id and is told", async () => {
+  const h = setUp();
+  await h.watch();
+  h.world.review(7, "alice", { state: "APPROVED", body: "fine" });
+  assert.deepEqual(kinds(await h.cycle()), ["review"]);
+  h.world.review(7, "bob", { id: 100, state: "CHANGES_REQUESTED", body: "not fine" });
+  const events = await h.cycle();
+  assert.deepEqual(events.map((event) => [event.id, event.reviewState]), [["review:100", "CHANGES_REQUESTED"]]);
+});
+
+test("a review arrives as one event with its inline comments", async () => {
+  const h = setUp();
+  await h.watch();
+  const { review, inline } = h.world.review(7, "alice", {
+    state: "CHANGES_REQUESTED",
+    body: "Two things.",
+    inline: [
+      { path: "a.ts", line: 1, body: "first" },
+      { path: "b.ts", line: 2, body: "second" },
     ],
-  );
-  assert.equal(p.requests[0]?.query.get("all"), "true", "the notifications call asks for read ones too");
-  assert.equal(p.requests[0]?.query.get("per_page"), "100");
-  assert.equal(p.requests[0]?.query.get("since"), null, "the first cycle has no since");
-  assert.ok(p.requests.every((request) => request.authorization === `Bearer ${TOKEN}`), "every call carries the identity token");
-  assert.ok(p.requests.every((request) => request.url.startsWith("http://127.0.0.1:9/")), "no request leaves the recorded API");
-  // A second cycle over the same recorded responses emits nothing either.
-  assert.deepEqual(await cycleBinding(p.source), []);
-  // And `since` is the newest notification's updated_at from now on.
-  const notifications = p.requests.filter((request) => request.path === "/notifications");
-  assert.equal(notifications[0]?.query.get("since"), null, "the first notifications call has no since");
-  assert.equal(notifications[1]?.query.get("since"), "2026-02-01T10:00:00Z", "the second asks only for what is newer");
+  });
+  const events = await h.cycle();
+  assert.deepEqual(events.map((event) => event.id), [`review:${String(review.id)}`]);
+  assert.deepEqual(events[0]?.comments?.map((entry) => [entry.id, entry.path, entry.line, entry.body]), [
+    [inline[0]?.id, "a.ts", 1, "first"],
+    [inline[1]?.id, "b.ts", 2, "second"],
+  ]);
+  assert.deepEqual(await h.cycle(), []);
 });
 
-test("a comment, an inline review comment, a review, CI and a merge each become one event, once", async () => {
-  const state = newState();
-  const p = poller(state);
-  assert.deepEqual(await cycleBinding(p.source), [], "seeding");
-
-  // A comment: the recorded issue comments now hold 1002 by alice.
-  state.issueComments = "issue-comments-second";
-  const commented = await cycleBinding(p.source);
-  assert.equal(commented.length, 1);
-  assert.equal(commented[0]?.kind, "comment");
-  assert.equal(commented[0]?.id, "comment:1002");
-  assert.equal(commented[0]?.actor, "alice");
-  assert.equal(commented[0]?.body, "Please also handle the empty case.");
-  assert.equal(commented[0]?.url, PR_URL);
-  assert.equal(commented[0]?.bindingId, PR_TARGET.bindingId);
-  assert.equal(commented[0]?.sessionId, PR_TARGET.sessionId);
-  assert.equal(commented[0]?.agent, "worker");
-  assert.equal(commented[0]?.at, "2026-02-01T10:01:00Z");
-  assert.deepEqual(await cycleBinding(p.source), [], "the same comment is never delivered twice");
-
-  // An inline review comment and a review (the recorded answers gained 2001 and 3001).
-  state.reviewComments = "review-comments-first";
-  state.reviews = "reviews-changes-requested";
-  const reviewed = await cycleBinding(p.source);
-  assert.deepEqual(
-    reviewed.map((event) => `${event.kind} ${event.id}`),
-    ["review_comment review_comment:2001", "review review:3001"],
-    "oldest id first: the inline comment then the review",
-  );
-  const review = reviewed.find((event) => event.kind === "review");
-  assert.equal(review?.actor, "bob");
-  assert.equal(review?.reviewState, "CHANGES_REQUESTED");
-  assert.equal(review?.body, "One change, then it is good.");
-
-  // CI finished: pending becomes failure, on the same head commit.
-  state.checkRuns = "check-runs-failure";
-  const ci = await cycleBinding(p.source);
-  assert.deepEqual(
-    ci.map((event) => `${event.kind} ${event.id}`),
-    ["ci ci:abc123def4567890abc123def4567890abc123de:completed:failure"],
-  );
-  assert.equal(ci[0]?.ciStatus, "completed");
-  assert.equal(ci[0]?.ciConclusion, "failure");
-  assert.equal(ci[0]?.actor, null);
-  assert.deepEqual(await cycleBinding(p.source), [], "a finished CI run is delivered once");
-
-  // Merged: the pull request is merged and its timeline holds merged and closed.
-  state.pull = "pull-merged";
-  state.issueEvents = "issue-events-merged";
-  const merged = await cycleBinding(p.source);
-  assert.deepEqual(
-    merged.map((event) => `${event.kind} ${event.id}`),
-    ["merged merged"],
-    "a merged pull request is one merged event, not merged and closed",
-  );
-  assert.equal(merged[0]?.at, "2026-02-01T12:00:00Z", "the timeline event's own time");
-  assert.deepEqual(await cycleBinding(p.source), [], "nothing more after the merge");
+test("a review submitted between the reviews request and the comments request still arrives as one", async () => {
+  const h = setUp();
+  await h.watch();
+  let done = false;
+  h.world.before = (path) => {
+    if (done || !path.endsWith("/pulls/7/comments")) return;
+    done = true;
+    h.world.review(7, "alice", { body: "whole", inline: [{ path: "a.ts", line: 1, body: "part" }] });
+  };
+  assert.deepEqual(await h.cycle(), [], "its comments wait for it");
+  const events = await h.cycle();
+  assert.deepEqual(kinds(events), ["review"]);
+  assert.equal(events[0]?.comments?.length, 1);
 });
 
-test("a closed (not merged) pull request is one closed event; a merged one that the timeline does not name still wakes", async () => {
-  const state = newState();
-  const p = poller(state);
-  await cycleBinding(p.source);
-  state.pull = "pull-closed";
-  state.issueEvents = "issue-events-closed";
-  const closed = await cycleBinding(p.source);
-  assert.deepEqual(closed.map((event) => `${event.kind} ${event.id}`), ["closed closed"]);
-  assert.equal(closed[0]?.at, "2026-02-01T13:00:00Z");
-
-  // The state of the resource is the backstop: a merged pull request whose
-  // recorded timeline names nothing still wakes once.
-  const stateTwo = newState();
-  const q = poller(stateTwo);
-  await cycleBinding(q.source);
-  stateTwo.pull = "pull-merged";
-  stateTwo.issueEvents = "issue-events-labeled";
-  const backstop = await cycleBinding(q.source);
-  assert.deepEqual(backstop.map((event) => `${event.kind} ${event.id}`), ["merged merged"]);
-  assert.equal(backstop[0]?.at, "2026-02-01T12:00:00Z");
-  assert.deepEqual(await cycleBinding(q.source), []);
+test("a failure of any one of a cycle's requests loses nothing", async () => {
+  const paths = [/\/pulls\/7$/, /\/issues\/7\/comments$/, /\/pulls\/7\/comments$/, /\/pulls\/7\/reviews$/, /\/check-runs$/, /\/status$/];
+  for (const path of paths) {
+    const h = setUp();
+    await h.watch();
+    h.world.comment(7, "alice", "one");
+    h.world.review(7, "alice", { state: "APPROVED", body: "two" });
+    h.world.checks(HEAD, { build: "failure" });
+    h.world.failures.push({ path, failure: { status: 502 } });
+    assert.deepEqual(await h.cycle(), [], String(path));
+    h.world.failures.length = 0;
+    assert.deepEqual(kinds(await h.cycle()), ["comment", "review", "ci"], String(path));
+    assert.deepEqual(await h.cycle(), [], String(path));
+  }
 });
 
-test("an issue Binding reports a comment and then its close, and never reads pull request endpoints", async () => {
-  const state = newState();
-  const p = poller(state, [ISSUE_TARGET]);
-  assert.deepEqual(await cycleBinding(p.source), [], "seeding");
-  assert.deepEqual(
-    p.requests.map((request) => request.path),
-    [
-      "/notifications",
-      "/repos/example/project/issues/8",
-      "/repos/example/project/issues/8/events",
-      "/repos/example/project/issues/8/comments",
-    ],
-    "an issue has no reviews, review comments or check runs",
-  );
-  // The issue's own notification thread is what makes the poller read it.
-  state.notifications = "notifications-issue";
-  state.issueComments = "issue-comments-second";
-  const commented = await cycleBinding(p.source);
-  assert.deepEqual(commented.map((event) => `${event.kind} ${event.id}`), ["comment comment:1002"]);
-  assert.equal(commented[0]?.agent, "sa-1.worker", "the Binding's Agent key is the Subagent's Agent");
-  assert.equal(commented[0]?.url, ISSUE_URL);
-  state.issue = "issue-closed";
-  const closed = await cycleBinding(p.source);
-  assert.deepEqual(closed.map((event) => `${event.kind} ${event.id}`), ["closed closed"]);
+test("a cursor moves only after its events were recorded: a listener that throws gets them again", async () => {
+  const h = setUp();
+  await h.watch();
+  h.world.comment(7, "alice", "one");
+  h.world.advance(POLL_INTERVAL_MS);
+  await h.source.pollOnce(() => {
+    throw new Error("the disk is full");
+  });
+  assert.match(h.logs.join("\n"), /the disk is full/);
+  assert.deepEqual(kinds(await h.cycle()), ["comment"]);
 });
 
-test("the notifications API gates the per-resource reads: a quiet repository costs one request per cycle", async () => {
-  const state = newState();
-  const p = poller(state);
-  await cycleBinding(p.source);
-  const afterSeed = p.requests.length;
-  // No notifications at all: nothing else is read.
-  state.notifications = "notifications-empty";
-  assert.deepEqual(await cycleBinding(p.source), []);
-  assert.equal(p.requests.length, afterSeed + 1, "one notifications call, and nothing else");
-  assert.equal(p.requests[afterSeed]?.path, "/notifications");
-  // A notification from the repository — a check suite's, not the pull
-  // request's own thread — is enough to read the pull request (CI results
-  // arrive under the check suite's own URL).
-  state.notifications = "notifications-check-suite";
-  state.checkRuns = "check-runs-failure";
-  const ci = await cycleBinding(p.source);
-  assert.deepEqual(ci.map((event) => event.kind), ["ci"]);
-  assert.equal(p.requests.some((request) => request.path === "/repos/example/project/pulls/7"), true);
+test("what happened while the Factory was down arrives after the restart", async () => {
+  const h = setUp();
+  await h.watch();
+  h.world.comment(7, "alice", "one");
+  assert.deepEqual(kinds(await h.cycle()), ["comment"]);
+  h.world.comment(7, "alice", "two");
+  h.world.advance(3600_000);
+  h.world.close(7, true);
+  h.restart();
+  const events = await h.cycle();
+  assert.deepEqual(kinds(events), ["comment", "merged"], "the words before the end, and only the new ones");
+  assert.equal(events[0]?.body, "two");
 });
 
-test("a rate-limited 403 backs the poller off until the reset, and the event that was due is not lost", async () => {
-  const state = newState();
-  const p = poller(state);
-  await cycleBinding(p.source);
-  assert.equal(p.source.intervalMs, POLL_INTERVAL_MS);
+test("a comment past the first page of a long conversation is told", async () => {
+  const h = setUp();
+  for (let index = 0; index < 250; index += 1) h.world.comment(7, "alice", `old ${String(index)}`);
+  await h.watch();
+  h.world.comment(7, "alice", "the 251st");
+  assert.deepEqual((await h.cycle()).map((event) => event.body), ["the 251st"]);
+});
 
-  // GitHub says the window is exhausted until 10:02:00.
-  state.notificationsError = {
-    status: 403,
-    headers: {
-      "x-ratelimit-limit": "5000",
-      "x-ratelimit-remaining": "0",
-      "x-ratelimit-reset": String(Date.parse("2026-02-01T10:02:00Z") / 1000),
+test("a merged pull request is one merged event and a closed one a closed event; an issue closes too", async () => {
+  const issue = target("issue", 8);
+  const h = setUp({ targets: [target("pr", 7), issue] });
+  await h.watch();
+  await h.watch(issue);
+  h.world.close(7, true);
+  h.world.close(8);
+  const events = await h.cycle();
+  assert.deepEqual(events.map((event) => [event.kind, event.url]), [["merged", PR_URL], ["closed", ISSUE_URL]]);
+  assert.match(events[0]?.id ?? "", /^merged:bnd_pr7:/);
+  assert.equal(h.world.count(/pulls\/8/), 0, "an issue's reads never touch the pull request endpoints");
+  assert.deepEqual(await h.cycle(), []);
+});
+
+test("a Binding from before cursors were stored starts from now, but an end it missed is told", async () => {
+  const h = setUp();
+  h.world.comment(7, "alice", "old");
+  assert.deepEqual(await h.cycle(), []);
+  const ended = setUp();
+  ended.world.close(7, true);
+  assert.deepEqual(kinds(await ended.cycle()), ["merged"]);
+});
+
+// ---------------------------------------------------------------------------
+// CI
+// ---------------------------------------------------------------------------
+
+test("a failed check is told at once with its name and URL, and the rest only when more fails", async () => {
+  const h = setUp();
+  await h.watch();
+  h.world.checks(HEAD, { lint: "failure", build: null, test: null });
+  const [early] = await h.cycle();
+  assert.equal(early?.ciConclusion, "failure");
+  assert.equal(early?.ci?.pending, 2);
+  assert.deepEqual(early?.ci?.failing.map((check) => check.name), ["lint"]);
+  assert.match(early?.ci?.failing[0]?.url ?? "", /\/runs\/\d+$/);
+  h.world.checks(HEAD, { lint: "failure", build: "success", test: null });
+  assert.deepEqual(await h.cycle(), []);
+  h.world.checks(HEAD, { lint: "failure", build: "success", test: "timed_out" });
+  const [full] = await h.cycle();
+  assert.deepEqual(full?.ci?.failing.map((check) => check.name), ["lint", "test"]);
+  assert.deepEqual(await h.cycle(), []);
+});
+
+test("a success is told once it was seen twice: the first check to pass does not speak for the others", async () => {
+  const h = setUp();
+  await h.watch();
+  h.world.checks(HEAD, { lint: "success" });
+  assert.deepEqual(await h.cycle(), []);
+  h.world.checks(HEAD, { lint: "success", build: null });
+  assert.deepEqual(await h.cycle(), []);
+  h.world.checks(HEAD, { lint: "success", build: "success" });
+  assert.deepEqual(await h.cycle(), []);
+  const [event] = await h.cycle();
+  assert.equal(event?.ciConclusion, "success");
+  assert.equal(event?.ci?.total, 2);
+  assert.deepEqual(await h.cycle(), []);
+});
+
+test("a re-run on the same commit is a new result, failed or passed", async () => {
+  const h = setUp();
+  await h.watch();
+  h.world.checks(HEAD, { build: "failure" });
+  const [first] = await h.cycle();
+  h.world.checks(HEAD, { build: "failure" }, { rerun: true });
+  const [second] = await h.cycle();
+  assert.equal(second?.ciConclusion, "failure");
+  assert.notEqual(second?.id, first?.id);
+  h.world.checks(HEAD, { build: "success" }, { rerun: true });
+  assert.deepEqual(await h.cycle(), []);
+  assert.equal((await h.cycle())[0]?.ciConclusion, "success");
+});
+
+test("commit statuses count as CI, and a token that may not read check runs still gets them", async () => {
+  const h = setUp();
+  h.world.failures.push({ path: /check-runs$/, failure: { status: 403, message: "Resource not accessible by personal access token" } });
+  await h.watch();
+  h.world.statuses.set(HEAD, [{ id: 501, context: "ci/external", state: "failure" }]);
+  const [event] = await h.cycle();
+  assert.equal(event?.ciConclusion, "failure");
+  assert.deepEqual(event?.ci?.failing.map((check) => check.name), ["ci/external"]);
+  assert.deepEqual(event?.ci?.unreadable, ["check runs"]);
+});
+
+test("CI that had failed before `watch` is not told again; the next push is", async () => {
+  const h = setUp();
+  h.world.checks(HEAD, { build: "failure" });
+  await h.watch();
+  assert.deepEqual(await h.cycle(), []);
+  const next = "b".repeat(40);
+  h.world.pull(7, { headSha: next });
+  h.world.checks(next, { build: "failure" });
+  assert.equal((await h.cycle())[0]?.ci?.headSha, next);
+});
+
+// ---------------------------------------------------------------------------
+// Budget, refusals, identities
+// ---------------------------------------------------------------------------
+
+test("a quiet cycle is answered 304 throughout and costs nothing of the budget", async () => {
+  const h = setUp();
+  await h.watch();
+  await h.cycle();
+  const before = h.world.remaining;
+  await h.cycle();
+  assert.equal(h.world.remaining, before);
+  const [status] = h.source.status();
+  assert.equal(status?.chargedRequests, 0);
+  assert.ok((status?.requests ?? 0) >= 6);
+});
+
+test("a rate limit is waited out, and what happened meanwhile is told after it", async () => {
+  const h = setUp();
+  await h.watch();
+  h.world.comment(7, "alice", "during the limit");
+  h.world.failures.push({
+    path: /./,
+    failure: {
+      status: 403,
+      headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(Math.floor((h.world.now + 600_000) / 1000)) },
     },
-  };
-  state.issueComments = "issue-comments-second";
-  const before = p.requests.length;
-  const limited = await p.source.pollOnce(() => {
-    throw new Error("a rate-limited cycle delivers nothing");
   });
-  assert.equal(limited.rateLimited, true);
-  assert.equal(limited.events, 0);
-  assert.equal(limited.delayMs, 120_000 + RATE_LIMIT_MARGIN_MS, "wait until the reset, plus the margin");
-  assert.equal(p.requests.length, before + 1, "the cycle stopped at the rate-limited call");
-  assert.match(p.logs.join("\n"), /rate limited; waiting 121000 ms/);
-
-  // The next cycle, after the reset, delivers the comment that was due.
-  state.notificationsError = null;
-  p.setNow("2026-02-01T10:02:01Z");
-  const events = await cycleBinding(p.source);
-  assert.deepEqual(events.map((event) => `${event.kind} ${event.id}`), ["comment comment:1002"]);
+  assert.deepEqual(await h.cycle(), []);
+  assert.equal(h.world.requests.at(-1)?.status, 403);
+  const asked = h.world.requests.length;
+  assert.deepEqual(await h.cycle(), []);
+  assert.equal(h.world.requests.length, asked, "nothing is asked before the reset");
+  h.world.failures.length = 0;
+  assert.deepEqual(kinds(await h.cycle(600_000)), ["comment"]);
 });
 
-test("a 429 with retry-after waits that long; a 403 that is not a rate limit is only logged", async () => {
-  const state = newState();
-  const p = poller(state);
-  await cycleBinding(p.source);
-  state.notificationsError = { status: 429, headers: { "retry-after": "30" } };
-  const retried = await p.source.pollOnce(() => {
-    throw new Error("nothing is delivered while rate limited");
-  });
-  assert.equal(retried.rateLimited, true);
-  assert.equal(retried.delayMs, 30_000);
+test("a refused token backs off, is reported once, and does not hold up another identity", async () => {
+  const other: PollIdentity = { id: "other", login: "other-bot", token: "ghp_other" };
+  const h = setUp({ targets: [target("pr", 7), target("issue", 8, other)] });
+  await h.watch();
+  await h.watch(h.targets[1] as WatchTarget);
+  h.world.failures.push({ path: /./, token: TOKEN, failure: { status: 401, message: "Bad credentials" } });
+  h.world.comment(8, "alice", "for the other one");
+  assert.deepEqual((await h.cycle()).map((event) => event.url), [ISSUE_URL]);
+  for (let index = 0; index < 10; index += 1) await h.cycle();
+  assert.deepEqual(h.problems.map((problem) => [problem.kind, problem.identity.id, problem.status]), [["authentication", "bot", 401]]);
+  const refused = h.world.requests.filter((request) => request.status === 401).length;
+  assert.ok(refused <= 5, `the refused token is tried less and less often (${String(refused)} times in 11 minutes)`);
+  const status = h.source.status();
+  assert.ok((status.find((entry) => entry.identity === "bot")?.authenticationFailures ?? 0) >= 3);
+  assert.equal(status.find((entry) => entry.identity === "other")?.lastError, null);
 
-  // A 403 with no rate-limit headers and no rate-limit message (a permission
-  // problem, not a rate limit): an ordinary failure. The cycle logs it and does
-  // not back off.
-  state.notificationsError = { status: 403, headers: {}, body: { message: "Resource not accessible by integration" } };
-  state.notifications = "notifications-pull";
-  const failed = await cycleBinding(p.source);
-  assert.deepEqual(failed, [], "a forbidden notifications call reads nothing");
-  assert.match(p.logs.join("\n"), /the notifications poll failed: the GitHub API answered 403/);
+  // A corrected token is another token: it is tried at the next look.
+  h.targets[0] = target("pr", 7, { ...BOT, token: "ghp_new" });
+  h.world.comment(7, "alice", "while the token was refused");
+  assert.deepEqual(kinds(await h.cycle()), ["comment"]);
+  assert.equal(authBackoffMs(20, POLL_INTERVAL_MS), MAX_AUTH_BACKOFF_MS);
 });
 
-test("a low rate-limit budget stretches the interval, and the loop sleeps what the cycle asked for", async () => {
-  const state = newState();
-  state.notificationsHeaders = {
-    "x-ratelimit-limit": "5000",
-    "x-ratelimit-remaining": "60",
-    "x-ratelimit-reset": String(Date.parse("2026-02-01T10:30:00Z") / 1000),
-  };
-  state.pull = "pull-open";
-  const p = poller(state);
-  // 1800 s until the reset, 60 requests left: one every 30 s — but the plain
-  // interval is 60 s, which is longer, so the interval stands.
-  const comfortable = await p.source.pollOnce(() => {});
-  assert.equal(comfortable.rateLimited, false);
-  assert.ok(comfortable.delayMs >= POLL_INTERVAL_MS);
-  // Two left: 1800 s / 2 = one every 900 s.
-  state.notificationsHeaders = {
-    "x-ratelimit-limit": "5000",
-    "x-ratelimit-remaining": "2",
-    "x-ratelimit-reset": String(Date.parse("2026-02-01T10:30:00Z") / 1000),
-  };
-  const stretched = await p.source.pollOnce(() => {});
-  assert.ok(stretched.delayMs >= 900_000, `the interval was stretched: ${stretched.delayMs} ms`);
-  assert.match(p.logs.join("\n"), /the rate-limit budget is low/);
-
-  // The loop: `start` runs cycles and sleeps what the cycle asked for, and
-  // `stop` ends it without waiting for a real timer.
-  const cycled: number[] = [];
-  const looped = poller(state);
-  const loopedSleeps: number[] = [];
-  const client = new GitHubApiClient({
-    baseUrl: "http://127.0.0.1:9",
-    fetch: recordedGitHub(handlerFor(state)).fetch,
-    log: () => {},
-  });
-  const source = new PollingEventSource({
-    targets: () => [PR_TARGET],
-    github: client,
-    tokenFor: () => TOKEN,
-    sleep: async (ms: number) => {
-      loopedSleeps.push(ms);
-      cycled.push(ms);
-      if (cycled.length >= 2) await source.stop();
-    },
-    log: () => {},
-  });
-  source.start(() => {});
-  const deadline = Date.now() + 5_000;
-  while (cycled.length < 2 && Date.now() < deadline) await new Promise((resolve) => setTimeout(resolve, 5));
-  await source.stop();
-  assert.equal(cycled.length, 2, `the loop ran two cycles and stopped: ${JSON.stringify(loopedSleeps)}`);
-  assert.ok(loopedSleeps.every((ms) => ms >= POLL_INTERVAL_MS), "each sleep was at least the interval");
-  void looped;
+test("a repository that stays missing is reported once; its Bindings are still read", async () => {
+  const gone: MentionSource = { owner: "example", repo: "gone", identity: BOT };
+  const h = setUp({ mentions: [gone] });
+  await h.watch();
+  h.world.comment(7, "alice", "still heard");
+  assert.deepEqual(kinds(await h.cycle()), ["comment"]);
+  for (let index = 0; index < 5; index += 1) await h.cycle();
+  assert.deepEqual(h.problems.map((problem) => [problem.kind, problem.repository, problem.status]), [["repository", "example/gone", 404]]);
+  const [status] = h.source.status();
+  assert.deepEqual(status?.repositories.map((entry) => [entry.repo, entry.mentions, entry.bindings, entry.error === null]), [
+    ["gone", true, 0, false],
+    ["project", false, 1, true],
+  ]);
 });
 
-test("a Binding whose Session has no token is skipped, and no Binding means no request at all", async () => {
-  const state = newState();
-  const fake = recordedGitHub(handlerFor(state));
-  const client = new GitHubApiClient({ baseUrl: "http://127.0.0.1:9", fetch: fake.fetch, log: () => {} });
-  let targets: WatchTarget[] = [];
-  const source = new PollingEventSource({
-    targets: () => targets,
-    github: client,
-    tokenFor: () => null,
-    log: () => {},
+test("the loop sleeps what the cycle asked for, and stops", async () => {
+  const h = setUp();
+  await h.watch();
+  h.world.remaining = 40;
+  h.world.resetAt = h.world.now + 3600_000;
+  h.world.comment(7, "alice", "one");
+  const sleeps: number[] = [];
+  let source: PollingEventSource | null = null;
+  await new Promise<void>((resolve) => {
+    source = h.open(async (ms) => {
+      sleeps.push(ms);
+      h.world.advance(ms);
+      if (sleeps.length === 3) resolve();
+    });
+    source.start(() => {});
   });
-  const none = await source.pollOnce(() => {});
-  assert.deepEqual(none, { delayMs: POLL_INTERVAL_MS, events: 0, rateLimited: false });
-  assert.equal(fake.requests.length, 0, "no Binding, no request");
-
-  targets = [PR_TARGET];
-  const noToken = await source.pollOnce(() => {});
-  assert.equal(noToken.events, 0);
-  assert.equal(fake.requests.length, 0, "a Binding with no token is skipped, not polled without one");
+  await (source as PollingEventSource | null)?.stop();
+  assert.ok(sleeps.slice(0, 3).every((ms) => ms === POLL_INTERVAL_MS), "a look costs nothing, so it is never further away");
+  assert.match(h.logs.join("\n"), /the rate-limit budget is low/);
+  const seen = h.world.requests.length;
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(h.world.requests.length, seen);
 });
 
-test("a merged pull request whose timeline names closed before merged is still one merged event", async () => {
-  // The first cycle seeds; afterwards the timeline lists a `closed` with a
-  // lower event id than the `merged`: the merge is what happened, so the
-  // poller delivers one `merged` event and never a `closed` before it.
-  let merged = false;
-  const fake = recordedGitHub((request) => {
-    if (request.path === "/notifications") return recorded(githubFixture("notifications-pull"));
-    if (request.path === "/repos/example/project/pulls/7") {
-      return recorded(githubFixture(merged ? "pull-merged" : "pull-open"));
-    }
-    if (request.path === "/repos/example/project/issues/7/events") {
-      if (!merged) return recorded(githubFixture("issue-events-labeled"));
-      return recorded([
-        { id: 9002, event: "closed", actor: { login: "octocat" }, created_at: "2026-02-01T12:00:00Z" },
-        { id: 9003, event: "merged", actor: { login: "octocat" }, created_at: "2026-02-01T12:00:00Z" },
-      ]);
-    }
-    if (request.path === "/repos/example/project/issues/7/comments") return recorded(githubFixture("issue-comments-first"));
-    if (request.path === "/repos/example/project/pulls/7/comments") return recorded(githubFixture("review-comments-none"));
-    if (request.path === "/repos/example/project/pulls/7/reviews") return recorded(githubFixture("reviews-none"));
-    if (request.path.endsWith("/check-runs")) return recorded(githubFixture("check-runs-pending"));
-    return null;
-  });
-  const client = new GitHubApiClient({ baseUrl: "http://127.0.0.1:9", fetch: fake.fetch, log: () => {} });
-  const source = new PollingEventSource({
-    targets: () => [PR_TARGET],
-    github: client,
-    tokenFor: () => TOKEN,
-    clock: () => Date.parse("2026-02-01T10:00:00Z"),
-    sleep: async () => {},
-    log: () => {},
-  });
-  assert.deepEqual(await cycleBinding(source), [], "seeding");
-  merged = true;
-  const events = await cycleBinding(source);
-  assert.deepEqual(
-    events.map((event) => `${event.kind} ${event.id}`),
-    ["merged merged"],
-    "a merge is one merged event whatever order the timeline's closed and merged ids come in",
-  );
-  assert.equal(events[0]?.at, "2026-02-01T12:00:00Z", "the merged event's own time");
-  assert.deepEqual(await cycleBinding(source), [], "and nothing more after it");
-});
-
-test("a merged pull request whose timeline names only closed still wakes one merged event", async () => {
-  // The resource's own state is the backstop: the timeline names `closed`
-  // only, the pull request is merged. The pending close is replaced by the
-  // merge — one `merged` event, never a `closed` before it.
-  let merged = false;
-  const fake = recordedGitHub((request) => {
-    if (request.path === "/notifications") return recorded(githubFixture("notifications-pull"));
-    if (request.path === "/repos/example/project/pulls/7") {
-      return recorded(githubFixture(merged ? "pull-merged" : "pull-open"));
-    }
-    if (request.path === "/repos/example/project/issues/7/events") {
-      if (!merged) return recorded(githubFixture("issue-events-labeled"));
-      return recorded([{ id: 9002, event: "closed", actor: { login: "octocat" }, created_at: "2026-02-01T12:00:00Z" }]);
-    }
-    if (request.path === "/repos/example/project/issues/7/comments") return recorded(githubFixture("issue-comments-first"));
-    if (request.path === "/repos/example/project/pulls/7/comments") return recorded(githubFixture("review-comments-none"));
-    if (request.path === "/repos/example/project/pulls/7/reviews") return recorded(githubFixture("reviews-none"));
-    if (request.path.endsWith("/check-runs")) return recorded(githubFixture("check-runs-pending"));
-    return null;
-  });
-  const client = new GitHubApiClient({ baseUrl: "http://127.0.0.1:9", fetch: fake.fetch, log: () => {} });
-  const source = new PollingEventSource({
-    targets: () => [PR_TARGET],
-    github: client,
-    tokenFor: () => TOKEN,
-    clock: () => Date.parse("2026-02-01T10:00:00Z"),
-    sleep: async () => {},
-    log: () => {},
-  });
-  assert.deepEqual(await cycleBinding(source), [], "seeding");
-  merged = true;
-  const events = await cycleBinding(source);
-  assert.deepEqual(
-    events.map((event) => `${event.kind} ${event.id}`),
-    ["merged merged"],
-    "the pull request's own merged state decides: no closed event before the merge",
-  );
-  assert.equal(events[0]?.at, "2026-02-01T12:00:00Z");
-  assert.deepEqual(await cycleBinding(source), [], "and nothing more after it");
-});
-
-test("two identities polled by one Factory keep their own notifications cursor", async () => {
-  // Two Agents of two Sessions, two Git identities (two tokens). The
-  // notifications API's `since` is per identity: what identity A has seen
-  // must not hide what identity B has not seen yet.
-  const TOKEN_A = TOKEN;
-  const TOKEN_B = "ghp_T31recordedTokenBBBBBBBBBBBBBBBBBBBBBBB";
-  const TARGET_A: WatchTarget = PR_TARGET;
-  const TARGET_B: WatchTarget = {
-    bindingId: "bnd_000000000002",
-    sessionId: "ses_000000000002",
-    agent: "worker",
-    owner: "example",
-    repo: "project",
-    kind: "pr",
-    number: 7,
-    url: PR_URL,
-  };
-  const notification = (id: string, updatedAt: string): Record<string, unknown> => ({
-    ...(githubFixture("notifications-pull") as Array<Record<string, unknown>>)[0],
-    id,
-    updated_at: updatedAt,
-  });
-  let aList: unknown[] = [notification("1", "2026-02-01T10:00:00Z")];
-  let bList: unknown[] = [];
-  let bComments: unknown = githubFixture("issue-comments-first");
-  const fake = recordedGitHub((request) => {
-    if (request.path === "/notifications") {
-      const since = request.query.get("since");
-      const list = (request.authorization === `Bearer ${TOKEN_A}` ? aList : bList) as Array<{ updated_at?: string }>;
-      return recorded(since === null ? list : list.filter((entry) => (entry.updated_at ?? "") > since));
-    }
-    if (request.path === "/repos/example/project/pulls/7") return recorded(githubFixture("pull-open"));
-    if (request.path === "/repos/example/project/issues/7/events") return recorded(githubFixture("issue-events-labeled"));
-    if (request.path === "/repos/example/project/issues/7/comments") {
-      return recorded(request.authorization === `Bearer ${TOKEN_B}` ? bComments : githubFixture("issue-comments-first"));
-    }
-    if (request.path === "/repos/example/project/pulls/7/comments") return recorded(githubFixture("review-comments-none"));
-    if (request.path === "/repos/example/project/pulls/7/reviews") return recorded(githubFixture("reviews-none"));
-    if (request.path.endsWith("/check-runs")) return recorded(githubFixture("check-runs-pending"));
-    return null;
-  });
-  const client = new GitHubApiClient({ baseUrl: "http://127.0.0.1:9", fetch: fake.fetch, log: () => {} });
-  const source = new PollingEventSource({
-    targets: () => [TARGET_A, TARGET_B],
-    github: client,
-    tokenFor: (target) => (target.bindingId === TARGET_A.bindingId ? TOKEN_A : TOKEN_B),
-    clock: () => Date.parse("2026-02-01T10:00:00Z"),
-    sleep: async () => {},
-    log: () => {},
-  });
-  // The seed cycle reads both identities; A has a notification, B none.
-  assert.deepEqual(await cycleBinding(source), [], "seeding");
-  assert.equal(fake.requests.filter((request) => request.path === "/notifications").length, 2, "one call per token");
-
-  // Now identity A gets a newer notification at 11:00, and identity B gets one
-  // at 10:30 (older than A's, newer than B has seen) with a new comment on its
-  // pull request.
-  aList = [notification("2", "2026-02-01T11:00:00Z")];
-  bList = [notification("3", "2026-02-01T10:30:00Z")];
-  bComments = githubFixture("issue-comments-second");
-  const events = await cycleBinding(source);
-  assert.deepEqual(
-    events.map((event) => `${event.kind} ${event.id} ${event.bindingId}`),
-    [`comment comment:1002 ${TARGET_B.bindingId}`],
-    "identity B's comment is delivered: A's newer notification did not advance B's cursor",
-  );
-  // The next cycle asks with each identity's own newest time: B's is 10:30,
-  // A's 11:00 — neither advanced the other's cursor.
-  assert.deepEqual(await cycleBinding(source), [], "nothing new for either identity");
-  const bCalls = fake.requests.filter(
-    (request) => request.path === "/notifications" && request.authorization === `Bearer ${TOKEN_B}`,
-  );
-  assert.equal(bCalls.at(-1)?.query.get("since"), "2026-02-01T10:30:00Z", "B's cursor is B's own newest notification");
-  const aCalls = fake.requests.filter(
-    (request) => request.path === "/notifications" && request.authorization === `Bearer ${TOKEN_A}`,
-  );
-  assert.equal(aCalls.at(-1)?.query.get("since"), "2026-02-01T11:00:00Z", "A's cursor is A's own newest notification");
+test("a Binding whose Session has no token is skipped, and nothing to read means no request", async () => {
+  const h = setUp({ targets: [target("pr", 7, null)] });
+  assert.deepEqual(await h.cycle(), []);
+  assert.equal(h.world.requests.length, 0);
+  assert.deepEqual(h.source.status(), []);
 });

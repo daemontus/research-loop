@@ -19,11 +19,13 @@
  * (`Factory` redacts with `SecretsService.redactAll`), so no Secret value can
  * reach a subject, a body or a stored notification.
  */
-import type {
-  InboxItem,
-  NotificationKind,
-  Session,
-  TranscriptEntry,
+import {
+  OWNER_ONLY_NOTIFICATION_KINDS,
+  type InboxItem,
+  type NotificationKind,
+  type OwnerNotice,
+  type Session,
+  type TranscriptEntry,
 } from "../schema.ts";
 import { scanTranscript } from "../transcripts/transcript.ts";
 import { pauseAdvice, pauseWhy } from "./pause-text.ts";
@@ -250,6 +252,8 @@ export function kindLabel(kind: NotificationKind): string {
       return "Free disk space is below the threshold";
     case "crash":
       return "The Factory stopped unexpectedly";
+    case "github_access":
+      return "GitHub refuses a Git identity";
     case "pr_ready":
       return "Pull request ready for review";
     default:
@@ -269,7 +273,7 @@ export function sessionLabel(subject: NotificationSubject): string {
  * inbox, the stored record and a browser notification show.
  */
 export function notificationTitle(subject: NotificationSubject): string {
-  if (subject.kind === "disk_guard" || subject.kind === "crash") return kindLabel(subject.kind);
+  if (OWNER_ONLY_NOTIFICATION_KINDS.includes(subject.kind)) return kindLabel(subject.kind);
   return oneLine(`${kindLabel(subject.kind)}: ${sessionLabel(subject)}`, MAX_TITLE_LENGTH);
 }
 
@@ -314,6 +318,8 @@ export function notificationMessage(subject: NotificationSubject): string {
         (links.length === 0 ? "" : ` ${links.join(" ")}`)
       );
     }
+    case "github_access":
+      return subject.detail ?? kindLabel(subject.kind);
     default:
       return kindLabel(subject.kind);
   }
@@ -338,7 +344,7 @@ export function usageLine(usage: Session["usage"] | null | undefined): string {
 export function emailSubject(subject: NotificationSubject): string {
   const suffix = subject.sessionId === null || subject.sessionId === undefined ? "" : ` (${subject.sessionId})`;
   const line =
-    subject.kind === "disk_guard" || subject.kind === "crash"
+    OWNER_ONLY_NOTIFICATION_KINDS.includes(subject.kind)
       ? `${SUBJECT_PREFIX} ${kindLabel(subject.kind)}`
       : `${SUBJECT_PREFIX} ${kindLabel(subject.kind)}: ${sessionLabel(subject)}${suffix}`;
   return oneLine(line, MAX_SUBJECT_LENGTH);
@@ -352,7 +358,7 @@ export function emailSubject(subject: NotificationSubject): string {
  */
 export function emailText(subject: NotificationSubject): string {
   const lines: string[] = [];
-  const owner = subject.kind === "disk_guard" || subject.kind === "crash";
+  const owner = OWNER_ONLY_NOTIFICATION_KINDS.includes(subject.kind);
   lines.push(`pat-a-mat: ${kindLabel(subject.kind)}`);
   lines.push("");
 
@@ -506,7 +512,7 @@ export function failedItem(session: { id: string; prompt: string; updatedAt: str
 /** The inbox's item for an unread owner notice (the disk guard's, a crash's). */
 export function noticeItem(notice: {
   id: string;
-  kind: "disk_guard" | "crash";
+  kind: OwnerNotice["kind"];
   title: string;
   message: string;
   createdAt: string;

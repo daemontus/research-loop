@@ -587,8 +587,8 @@ src/environments/        Environments: records, image builds, harness helpers, t
 src/skills/              the Skill library, the skills.sh CLI seam and the bundled `github` skill
 src/compaction/          the Compaction framework and its four strategies (truncation, threshold-summary,
                          triage-walk, handoff-restart)
-src/github/              the GitHub API client, the credential helper, polling and fake EventSources,
-                         `watch`'s texts and the `@mention` parser
+src/github/              the GitHub API client, the credential helper, the poller (snapshot, diff, cursors),
+                         Bindings, `watch`'s texts, `@mention` parsing and handling
 src/projects/            Projects and their defaults
 src/notifications/       notification records and text, recipients, the SMTP/JSONL mail transports
 src/usage/               token counts, the estimated cost and the usage rollups

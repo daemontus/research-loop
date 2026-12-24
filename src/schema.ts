@@ -1804,9 +1804,11 @@ export type BindingState = Static<typeof BindingState>;
  * `watch` control tool.
  *
  * **At most one Agent per pull request** (and per issue): the store carries a
- * unique key on `(host, owner, repo, kind, number)`, so a second Binding to a
- * pull request that already has one is refused with `409 already_bound` — by
- * any Agent, of any Session.
+ * unique key on `(host, owner, repo, kind, number)` (ignoring case), so a second
+ * Binding to a pull request that already has one is refused with `409
+ * already_bound` — by any Agent, of any Session. The Session that holds one
+ * gives it back when it ends (completed, failed, aborted or archived):
+ * `releasedAt` is set, the row stays, and the resource can be bound again.
  *
  * **One Binding per kind per Agent** (ticket 33): `(sessionId, agent, kind)`
  * is unique, so an Agent holds at most one pull request Binding and at most
@@ -1838,6 +1840,10 @@ export const Binding = Type.Object(
     updatedAt: Type.String({ format: "date-time" }),
     finishedAt: Type.Union([Type.String({ format: "date-time" }), Type.Null()], {
       description: "when the pull request was merged or the resource closed; null while the Binding is open",
+    }),
+    releasedAt: Type.Union([Type.String({ format: "date-time" }), Type.Null()], {
+      description:
+        "when the Session ended and the resource became free for another one; null while this Binding holds it",
     }),
   },
   { $id: "Binding", additionalProperties: false },
@@ -3289,7 +3295,9 @@ export type TranscriptDeltaEvent = Static<typeof TranscriptDeltaEvent>;
  *   — the **Owner only**;
  * - `crash`: the previous run of the daemon did not shut down cleanly — the
  *   **Owner only**;
- * - `pr_ready`: a pull request is ready for review (ticket 31).
+ * - `pr_ready`: a pull request is ready for review (ticket 31);
+ * - `github_access`: GitHub keeps refusing a Git identity's token, or a
+ *   Project's repository to it — the **Owner only**.
  */
 export const NotificationKind = Type.Union(
   [
@@ -3300,13 +3308,18 @@ export const NotificationKind = Type.Union(
     Type.Literal("disk_guard"),
     Type.Literal("crash"),
     Type.Literal("pr_ready"),
+    Type.Literal("github_access"),
   ],
   { $id: "NotificationKind" },
 );
 export type NotificationKind = Static<typeof NotificationKind>;
 
 /** The kinds that are about the Factory itself and go to the Owner only. */
-export const OWNER_ONLY_NOTIFICATION_KINDS: readonly NotificationKind[] = ["disk_guard", "crash"];
+export const OWNER_ONLY_NOTIFICATION_KINDS: readonly NotificationKind[] = [
+  "disk_guard",
+  "crash",
+  "github_access",
+];
 
 /**
  * How the email for one notification went (ticket 15): `pending` while it is
@@ -3405,6 +3418,7 @@ export const InboxItemKind = Type.Union(
     Type.Literal("session_failed"),
     Type.Literal("disk_guard"),
     Type.Literal("crash"),
+    Type.Literal("github_access"),
   ],
   { $id: "InboxItemKind" },
 );
@@ -3459,7 +3473,9 @@ export type InboxDismissResponse = Static<typeof InboxDismissResponse>;
 export const OwnerNotice = Type.Object(
   {
     id: Type.String({ description: "`ntc_` and twelve hex characters" }),
-    kind: Type.Union([Type.Literal("disk_guard"), Type.Literal("crash")], { $id: "OwnerNoticeKind" }),
+    kind: Type.Union([Type.Literal("disk_guard"), Type.Literal("crash"), Type.Literal("github_access")], {
+      $id: "OwnerNoticeKind",
+    }),
     title: Type.String(),
     message: Type.String(),
     sessionId: Type.Union([Type.String(), Type.Null()], {

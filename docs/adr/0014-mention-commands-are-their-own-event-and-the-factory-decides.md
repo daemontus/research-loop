@@ -109,3 +109,19 @@ who decides whether it is a command, and what a comment can cause at most once.
   fake GitHub API (which now accepts and records the reply's POST) and the
   recorded API responses in `test/fixtures/github/` cover both the poller and
   the Factory.
+
+## Amendment: a mention is stored first, and worked on until it is settled
+
+- **Where mentions come from** is now the repository's own lists of comments, inline
+  review comments and new issues (ADR-0004's amendment), not the notifications. The
+  place reached is stored, so a mention written while the daemon was down is a
+  command after the restart. The description of a newly opened issue counts too.
+- **The key is the kind of comment and its id.** Conversation comments and inline
+  comments are numbered separately: the same number can be two comments.
+- **The claim is no longer the end.** Claiming a comment before acting made sure that
+  nothing happened twice, and lost the command when the daemon stopped or GitHub
+  failed in between. The whole event is stored, and it is taken up again after a
+  restart and after an error that may pass. The Session is stored together with the
+  mention it is for, so another try finds it instead of starting a second one.
+- **A Session that is over holds no issue**: a new command there starts a new Session
+  instead of being refused.

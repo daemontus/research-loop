@@ -1,7 +1,7 @@
 # Setting up GitHub for pat-a-mat
 
 Everything you need to do on GitHub and in the **Dashboard** before a **Session**
-works on GitHub: a bot user, a fine-grained token, the **Git identity** that
+works on GitHub: a bot user, a personal access token, the **Git identity** that
 holds it, branch protection for your repository, and the **Project** a Session
 launches in. Nothing here needs a GitHub App, a webhook or a phone call to
 GitHub support, and nothing in this guide was run against real GitHub: the code
@@ -13,7 +13,7 @@ prove them against the fakes this repository ships (section 8).
 
 ## 1. What pat-a-mat does on GitHub — and what it never does
 
-A **Git identity** is a GitHub bot user account plus a fine-grained token. The
+A **Git identity** is a GitHub bot user account plus a personal access token. The
 token is stored as a named **Secret** of the Data directory (`GH_TOKEN` unless
 you name another), never in SQLite, never in a Session record and never in an
 API response.
@@ -69,8 +69,10 @@ What pat-a-mat **never** does:
   ("Never push to protected branches", "Never merge") and the Agents read it,
   and branch protection (section 5) is the enforcement.
 - **it never receives a webhook** and is not a GitHub App: the polling
-  `EventSource` asks the notifications API and the REST API every 60 seconds
-  (adapting to GitHub's rate-limit headers). A webhook source is a later
+  `EventSource` reads the watched pull requests and issues, and the recent
+  comments of each Project's repository, every 60 seconds (more slowly when
+  GitHub's rate-limit budget runs low). It does not use GitHub's notifications.
+  A webhook source is a later
   implementation of the same `EventSource` interface (`docs/adr/0004`).
 - **it never treats a mention as a command from anyone but an allowlisted
   user on a Project's issue**, and it never starts a Session from a pull
@@ -100,52 +102,111 @@ Use a **separate GitHub account** for the bot, not your own:
    or restricts third-party access, authorise the token for the organisation
    after creating it (section 3).
 
-## 3. Create the fine-grained token
+## 3. Create the token
+
+GitHub has two kinds of personal access token, and **which one works depends on
+who owns the repository**. The table is GitHub's documentation ("Managing your
+personal access tokens", read in December 2026); none of it was tried against
+real GitHub with this code.
+
+| The repository belongs to | and the bot is | Fine-grained token | Classic token |
+| --- | --- | --- | --- |
+| your **personal account** | a collaborator | **does not work**: GitHub lists repositories where the user is a collaborator among the things fine-grained tokens cannot reach | **works** |
+| an **organisation** | an **outside collaborator** | **does not work**, for the same reason | **works**, unless the organisation refuses classic tokens |
+| an **organisation** | a **member** | works, with the organisation as the resource owner; its owners may have to approve the token, and **CI from check runs is missing** (below) | **works**, unless the organisation refuses classic tokens |
+| the **bot's own account** | the owner | works; **CI from check runs is missing** (below) | **works** |
+
+So: **create a classic token**, unless the bot is a member of an organisation
+that refuses them.
+
+**CI.** GitHub Actions and most CI services report as **check runs**, and GitHub
+lists the Checks API among the things a fine-grained token cannot call. With such
+a token an Agent is woken by CI that reports as **commit statuses** only; the
+answer to its `watch` and the messages it gets say that check runs could not be
+read. Unverified: whether GitHub lets a fine-grained token read the check runs of
+a **public** repository, as anyone may without a token.
+
+### A classic token
 
 While signed in as the **bot account**:
 
+1. **Settings → Developer settings → Personal access tokens → Tokens (classic) →
+   Generate new token (classic).**
+2. **Scopes**:
+
+| Scope | When | What calls for it |
+| --- | --- | --- |
+| `repo` | always | everything pat-a-mat does: clone and push, issues, pull requests, reviews, check runs and commit statuses. (`public_repo` is enough when every repository is public) |
+| `workflow` | when Agents may change files under `.github/workflows` | GitHub refuses a push that changes them without it |
+
+   Nothing else. In particular **`notifications` is not needed**: the Factory
+   reads the repositories themselves and never the bot's notifications.
+3. Give it an expiry you will remember: when GitHub refuses the token, the
+   Owner gets a `github_access` notice (inbox and email) after three refusals in
+   a row. GitHub also removes a token that was not used for a year.
+4. **Generate token** and copy it (`ghp_…`). GitHub shows it exactly once. Put it
+   straight into pat-a-mat (section 4); do not keep it in a shell history, a
+   checkout or a note.
+5. In an organisation with SAML single sign-on, **Configure SSO → Authorize**
+   the token for the organisation.
+
+A classic token cannot be limited to one repository: it reaches everything the
+**bot account** can. Limit the account instead — make it a collaborator only
+where pat-a-mat works, and never use a token of your own account.
+
+### A fine-grained token
+
+Only for the two rows of the table where it works. While signed in as the bot:
+
 1. **Settings → Developer settings → Personal access tokens → Fine-grained
    tokens → Generate new token.**
-2. **Resource owner**: the account or organisation that owns the repository.
+2. **Resource owner**: the organisation (or the bot) that owns the repository. A
+   token has one resource owner, so repositories of two owners need two Git
+   identities.
 3. **Repository access**: **Only select repositories** → the repository that
-   Projects name (the Project's `repo.url`). Do not grant "All repositories".
-4. **Repository permissions** — the levels below are the ones the code
-   actually needs. Each row names what in this repository calls for it so you
-   can check it yourself; the permission **names** are GitHub's own UI labels,
-   and the two rows marked **confirm in GitHub's UI** are derived from the
-   endpoints the code calls, not from a permission name the code states.
+   Projects name (the Project's `repo.url`).
+4. **Repository permissions** — each row names what calls for it. The permission
+   **names** are GitHub's own; the row marked **confirm in GitHub's UI** is
+   derived from the endpoints the code calls.
 
 | Permission | Level | What calls for it |
 | --- | --- | --- |
-| **Metadata** | Read-only (GitHub adds it to every fine-grained token) | every repository endpoint below; `gh repo view --json nameWithOwner --jq .nameWithOwner` |
+| **Metadata** | Read-only (GitHub adds it to every fine-grained token) | every repository endpoint below; `GET /repos/{owner}/{repo}` (the check of section 4); `gh repo view --json nameWithOwner --jq .nameWithOwner` |
 | **Contents** | Read and write | `git clone` / `git fetch` (read) and `git push` of the Agent's branch (write): the clone is `git clone` against the Project's `repo.url`, the push is `git push -u origin <branch>`. The credential helper answers both |
-| **Issues** | Read and write | `GET /repos/{owner}/{repo}/issues/{number}` (an issue-URL prompt, an issue Binding); `GET /repos/{owner}/{repo}/issues` (an epic's open issues); `GET /repos/{owner}/{repo}/issues/{number}/dependencies/blocked_by` (an epic's dependency graph); `GET /repos/{owner}/{repo}/issues/{number}/comments` and `GET /repos/{owner}/{repo}/issues/{number}/events` (the poller); `gh issue create`, `gh issue comment`, `gh issue edit`, `gh label create` |
-| **Pull requests** | Read and write | `GET /repos/{owner}/{repo}/pulls/{number}`, `GET /repos/{owner}/{repo}/pulls/{number}/comments`, `GET /repos/{owner}/{repo}/pulls/{number}/reviews` (the poller and `watch`); `gh pr create`, `gh pr view`, `gh pr list`, `gh pr diff`, `gh pr comment`, `gh pr edit`, `gh pr ready`, `gh pr review --comment` / `--request-changes`, and replying in a review thread (`POST /repos/{owner}/{repo}/pulls/{number}/comments/{comment_id}/replies`) |
-| **Checks** | Read-only | `GET /repos/{owner}/{repo}/commits/{ref}/check-runs` — the CI result that wakes a watching Agent; `gh pr checks` |
+| **Issues** | Read and write | `GET /repos/{owner}/{repo}/issues/comments` and `GET /repos/{owner}/{repo}/issues` (the poller, for mentions; an epic's open issues); `GET /repos/{owner}/{repo}/issues/{number}` and `GET /repos/{owner}/{repo}/issues/{number}/comments` (an issue-URL prompt, a Binding); `gh issue create`, `gh issue comment`, `gh issue edit`, `gh label create` |
+| **Pull requests** | Read and write | `GET /repos/{owner}/{repo}/pulls/comments` (the poller, for mentions); `GET /repos/{owner}/{repo}/pulls/{number}`, `GET /repos/{owner}/{repo}/pulls/{number}/comments`, `GET /repos/{owner}/{repo}/pulls/{number}/reviews` (the poller and `watch`); `gh pr create`, `gh pr view`, `gh pr list`, `gh pr diff`, `gh pr comment`, `gh pr edit`, `gh pr ready`, `gh pr review --comment` / `--request-changes`, and replying in a review thread (`POST /repos/{owner}/{repo}/pulls/{number}/comments/{comment_id}/replies`) |
+| **Commit statuses** | Read-only | `GET /repos/{owner}/{repo}/commits/{ref}/status` — the part of CI such a token can read |
 | **Actions** | Read-only | `gh run list`, `gh run view <run-id>`, `gh run view <run-id> --log-failed` — reading a failing CI log |
-| **Commit statuses** | Read-only | `gh api repos/{owner}/{repo}/commits/{sha}/status` (the recipe in the bundled `github` skill's `ci.md`) |
-| **Notifications** — **confirm in GitHub's UI** | Read | `GET /notifications?all=true&per_page=100`: the polling `EventSource` asks it once per identity per cycle to learn which watched repositories have activity (`src/github/event-source.ts`). Without it the poller is blind after the first cycle: comments, reviews, CI results and a merge would never wake an Agent |
-| **Issues** (again) — **confirm in GitHub's UI** | Read and write | `POST /repos/{owner}/{repo}/issues/{number}/dependencies/blocked_by` (the native blocked-by dependency the planner creates, with `issue_id`), `GET /repos/{owner}/{repo}/issues/{number}/dependencies/blocked_by`, `GET /repos/{owner}/{repo}/issues/{number}/dependencies/blocking` and `DELETE /repos/{owner}/{repo}/issues/{number}/dependencies/blocked_by/{blocker_id}`. The endpoints are new enough that this guide will not swear which permission GitHub's token form files them under: if the plan or epic's creation fails with a 403 on `dependencies`, check the token's Issues permission in GitHub's UI |
+| **Issues** (again) — **confirm in GitHub's UI** | Read and write | `POST /repos/{owner}/{repo}/issues/{number}/dependencies/blocked_by` (the native blocked-by dependency the planner creates, with `issue_id`), `GET /repos/{owner}/{repo}/issues/{number}/dependencies/blocked_by`, `GET /repos/{owner}/{repo}/issues/{number}/dependencies/blocking` and `DELETE /repos/{owner}/{repo}/issues/{number}/dependencies/blocked_by/{blocker_id}`. If the plan or epic's creation fails with a 403 on `dependencies`, check the token's Issues permission in GitHub's UI |
 
-How this list was derived: every line of the "what calls for it" column is a
-call the code makes — the REST paths are the ones in `src/github/api.ts`, and
-the `gh` commands are the ones the bundled `github` skill
+   There is no **Checks** permission for a personal token:
+   `GET /repos/{owner}/{repo}/commits/{ref}/check-runs` is what it cannot call.
+5. **Account permissions**: none needed.
+6. **Generate token** and copy it (`github_pat_…`), as above.
+
+How these lists were derived: the REST paths are the ones in `src/github/api.ts`,
+and the `gh` commands are the ones the bundled `github` skill
 (`src/skills/bundled/github/*.md`) and the planner's issue-creation message
 (`src/workflows/planner.ts`, `src/workflows/issue-set.ts`) put in front of an
 Agent. No permission is listed that no call needs, and none of the calls is
 made with a token of yours.
 
-5. **Account permissions**: none needed.
-6. **Generate token** and copy it (`github_pat_…`). GitHub shows it exactly
-   once. Put it straight into pat-a-mat (section 4); do not keep it in a shell
-   history, a checkout or a note.
+### What the token costs
+
+GitHub allows an account 5,000 requests an hour. The poller asks three lists a
+minute for each Project's repository and up to six for each watched pull request
+(two for an issue); an answer that has not changed (`304`) is free. When what
+really counted would use up more than half of what is left before the limit
+resets, the poller slows down on its own: `GET /api/github/status` shows the
+budget and the next poll.
 
 Rotating it later: create a new token as above and send it with `PUT
-/api/git-identities/{id} { "token": "github_pat_…" }` — or, on the `#/identities`
+/api/git-identities/{id} { "token": "ghp_…" }` — or, on the `#/identities`
 page, type it into the identity's own token field (`identity-replace-token`)
 and press **Rotate token** (`rotate-identity-token`). The value is read from
 pat-a-mat's secrets file on every use, so a running Session picks the new token
-up on its next tool exec.
+up on its next tool exec, and the poller tries it at its next look. What happened on
+GitHub while the old one was refused is read then.
 
 ## 4. Register the Git identity
 
@@ -162,7 +223,7 @@ fill the **Add an identity** form:
 | Commit email (optional) | `new-identity-email` | the git author and committer email; default `<login>@users.noreply.github.com` |
 | Host (optional) | `new-identity-host` | the host the credential helper answers for; default `github.com` |
 | Token Secret name (optional) | `new-identity-token-secret` | the Secret that holds the token; default `GH_TOKEN` |
-| Fine-grained token (write-only) | `new-identity-token` | the token from section 3; it is cleared as soon as it is saved |
+| Token (write-only) | `new-identity-token` | the token from section 3; it is cleared as soon as it is saved |
 
 Then press **Register identity** (`create-identity`). Or send the same thing
 with `POST /api/git-identities`:
@@ -170,16 +231,35 @@ with `POST /api/git-identities`:
 ```json
 {
   "login": "pat-a-mat-bot",
-  "token": "github_pat_…"
+  "token": "ghp_…"
 }
 ```
 
 ```bash
 curl -s -X POST \
   -H "Authorization: Bearer $PAT_A_MAT_TOKEN" -H "Content-Type: application/json" \
-  -d '{"login":"pat-a-mat-bot","token":"github_pat_…"}' \
+  -d '{"login":"pat-a-mat-bot","token":"ghp_…"}' \
   http://127.0.0.1:8787/api/git-identities
 ```
+
+### Check it
+
+`POST /api/git-identities/{id}/check`, with the id of a Project (once section 6
+is done), asks **GitHub** whether the identity works: whether it accepts the
+token, whose token it is, whether that account can read the Project's repository
+and whether it may push there.
+
+```bash
+curl -s -X POST \
+  -H "Authorization: Bearer $PAT_A_MAT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"project":"pat-a-mat"}' \
+  http://127.0.0.1:8787/api/git-identities/pat-a-mat-bot/check
+```
+
+`ok` is true when `problems` is empty; each problem says what to do about it. The
+right to push is what GitHub reports for the **account**; unverified: whether it
+also reflects what a fine-grained token was given. The check does not try to
+write anything.
 
 ### Fields of a Git identity
 
@@ -503,6 +583,12 @@ has **no Binding**:
 | a mention on a repository that is **not** a Project (or named by two Projects) | never a command, and **no reply** — there is no Project whose `replyToMentions` could ask for one |
 | the bot's own comment | never a command (and never read as a comment by a watching Agent) |
 
+What is read: **new** comments on issues and pull requests, new inline review
+comments, and the description of a **newly opened issue**. A comment that is
+edited later to name the bot is not read again, a pull request's description is
+not read, and the summary text of a review counts only on a pull request with a
+Binding.
+
 The instructions are double- or single-quoted (`"`, `\'`, `\\`, `\n` and `\t`
 are escapes and the quoted text may span lines), or a fenced block of three or
 more backticks after the Workflow name, or the rest of that one line.
@@ -512,16 +598,24 @@ posted on GitHub. When it is on, a mention that is not a command gets **one
 polite comment** back, saying why nothing happened — for a user not on the
 Allowlist, for an unknown Workflow (naming the Workflows that exist and the
 syntax), for a command that cannot be read, for a mention on a pull request, and
-for a mention on an issue whose Session or Binding is over. The reply is
-deduplicated by the **comment's own id**: a re-poll, a restart that replays the
-event file, or two readers of the same comment can never post a second one.
+for a mention on a resource whose Binding is finished while its Session still
+works. The reply is deduplicated by the **comment's own id**: a re-poll or a
+restart can never post a second one.
 
-**What is durable.** Each mention is a row keyed by the GitHub comment's id:
-what the Factory did with it (`started`, `routed`, `replied`, `refused`,
-`ignored`, `failed`), the Session it started or was passed to, and the reply it
-posted. Two mentions of one unbound issue that arrive together cannot start two
-Sessions: the first holds the issue while it launches and the store's unique
-Binding key is the backstop. A Session that cannot be bound to its issue is
+**After a Session is over** (completed, failed, aborted or archived) its issue
+and its pull request are free again: a new mention on the issue starts a new
+Session, whether the issue was reopened or never closed.
+
+**What is durable.** A mention is stored, with its text, before anything is done
+about it: what the Factory did with it (`started`, `routed`, `replied`,
+`refused`, `ignored`, `failed`; `received` while it is worked on), the Session it
+started or was passed to, and the reply it posted. `GET /api/mentions` lists
+them. A mention that was written while the Factory was down is found by its first
+poll; one that was being worked on when it stopped is taken up again; one that
+met an error of GitHub's is tried again for about an hour. The Session a mention
+starts is stored together with it, so no try starts a second one, and two
+mentions of one issue are handled one after the other: the second is passed to
+the Agent the first one started. A Session that cannot be bound to its issue is
 aborted rather than left running unattached, and a launch that is refused leaves
 no Session, no Binding and no Sandbox behind.
 
@@ -596,16 +690,16 @@ Final approval as for any Session.
 
 ## 8. Verify it works without touching GitHub
 
-Nothing in this repository ever contacts GitHub. Three ways to check your setup
-without a real token doing anything:
+No test in this repository ever contacts GitHub. (To ask GitHub itself, see
+"Check it" in section 4; whether the poller gets through is in `GET
+/api/github/status`.) Three ways to check your setup without a real token doing
+anything:
 
 1. **The setup page.** `GET /api/setup` (or `#/setup`) reports the
    `git-identity` step as done with `Git identities: <logins>` once your
-   identity is stored. That is the only check the Factory makes on its own:
-   `POST /api/setup/check` re-runs the Podman check, not a GitHub call. To see
-   whether the token itself is accepted, `GET /api/git-identities/{id}` reports
-   `hasToken: true` and the token's Secret is in `GET /api/secrets` as
-   `GH_TOKEN`. (No route contacts GitHub to validate a token — by design.)
+   identity is stored. `POST /api/setup/check` re-runs the Podman check, not a
+   GitHub call. `GET /api/git-identities/{id}` reports `hasToken: true` and the
+   token's Secret is in `GET /api/secrets` as `GH_TOKEN`.
 2. **The fake GitHub this repository ships**, which is what every test uses:
    - `test/helpers/github.ts` `startFakeGitHub({ token, issues, pulls })` is a
      **loopback fake GitHub REST API** on `127.0.0.1`: it records every request
@@ -624,9 +718,9 @@ without a real token doing anything:
      planner makes. `makeBareRepo` and `startGitHttpServer` give it a real bare
      repository served over HTTP Basic auth (bound to the host's non-loopback
      IPv4, because a rootless Container cannot reach the host's loopback).
-   - **Recorded API responses** drive the poller with no socket at all:
-     `test/fixtures/github/*.json` with `githubFixture(name)`, `recorded(body)`
-     and `recordedGitHub(handler)` in the same helper
+   - **A small GitHub in memory** drives the poller with no socket at all:
+     `test/helpers/github-world.ts` answers in pages with `Link` headers, with
+     `304` for what has not changed, and numbers comments as GitHub does
      (`test/github-polling.test.ts`).
    - **A fake `EventSource`**: in-process `new FakeEventSource()` (a test calls
      `emit(githubEvent({ … }))`), or for a spawned daemon the **test-only**
@@ -645,16 +739,19 @@ without a real token doing anything:
      HTTP remote and the fake `gh`: a Project launch clones and pushes as the
      bot through the credential helper, and no token leaves in any output;
    - `test/github-polling.test.ts` and `test/github-watch-factory.test.ts` —
-     the poller against the recorded responses and `watch`/Binding/wake in a
+     the poller against the GitHub in memory and `watch`/Binding/wake in a
      Factory with the fake `EventSource`; `test/github-watch-e2e.test.ts` the
      same end to end;
    - `test/mention-parser.test.ts` — the command parser: quoting, unknown
      Workflows and the helpful reply; `test/mention-polling.test.ts` the
-     poller's mention sweep against recorded responses;
+     poller's reading of mentions;
      `test/mention-factory.test.ts` the four cases at the Factory seam, the
      replies and the duplicate-mention rules; `test/mention-e2e.test.ts` the
      same end to end with a real daemon, real rootless Podman, the git HTTP
      remote and the fake `EventSource`;
+   - `test/github-status.test.ts` — the poller's status, the identity check and
+     the notice about a refused token; `test/github-store.test.ts` — cursors,
+     mentions and released Bindings in the store;
    - `test/planner-workflow.test.ts`, `test/planner-factory.test.ts` and
      `test/planner-e2e.test.ts` — the planner's states, the issue set and the
      `gh` recipe, and nothing created before the approval;
@@ -675,19 +772,11 @@ their schemas.
 
 - **A mention on a pull request that has no Binding**: a command on a pull
   request does nothing (section 6.3); only an issue starts a Session.
-- **A Dashboard page for mentions**: `replyToMentions` is on the Projects
-  page, but there is no page listing the mentions the Factory handled (the
-  daemon log and the stored records have them) and no API route for them.
-- **Webhooks and the GitHub App**: v2 polls the notifications and REST APIs
-  every 60 seconds; `EventSource` is the seam a webhook source or a GitHub App
-  would implement. There is no webhook route, no App id and no installation
-  flow.
+- **Webhooks and the GitHub App**: v2 polls the REST API every 60 seconds;
+  `EventSource` is the seam a webhook source or a GitHub App would implement.
+  There is no webhook route, no App id and no installation flow.
 - **An epic panel on the Session page**: an epic's Subagents are in the task
   tree, but nothing shows the issue graph itself.
-- **A pull request that becomes ready after being watched as a draft**: a draft
-  raises no `pr_ready` notification and nothing re-observes the draft flag on
-  an existing Binding — `watch`'s answer tells the Agent to mark it ready
-  itself (`gh pr ready <number>`).
 - **An approval from the bot**: impossibly by GitHub's own rule; your approval
   is the one that counts. **No merge path exists in pat-a-mat at all.**
 - **A Dashboard page for Bindings** and live GitHub events on the WebSocket:
@@ -733,9 +822,8 @@ calls behind them:
 ## 11. Checklist
 
 - [ ] The bot user exists, is a collaborator with **Write** on the repository.
-- [ ] A fine-grained token, scoped to that repository, with the permissions of
-      section 3 (Issues, Pull requests and Contents read and write; Checks,
-      Actions, Commit statuses, Notifications and Metadata read).
+- [ ] A token of the bot account of the kind section 3 says works for your
+      repository: classic with `repo` (and `workflow`), in most cases.
 - [ ] A Git identity on `#/identities` (or `POST /api/git-identities`) whose
       `login` is the bot's login and `hasToken` is true; `host` is
       `github.com`.
@@ -745,6 +833,7 @@ calls behind them:
 - [ ] A Project on `#/projects` (or `POST /api/projects`) with the repository
       URL and branch, that Environment, the identity, a model, your Allowlist
       and your recipients.
+- [ ] `POST /api/git-identities/{id}/check` with that Project answers `ok`.
 - [ ] A first launch in the Project with an issue URL as the prompt; the
       Session's Container pushes its branch, opens a pull request, and you can
       see `pr_ready` in `GET /api/notifications` and the Pull requests section
