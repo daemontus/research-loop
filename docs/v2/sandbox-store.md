@@ -233,7 +233,10 @@ because the top Layer's directory entry would shadow the other's mode.
 base is not a prefix of the stack (for example after `flatten` or `archive`)
 cannot be fast-forwarded and comes back as a Conflict naming its changed
 paths. Integrating a Checkpoint that is already in the stack is `applied` and
-changes nothing.
+changes nothing. When paths are left out, the stack holds a filtered copy (or
+nothing) instead of the Checkpoint; `integratedAs` on the Checkpoint's record
+says which, so the next round's Checkpoint, whose base names the first one, and
+a replay after a restart both find it.
 
 **Cache paths and `.gitignore`** (ADR-0003: they never take part in
 Integration): the store provides the hook — `exclude: (path) => boolean` keeps

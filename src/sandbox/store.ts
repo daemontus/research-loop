@@ -79,6 +79,12 @@ export const MAX_STACK_LAYERS = 500;
 interface LayerRecord extends LayerInfo {
   /** For a Checkpoint: the Overlay that was frozen. */
   origin?: string;
+  /**
+   * For an integrated Checkpoint that is not itself in the stack: the Layer
+   * that stands for it there, or null when nothing of it was kept. The next
+   * Checkpoint of the same Overlay has this one in its base.
+   */
+  integratedAs?: string | null;
 }
 
 /** The metadata of one Overlay as `store.json` holds it. */
@@ -934,25 +940,44 @@ export class SandboxStore {
    * always leaves out: the store's Cache paths, and every file matched by a
    * `.gitignore` of a repository in the tree the Checkpoint would leave behind
    * (so a `.gitignore` the Checkpoint itself adds, changes or deletes counts).
+   *
+   * With `freshTimes`, the files of a Checkpoint that was overtaken (another one
+   * was integrated since its base) get the current time as their mtime. Build
+   * output made without them (a shared cache) must not look newer than they are.
    */
-  async integrateAsync(checkpoint: Checkpoint | string): Promise<IntegrationResult> {
-    return await this.#runQueued(() => this.#integrate(checkpoint, "rules"));
+  async integrateAsync(
+    checkpoint: Checkpoint | string,
+    options: { freshTimes?: boolean } = {},
+  ): Promise<IntegrationResult> {
+    return await this.#runQueued(() => this.#integrate(checkpoint, "rules", options.freshTimes === true));
   }
 
-  *#integrate(checkpoint: Checkpoint | string, exclude: ExcludePath | "rules"): Operation<IntegrationResult> {
+  *#integrate(
+    checkpoint: Checkpoint | string,
+    exclude: ExcludePath | "rules",
+    freshTimes = false,
+  ): Operation<IntegrationResult> {
     const cpId = typeof checkpoint === "string" ? checkpoint : checkpoint.id;
     const record = this.#recordOf(cpId);
     if (record.kind !== "checkpoint") {
       throw new SandboxError("invalid_argument", `only a Checkpoint can be integrated (${cpId} is a ${record.kind} Layer)`);
     }
     const stack = [...this.#state.stack];
-    if (stack.includes(cpId)) return { status: "applied", layer: asLayerInfo(record) };
+    if (stack.includes(cpId) || record.integratedAs !== undefined) {
+      const standsFor = record.integratedAs ?? cpId;
+      return { status: "applied", layer: asLayerInfo(this.#recordOf(standsFor)), asIs: false };
+    }
+    const base = record.base.flatMap((id) => {
+      const standsFor = this.#recordOf(id).integratedAs;
+      return standsFor === undefined ? [id] : standsFor === null ? [] : [standsFor];
+    });
     // A stack that no longer starts with the base was flattened or reordered since.
-    const isPrefix = record.base.length <= stack.length && record.base.every((id, index) => stack[index] === id);
+    const isPrefix = base.length <= stack.length && base.every((id, index) => stack[index] === id);
+    const overtaken = stack.length > base.length;
     const layerOf = (id: string) => ({ tree: layerTreePath(this.root, id), changes: this.#recordOf(id).changes });
     const input = {
       checkpoint: layerOf(cpId),
-      above: isPrefix ? stack.slice(record.base.length).map(layerOf) : null,
+      above: isPrefix ? stack.slice(base.length).map(layerOf) : null,
     };
     let plan: IntegrationPlan;
     if (exclude === "rules") {
@@ -973,21 +998,24 @@ export class SandboxStore {
     if (plan.kind === "conflict") return { status: "conflict", checkpointId: cpId, paths: plan.paths };
 
     // Everything kept: the Checkpoint becomes the new top Layer as it is.
-    if (plan.kind === "whole") {
+    const touch = freshTimes && overtaken;
+    if (plan.kind === "whole" && !touch) {
       this.#assertStack(stack);
       this.#state.stack.push(cpId);
       this.#persist();
       this.#log(`sandbox ${this.root}: integrated Checkpoint ${cpId} as the new top Layer`);
-      return { status: "applied", layer: asLayerInfo(record) };
+      return { status: "applied", layer: asLayerInfo(record), asIs: !overtaken };
     }
     // Some changes are excluded: the new top Layer holds only the kept ones.
-    const { kept, dropped } = plan;
+    const { kept, dropped } = plan.kind === "whole" ? { kept: record.changes, dropped: 0 } : plan;
     if (kept.length === 0) {
+      record.integratedAs = null;
+      this.#persist();
       this.#log(
         `sandbox ${this.root}: integrated Checkpoint ${cpId}: all ${dropped} of its changed paths are excluded ` +
           "(Cache paths or files matched by .gitignore); nothing was added to the stack",
       );
-      return { status: "applied", layer: asLayerInfo(record) };
+      return { status: "applied", layer: asLayerInfo(record), asIs: false };
     }
     const newId = this.#nextLayerId();
     const tmpDir = path.join(this.root, "tmp", `integrate-${newId}-${crypto.randomBytes(4).toString("hex")}`);
@@ -999,12 +1027,16 @@ export class SandboxStore {
         tmpTree,
         kept.map((change) => change.path),
         newId,
+        touch,
       );
       this.#assertStack(stack);
       const integrated: LayerRecord = {
         id: newId,
         kind: "checkpoint",
-        label: `${record.label} (integrated without ${dropped} excluded path${dropped === 1 ? "" : "s"})`,
+        label:
+          dropped === 0
+            ? record.label
+            : `${record.label} (integrated without ${dropped} excluded path${dropped === 1 ? "" : "s"})`,
         createdAt: now(),
         base: [...record.base],
         changes: kept.map((change) => ({ ...change })),
@@ -1014,12 +1046,13 @@ export class SandboxStore {
       };
       this.#adoptLayer(tmpTree, integrated);
       this.#state.stack.push(newId);
+      record.integratedAs = newId;
       this.#persist();
       this.#log(
         `sandbox ${this.root}: integrated Checkpoint ${cpId} as ${newId} without ${dropped} excluded ` +
           `path${dropped === 1 ? "" : "s"} (${kept.length} kept)`,
       );
-      return { status: "applied", layer: asLayerInfo(integrated) };
+      return { status: "applied", layer: asLayerInfo(integrated), asIs: false };
     } finally {
       removeTree(tmpDir);
     }

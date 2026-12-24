@@ -186,14 +186,22 @@ export const STORE_WORK = {
     return { plan, ruleError };
   },
 
-  /** Copy the kept paths of a Checkpoint into a new Layer tree. */
+  /** Copy the kept paths of a Checkpoint into a new Layer tree; `touch` gives the files the current mtime. */
   filterLayer(
     source: string,
     tree: string,
     paths: readonly string[],
     layerId: string,
+    touch: boolean,
   ): { opaqueDirs: string[]; manifest: Manifest } {
     const copied = copyLayerPaths(source, tree, paths, layerId);
+    if (touch) {
+      const now = new Date();
+      for (const rel of paths) {
+        const file = path.join(tree, rel);
+        if (fs.lstatSync(file, { throwIfNoEntry: false })?.isFile() === true) fs.utimesSync(file, now, now);
+      }
+    }
     return { opaqueDirs: copied.opaqueDirs, manifest: manifestOf(tree) };
   },
 
