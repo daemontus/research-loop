@@ -68,6 +68,7 @@ import {
   START_ISSUES,
 } from "./epic-start.ts";
 import {
+  changesRequestedText,
   stringListParam,
   stringParam,
   validateSubagentProposals,
@@ -527,21 +528,10 @@ function subagentSpawnedMessage(ids: readonly string[]): string {
 
 /** The opening that sends the orchestrator back with the reviewer's required changes. */
 function orchestratorChangesRequestedMessage(handoff: Handoff): string {
-  const feedback = typeof handoff.params.feedback === "string" ? handoff.params.feedback : "";
-  const required = stringListParam(handoff.params.required);
-  const list = required.map((item) => `- ${item}`).join("\n");
-  return [
-    "The reviewer requested changes to your result.",
-    "",
-    "## Feedback",
-    feedback,
-    "",
-    "## Required changes",
-    list === "" ? "- (none listed)" : list,
-    "",
+  return changesRequestedText("The reviewer requested changes to your result.", handoff, [
     "Propose Subagents for what is still missing (or check theirs in /sandbox), then call " +
       `${MT_SUBMIT_RESULT} again with your updated report.`,
-  ].join("\n");
+  ]);
 }
 
 /**

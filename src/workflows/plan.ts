@@ -22,6 +22,7 @@
  * act on.
  */
 import type { Plan, PlanTask, PlanTaskStatus } from "../schema.ts";
+import { withReplaced } from "./review-loop.ts";
 
 /** How many tasks of a Plan may be not done at once (pending or in progress). */
 export const MAX_PLAN_TASKS = 20;
@@ -149,15 +150,15 @@ function checkTaskFields(raw: unknown, where: string): TaskCheck {
 
 /**
  * Check a chunk of new tasks against the Plan they are added to: every task is
- * valid, every id is new (the Plan's own ids and the chunk's are all
- * different), and the Plan does not grow past `MAX_PLAN_TASKS` tasks that are
+ * valid, no id is named twice in the chunk (an id the Plan already has replaces
+ * that task), and the Plan does not grow past `MAX_PLAN_TASKS` tasks that are
  * not done.
  */
 export function checkNewTasks(plan: Plan, rawTasks: unknown, tool: string): ChunkCheck {
   if (!Array.isArray(rawTasks) || rawTasks.length === 0) {
     return { ok: false, reason: `${tool} needs at least one task.` };
   }
-  const taken = new Set(plan.tasks.map((task) => task.id));
+  const taken = new Set<string>();
   const tasks: PlanTaskInput[] = [];
   for (const [index, raw] of rawTasks.entries()) {
     const checked = checkTaskFields(raw, `task ${index + 1}`);
@@ -167,14 +168,13 @@ export function checkNewTasks(plan: Plan, rawTasks: unknown, tool: string): Chun
       return {
         ok: false,
         reason:
-          `the Plan already has a task with the id "${task.id}" (or this chunk names it twice): ` +
-          "task ids must be unique in a Plan.",
+          `${tool} names the task id "${task.id}" twice: task ids must be unique in a Plan.`,
       };
     }
     taken.add(task.id);
     tasks.push(task);
   }
-  const unfinished = unfinishedTasks(plan).length + tasks.length;
+  const unfinished = withReplaced(unfinishedTasks(plan), tasks).length;
   if (unfinished > MAX_PLAN_TASKS) {
     return {
       ok: false,

@@ -33,6 +33,7 @@
  * `gh issue create` prints, and its id can then be read for the edge.
  */
 import type { IssueSet, IssueSetIssue } from "../schema.ts";
+import { withReplaced } from "./review-loop.ts";
 
 /** How many issues one set may hold. */
 export const MAX_ISSUES = 20;
@@ -96,8 +97,8 @@ export interface NewIssue {
 export type NewIssuesResult = { ok: true; issues: NewIssue[] } | { ok: false; reason: string };
 
 /**
- * Check the issues one `add_issues` call adds to a set: every id is new and
- * unique, every title, description and acceptance criterion is there, the
+ * Check the issues one `add_issues` call adds to a set (an id the set already has
+ * replaces that issue): no id is named twice in the call, every title, description and acceptance criterion is there, the
  * labels look like GitHub labels, every `dependsOn` names an issue of the set
  * (an existing one or one of this chunk), nothing depends on itself, the whole
  * set stays within `MAX_ISSUES` and — the rule that makes creation possible —
@@ -132,12 +133,6 @@ export function checkNewIssues(set: IssueSet, raw: unknown, tool: string): NewIs
           "at most 32 characters, starting with a letter or a digit (e.g. `i1`).",
       };
     }
-    if (known.has(id)) {
-      return {
-        ok: false,
-        reason: `the issue set already has an issue with the id "${id}": issue ids must be unique in a set.`,
-      };
-    }
     if (chunk.has(id)) {
       return { ok: false, reason: `${tool} names the issue id "${id}" twice: issue ids must be unique in a set.` };
     }
@@ -165,7 +160,8 @@ export function checkNewIssues(set: IssueSet, raw: unknown, tool: string): NewIs
     if (!dependsOn.ok) return { ok: false, reason: dependsOn.reason };
     added.push({ id, title, description, acceptanceCriteria: criteria.criteria, labels: labels.labels, dependsOn: dependsOn.dependsOn });
   }
-  const total = set.issues.length + added.length;
+  const revised = withReplaced(set.issues, added.map(asIssueSetIssue));
+  const total = revised.length;
   if (total > MAX_ISSUES) {
     return {
       ok: false,
@@ -190,7 +186,7 @@ export function checkNewIssues(set: IssueSet, raw: unknown, tool: string): NewIs
       }
     }
   }
-  const order = dependencyOrder([...set.issues, ...added.map(asIssueSetIssue)]);
+  const order = dependencyOrder(revised);
   if (!order.ok) {
     return {
       ok: false,

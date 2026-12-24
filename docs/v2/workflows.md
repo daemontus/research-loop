@@ -55,7 +55,7 @@ table names every export and where this guide explains it; the built-ins
 | `validateSubagentProposals` | the Factory's check of one `propose_subagent` call's children, counted as the batch it is |
 | `nudgeMessage`, `MAX_NUDGES` | the message a turn without a control tool gets, and how many of those in a row fail the phase |
 | `stringParam`, `stringListParam` | read a handoff's arguments: a trimmed string or a fallback, a list as strings |
-| `requiredChanges` | the schema of a review rejection's `required` argument: a list with at least one change |
+| `requiredChanges`, `changesRequestedText` | a review loop's two ends: the schema of a rejection's `required` argument (at least one change), and the message that sends the work back |
 
 ## Slots and Roles
 
@@ -696,7 +696,7 @@ no reviewer round.
 | `submit_plan` before `begin_plan` | `there is no Plan yet: call begin_plan before submit_plan.` |
 | `submit_plan` with no tasks | `the Plan has no tasks yet: add at least one with add_plan_tasks before submit_plan.` |
 | `add_plan_tasks` after `submit_plan` | `the Plan was submitted and is with the reviewer: …` (and in the reviewer's state it is not the worker's turn at all) |
-| a duplicate task id | `the Plan already has a task with the id "t1" (or this chunk names it twice): task ids must be unique in a Plan.` |
+| the same task id twice in one `add_plan_tasks` (the id of a task the Plan has replaces that task) | `add_plan_tasks names the task id "t1" twice: task ids must be unique in a Plan.` |
 | a blank id, title, description or criterion | `task "t2" has no title: …` and the like |
 | more than `MAX_PLAN_TASKS` (20) tasks not done | `a Plan may hold at most 20 tasks that are not done, and this would make it 21: …` |
 | `complete_task` for any task but the one the worker is on | `task "t2" is not the task you are on: the Plan's tasks are carried out in order, and task "t1" is not done yet.` |
@@ -868,7 +868,7 @@ is the same commands for any Agent.
 | `submit_issue_set` with no issues | `the issue set has no issues yet: …` |
 | `add_issues` while the set is with the reviewer, or after it is approved | `the issue set was submitted and is with the reviewer: …` / `the issue set is approved: …` |
 | `begin_issue_set` with a blank or unusable epic slug, title or summary | its own reason |
-| a duplicate issue id (in the set or in the chunk) | `… issue ids must be unique in a set.` |
+| the same issue id twice in one `add_issues` (the id of an issue the set has replaces that issue) | `… issue ids must be unique in a set.` |
 | a blank id, title, description, criterion, or criteria beyond the bounds | `issue "i2" has no title: …` and the like |
 | a label that is not a label | `issue "i2" has the label "-bad": …` |
 | a `dependsOn` naming an unknown id | `issue "i2" is blocked by "i9", which is not an issue of the set: …` |

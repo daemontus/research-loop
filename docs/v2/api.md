@@ -3002,7 +3002,7 @@ the one-shot. A launch starts in `worker_planning`.
 | Tool | Role | Arguments |
 | --- | --- | --- |
 | `begin_plan` | worker | `{ title, summary }` — starts (or restarts) the Plan: version 1, `draft`, no tasks |
-| `add_plan_tasks` | worker | `{ tasks: [{ id, title, description, acceptanceCriteria: [string] }] }` — appends tasks, in order |
+| `add_plan_tasks` | worker | `{ tasks: [{ id, title, description, acceptanceCriteria: [string] }] }` — appends tasks, in order; one with the id of a task the Plan has replaces it |
 | `submit_plan` | worker | `{ note? }` — hands the Plan to the reviewer (`in_review`) |
 | `approve_plan` | reviewer | `{ feedback }` — the Plan becomes `approved`, its first task `in_progress` |
 | `request_plan_changes` | reviewer | `{ feedback, required: [string] }` — the Plan becomes `changes_requested` and goes back to the worker |
@@ -5745,7 +5745,7 @@ the bundled one back.)
 | Tool | Role | Arguments |
 | --- | --- | --- |
 | `begin_issue_set` | planner | `{ epic, title, summary }` — starts (or restarts) the set: a new version, `draft`, no issues. `epic` is a lowercase slug (`m3-github`) the epic's label is built from |
-| `add_issues` | planner | `{ issues: [{ id, title, description, acceptanceCriteria: [string], labels?, dependsOn? }] }` — appends issues, in order |
+| `add_issues` | planner | `{ issues: [{ id, title, description, acceptanceCriteria: [string], labels?, dependsOn? }] }` — appends issues, in order; one with the id of an issue the set has replaces it |
 | `submit_issue_set` | planner | `{ note? }` — hands the set to the reviewer (`in_review`) |
 | `approve_issue_set` | reviewer | `{ version, feedback }` — approves **that version** of the set; the planner then creates the issues |
 | `request_issue_changes` | reviewer | `{ feedback, required: [string] }` — sends the set back (`changes_requested`); a review rejection (ticket 22) |

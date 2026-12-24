@@ -25,6 +25,7 @@ import { SkillName, type SessionIssue } from "../schema.ts";
 import { Type } from "typebox";
 import { resultFromHandoff } from "../notifications/content.ts";
 import {
+  changesRequestedText,
   requiredChanges,
   stringListParam,
   stringParam,
@@ -168,20 +169,9 @@ export function workerTaskMessage(prompt: string, issue: SessionIssue | null = n
 
 /** The message that sends the worker back with the reviewer's required changes. */
 export function changesRequestedMessage(handoff: Handoff): string {
-  const feedback = typeof handoff.params.feedback === "string" ? handoff.params.feedback : "";
-  const required = stringListParam(handoff.params.required);
-  const list = required.map((item) => `- ${item}`).join("\n");
-  return [
-    "The reviewer requested changes to your result.",
-    "",
-    "## Feedback",
-    feedback,
-    "",
-    "## Required changes",
-    list === "" ? "- (none listed)" : list,
-    "",
+  return changesRequestedText("The reviewer requested changes to your result.", handoff, [
     `Fix what is required in /sandbox, then call ${SUBMIT_RESULT} again with your updated report.`,
-  ].join("\n");
+  ]);
 }
 
 /** The message that gives the reviewer the task and the worker's submission. */
