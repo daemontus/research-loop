@@ -286,6 +286,9 @@ test("final approval and finish events email exactly the Session's recipients, w
   assert.match(failedMail.text, /No more faux responses queued/);
   const failedNotifications = await notificationsOf(daemon, failedSession.id);
   assert.deepEqual(failedNotifications.map((entry) => entry.kind), ["session_blocked"]);
+  // A paused Session keeps its Sandbox mounted: end it before the test's folder goes.
+  const aborted = await postJson(`${daemon.url}/api/sessions/${failedSession.id}/abort`, daemon.token, {});
+  assert.equal(aborted.status, 200, JSON.stringify(aborted.body));
 
   // -- invalid recipients are refused before anything is created -----------
   const badRecipients = await postJson(`${daemon.url}/api/sessions`, daemon.token, {
