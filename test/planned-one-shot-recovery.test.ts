@@ -470,10 +470,9 @@ test("a real daemon killed with SIGKILL mid-Plan resumes the planned Session and
     agents: {
       worker: [
         { toolCalls: [{ name: "begin_plan", arguments: { title: "Ship the notes", summary: "Two tasks." } }] },
-        // The chunk in flight when the daemon is killed, and the same chunk
-        // again for the restarted Agent.
+        // The chunk in flight when the daemon is killed: it was never recorded,
+        // so the restarted Agent takes this turn again.
         { toolCalls: [{ name: "add_plan_tasks", arguments: { tasks: [T1, T2] } }], delayMs: 1500 },
-        { toolCalls: [{ name: "add_plan_tasks", arguments: { tasks: [T1, T2] } }] },
         { toolCalls: [{ name: "submit_plan", arguments: {} }] },
         { toolCalls: [{ name: "complete_task", arguments: { taskId: "t1", summary: "s1", report: "r1" } }] },
         { toolCalls: [{ name: "complete_task", arguments: { taskId: "t2", summary: "s2", report: "r2" } }] },
