@@ -1083,7 +1083,7 @@ export class Factory {
    * crossing. When a raised budget no longer holds, the block clears.
    *
    * It is idempotent: the pause is set and the notification raised only when
-   * the Session is not already blocked on its budget, and the usage records
+   * the Session is not already paused, and the usage records
    * are written one at a time, so two Agents finishing together produce one
    * pause and one notification.
    */
@@ -1109,7 +1109,9 @@ export class Factory {
       }
       return;
     }
-    if (row.paused && row.pauseReason === "token_budget") return;
+    // The first reason stands: a raised budget must not end the Operator's own
+    // pause. `resume` looks at the budget whatever the reason is.
+    if (row.paused) return;
     this.#store.setSessionPaused(sessionId, true, "token_budget");
     this.#running.get(sessionId)?.gate.pause();
     this.#log(
@@ -2262,15 +2264,15 @@ export class Factory {
       throw conflict("invalid_state", `the Session ${sessionId} is ${row.status}, so it cannot be resumed`);
     }
     if (!row.paused) return this.getSession(sessionId);
-    // A Session blocked on its token budget stays blocked until the budget is
-    // raised: resuming it would make one more model request past the budget
-    // (ticket 22).
-    if (row.pauseReason === "token_budget" && row.tokenBudget !== null) {
+    // Whatever it was paused for, a Session that has used up its token budget
+    // stays paused until the budget is raised: resuming it would make one more
+    // model request past the budget (ticket 22).
+    if (row.tokenBudget !== null) {
       const used = this.#store.usageTotalsForSession(sessionId).tokens.total;
       if (used >= row.tokenBudget) {
         throw conflict(
           "invalid_state",
-          `the Session ${sessionId} is blocked on its token budget (${used} of ${row.tokenBudget} tokens used): ` +
+          `the Session ${sessionId} has used up its token budget (${used} of ${row.tokenBudget} tokens used): ` +
             `raise the budget first with PUT /api/sessions/${sessionId}/budget`,
         );
       }

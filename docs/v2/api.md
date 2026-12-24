@@ -3705,18 +3705,19 @@ main session) and `--max-handoffs` are **not** ported, and neither is
   token budget of 1000*. A request is never cut mid-flight: the check runs after
   its usage is recorded.
 - **One pause, one notification.** The check is idempotent: usage records are
-  written one at a time, and a Session already blocked on its budget is left
-  alone, so two Agents finishing together produce one pause and one
+  written one at a time, and a Session that is paused already is left alone, so two Agents finishing together produce one pause and one
   notification (tested). The dedupe key is
   `session_blocked:<sessionId>:token_budget:<budget>:<tokens used>` — a new
   crossing (after a raise) has a new key and is notified again.
 - **It is durable and survives a restart.** The pause is a column on the Session
   row and the budget a column beside it; a recovered Session starts with its
   gate closed and makes no model request until its budget is raised.
-- **A blocked Session cannot be resumed** while the budget is exhausted:
-  `POST /api/sessions/{id}/resume` is `409 invalid_state` naming the budget and
-  pointing at `PUT /api/sessions/{id}/budget`. (The Operator's own pause is
-  unaffected: an Operator pause is not a block.)
+- **The first pause stands.** A budget that runs out while the Session is paused
+  for something else (by the Operator, say) changes neither the reason nor who
+  ends the pause: raising the budget does not resume such a Session.
+- **No Session can be resumed** while its budget is exhausted, whatever it was
+  paused for: `POST /api/sessions/{id}/resume` is `409 invalid_state` naming the
+  budget and pointing at `PUT /api/sessions/{id}/budget`.
 - **Crossing a raised budget blocks again.** Raising the budget above what the
   Session has used clears the block; spending past the new budget blocks it
   again with a second notification.
