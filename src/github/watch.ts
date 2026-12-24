@@ -203,8 +203,9 @@ export function watchAcceptedText(input: WatchAcceptedInput): string {
   const what = input.kind === "pr" ? "pull request" : "issue";
   const label = `${input.owner}/${input.repo}#${input.number}`;
   const lines: string[] = [
-    `Watching ${what} ${input.url} (${label}${input.title === null || input.title === "" ? "" : `: ${input.title}`}).`,
+    `Watching ${what} ${input.url} (${label}).`,
     "",
+    ...(input.title === null || input.title === "" ? [] : [fenced("title", null, false, input.title), ""]),
     `You are now bound to it: an Agent is bound to one ${what} at a time, and at most one Agent is bound to a pull ` +
       "request. The Factory watches it for you — do not poll it in a loop of `bash` calls or `sleep`s.",
   ];

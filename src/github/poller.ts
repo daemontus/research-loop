@@ -122,6 +122,8 @@ export interface PollingEventSourceOptions {
   mentions?: () => readonly MentionSource[];
   /** Called with every snapshot of a watched resource, before its events are delivered. */
   observe?: (target: WatchTarget, snapshot: ResourceSnapshot) => void;
+  /** Called when an issue that was closed (`WatchTarget.closed`) is open again, before its events are delivered. */
+  reopened?: (target: WatchTarget) => void;
   /** Called once when a token or a repository was refused `PROBLEM_THRESHOLD` cycles in a row. */
   onProblem?: (problem: AccessProblem) => void;
   /** How often a cycle runs when nothing asks for longer (default `POLL_INTERVAL_MS`). */
@@ -446,6 +448,14 @@ export class PollingEventSource implements EventSource {
 
     for (const target of group.targets) {
       await step(`reading ${target.url} failed`, target, false, async () => {
+        if (target.closed === true) {
+          const issue = await this.#github.getIssue(target.owner, target.repo, target.number, request);
+          if (issue.state === "closed") return 0;
+          // What was written while it was closed is still in front of the cursor.
+          const cursor = this.#cursors.bindingCursor(target.bindingId);
+          if (cursor !== null) this.#cursors.setBindingCursor(target.bindingId, { ...cursor, state: "open" });
+          this.#options.reopened?.(target);
+        }
         const snapshot = await readResource(this.#github, target, request);
         return this.#deliverResource(target, snapshot, listener);
       });

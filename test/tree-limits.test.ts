@@ -1075,6 +1075,31 @@ test("the budget check is idempotent: two usage records arriving together give o
   assert.equal(factory.notificationList({ sessionId: session.id }).filter((entry) => entry.kind === "session_blocked").length, 1);
 });
 
+test("a budget that runs out during an Operator's pause leaves the pause the Operator's, and a resume is refused until it is raised", async (t) => {
+  const fix = fixture(t, "pat-a-mat-budget-operator-", budgetScript());
+  const factory = new Factory({ home: fix.home, store: fix.store, env: fix.env, containers: fakeRuntime, log: (line) => fix.logs.push(line) });
+  t.after(async () => {
+    await factory.close();
+    fix.cleanup();
+  });
+  const { id } = await factory.launch({ prompt: "spend tokens", model: "faux/m1", autoApproveFinal: true, tokenBudget: 1000 });
+  await factory.pause(id);
+  const tokens = { input: 1000, output: 0, cacheRead: 0, cacheWrite: 0 };
+  factory.recordUsage({ requestKey: "aux:1", sessionId: id, providerId: "faux", modelId: "m1", tokens });
+  assert.equal(factory.getSession(id).pauseReason, "operator");
+  const raised = factory.setTokenBudget(id, 1500);
+  assert.deepEqual([raised.paused, raised.pauseReason], [true, "operator"], "only the Operator ends their own pause");
+
+  factory.recordUsage({ requestKey: "aux:2", sessionId: id, providerId: "faux", modelId: "m1", tokens });
+  await assert.rejects(
+    () => factory.resume(id),
+    (error: unknown) => error instanceof FactoryError && error.code === "invalid_state" && /token budget/.test(error.message),
+  );
+  assert.equal(factory.getSession(id).pauseReason, "token_budget", "the Operator wants it to run: only the budget holds it");
+  assert.equal(factory.setTokenBudget(id, 100_000).paused, false);
+  await completed(fix, fix.store, id);
+});
+
 test("the token budget is per Session and survives a restart: a paused Session stays paused, with no new model request", async (t) => {
   const fix = fixture(t, "pat-a-mat-budget-restart-", budgetScript());
   const first = new Factory({ home: fix.home, store: fix.store, env: fix.env, containers: fakeRuntime, log: (line) => fix.logs.push(line) });

@@ -647,6 +647,10 @@ export class Factory {
         bindings: this.#bindings,
         launch: (request, origin) => this.launch(request, origin),
         abort: (sessionId) => this.abort(sessionId),
+        issueBound: (sessionId) => {
+          const running = this.#running.get(sessionId);
+          if (running !== undefined) this.#subagents.issueToDeliverer(running);
+        },
         sendMessage: (sessionId, agent, text) => this.sendHumanMessage(sessionId, agent, text, { origin: "github" }).id,
         log: this.#log,
       },
@@ -802,6 +806,7 @@ export class Factory {
         targets: () => this.#bindings.targets(),
         mentions: () => this.#mentions.sources(),
         observe: (target, snapshot) => this.#bindings.observe(target, snapshot),
+        reopened: (target) => this.#bindings.reopened(target),
         onProblem: (problem) => this.#raiseGitHubAccessNotice(problem),
         ...(options.githubPollIntervalMs === undefined ? {} : { intervalMs: options.githubPollIntervalMs }),
         log: this.#log,
@@ -1078,7 +1083,7 @@ export class Factory {
    * crossing. When a raised budget no longer holds, the block clears.
    *
    * It is idempotent: the pause is set and the notification raised only when
-   * the Session is not already blocked on its budget, and the usage records
+   * the Session is not already paused, and the usage records
    * are written one at a time, so two Agents finishing together produce one
    * pause and one notification.
    */
@@ -1104,7 +1109,9 @@ export class Factory {
       }
       return;
     }
-    if (row.paused && row.pauseReason === "token_budget") return;
+    // The first reason stands: a raised budget must not end the Operator's own
+    // pause. `resume` looks at the budget whatever the reason is.
+    if (row.paused) return;
     this.#store.setSessionPaused(sessionId, true, "token_budget");
     this.#running.get(sessionId)?.gate.pause();
     this.#log(
@@ -2212,7 +2219,7 @@ export class Factory {
   #failResume(row: SessionRow, reason: string): void {
     const safe = this.#secrets.redactAll(reason);
     this.#log(`session ${row.id}: cannot be resumed: ${safe}`);
-    this.#store.setSessionStatus(row.id, "failed", safe);
+    this.#endSession(row.id, "failed", safe);
     this.#skills.removeSessionSkills(row.id);
     // A Container the last daemon kept for a running Job (ticket 24) is not
     // kept for a Session that cannot resume: the Job's process goes with it.
@@ -2257,15 +2264,18 @@ export class Factory {
       throw conflict("invalid_state", `the Session ${sessionId} is ${row.status}, so it cannot be resumed`);
     }
     if (!row.paused) return this.getSession(sessionId);
-    // A Session blocked on its token budget stays blocked until the budget is
-    // raised: resuming it would make one more model request past the budget
-    // (ticket 22).
-    if (row.pauseReason === "token_budget" && row.tokenBudget !== null) {
+    // Whatever it was paused for, a Session that has used up its token budget
+    // stays paused until the budget is raised: resuming it would make one more
+    // model request past the budget (ticket 22).
+    if (row.tokenBudget !== null) {
       const used = this.#store.usageTotalsForSession(sessionId).tokens.total;
       if (used >= row.tokenBudget) {
+        // The Operator is done with the first reason: only the budget holds the
+        // Session now, so raising it lets the work go on.
+        if (row.pauseReason !== "token_budget") this.#store.setSessionPaused(sessionId, true, "token_budget");
         throw conflict(
           "invalid_state",
-          `the Session ${sessionId} is blocked on its token budget (${used} of ${row.tokenBudget} tokens used): ` +
+          `the Session ${sessionId} has used up its token budget (${used} of ${row.tokenBudget} tokens used): ` +
             `raise the budget first with PUT /api/sessions/${sessionId}/budget`,
         );
       }
@@ -2301,7 +2311,7 @@ export class Factory {
       await this.#discardRun(sessionId);
       this.#skills.removeSessionSkills(sessionId);
       this.#subagents.abortStoredSubagents(sessionId);
-      this.#store.setSessionStatus(sessionId, "aborted", null);
+      this.#endSession(sessionId, "aborted", null);
       return this.getSession(sessionId);
     }
     running.aborted = true;
@@ -2318,7 +2328,7 @@ export class Factory {
       // The run did not settle in time; the Session is over all the same.
       this.#log(`session ${sessionId}: its run did not stop in time; ending it anyway`);
       this.#subagents.abortStoredSubagents(sessionId);
-      this.#store.setSessionStatus(sessionId, "aborted", null);
+      this.#endSession(sessionId, "aborted", null);
     }
     return this.getSession(sessionId);
   }
@@ -2349,7 +2359,7 @@ export class Factory {
     if (running === undefined) {
       // No live run to wake (the daemon recovered it before it could wait).
       this.#store.setSessionPaused(sessionId, false);
-      this.#store.setSessionStatus(sessionId, "completed", null);
+      this.#endSession(sessionId, "completed", null);
       for (const agent of this.#store.listAgents(sessionId)) {
         this.#store.setAgentStatus(sessionId, agent.slot, "done");
       }
@@ -3080,8 +3090,15 @@ export class Factory {
   }
 
   #setStatus(running: RunningSession, status: string, error: string | null = null): void {
-    this.#store.setSessionStatus(running.id, status, error);
-    if (isTerminalStatus(status)) this.#store.setSessionPaused(running.id, false);
+    if (!isTerminalStatus(status)) return this.#store.setSessionStatus(running.id, status, error);
+    this.#endSession(running.id, status, error);
+    this.#store.setSessionPaused(running.id, false);
+  }
+
+  /** Record that a Session is over, and take up the mentions that waited for that. */
+  #endSession(sessionId: string, status: string, error: string | null): void {
+    this.#store.setSessionStatus(sessionId, status, error);
+    this.#mentions.reconsider();
   }
 
   #fail(running: RunningSession, message: string): void {

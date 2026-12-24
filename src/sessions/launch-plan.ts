@@ -58,7 +58,8 @@ export function allowedToolsFor(
 /**
  * The API's answer for a Sandbox source that cannot be used: a `400` naming
  * what was wrong (an Import root denial, a bad URL or archive, an oversized
- * archive, an entry that cannot be imported). Anything else is a `500`.
+ * archive, an entry that cannot be imported), or a `502` for a clone that the
+ * network or the server failed. Anything else is a `500`.
  */
 export function sourceError(error: unknown): FactoryError {
   if (error instanceof FactoryError) return error;
@@ -68,6 +69,8 @@ export function sourceError(error: unknown): FactoryError {
         return new FactoryError(400, "import_root_denied", error.message);
       case "invalid_source":
         return new FactoryError(400, "invalid_source", error.message);
+      case "source_unavailable":
+        return new FactoryError(502, "source_unavailable", error.message);
       case "unsupported_entry":
         return new FactoryError(400, "unsupported_entry", error.message);
       case "archive_too_large":

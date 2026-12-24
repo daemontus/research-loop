@@ -67,6 +67,8 @@ export interface MentionSink {
   receive(event: MentionGitHubEvent): void;
   /** Record a mention that reaches its Agent as a part of something else; false when it was handled already. */
   absorb(event: MentionGitHubEvent, sessionId: string, detail: string): boolean;
+  /** Take up the unsettled mentions again: a Binding they waited for has changed. */
+  reconsider(): void;
 }
 
 /** What binding an Agent came to. `transient`: trying the same again later may work. */
@@ -163,9 +165,9 @@ export class BindingService {
     return this.#store.listBindings(sessionId === undefined ? {} : { sessionId }).map(toBinding);
   }
 
-  /** The Bindings the poller reads: active ones whose pull request or issue is still open. */
+  /** The Bindings the poller reads: active ones, but no pull request that was merged or closed. */
   targets(): WatchTarget[] {
-    return this.#store.listOpenBindings().map((row) => ({
+    return this.#store.listWatchedBindings().map((row) => ({
       bindingId: row.id,
       sessionId: row.sessionId,
       agent: row.agent,
@@ -175,7 +177,24 @@ export class BindingService {
       number: row.number,
       url: row.url,
       identity: this.#identityOf(row.sessionId),
+      ...(row.state === "open" ? {} : { closed: true }),
     }));
+  }
+
+  /** An issue that was closed while its Session went on is open again: so is its Binding. */
+  reopened(target: WatchTarget): void {
+    const binding = this.#store.getBinding(target.bindingId);
+    if (binding === null || binding.state !== "closed" || binding.releasedAt !== null) return;
+    this.#reopen(binding);
+  }
+
+  #reopen(binding: BindingRow): BindingRow {
+    this.#host.log(
+      `session ${binding.sessionId}: ${binding.url} is open again; the Binding ${binding.id} of the ${binding.agent} is too`,
+    );
+    const open = this.#store.updateBinding(binding.id, { state: "open" }) ?? binding;
+    this.#mentions?.reconsider();
+    return open;
   }
 
   /** The Git identity of a Session, its token read fresh from the secrets file; null without one. */
@@ -332,8 +351,7 @@ export class BindingService {
     if (mine !== null && mine.host === DEFAULT_GITHUB_HOST && sameResource(mine, reference)) {
       if (mine.state !== "closed" || snapshot.state !== "open") return accepted(mine, false);
       this.#store.setBindingCursor(mine.id, baselineOf(snapshot, options));
-      this.#host.log(`session ${sessionId}: ${mine.url} is open again; the Binding ${mine.id} of the ${agent} is too`);
-      return accepted(this.#store.updateBinding(mine.id, { state: "open" }) ?? mine, false);
+      return accepted(this.#reopen(mine), false);
     }
     const holder = this.#store.getBindingByResource(
       DEFAULT_GITHUB_HOST,

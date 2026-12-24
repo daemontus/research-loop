@@ -293,6 +293,13 @@ function rateLimitOf(headers: Headers): GitHubRateLimit {
   };
 }
 
+/** Whether a list answer (an array, or an object that holds one) has as many entries as were asked for. */
+function isFullPage(data: unknown, url: string): boolean {
+  const size = Number(new URL(url).searchParams.get("per_page") ?? "30");
+  const entries = Array.isArray(data) ? data : Object.values(recordOf(data)).find((value) => Array.isArray(value));
+  return Array.isArray(entries) && entries.length >= size;
+}
+
 /** The GitHub REST client: one place where a request is built and an answer is read. */
 export class GitHubApiClient {
   readonly baseUrl: string;
@@ -708,7 +715,10 @@ export class GitHubApiClient {
       const next = link !== null && link.startsWith(`${this.baseUrl}/`) ? link : null;
       const etag = response.headers.get("etag");
       if (cacheKey !== null) {
-        if (etag !== null && etag !== "") this.#remember(cacheKey, { etag, data, next });
+        // The next entry after a full last page changes only the `Link` header, and
+        // a 304 would hide it: such a page is read whole every time.
+        const mayGrowUnseen = next === null && isFullPage(data, url);
+        if (etag !== null && etag !== "" && !mayGrowUnseen) this.#remember(cacheKey, { etag, data, next });
         else this.#cache.delete(cacheKey);
       }
       return { data, rateLimit, next, scopes };

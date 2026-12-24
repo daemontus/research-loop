@@ -64,7 +64,7 @@ Responses also carry `Cache-Control: no-store`.
 | 400 | `unknown_provider` | `POST /api/providers` asked for a `catalog` id pi-ai's catalog does not have |
 | 400 | `discovery_failed` | a custom endpoint could not be asked for its model list |
 | 400 | `faux_script_missing`, `faux_script_invalid` | a `faux/...` model needs `PAT_A_MAT_FAUX_SCRIPT`, and the script is missing or malformed |
-| 400 | `invalid_source` | the launch `source` cannot be used: a bad clone URL or branch, a clone that failed, a missing host path, an upload that is not there, a corrupt or unsafe archive |
+| 400 | `invalid_source` | the launch `source` cannot be used: a bad clone URL or branch, a clone that was refused, a missing host path, an upload that is not there, a corrupt or unsafe archive |
 | 400 | `import_root_denied` | a `host-path` source is outside the Import roots, uses `..`, or resolves outside them through a symlink |
 | 400 | `invalid_import_root` | `PUT /api/settings` named an Import root that is not an absolute path to an existing directory, or listed one twice |
 | 400 | `archive_too_large` | an uploaded archive is over the documented caps (entries, declared content, decompressed size) |
@@ -95,6 +95,7 @@ Responses also carry `Cache-Control: no-store`.
 | 413 | `payload_too_large` | the body is over 1 MiB (or over 32 MiB on `POST /api/uploads`) |
 | 500 | `container_runtime_unavailable` | the default Environment image could not be prepared |
 | 500 | `internal_error` | anything else; the message says what |
+| 502 | `source_unavailable` | a launch whose clone failed for the network, the server or its timeout; nothing is left behind, and the same launch may work later |
 | 502 | `skill_install_failed` | the `skills` CLI failed or timed out, reported no installed skill or several, or reported an install path outside its working directory (ticket 10) |
 | 503 | `skills_cli_unavailable` | there is no `skills` CLI and no `npx` on the PATH, or `PAT_A_MAT_SKILLS_CLI` names a file that does not exist (ticket 10) |
 
@@ -272,7 +273,9 @@ the Agents use it.
   is stopped after 20 minutes; the launch request answers when it is done, and
   the daemon serves everything else meanwhile. A URL that starts with `-` or names a git remote
   helper (`ext::…`) is refused: a helper runs a command. A bad URL, a missing
-  branch or a failed clone is `400 invalid_source`.
+  branch or a repository that refuses the clone is `400 invalid_source`; a clone
+  that the network or the server failed (no connection, a 5xx or 429, the timeout)
+  is `502 source_unavailable`, and the same launch may work later.
 - **`host-path`** — a copy of the host directory `path`, which must be inside
   one of the **Import roots** from the settings (`GET /api/settings`). The
   path must be absolute and hold no `..` component; it is compared with the
@@ -801,8 +804,10 @@ When it is delivered:
   before, during and after the turn (its Agent is `working` while the turn runs
   and `idle` again afterwards). No **control tool** is legal during that turn —
   the Session is not in a phase — so a control tool call returns a
-  `Correction:` tool result and changes nothing. A model error fails the
-  Session, like any other model error.
+  `Correction:` tool result and changes nothing. A model error pauses the
+  Session, like any other model error, and a turn that a restart cut off is
+  carried on after it. An event on a pull request or issue the Agent watches wakes
+  it in the same way, unless it is the end of it.
 - An Agent in a **phase** (`worker_working`, `reviewer_reviewing`,
   `reviewer_skill_review`) gets the message at its **next turn boundary**:
   after the turn in progress ends and after the phase's opening message has
@@ -3700,18 +3705,20 @@ main session) and `--max-handoffs` are **not** ported, and neither is
   token budget of 1000*. A request is never cut mid-flight: the check runs after
   its usage is recorded.
 - **One pause, one notification.** The check is idempotent: usage records are
-  written one at a time, and a Session already blocked on its budget is left
-  alone, so two Agents finishing together produce one pause and one
+  written one at a time, and a Session that is paused already is left alone, so two Agents finishing together produce one pause and one
   notification (tested). The dedupe key is
   `session_blocked:<sessionId>:token_budget:<budget>:<tokens used>` — a new
   crossing (after a raise) has a new key and is notified again.
 - **It is durable and survives a restart.** The pause is a column on the Session
   row and the budget a column beside it; a recovered Session starts with its
   gate closed and makes no model request until its budget is raised.
-- **A blocked Session cannot be resumed** while the budget is exhausted:
-  `POST /api/sessions/{id}/resume` is `409 invalid_state` naming the budget and
-  pointing at `PUT /api/sessions/{id}/budget`. (The Operator's own pause is
-  unaffected: an Operator pause is not a block.)
+- **The first pause stands.** A budget that runs out while the Session is paused
+  for something else (by the Operator, say) changes neither the reason nor who
+  ends the pause: raising the budget does not resume such a Session.
+- **No Session can be resumed** while its budget is exhausted, whatever it was
+  paused for: `POST /api/sessions/{id}/resume` is `409 invalid_state` naming the
+  budget and pointing at `PUT /api/sessions/{id}/budget`. The pause is a
+  `token_budget` one from then on, so raising the budget resumes the Session.
 - **Crossing a raised budget blocks again.** Raising the budget above what the
   Session has used clears the block; spending past the new budget blocks it
   again with a second notification.
@@ -4106,7 +4113,7 @@ Rules:
 - **An idle or parked Agent is not woken.** A Session at
   `awaiting_final_approval`, and a paused Session, keep the completion message
   pending; it is delivered the next time the Agent runs — for
-  `awaiting_final_approval`, when the Operator's message wakes it; for a paused
+  `awaiting_final_approval`, when a message wakes it; for a paused
   Session, after `POST /api/sessions/{id}/resume` and its next turn boundary.
   Waking a sleeping Agent on a Job's completion is ticket 25's `wait` and event
   bus: finishing a Job publishes `job_completed` on the bus (a wait for it
@@ -5357,7 +5364,11 @@ records the issue as `Session.issue`:
 
 This holds for `one-shot`, `planned-one-shot` and `epic-issue`. A `multi-task`
 Session starts one `epic-issue` Subagent over its accepted work, which does the
-same; a delivery that fails goes back to the orchestrator. `issue` stays `null`,
+same. While it runs, the Binding to the issue is that Subagent's worker's: what is
+written there, and what the orchestrator was not told yet, reaches the worker. An
+Agent of the delivery that is stuck pauses the Session (`agent_stuck`), as the
+Session's own Agents do; a delivery that fails for another reason goes back to the
+orchestrator, and so does the Binding. `issue` stays `null`,
 and the Session ends with Final approval as any other, for the `planner`, for an
 epic run, without a Git identity, and when the Sandbox is not a clone of the
 issue's repository. A clone that is on no branch, with no base branch named, is
@@ -5525,7 +5536,8 @@ the mention counts as known.
 - For mentions, a comment by when it was **written**. An edit is not read again.
 
 **Requests.** Lists are followed through GitHub's `Link` header, 100 entries a
-page. Every read is conditional (`If-None-Match`): an answer that did not change
+page. Every read is conditional (`If-None-Match`), except that of a last page that
+is full, whose answer does not say when a next page is there: an answer that did not change
 is a `304`, which GitHub does not count. A read is logged only when it is not
 one.
 
@@ -5684,8 +5696,11 @@ already existed, and the same error codes as the table above).
 
 1. the Binding's `state` becomes `merged` (a pull request merged) or `closed`
    (closed without a merge, or an issue closed) and `finishedAt` is set, **before**
-   the wake is recorded. The poller stops reading it (`listOpenBindings`) and the
-   Factory ignores any later event for that Binding;
+   the wake is recorded. The Factory ignores any later event for that
+   Binding. The poller stops reading a pull request; a closed **issue** it still
+   looks at, with one request a cycle, until the Session is over: when somebody
+   opens it again the Binding is `open` again, and what was written meanwhile is
+   told;
 2. the bound Agent is woken (or, if it is mid-turn, the message waits for its
    next turn boundary) with a message that says the Binding is finished:
    *"Your work on it is over: submit your result now with your Workflow's result
@@ -6353,7 +6368,9 @@ else may be a conversation between humans, and answering it would be noise.
 ### The command
 
 - the **mention** must be a whole mention: `@pat-a-mat` is one, `x@pat-a-mat` and
-  `@pat-a-master` are not;
+  `@pat-a-master` are not. A mention in a **block quote, a code span, a fenced
+  block or an HTML comment is none**: an allowlisted user who answers with GitHub's
+  "Quote reply" repeats somebody else's text, and must not run their command;
 - the **Workflow** name follows it, and has to be one this build runs
   (`GET /api/workflows` → `WorkflowName`: `one-shot`, `planned-one-shot`,
   `multi-task`, `planner`, `epic-issue`);
@@ -6371,7 +6388,7 @@ unclosed fence is **not a command** — nothing is started.
 
 | The comment | What the Factory does |
 | --- | --- |
-| a command on an issue of a Project with **no Binding**, from an allowlisted user | starts a Session through `Factory.launch` — the Project's defaults, the named Workflow, the issue and the instructions as the prompt — and binds the Session's **first Slot** to the issue (`worker` for `one-shot`, `planned-one-shot` and `epic-issue`; `orchestrator` for `multi-task`; `planner` for `planner`) |
+| a command on an issue of a Project with **no Binding**, from an allowlisted user | starts a Session through `Factory.launch` — the Project's defaults, the named Workflow, the issue and the instructions as the prompt — and binds the Session's **first Slot** to the issue (`worker` for `one-shot`, `planned-one-shot` and `epic-issue`; `orchestrator` for `multi-task`, and the worker of its delivering Subagent while there is one; `planner` for `planner`) |
 | a mention on an issue or pull request that **has a Binding**, from an allowlisted user | passed to the bound Agent as a **human message** (`origin: "github"`): it wakes a waiting Agent, reaches a working one at its next turn boundary and wakes one parked at Final approval — never a second Session, whatever the comment says |
 | a mention on a bound resource, from someone **not** on the Allowlist | ticket 31's untrusted-comment rule, unchanged: the wake marks it `UNTRUSTED` and fences it |
 | a mention from someone not on the Allowlist (or under an **empty** Allowlist) on an unbound resource | never a command: nothing is started, passed on or replied to |
@@ -6392,11 +6409,17 @@ A mention on an issue an epic run owns finds that issue Binding and passes the
 message to its worker: the Binding's `agent` is the nested key (`sa-1.worker`),
 and `POST /api/sessions/{id}/agents/sa-1.worker/messages` accepts it.
 
-A Binding that is **finished** (merged or closed) while its Session still works
-takes no message: that is refused and logged — never silent — and, when the
-Project asks for replies, answered with one polite comment. When the **Session**
-is over its Bindings are released, so a new command on the issue starts a new
-Session.
+While a Session still works on whose **issue was closed**, a mention there
+**waits**: it stays `received`, its `detail` says for which Session, and it is
+handled once that Session is over (as on an issue with no Binding) or the issue is
+open again (passed to the Agent). On a **pull request** whose Binding is finished
+(merged or closed) nothing more can come of it: that is refused and logged — never
+silent — and, when the Project asks for replies, answered with one polite comment.
+
+When the **Session** is over its Bindings are released, so a new command on the
+issue starts a new Session. A mention that was passed to an Agent which took no
+turn after it — the Session was just finishing — is `received` again and handled
+as if it had been written then: a command starts a new Session.
 
 ### Replies: `Project.replyToMentions`
 
@@ -6413,7 +6436,7 @@ Project's identity token through the GitHub API client
 | an unknown Workflow | there is no Workflow called `…`, the syntax, and the Workflows that exist |
 | a command that cannot be read | why, the syntax, and the Workflows that exist |
 | a mention on a pull request with no Binding | a command starts a Session from an issue; a pull request belongs to the Agent that opened it |
-| a finished Binding | there is nobody left to pass a message to, and how to start new work |
+| a finished Binding of a pull request | there is nobody left to pass a message to, and how to start new work |
 | a launch that was refused, or a Session that was launched and could not be bound to its issue (it is aborted) | the reason it failed (Secret values redacted) |
 
 A mention on a repository that is **not a Project** is never replied to: there
@@ -6433,7 +6456,8 @@ of the same one changes nothing.
 
 - **a restart takes it up again**, after the recovery of the Sessions;
 - **an error that may pass** (GitHub does not answer, answers 5xx or is
-  rate-limited; the Container runtime fails) is tried again after 30 s, 1, 2, 5,
+  rate-limited; the clone fails for the network, the server or its timeout; the
+  disk guard refuses launches; the Container runtime fails) is tried again after 30 s, 1, 2, 5,
   10, 20 and 30 minutes (`MENTION_RETRY_DELAYS_MS`), and then it has `failed`;
 - **the Session it started is stored with it**, in the same write that creates
   the Session: another try finds it and goes on with the Binding, so one mention
@@ -6483,7 +6507,8 @@ of it. The handle is the **Project's** identity login, not the Session's own.
 
 - Migration 26 adds `projects.reply_to_mentions` (default 0) and
   `human_messages.origin` (default `operator`); migration 31 the `mentions`
-  table, which takes over the rows of 26's `mention_commands`.
+  table, which takes over the rows of 26's `mention_commands`; migration 33 adds
+  `mentions.message_id`, the human message a mention was passed on as.
 - `Project.replyToMentions` (required, boolean) and `HumanMessage.origin`
   (required, `operator` | `github`) are new fields of the API shapes;
   `CreateProjectRequest` and `UpdateProjectRequest` take `replyToMentions`

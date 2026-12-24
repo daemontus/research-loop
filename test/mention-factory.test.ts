@@ -1006,13 +1006,14 @@ test("a mention on a Binding that is finished is refused and logged — and repl
   const sessionId = await h.launch([
     { text: "Waiting.", toolCalls: [{ name: "wait", arguments: { for: ["human_message"] } }] },
   ]);
-  const { binding } = await h.factory.createBinding(sessionId, "worker", { github: "issue", ref: ISSUE_URL });
+  const { binding } = await h.factory.createBinding(sessionId, "worker", { github: "pr", ref: PR_URL });
   h.store.updateBinding(binding.id, { state: "closed" });
   emit(h, {
     commentId: 1302,
     owner: "example",
     repo: "project",
-    number: 12,
+    number: 1,
+    resourceKind: "pr",
     actor: "octocat",
     body: "@pat-a-mat-bot one more thing",
   });
@@ -1025,6 +1026,270 @@ test("a mention on a Binding that is finished is refused and logged — and repl
   );
   assert.match(h.api.comments[0]?.body ?? "", /The Agent bound to this resource has finished \(it was closed\)/);
   assert.equal(h.factory.humanMessages(sessionId, "worker").length, 0);
+});
+
+test("a command on an issue that was closed while its Session works waits, and starts a new Session once that one is over", async (t) => {
+  const h = await harness(t, { replyToMentions: true });
+  const sessionId = await h.launch([{ toolCalls: [{ name: "wait", arguments: { for: ["human_message"] } }] }]);
+  const { binding } = await h.factory.createBinding(sessionId, "worker", { github: "issue", ref: ISSUE_URL });
+  h.store.updateBinding(binding.id, { state: "closed" });
+  emit(h, { commentId: 1310, owner: "example", repo: "project", number: 12, actor: "octocat", body: '@pat-a-mat-bot one-shot "Do the rest"' });
+  await waitForLog(h, /mention:1310 .*this waits until the Session is over/, "the mention to wait");
+  const waiting = h.factory.mentionList()[0];
+  assert.deepEqual([waiting?.action, waiting?.nextAttemptAt, waiting?.attempts], ["received", null, 0]);
+  assert.match(waiting?.detail ?? "", new RegExp(sessionId));
+
+  h.setScript(writeQuickScript(h, "faux-mention-after-close.json"));
+  await h.factory.abort(sessionId);
+  const started = await waitFor(
+    "the mention to start a Session",
+    async () => {
+      const mention = h.store.getMention("comment:1310");
+      return mention?.action === "started" ? mention.sessionId : null;
+    },
+    { timeoutMs: 30_000, intervalMs: 20 },
+  );
+  assert.notEqual(started, sessionId);
+  assert.equal(h.sessions().length, 2);
+  assert.equal(h.api.comments.length, 0, "nobody was told that nothing happened");
+});
+
+test("a mention that waits on a closed issue reaches the Agent when the issue is open again", async (t) => {
+  const h = await harness(t);
+  const wait = { toolCalls: [{ name: "wait", arguments: { for: ["human_message"] } }] };
+  const sessionId = await h.launch([wait, wait, wait]);
+  const { binding } = await h.factory.createBinding(sessionId, "worker", { github: "issue", ref: ISSUE_URL });
+  h.store.updateBinding(binding.id, { state: "closed" });
+  emit(h, { commentId: 1311, owner: "example", repo: "project", number: 12, actor: "octocat", body: "@pat-a-mat-bot please go on" });
+  await waitForLog(h, /mention:1311 .*this waits until the Session is over/, "the mention to wait");
+  // GitHub says it is open, so watching it again opens the Binding, as the poller does.
+  await h.factory.createBinding(sessionId, "worker", { github: "issue", ref: ISSUE_URL });
+  await waitFor(
+    "the mention to be passed on",
+    async () => (h.store.getMention("comment:1311")?.action === "routed" ? true : null),
+    { timeoutMs: 30_000, intervalMs: 20 },
+  );
+  assert.equal(h.factory.humanMessages(sessionId, "worker").length, 1);
+  assert.equal(h.sessions().length, 1);
+});
+
+test("a command passed to an Agent that never took another turn starts a new Session when the old one completes", async (t) => {
+  const h = await harness(t);
+  h.setScript(
+    writeScript(h.dir, "faux-finishing.json", {
+      agents: {
+        worker: [{ toolCalls: [{ name: "submit_result", arguments: { summary: "s", report: "r", artifacts: [] } }] }],
+        reviewer: [
+          { toolCalls: [{ name: "wait", arguments: { for: ["human_message"] } }] },
+          { toolCalls: [{ name: "accept_result", arguments: { feedback: "ok", verification: [] } }] },
+        ],
+      },
+    }),
+  );
+  const { id: sessionId } = await h.factory.launch({
+    project: "widget",
+    prompt: "Fix the widget.",
+    source: { kind: "empty" },
+    autoApproveFinal: true,
+  });
+  await waitFor(
+    "the reviewer to wait",
+    async () => (h.store.getAgent(sessionId, "reviewer")?.status === "waiting" ? true : null),
+    { timeoutMs: 30_000, intervalMs: 20 },
+  );
+  await h.factory.createBinding(sessionId, "worker", { github: "issue", ref: ISSUE_URL });
+  emit(h, { commentId: 1320, owner: "example", repo: "project", number: 12, actor: "octocat", body: '@pat-a-mat-bot one-shot "And the other one"' });
+  await waitFor(
+    "the mention to be passed on",
+    async () => (h.store.getMention("comment:1320")?.action === "routed" ? true : null),
+    { timeoutMs: 30_000, intervalMs: 20 },
+  );
+  h.setScript(writeQuickScript(h, "faux-mention-unread.json"));
+  h.factory.sendHumanMessage(sessionId, "reviewer", "Accept it.");
+  const started = await waitFor(
+    "the unread mention to start a Session",
+    async () => {
+      const mention = h.store.getMention("comment:1320");
+      return mention?.action === "started" ? mention.sessionId : null;
+    },
+    { timeoutMs: 30_000, intervalMs: 20 },
+  );
+  assert.equal(h.factory.getSession(sessionId).status, "completed");
+  assert.notEqual(started, sessionId);
+  assert.equal(h.sessions().length, 2);
+});
+
+/** Launch a Session whose worker submits at once, watches a pull request, and is at Final approval. */
+async function atFinalApproval(h: Harness, turns: unknown[]): Promise<string> {
+  const sessionId = await h.launch([
+    { toolCalls: [{ name: "submit_result", arguments: { summary: "s", report: "r" } }] },
+    ...turns,
+  ]);
+  await h.factory.createBinding(sessionId, "worker", { github: "pr", ref: PR_URL });
+  await waitFor(
+    "the Session to wait for Final approval",
+    async () => (h.store.getSession(sessionId)?.status === "awaiting_final_approval" ? true : null),
+    { timeoutMs: 30_000, intervalMs: 20 },
+  );
+  return sessionId;
+}
+
+test("a comment on a watched pull request reaches its Agent at Final approval", async (t) => {
+  const h = await harness(t);
+  const sessionId = await atFinalApproval(h, [{ text: "Answered the comment." }]);
+  const binding = h.store.getBindingForAgent(sessionId, "worker", "pr");
+  h.events.emit(
+    githubEvent({
+      kind: "comment",
+      id: "comment:1601",
+      bindingId: binding?.id as string,
+      sessionId,
+      agent: "worker",
+      url: `${PR_URL}#issuecomment-1601`,
+      actor: "octocat",
+      body: "Why this way?",
+    }),
+  );
+  await waitFor(
+    "the Agent to answer",
+    async () => (h.transcript(sessionId).some((entry) => /Answered the comment/.test(textOf(entry))) ? true : null),
+    { timeoutMs: 15_000, intervalMs: 20 },
+  );
+  assert.equal(h.transcript(sessionId).filter((entry) => /Why this way/.test(textOf(entry))).length, 1);
+  assert.equal(h.store.getSession(sessionId)?.status, "awaiting_final_approval");
+
+  // The merge asks nothing of it any more: no turn is spent on it.
+  const entries = h.transcript(sessionId).length;
+  h.events.emit(
+    githubEvent({
+      kind: "merged",
+      id: "merged:1602",
+      bindingId: binding?.id as string,
+      sessionId,
+      agent: "worker",
+      url: PR_URL,
+      actor: "octocat",
+    }),
+  );
+  await waitForLog(h, /merged merged:1602/, "the merge to be recorded");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(h.transcript(sessionId).length, entries);
+});
+
+test("a message turn at Final approval that a restart cut off goes on after it, once", async (t) => {
+  const h = await harness(t);
+  const sessionId = await atFinalApproval(h, [
+    { text: "Never heard: the restart cuts this request off.", delayMs: 1_500 },
+    { text: "Answered the Operator." },
+  ]);
+  h.factory.sendHumanMessage(sessionId, "worker", "Why this way?");
+  await waitFor(
+    "the message to be in the transcript",
+    async () => (h.transcript(sessionId).some((entry) => entry.humanMessageId !== undefined) ? true : null),
+    { timeoutMs: 15_000, intervalMs: 10 },
+  );
+  await h.restart();
+  await waitFor(
+    "the Agent to answer after the restart",
+    async () => (h.transcript(sessionId).some((entry) => /Answered the Operator/.test(textOf(entry))) ? true : null),
+    { timeoutMs: 15_000, intervalMs: 20 },
+  );
+  assert.equal(h.transcript(sessionId).filter((entry) => entry.humanMessageId !== undefined).length, 1);
+  await h.restart();
+  await h.factory.giveFinalApproval(sessionId);
+  await waitFor(
+    "the Session to complete",
+    async () => (h.store.getSession(sessionId)?.status === "completed" ? true : null),
+    { timeoutMs: 15_000, intervalMs: 20 },
+  );
+  assert.equal(h.transcript(sessionId).filter((entry) => /Answered the Operator/.test(textOf(entry))).length, 1);
+});
+
+/** A multi-task Session a mention started, whose accepted result its Subagent `sa-1` delivers. */
+async function startDelivery(h: Harness, script: string, delivering: unknown[]): Promise<string> {
+  h.setScript(
+    writeScript(h.dir, script, {
+      agents: {
+        orchestrator: [{ toolCalls: [{ name: "submit_result", arguments: { summary: "done", report: "All of it." } }] }],
+        reviewer: [{ toolCalls: [{ name: "accept_result", arguments: { feedback: "accepted", verification: [] } }] }],
+        "sa-1.worker": delivering,
+      },
+    }),
+  );
+  emit(h, { commentId: 1500, owner: "example", repo: "project", number: 12, actor: "octocat", body: '@pat-a-mat-bot multi-task "Add the test"' });
+  return (await waitForSession(h, "the multi-task Session")).id;
+}
+
+test("while a Subagent delivers a multi-task Session's issue, what is written on the issue reaches that Subagent", async (t) => {
+  const h = await harness(t);
+  const wait = { toolCalls: [{ name: "wait", arguments: { for: ["human_message"] } }] };
+  const sessionId = await startDelivery(h, "faux-deliver-route.json", [
+    { toolCalls: [{ name: "submit_result", arguments: { summary: "s", report: "r" } }] },
+    wait,
+    wait,
+    wait,
+  ]);
+  const deliverer = "sa-1.worker";
+  await waitFor(
+    "the delivering Agent to wait",
+    async () => (h.store.getAgent(sessionId, deliverer)?.status === "waiting" ? true : null),
+    { timeoutMs: 60_000, intervalMs: 20 },
+  );
+  emit(h, { commentId: 1501, owner: "example", repo: "project", number: 12, actor: "octocat", body: "@pat-a-mat-bot also update the changelog" });
+  const heard = (pattern: RegExp): Promise<true> =>
+    waitFor(
+      `the delivering Agent to be told ${String(pattern)}`,
+      async () => (h.transcript(sessionId, deliverer).some((entry) => pattern.test(textOf(entry))) ? true : null),
+      { timeoutMs: 30_000, intervalMs: 20 },
+    );
+  await heard(/also update the changelog/);
+
+  const binding = h.store.getBindingByResource("github.com", "example", "project", "issue", 12);
+  assert.equal(binding?.agent, deliverer);
+  h.events.emit(
+    githubEvent({
+      kind: "comment",
+      id: "comment:1502",
+      bindingId: binding?.id as string,
+      sessionId,
+      agent: deliverer,
+      url: `${ISSUE_URL}#issuecomment-1502`,
+      actor: "octocat",
+      body: "And the readme.",
+    }),
+  );
+  await heard(/And the readme/);
+  assert.deepEqual(h.factory.humanMessages(sessionId, "orchestrator"), []);
+  assert.equal(h.sessions().length, 1);
+});
+
+test("a delivery whose Agent is stuck pauses the Session for the Operator, and goes on after the resume", async (t) => {
+  const h = await harness(t);
+  const idle = { text: "Hm." };
+  const sessionId = await startDelivery(h, "faux-deliver-stuck.json", [
+    idle,
+    idle,
+    idle,
+    idle,
+    { toolCalls: [{ name: "submit_result", arguments: { summary: "s", report: "r" } }] },
+    { toolCalls: [{ name: "wait", arguments: { for: ["human_message"] } }] },
+  ]);
+  const paused = await waitFor(
+    "the Session to be paused",
+    async () => {
+      const row = h.store.getSession(sessionId);
+      return row?.paused === true ? row : null;
+    },
+    { timeoutMs: 60_000, intervalMs: 20 },
+  );
+  assert.equal(paused.pauseReason, "agent_stuck");
+  h.factory.resume(sessionId);
+  await waitFor(
+    "the same delivery to get to its pull request",
+    async () => (h.store.getAgent(sessionId, "sa-1.worker")?.status === "waiting" ? true : null),
+    { timeoutMs: 30_000, intervalMs: 20 },
+  );
+  assert.deepEqual(h.factory.getSession(sessionId).subagents.map((entry) => entry.id), ["sa-1"]);
 });
 
 test("a refused launch leaves no Session, no Binding and no Sandbox, and the refusal is logged and replied to", async (t) => {

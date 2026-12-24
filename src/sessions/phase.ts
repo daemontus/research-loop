@@ -151,6 +151,25 @@ export function inspectPhase(
 }
 
 /**
+ * Did the Factory stop in the middle of a turn that a message started outside a
+ * phase? Its message counts as delivered, so nothing would ask for the answer.
+ * `endsTurn` names the tools whose accepted call ends a turn: the transcript of
+ * an Agent that made one of those after the message is at rest.
+ */
+export function turnCutOff(entries: readonly TranscriptEntry[], endsTurn: readonly string[]): boolean {
+  const start = entries.findLastIndex((entry) => entry.role === "user");
+  const opening = entries[start]?.purpose;
+  if (opening !== "human" && opening !== "wait-wake" && opening !== "job-completed") return false;
+  const turn = entries.slice(start);
+  const ended = turn.some((entry) => {
+    if (entry.role !== "toolResult") return false;
+    const result = entry.message as ToolResultMessage;
+    return result.isError !== true && endsTurn.includes(result.toolName);
+  });
+  return !ended && effectiveTail(turn)?.role !== "assistant";
+}
+
+/**
  * How many nudges in a row an Agent has been given without doing any work in
  * between. A tool call that succeeded is work, so an Agent that needs an
  * occasional nudge over a long task never runs out of them.

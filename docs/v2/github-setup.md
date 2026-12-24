@@ -593,18 +593,25 @@ The instructions are double- or single-quoted (`"`, `\'`, `\\`, `\n` and `\t`
 are escapes and the quoted text may span lines), or a fenced block of three or
 more backticks after the Workflow name, or the rest of that one line.
 
+A mention **in a quote, in code or in an HTML comment does not count**. So a
+"Quote reply" to a stranger's comment never runs the command in it: write your own
+below the quote.
+
 **Replies.** A Project's `replyToMentions` is **off by default**: nothing is ever
 posted on GitHub. When it is on, a mention that is not a command gets **one
 polite comment** back, saying why nothing happened — for a user not on the
 Allowlist, for an unknown Workflow (naming the Workflows that exist and the
 syntax), for a command that cannot be read, for a mention on a pull request, and
-for a mention on a resource whose Binding is finished while its Session still
+for a mention on a pull request that was merged or closed while its Session still
 works. The reply is deduplicated by the **comment's own id**: a re-poll or a
 restart can never post a second one.
 
 **After a Session is over** (completed, failed, aborted or archived) its issue
 and its pull request are free again: a new mention on the issue starts a new
-Session, whether the issue was reopened or never closed.
+Session, whether the issue was reopened or never closed. A mention on an issue that
+was closed while its Session still works waits for that moment (`GET
+/api/mentions` says so), and so does one that reached the Agent too late to be read:
+write the command once.
 
 **What is durable.** A mention is stored, with its text, before anything is done
 about it: what the Factory did with it (`started`, `routed`, `replied`,
@@ -612,7 +619,8 @@ about it: what the Factory did with it (`started`, `routed`, `replied`,
 started or was passed to, and the reply it posted. `GET /api/mentions` lists
 them. A mention that was written while the Factory was down is found by its first
 poll; one that was being worked on when it stopped is taken up again; one that
-met an error of GitHub's is tried again for about an hour. The Session a mention
+met an error that may pass (of GitHub's, of the clone, or a full disk) is tried
+again for about an hour. The Session a mention
 starts is stored together with it, so no try starts a second one, and two
 mentions of one issue are handled one after the other: the second is passed to
 the Agent the first one started. A Session that cannot be bound to its issue is
@@ -808,6 +816,7 @@ calls behind them:
 | `unknown_compaction_strategy`, `invalid_compaction_option`, `compaction_model_required` | 400 | a Slot binding names a Compaction strategy or option that does not exist, or a strategy that needs a compaction model and has none |
 | `invalid_recipient` | 400 | a recipient is not a plain email address |
 | `invalid_source` | 400 | the Project's `repo.url` or branch is not one the `clone` source accepts |
+| `source_unavailable` | 502 | the clone failed for the network, the server or its timeout; the same launch may work later (a mention is tried again) |
 | `unsupported_model` | 400 | a Project's or Slot's model names a Provider or model that does not exist |
 | `epic_not_found` | 400 | no open issue of that repository carries the label `epic/<slug>` |
 | `github_api_error` | 502 | the GitHub API answered an error while reading the epic, an issue or a watched resource |

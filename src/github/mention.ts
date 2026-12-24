@@ -24,9 +24,13 @@
  *   fences, verbatim;
  * - otherwise the rest of that one line, trimmed.
  *
- * Text before and after the command (a greeting, a quoted earlier message, a
- * signature) is ignored: the command is read from the first mention of the bot
- * in the comment.
+ * Text before and after the command (a greeting, a signature) is ignored: the
+ * command is read from the first mention of the bot in the comment.
+ *
+ * **Quotes, code and HTML comments hold no mention.** An allowlisted user who
+ * answers with GitHub's "Quote reply" repeats a stranger's words in a comment of
+ * their own, and that must not run the stranger's command. GitHub does not
+ * notify anybody for a mention there either.
  */
 import { parseGitHubRepo } from "./api.ts";
 
@@ -63,16 +67,103 @@ export function repoSlugOf(repoUrl: string): RepoSlug | null {
   return { owner, repo };
 }
 
+/** What may stand before a quote or a fence on its line: indentation and list markers. */
+const LINE_PREFIX = "[ \\t]*(?:(?:[-*+]|\\d{1,9}[.)])[ \\t]+)*";
+const QUOTE_LINE = new RegExp(`^${LINE_PREFIX}>`);
+const FENCE_LINE = new RegExp(`^(${LINE_PREFIX})(\`{3,}(?=[^\`]*$)|~{3,})`);
+
+/**
+ * The text with everything that is not its author's own prose blanked out: block
+ * quotes, fenced code, code spans and HTML comments. Every other character stays
+ * where it is, so an index into the answer is one into the text.
+ *
+ * What nothing closes (a fence, an HTML comment) runs to the end, as on GitHub. A
+ * line under a quote that has no `>` of its own counts as the author's.
+ */
+function ownWords(body: string): string {
+  let out = "";
+  let i = 0;
+  const lineEndOf = (at: number): number => {
+    const end = body.indexOf("\n", at);
+    return end < 0 ? body.length : end;
+  };
+  const hide = (to: number): void => {
+    out += body.slice(i, to).replace(/[^\n]/g, " ");
+    i = to;
+  };
+  while (i < body.length) {
+    if (i === 0 || body[i - 1] === "\n") {
+      const line = body.slice(i, lineEndOf(i)).replace(/\r$/, "");
+      if (QUOTE_LINE.test(line)) {
+        hide(lineEndOf(i));
+        continue;
+      }
+      const fence = FENCE_LINE.exec(line);
+      if (fence !== null) {
+        const marks = fence[2] as string;
+        // A closing line may be indented by up to three more than the opening one.
+        const closer = new RegExp(
+          `^[ \\t]{0,${String((fence[1] as string).length + 3)}}${marks[0] as string}{${String(marks.length)},}[ \\t]*\\r?$`,
+        );
+        let end = lineEndOf(i);
+        while (end < body.length) {
+          const start = end + 1;
+          end = lineEndOf(start);
+          if (closer.test(body.slice(start, end))) break;
+        }
+        hide(end);
+        continue;
+      }
+    }
+    const char = body[i] as string;
+    if (char === "\\" && i + 1 < body.length && body[i + 1] !== "\n") {
+      out += body.slice(i, i + 2);
+      i += 2;
+    } else if (char === "`") {
+      const marks = (/^`+/.exec(body.slice(i)) as RegExpExecArray)[0];
+      const end = codeSpanEnd(body, i + marks.length, marks.length);
+      if (end === null) {
+        out += marks;
+        i += marks.length;
+      } else {
+        hide(end);
+      }
+    } else if (body.startsWith("<!--", i)) {
+      const end = body.indexOf("-->", i + 4);
+      hide(end < 0 ? body.length : end + 3);
+    } else {
+      out += char;
+      i += 1;
+    }
+  }
+  return out;
+}
+
+/** Where a code span of `marks` backticks that opened before `from` ends, or null when its paragraph does not close it. */
+function codeSpanEnd(body: string, from: number, marks: number): number | null {
+  const lines = body.slice(from).split("\n");
+  let at = from;
+  for (const [index, line] of lines.entries()) {
+    if (index > 0 && (line.trim() === "" || QUOTE_LINE.test(line) || FENCE_LINE.test(line))) return null;
+    for (const run of line.matchAll(/`+/g)) {
+      if (run[0].length === marks) return at + run.index + marks;
+    }
+    at += line.length + 1;
+  }
+  return null;
+}
+
 /**
  * Where the bot's login is named in a comment: the index of its `@`, or -1.
  * Case-insensitive (GitHub logins are), and only a **whole** mention counts:
- * `@pat-a-mat` is one, `x@pat-a-mat` and `@pat-a-master` are not.
+ * `@pat-a-mat` is one, `x@pat-a-mat` and `@pat-a-master` are not. A mention in a
+ * quote, in code or in an HTML comment is none (`ownWords`).
  */
 export function findMention(body: string, botLogin: string): number {
   const login = botLogin.trim().replace(/^@+/, "");
   if (login === "") return -1;
   const pattern = new RegExp(`(^|[^${LOGIN_CHARS}])@${escapeRegExp(login)}(?![${LOGIN_CHARS}])`, "i");
-  const match = pattern.exec(body);
+  const match = pattern.exec(ownWords(body));
   if (match === null) return -1;
   return match.index + (match[1] as string).length;
 }

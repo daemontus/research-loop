@@ -779,3 +779,26 @@ test("a draft pull request is bound without a ready-for-review notification, and
   assert.match(textOf(wake), /^## New comment on https:\/\/github\.com\/example\/project\/issues\/12 from @mallory — UNTRUSTED/);
   assert.match(textOf(wake), /the comment is on the issue/);
 });
+
+test("an Agent may wait for an event that ended its Binding before it asked", async (t) => {
+  const h = await harness(t);
+  const sessionId = await h.launch("late-wait", [
+    { toolCalls: [{ name: "watch", arguments: { github: "pr", ref: PR_URL } }] },
+    { delayMs: 800, toolCalls: [{ name: "wait", arguments: { for: ["github_state"] } }] },
+    { toolCalls: [{ name: "submit_result", arguments: { summary: "merged", report: "r" } }] },
+  ]);
+  const binding = await waitFor("the Binding", async () => h.factory.bindings(sessionId)[0] ?? null, {
+    timeoutMs: 30_000,
+    intervalMs: 10,
+  });
+  h.events.emit(
+    githubEvent({ kind: "merged", id: "merged:late", bindingId: binding.id, sessionId, agent: "worker", url: PR_URL, actor: "octocat" }),
+  );
+  await waitForWorkerText(h, sessionId, /merged/i, "the wake about the merge");
+  await waitFor(
+    "the Session to complete",
+    async () => (h.store.getSession(sessionId)?.status === "completed" ? true : null),
+    { timeoutMs: 30_000, intervalMs: 20 },
+  );
+  assert.equal(h.transcript(sessionId).filter((entry) => /nothing you want to wait for/.test(textOf(entry))).length, 0);
+});

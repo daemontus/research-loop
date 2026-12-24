@@ -257,6 +257,33 @@ function cloneCommand(
   };
 }
 
+/**
+ * What git and curl say when the network or the server failed, not the request.
+ * git exits with 128 for everything, so its words (`LC_ALL=C`) are all there is.
+ */
+const CLONE_FAILURE_MAY_PASS = new RegExp(
+  [
+    "could(?: not|n't) resolve (?:host|proxy|hostname)",
+    "temporary failure in name resolution",
+    "failed to connect to",
+    "could(?: not|n't) connect to server",
+    "connection (?:refused|reset|timed out|closed by)",
+    "operation timed out",
+    "network is unreachable",
+    "no route to host",
+    "requested url returned error: (?:5\\d\\d|429)",
+    "rpc failed",
+    "early eof",
+    "the remote end hung up unexpectedly",
+    "unexpected disconnect",
+    "empty reply from server",
+    "transfer closed with",
+    "ssl_error_syscall",
+    "gnutls(?:_handshake\\(\\) failed| recv error)",
+  ].join("|"),
+  "i",
+);
+
 interface CloneResult {
   /** Why git did not run to its end, by its error code; null when it did. */
   error: { code: string; message: string } | null;
@@ -277,11 +304,14 @@ function settleClone(what: string, tree: string, result: CloneResult, options: S
     }
     if (result.error.code === "ETIMEDOUT") {
       throw new SandboxError(
-        "invalid_source",
+        "source_unavailable",
         `the clone of ${what} did not finish within ${cloneTimeoutMs(options) / 1000} s and was stopped`,
       );
     }
-    throw new SandboxError("invalid_source", `the clone of ${what} did not run: ${result.error.message}`);
+    throw new SandboxError(
+      result.error.code === "ABORT_ERR" ? "source_unavailable" : "invalid_source",
+      `the clone of ${what} did not run: ${result.error.message}`,
+    );
   }
   const detail = result.stderr
     .split("\n")
@@ -290,7 +320,7 @@ function settleClone(what: string, tree: string, result: CloneResult, options: S
     .join("; ")
     .slice(0, 500);
   throw new SandboxError(
-    "invalid_source",
+    CLONE_FAILURE_MAY_PASS.test(result.stderr) ? "source_unavailable" : "invalid_source",
     `the clone of ${what} failed: ${detail === "" ? `git exited with ${String(result.status)}` : detail}`,
   );
 }

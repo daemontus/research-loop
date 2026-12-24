@@ -195,6 +195,8 @@ export interface WatchTarget extends ResourceRef {
   url: string;
   /** The Session's Git identity; null when it has none with a token (the Binding is then not polled). */
   identity: PollIdentity | null;
+  /** An issue whose end was told already: it is only looked at for being open again. */
+  closed?: boolean;
 }
 
 /** A Project's repository, read for mentions of its Git identity's login. */

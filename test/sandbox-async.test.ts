@@ -14,6 +14,7 @@ import { fuseMechanism, unmountViewsUnder } from "../src/sandbox/fuse.ts";
 import { cleanupOrphanViews } from "../src/sandbox/orphans.ts";
 import { cloneSource } from "../src/sandbox/sources.ts";
 import { createSandbox, createSandboxAsync, openSandbox, type SandboxStore } from "../src/sandbox/store.ts";
+import { sourceError } from "../src/sessions/launch-plan.ts";
 import { SandboxError } from "../src/sandbox/types.ts";
 
 function tempRoot(t: TestContext): string {
@@ -111,9 +112,13 @@ test("a clone that takes too long, or is stopped, ends with everything it starte
 
   let ticks = 0;
   const ticker = setInterval(() => (ticks += 1), 20);
+  t.after(() => clearInterval(ticker));
   await assert.rejects(
     cloneSource(clone, path.join(dir, "t1", "tree"), { cloneTimeoutMs: 600 }),
-    /did not finish within 0.6 s and was stopped/,
+    (error: unknown) =>
+      error instanceof SandboxError &&
+      error.code === "source_unavailable" &&
+      /did not finish within 0.6 s and was stopped/.test(error.message),
   );
   clearInterval(ticker);
   assert.ok(ticks >= 10, `the event loop kept running (${ticks} ticks)`);
@@ -127,6 +132,43 @@ test("a clone that takes too long, or is stopped, ends with everything it starte
   assert.equal(started.length, 2);
   await new Promise((resolve) => setTimeout(resolve, 200));
   for (const pid of started) assert.throws(() => process.kill(pid, 0), /ESRCH/, "the clone's child is gone");
+});
+
+test("a clone the network failed is told from one that can never work", async (t) => {
+  const dir = tempRoot(t);
+  const said = path.join(dir, "said");
+  fakeGit(t, dir, `cat ${said} >&2; exit 128`);
+  const codeFor = async (stderr: string): Promise<string> => {
+    fs.writeFileSync(said, `${stderr}\n`);
+    try {
+      await cloneSource({ kind: "clone", url: "https://example.com/x.git" }, path.join(dir, "tree"));
+    } catch (error) {
+      assert.ok(error instanceof SandboxError);
+      assert.equal(sourceError(error).status, error.code === "source_unavailable" ? 502 : 400);
+      return error.code;
+    }
+    return "cloned";
+  };
+  for (const stderr of [
+    "fatal: unable to access 'https://example.com/x.git/': Could not resolve host: example.com",
+    "fatal: unable to access 'https://example.com/x.git/': Failed to connect to example.com port 443 after 21 ms: Couldn't connect to server",
+    "fatal: unable to access 'https://example.com/x.git/': The requested URL returned error: 503",
+    "fatal: unable to access 'https://example.com/x.git/': The requested URL returned error: 429",
+    "error: RPC failed; curl 56 GnuTLS recv error (-9)\nfatal: early EOF\nfatal: fetch-pack: invalid index-pack output",
+    "fatal: the remote end hung up unexpectedly",
+    "ssh: connect to host example.com port 22: Connection timed out\nfatal: Could not read from remote repository.",
+  ]) {
+    assert.equal(await codeFor(stderr), "source_unavailable", stderr);
+  }
+  for (const stderr of [
+    "remote: Repository not found.\nfatal: repository 'https://example.com/x.git/' not found",
+    "fatal: unable to access 'https://example.com/x.git/': The requested URL returned error: 403",
+    "fatal: Authentication failed for 'https://example.com/x.git/'",
+    "fatal: Remote branch error-503 not found in upstream origin",
+    "git@example.com: Permission denied (publickey).\nfatal: Could not read from remote repository.",
+  ]) {
+    assert.equal(await codeFor(stderr), "invalid_source", stderr);
+  }
 });
 
 test("a launch that died while its source was copied is removed at the next start", (t) => {
