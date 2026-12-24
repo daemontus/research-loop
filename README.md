@@ -302,6 +302,7 @@ pat-a-mat help <command>          # the same
 | `serve [options]` | Run the Factory daemon (the default when no command is given) |
 | `launch` | Launch a Session: prompt or prompt file, model, Workflow, Environment, Sandbox source |
 | `ls` | List Sessions: id, status, paused, model, cost, tokens, prompt |
+| `show <session>` | Show one Session: its state, why it failed or paused, its Agents, Plan and pull requests |
 | `pause <session>` | Pause a Session: no Agent of it starts a new model request |
 | `resume <session>` | Resume a paused Session; its Agents carry on where they stopped |
 | `abort <session>` | Abort a Session for good |
@@ -350,7 +351,12 @@ pat-a-mat launch --prompt "Continue" --model faux/m1 --source archive --archive 
 pat-a-mat launch --prompt "Read the paper" --model faux/m1 --environment research \
     --skill pdf-reading --secret OPENALEX_KEY --recipient me@example.com
 
-# look at what is running
+# a Project fills in what the command line leaves out: model, repository, identity, …
+pat-a-mat launch --prompt "Fix issue 12" --project widget
+pat-a-mat launch --prompt "Run the epic" --project widget --epic m3-github
+
+# look at what is running, and at one Session
+pat-a-mat show ses_512c
 pat-a-mat ls
 ID                STATUS             PAUSED  MODEL    COST  TOKENS  PROMPT
 ses_512c3c1f4410  worker_working     no      faux/m1  -     7795    Write notes.txt
@@ -375,23 +381,28 @@ exported /home/me/sandbox.tar: 20480 bytes, sha256 9f2c...
 
 - **`launch`** stores the Session and returns at once: it prints the new Session's id and
   status and exits. `--prompt <text>` or `--prompt-file <file>` (exactly one), `--model
-  <provider/model>` (required), `--workflow <name>` (default `one-shot`; the built-ins are
+  <provider/model>` (required unless the Project has one), `--project <id>` (launch in a
+  Project: it fills in what the command line leaves out, and its skills and Secrets are
+  added to the ones given), `--identity <id>` or `--no-identity`, `--workflow <name>`
+  (default the Project's, else `multi-task` with `--epic`, else `one-shot`; the built-ins are
   `one-shot`, `planned-one-shot` — the worker submits a Plan for the reviewer to approve and
   then carries its tasks out in order — `multi-task`, `planner` and `epic-issue`),
-  `--environment <id>` (default the built-in `default`), `--source
-  empty|clone|host-path|archive` with `--clone-url`/`--clone-branch`, `--host-path` or
+  `--environment <id>` (default the Project's, else the built-in `default`), `--source
+  empty|clone|host-path|archive` (default a clone of the Project's repository, else `empty`) with `--clone-url`/`--clone-branch`, `--host-path` or
   `--archive`, repeatable `--skill`, `--secret` and `--recipient`, `--epic <slug>` (run the
   open issues of the GitHub label `epic/<slug>`: the `multi-task` Workflow reads the issues
   and their `blocked_by` graph from GitHub, runs one Subagent per issue, one pull request
-  each, and never merges one itself — an epic also needs a Project with a GitHub repository
-  and a Git identity, and `launch` has no `--project`/`--identity` flag yet, so launch one
-  through `POST /api/sessions`) and `--auto-approve`.
+  each, and never merges one itself — an epic needs `--project` with a GitHub repository
+  and a Git identity) and `--auto-approve`.
   The archive of an `--archive` launch is uploaded through `POST /api/uploads` first, and
   the CLI reports the upload id on stderr.
 - **`ls`** prints a table; a cost reads `-` for no requests, `unpriced` when the model has
   no price, and `$0.000123 (+2 unpriced)` when some requests were priced and some were
   not. An archived Session shows `(archived)` beside its status. With no Sessions it
   prints `no Sessions`.
+- **`show <session>`** prints one `<name>: <value>` line per fact, then the Session's
+  Agents, Subagents, Plan tasks, pull requests and issues, and last why it failed or why
+  the Factory paused it.
 - **`<session>`** is an exact Session id or a prefix of one that matches exactly one
   Session. A prefix that matches several is a usage error (exit 2) that lists the
   candidates; something that matches nothing is answered by the daemon's `404 not_found`.
@@ -413,6 +424,7 @@ With `--json`, **stdout is exactly one JSON document** and diagnostics stay on s
 |---|---|
 | `launch`, `pause`, `resume`, `abort` | the `Session` record the API answered with |
 | `ls` | `{"sessions": [Session, ...]}` |
+| `show` | `{"session": Session, "bindings": [Binding, ...]}` |
 | `message` | the `HumanMessage` record |
 | `export` | `{"sessionId", "file", "bytes", "sha256"}` |
 

@@ -71,6 +71,7 @@ const DOCUMENTED_COMMANDS = [
   "serve",
   "launch",
   "ls",
+  "show",
   "pause",
   "resume",
   "abort",
@@ -233,6 +234,10 @@ test("a wrong command line is a usage error: exit code 2 and a message on stderr
     ],
     [["message", "ses_x", "worker"], /message needs <session> <agent> <text>/],
     [["message", "ses_x", "worker", "   "], /the message text is empty/],
+    [["launch", "--prompt", "a", "--project", ""], /--project must not be empty/],
+    [["launch", "--prompt", "a", "--project", "p", "--identity", "bot", "--no-identity"], /--no-identity, not both/],
+    [["launch", "--prompt", "a", "--project", "p", "--clone-branch", "b"], /--clone-branch needs --clone-url/],
+    [["show"], /show needs <session>/],
     [["pause"], /pause needs <session>/],
     [["export", "ses_x", "ses_y"], /export needs <session>/],
   ];

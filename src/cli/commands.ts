@@ -1,6 +1,6 @@
 /**
- * The client commands of `pat-a-mat`: `launch`, `ls`, `pause`, `resume`,
- * `abort`, `message` and `export`.
+ * The client commands of `pat-a-mat`: `launch`, `ls`, `show`, `pause`,
+ * `resume`, `abort`, `message` and `export`.
  *
  * Each one is a thin wrapper around the daemon's REST API (`docs/v2/api.md`):
  * it shapes a request, sends it with the bearer token, and prints the answer
@@ -17,12 +17,14 @@ import {
   WORKFLOW_NAMES,
   type HumanMessage,
   type LaunchSessionRequest,
+  type BindingListResponse,
   type SandboxSourceSpec,
   type Session,
   type SessionListResponse,
   type UploadResponse,
   type UsageTotals,
 } from "../schema.ts";
+import { pauseAdvice, pauseWhy } from "../notifications/pause-text.ts";
 import { apiError, DaemonClient } from "./client.ts";
 import { CliError, UsageError } from "./errors.ts";
 import { positionalArgs, type ParsedArgs } from "./parse.ts";
@@ -60,6 +62,8 @@ export async function runClientCommand(context: RunContext): Promise<void> {
       return await runLaunch(context);
     case "ls":
       return await runLs(context);
+    case "show":
+      return await runShow(context);
     case "pause":
       return await runControl(context, "pause");
     case "resume":
@@ -156,8 +160,8 @@ function table(header: readonly string[], rows: readonly (readonly string[])[]):
 const SOURCE_KINDS = ["empty", "clone", "host-path", "archive"] as const;
 type SourceKind = (typeof SOURCE_KINDS)[number];
 
-/** Which Sandbox source the flags ask for, refusing contradictions. */
-function sourceKindOf(parsed: ParsedArgs): SourceKind {
+/** Which Sandbox source the flags ask for, refusing contradictions; null when none names one. */
+function sourceKindOf(parsed: ParsedArgs): SourceKind | null {
   const explicit = valueOf(parsed, "--source");
   const clone = valueOf(parsed, "--clone-url");
   const branch = valueOf(parsed, "--clone-branch");
@@ -167,10 +171,14 @@ function sourceKindOf(parsed: ParsedArgs): SourceKind {
   if (explicit !== undefined && !(SOURCE_KINDS as readonly string[]).includes(explicit)) {
     throw new UsageError(`unknown --source kind: ${explicit} (one of ${SOURCE_KINDS.join(", ")})`);
   }
-  // Without --source the kind is the one whose flag was given; none is `empty`.
-  const inferred: SourceKind =
-    clone !== undefined ? "clone" : hostPath !== undefined ? "host-path" : archive !== undefined ? "archive" : "empty";
-  const kind: SourceKind = explicit === undefined ? inferred : (explicit as SourceKind);
+  if (branch !== undefined && clone === undefined && explicit === undefined) {
+    throw new UsageError("--clone-branch needs --clone-url <url>");
+  }
+  // Without --source the kind is the one whose flag was given.
+  const inferred: SourceKind | null =
+    clone !== undefined ? "clone" : hostPath !== undefined ? "host-path" : archive !== undefined ? "archive" : null;
+  const kind = explicit === undefined ? inferred : (explicit as SourceKind);
+  if (kind === null) return null;
 
   // No flag of another kind may come along.
   const GIVEN: Array<[string, boolean, SourceKind]> = [
@@ -184,7 +192,6 @@ function sourceKindOf(parsed: ParsedArgs): SourceKind {
   if (kind === "clone" && clone === undefined) throw new UsageError("--source clone needs --clone-url <url>");
   if (kind === "host-path" && hostPath === undefined) throw new UsageError("--source host-path needs --host-path <path>");
   if (kind === "archive" && archive === undefined) throw new UsageError("--source archive needs --archive <file>");
-  if (branch !== undefined && clone === undefined) throw new UsageError("--clone-branch needs --clone-url <url>");
   return kind;
 }
 
@@ -243,20 +250,35 @@ async function runLaunch(context: RunContext): Promise<void> {
   const { parsed, io } = context;
 
   const prompt = promptOf(context);
+  const project = valueOf(parsed, "--project");
+  if (project?.trim() === "") throw new UsageError("--project must not be empty");
   const model = valueOf(parsed, "--model");
-  if (model === undefined || model.trim() === "") {
-    throw new UsageError("launch needs --model <provider/model> (e.g. --model faux/m1)");
+  if (model?.trim() === "" || (model === undefined && project === undefined)) {
+    throw new UsageError("launch needs --model <provider/model> (e.g. --model faux/m1), or a --project that has one");
   }
+  const identity = valueOf(parsed, "--identity");
+  if (identity?.trim() === "") throw new UsageError("--identity must not be empty (use --no-identity for none)");
+  if (identity !== undefined && parsed.flags.has("--no-identity")) {
+    throw new UsageError("give either --identity <id> or --no-identity, not both");
+  }
+  const epic = valueOf(parsed, "--epic");
   const workflow = valueOf(parsed, "--workflow");
   if (workflow !== undefined && !(WORKFLOW_NAMES as readonly string[]).includes(workflow)) {
     throw new UsageError(`unknown Workflow: ${workflow} (this build has: ${WORKFLOW_NAMES.join(", ")})`);
   }
   const environment = valueOf(parsed, "--environment");
   const kind = sourceKindOf(parsed);
-  const source = await sourceOf(context, kind);
 
-  const body: LaunchSessionRequest = { prompt, model, source };
+  const body: LaunchSessionRequest = { prompt };
+  if (model !== undefined) body.model = model;
+  if (project !== undefined) body.project = project;
+  if (identity !== undefined) body.identity = identity;
+  if (parsed.flags.has("--no-identity")) body.identity = null;
+  // Left out in a Project, the source is a clone of the Project's repository.
+  if (kind !== null) body.source = await sourceOf(context, kind);
+  else if (project === undefined) body.source = { kind: "empty" };
   if (workflow !== undefined) body.workflow = workflow as LaunchSessionRequest["workflow"];
+  else if (epic !== undefined) body.workflow = "multi-task";
   if (environment !== undefined && environment !== "") body.environment = environment;
   if (parsed.flags.has("--auto-approve")) body.autoApproveFinal = true;
   const skills = valuesOf(parsed, "--skill");
@@ -265,7 +287,6 @@ async function runLaunch(context: RunContext): Promise<void> {
   if (secrets.length > 0) body.secrets = secrets;
   const recipients = valuesOf(parsed, "--recipient");
   if (recipients.length > 0) body.recipients = recipients;
-  const epic = valueOf(parsed, "--epic");
   if (epic !== undefined) body.epic = epic;
 
   const session = await context.client().post<Session>("/api/sessions", body);
@@ -302,6 +323,52 @@ async function runLs(context: RunContext): Promise<void> {
   ]);
   for (const line of table(["ID", "STATUS", "PAUSED", "MODEL", "COST", "TOKENS", "PROMPT"], rows)) {
     context.io.out(line);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// show
+// ---------------------------------------------------------------------------
+
+async function runShow(context: RunContext): Promise<void> {
+  const [raw] = positionalArgs(context.spec, context.parsed) as [string];
+  const client = context.client();
+  const id = encodeURIComponent(await resolveSessionId(client, raw));
+  const session = await client.get<Session>(`/api/sessions/${id}`);
+  const { bindings } = await client.get<BindingListResponse>(`/api/bindings?sessionId=${id}`);
+  if (context.json) {
+    printJson(context.io, { session, bindings });
+    return;
+  }
+  const facts: Array<[string, string | null]> = [
+    ["session", session.id],
+    ["status", session.archived ? `${session.status} (archived)` : session.status],
+    ["paused", session.paused ? `yes (${session.pauseReason ?? "operator"})` : "no"],
+    ["workflow", session.workflow],
+    ["project", session.project],
+    ["identity", session.identity],
+    ["epic", session.epic?.label ?? null],
+    ["environment", session.environment],
+    ["cost", `${formatCost(session.usage)}, ${session.usage.tokens.total} tokens`],
+    ["created", session.createdAt],
+    ["finished", session.finishedAt],
+    ["prompt", promptExcerpt(session.prompt, 200)],
+  ];
+  for (const [name, value] of facts) if (value !== null) context.io.out(`${name}: ${value}`);
+  for (const agent of session.agents) {
+    context.io.out(`agent ${agent.slot}: ${agent.status}, ${agent.model}, ${agent.usage.tokens.total} tokens`);
+  }
+  for (const subagent of session.subagents) {
+    context.io.out(`subagent ${subagent.id}: ${subagent.status}, ${promptExcerpt(subagent.brief, 100)}`);
+  }
+  for (const task of session.plan?.tasks ?? []) context.io.out(`task ${task.id}: ${task.status}, ${task.title}`);
+  for (const binding of bindings) {
+    const kind = binding.kind === "pr" ? "pull request" : "issue";
+    context.io.out(`${kind} #${binding.number}: ${binding.state}, ${binding.url}`);
+  }
+  if (session.status === "failed") context.io.out(`error: ${session.error ?? "no error was recorded"}`);
+  else if (session.paused && session.pauseReason !== null && session.pauseReason !== "operator") {
+    context.io.out(`blocked: ${pauseWhy(session.pauseReason)}. ${pauseAdvice(session.pauseReason)}`);
   }
 }
 
