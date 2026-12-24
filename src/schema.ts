@@ -1785,6 +1785,206 @@ export const BindingListResponse = Type.Object(
 export type BindingListResponse = Static<typeof BindingListResponse>;
 
 // ---------------------------------------------------------------------------
+// Mentions, and what the GitHub poller is doing
+// ---------------------------------------------------------------------------
+
+/**
+ * What a mention of the bot came to:
+ *
+ * - `received`: not settled yet; it is being worked on, or waits for its next
+ *   try (`nextAttemptAt`), and a restart takes it up again;
+ * - `started`: a Session was started for it (`sessionId`);
+ * - `routed`: it was passed to the Agent bound to the resource (`sessionId`);
+ * - `replied`: nothing was started, and one comment said why (`replyCommentId`);
+ * - `refused`: the bound Agent takes no more messages;
+ * - `ignored`: it is not a command for this Factory;
+ * - `failed`: it was a command, and starting the Session failed for good.
+ */
+export const MentionAction = Type.Union(
+  [
+    Type.Literal("received"),
+    Type.Literal("started"),
+    Type.Literal("routed"),
+    Type.Literal("replied"),
+    Type.Literal("refused"),
+    Type.Literal("ignored"),
+    Type.Literal("failed"),
+  ],
+  { $id: "MentionAction" },
+);
+export type MentionAction = Static<typeof MentionAction>;
+
+/** One mention of the bot on GitHub, and what the Factory did about it. */
+export const Mention = Type.Object(
+  {
+    id: Type.String({ description: "unique per mention, e.g. `comment:8012959272`, `issue:owner/repo#12`" }),
+    place: Type.Union(
+      [Type.Literal("issue"), Type.Literal("review"), Type.Literal("review_summary"), Type.Literal("body")],
+      {
+        description:
+          "where it was written: a conversation comment, an inline review comment, a review, or the description of a new issue",
+      },
+    ),
+    owner: Type.String(),
+    repo: Type.String(),
+    number: Type.Integer({ description: "the issue's or pull request's number" }),
+    resourceKind: BindingKind,
+    url: Type.String({ description: "the issue's or pull request's web URL" }),
+    commentUrl: Type.Union([Type.String(), Type.Null()], { description: "the comment's own web URL, when known" }),
+    actor: Type.Union([Type.String(), Type.Null()], { description: "the GitHub login who wrote it" }),
+    text: Type.Union([Type.String(), Type.Null()], { description: "what was written; null for an old record" }),
+    action: MentionAction,
+    sessionId: Type.Union([Type.String(), Type.Null()], {
+      description: "the Session it started or was passed to",
+    }),
+    detail: Type.Union([Type.String(), Type.Null()], { description: "what happened, in a sentence" }),
+    replyCommentId: Type.Union([Type.Integer(), Type.Null()], {
+      description: "the comment the Factory answered with, when it did",
+    }),
+    attempts: Type.Integer({ minimum: 0, description: "how many tries failed and were put off" }),
+    nextAttemptAt: Type.Union([Type.String({ format: "date-time" }), Type.Null()], {
+      description: "when a `received` mention is tried again; null when it is not waiting",
+    }),
+    createdAt: Type.String({ format: "date-time" }),
+    updatedAt: Type.String({ format: "date-time" }),
+  },
+  { $id: "Mention", additionalProperties: false },
+);
+export type Mention = Static<typeof Mention>;
+
+/** `GET /api/mentions`: the mentions of the bot, newest first. */
+export const MentionListResponse = Type.Object(
+  { mentions: Type.Array(Mention) },
+  { $id: "MentionListResponse", additionalProperties: false },
+);
+export type MentionListResponse = Static<typeof MentionListResponse>;
+
+/** Something that went wrong with GitHub, and when. */
+export const GitHubPollError = Type.Object(
+  { message: Type.String(), at: Type.String({ format: "date-time" }) },
+  { $id: "GitHubPollError", additionalProperties: false },
+);
+export type GitHubPollError = Static<typeof GitHubPollError>;
+
+/** What GitHub said is left of an identity's hourly request budget. */
+export const GitHubRateBudget = Type.Object(
+  {
+    limit: Type.Union([Type.Integer(), Type.Null()]),
+    remaining: Type.Union([Type.Integer(), Type.Null()]),
+    resetAt: Type.Union([Type.String({ format: "date-time" }), Type.Null()]),
+  },
+  { $id: "GitHubRateBudget", additionalProperties: false },
+);
+export type GitHubRateBudget = Static<typeof GitHubRateBudget>;
+
+/** One repository the Factory reads on GitHub. */
+export const GitHubRepositoryStatus = Type.Object(
+  {
+    owner: Type.String(),
+    repo: Type.String(),
+    mentions: Type.Boolean({ description: "it is a Project's repository, read for mentions of the bot" }),
+    bindings: Type.Integer({ minimum: 0, description: "how many of its pull requests and issues are watched" }),
+    error: Type.Union([GitHubPollError, Type.Null()], { description: "why it could not be read; null when it was" }),
+  },
+  { $id: "GitHubRepositoryStatus", additionalProperties: false },
+);
+export type GitHubRepositoryStatus = Static<typeof GitHubRepositoryStatus>;
+
+/**
+ * What the poller is doing as one Git identity. `state`: `idle` (it has nothing
+ * to read, or no token), `waiting` (not polled yet), `ok`, `failing` (the last
+ * cycle ran into `lastError`) or `unauthorized` (GitHub refuses its token).
+ */
+export const GitHubIdentityStatus = Type.Object(
+  {
+    identity: Type.String({ description: "the Git identity's id" }),
+    login: Type.String(),
+    hasToken: Type.Boolean(),
+    state: Type.Union([
+      Type.Literal("idle"),
+      Type.Literal("waiting"),
+      Type.Literal("ok"),
+      Type.Literal("failing"),
+      Type.Literal("unauthorized"),
+    ]),
+    lastSuccessAt: Type.Union([Type.String({ format: "date-time" }), Type.Null()], {
+      description: "when a cycle last read everything it had to",
+    }),
+    lastError: Type.Union([GitHubPollError, Type.Null()], {
+      description: "the last thing that went wrong since the daemon started; it may be over",
+    }),
+    nextPollAt: Type.Union([Type.String({ format: "date-time" }), Type.Null()]),
+    authenticationFailures: Type.Integer({ minimum: 0, description: "refusals of the token in a row" }),
+    rateBudget: Type.Union([GitHubRateBudget, Type.Null()], { description: "null before the first answer" }),
+    lastCycleRequests: Type.Integer({ minimum: 0 }),
+    lastCycleChargedRequests: Type.Integer({
+      minimum: 0,
+      description: "the requests of the last cycle that count against the budget (a `304 Not Modified` does not)",
+    }),
+    repositories: Type.Array(GitHubRepositoryStatus),
+  },
+  { $id: "GitHubIdentityStatus", additionalProperties: false },
+);
+export type GitHubIdentityStatus = Static<typeof GitHubIdentityStatus>;
+
+/** `GET /api/github/status`: what the Factory reads on GitHub, per Git identity. */
+export const GitHubStatusResponse = Type.Object(
+  {
+    eventSource: Type.String({ description: "`polling` in production, `fake` in a test" }),
+    intervalSeconds: Type.Union([Type.Integer(), Type.Null()], {
+      description: "the ordinary time between two polls; null when nothing polls",
+    }),
+    identities: Type.Array(GitHubIdentityStatus),
+  },
+  { $id: "GitHubStatusResponse", additionalProperties: false },
+);
+export type GitHubStatusResponse = Static<typeof GitHubStatusResponse>;
+
+/** `POST /api/git-identities/{id}/check`: ask GitHub whether an identity works, in a Project when one is named. */
+export const CheckGitIdentityRequest = Type.Object(
+  { project: Type.Optional(Type.String({ minLength: 1, maxLength: 64, description: "a Project id" })) },
+  { $id: "CheckGitIdentityRequest", additionalProperties: false },
+);
+export type CheckGitIdentityRequest = Static<typeof CheckGitIdentityRequest>;
+
+/** What GitHub says about a Git identity. No field ever carries the token. */
+export const GitIdentityCheck = Type.Object(
+  {
+    identity: Type.String(),
+    ok: Type.Boolean({ description: "true when `problems` is empty" }),
+    login: Type.String({ description: "the login the identity is configured with: the handle a mention names" }),
+    tokenLogin: Type.Union([Type.String(), Type.Null()], { description: "who the token belongs to" }),
+    tokenKind: Type.Union(
+      [Type.Literal("classic"), Type.Literal("fine-grained"), Type.Literal("other"), Type.Null()],
+      { description: "told by the token's prefix; null without a token" },
+    ),
+    scopes: Type.Union([Type.Array(Type.String()), Type.Null()], {
+      description: "a classic token's scopes; null when GitHub names none (a fine-grained token)",
+    }),
+    repository: Type.Union(
+      [
+        Type.Object(
+          {
+            owner: Type.String(),
+            repo: Type.String(),
+            readable: Type.Boolean(),
+            push: Type.Union([Type.Boolean(), Type.Null()], {
+              description: "whether the account may push; null when GitHub does not say",
+            }),
+          },
+          { additionalProperties: false },
+        ),
+        Type.Null(),
+      ],
+      { description: "the Project's repository; null when no Project was named or it is not on GitHub" },
+    ),
+    problems: Type.Array(Type.String(), { description: "what is wrong, each with what to do about it" }),
+  },
+  { $id: "GitIdentityCheck", additionalProperties: false },
+);
+export type GitIdentityCheck = Static<typeof GitIdentityCheck>;
+
+// ---------------------------------------------------------------------------
 // Skills (ticket 10)
 // ---------------------------------------------------------------------------
 
