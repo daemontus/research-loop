@@ -138,9 +138,8 @@ A fresh data directory has nothing configured, so the Dashboard opens the **setu
 (`#/setup`) instead of the overview. It walks through the four things a **Factory** needs:
 
 1. **Podman** — the Factory checks the host and lists every failure with what to do about
-   it (installing Podman per distro, subordinate
-   id ranges, `/dev/fuse` and `fuse-overlayfs`, the rootless storage directory). A failure
-   does not block anything: retry the check, or finish setup and fix it before the first
+   it (a host that is not Linux, installing Podman per distro, subordinate id ranges,
+   `/dev/fuse` and `fuse-overlayfs`, the rootless storage directory). A failure does not block anything: retry the check, or finish setup and fix it before the first
    Session.
 2. **The first Provider** — a catalog Provider and its API key. The key is write-only: it
    goes to the owner-only secrets file and the page only ever shows it masked.

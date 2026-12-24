@@ -260,8 +260,7 @@ function createWhiteout(dst: string, mode: number, source: string): void {
       throw new SandboxError(
         "unsupported_entry",
         `could not create the whiteout node ${dst} for a deleted path (mknod: ${mknod.detail}; ` +
-          `cp: ${cp.detail}). An unprivileged mknod of character device 0/0 is required; ` +
-          "scripts/v2/check-macos-overlay.sh checks it in a macOS Podman VM.",
+          `cp: ${cp.detail}). An unprivileged mknod of character device 0/0 is required.`,
       );
     }
   }

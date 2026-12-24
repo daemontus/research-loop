@@ -19,6 +19,14 @@ import os from "node:os";
 import path from "node:path";
 
 import { environmentTag, writeEnvironmentDockerfile } from "../environments/default-environment.ts";
+import {
+  CGROUP_INFO_ARGS,
+  limitArgs,
+  missingLimitsWarning,
+  parseCgroupSupport,
+  type CgroupSupport,
+  type ResolvedLimits,
+} from "./limits.ts";
 import { hiddenViewsMessage, viewCheckArgv, viewsToCheck } from "./view-check.ts";
 import { runProcess, type ProcessResult } from "../util/process.ts";
 import { EXEC_CLEANUP_TIMEOUT_MS, EXEC_MARKER, execCleanupArgv } from "./exec-cleanup.ts";
@@ -146,10 +154,18 @@ class PodmanContainer implements Container {
   #starting: Promise<void> | null = null;
   #started = false;
   #removed = false;
+  #limitArgsFor: (limits: ResolvedLimits) => Promise<string[]>;
   #log: (line: string) => void;
 
-  constructor(spec: ContainerSpec, binary: string, env: NodeJS.ProcessEnv, log: (line: string) => void) {
+  constructor(
+    spec: ContainerSpec,
+    binary: string,
+    env: NodeJS.ProcessEnv,
+    log: (line: string) => void,
+    limitArgsFor: (limits: ResolvedLimits) => Promise<string[]>,
+  ) {
     this.#spec = spec;
+    this.#limitArgsFor = limitArgsFor;
     this.#binary = binary;
     this.#env = env;
     this.#log = log;
@@ -232,6 +248,7 @@ class PodmanContainer implements Container {
       args.push("--volume", `${mount.host}:${mount.container}:${mount.readOnly ? "ro" : "rw"}`);
     }
     if (this.#spec.nestedPodman !== undefined) args.push(...NESTED_PODMAN_ARGS);
+    if (this.#spec.limits !== undefined) args.push(...(await this.#limitArgsFor(this.#spec.limits)));
     args.push(this.#spec.image, ...CONTAINER_MAIN);
 
     const result = await this.#podman(args, { timeoutMs: 120_000 });
@@ -419,6 +436,8 @@ export class PodmanRuntime implements ContainerRuntime {
   #log: (line: string) => void;
   #env: NodeJS.ProcessEnv;
   #built: EnvironmentImage | null = null;
+  #cgroups: Promise<CgroupSupport | null> | null = null;
+  #warnedLimits = false;
 
   constructor(options: { env?: NodeJS.ProcessEnv; log?: (line: string) => void } = {}) {
     this.#env = options.env ?? process.env;
@@ -566,7 +585,26 @@ ${log}`.trim(),
   }
 
   create(spec: ContainerSpec): Container {
-    return new PodmanContainer(spec, this.#binary, this.#env, this.#log);
+    return new PodmanContainer(spec, this.#binary, this.#env, this.#log, async (limits) => await this.#limitArgs(limits));
+  }
+
+  /** The arguments for the limits this host can apply. What it cannot is said once in the log. */
+  async #limitArgs(limits: ResolvedLimits): Promise<string[]> {
+    this.#cgroups ??= this.#podman(CGROUP_INFO_ARGS, { timeoutMs: 60_000 }).then((result) => {
+      try {
+        if (result.code === 0) return parseCgroupSupport(result.stdout.toString("utf8"));
+      } catch {
+        // Not the JSON asked for: the same as no answer.
+      }
+      this.#cgroups = null;
+      return null;
+    });
+    const { args, missing } = limitArgs(limits, await this.#cgroups);
+    if (missing.length > 0 && !this.#warnedLimits) {
+      this.#warnedLimits = true;
+      this.#log(missingLimitsWarning(missing));
+    }
+    return args;
   }
 
   async containerExists(name: string): Promise<boolean> {

@@ -44,9 +44,9 @@ mount, with `VIEW` bind-mounted into the Agent's Container at `/sandbox`.
 - Podman's `:O` overlay volume has a single `lowerdir` and an ephemeral upper;
   it cannot stack Layers and cannot hold a worker's persistent Overlay.
 - A kernel overlayfs mounted inside the Container (with `--cap-add SYS_ADMIN`
-  and a root entrypoint) works on this Linux host and is the tested fallback
-  for a macOS Podman VM, but the mount lives in the Container's namespace: the
-  host daemon cannot read the view. The daemon's `grep` fallback reads the
+  and a root entrypoint) was proved by the prototype but never built into the
+  store: the mount lives in the Container's namespace, so the host daemon
+  cannot read the view. The daemon's `grep` fallback reads the
   host directory behind `/sandbox` (ticket 03's constraint), which is why the
   FUSE view is the primary mechanism.
 - Containers must run as Container uid 0 with FUSE mounts (`/etc/fuse.conf`
@@ -475,9 +475,7 @@ Container that fails this is removed and the Agent gets the error. The fix is
   refuses to mount a view whose stack exceeds `MAX_STACK_LAYERS = 500`, telling
   the caller to flatten. `fuse-overlayfs` itself handled 1 100–2 000 Layers.
 - Kernel legacy `mount(2)` option strings are one 4 KiB page (absolute paths
-  hit it around 150–200 Layers). The FUSE primary path has no such limit; the
-  kernel-in-Container fallback should mount from a working directory with short
-  relative Layer names (what `check-macos-overlay.sh` does).
+  hit it around 150–200 Layers). The FUSE mechanism has no such limit.
 - Keep Podman's run root (`XDG_RUNTIME_DIR`) short: a long path pushes conmon's
   socket over the `sun_path` limit and makes every `podman run` take ~20 s.
 - Remove running Containers with `podman rm -f -t 0` (a plain `stop`/`rm -f` on
@@ -487,41 +485,28 @@ Container that fails this is removed and the Agent gets the error. The fix is
 - `fuse-overlayfs` denies non-root Container users unless `user_allow_other` is
   in `/etc/fuse.conf`; Containers run as uid 0 (ticket 08/12 own the policy).
 
-## The macOS check script and the seam-2 suite
+## Linux only, and the seam-2 suite
 
-`scripts/v2/check-macos-overlay.sh` is the human's check to run inside a macOS
-`podman machine` (`podman machine ssh`). Its assumptions:
+**The daemon must run on Linux.** It mounts the Overlay views on the host it
+runs on and binds them into Containers. On macOS there is nothing to mount them
+with, and a Podman machine cannot see mounts made outside it. On a Mac, run the
+daemon on a Linux host, or inside a Linux virtual machine with the data directory
+on that machine's own disk (not a folder shared through `virtiofs`/`9p`,
+ADR-0003), and open the Dashboard from the Mac. The Podman check and the
+`overlay_mechanism_unavailable` error both say so.
 
-- Sandbox data must live on the Podman VM's disk, not on a host directory
-  shared into the VM through `virtiofs`/`9p` (ADR-0003). The script prints the
-  filesystem type of its temporary root and fails on those filesystems.
-- A macOS Podman VM may have neither `/dev/fuse` nor `fuse-overlayfs`. The
-  script therefore exercises the **kernel-overlayfs-inside-the-Container**
-  fallback (`--cap-add SYS_ADMIN`, a root entrypoint running
-  `mount -t overlay -o userxattr,…` with upper and work under one bind mount)
-  for the same core checks the Linux prototype ran: stack mount, persistent
-  upper and re-attachment, Checkpoint freeze (including `cp -a` of whiteout
-  nodes — the script fails if unprivileged mknod 0/0 is refused), a discarded
-  Review view, opaque/whiteout behaviour and flatten. It prints `/dev/fuse` and
-  the storage filesystem so the first run tells us which mechanism the VM
-  needs.
-- It was **not run on macOS** in this session; macOS viability stays unproven
-  until the human runs it.
+`scripts/v2/check-macos-overlay.sh` checks, inside such a virtual machine, the
+kernel-overlayfs-inside-the-Container mechanism of the prototype. The store does
+not use that mechanism.
 
 How the seam-2 suite (`test/sandbox-store.test.ts`) relates:
 
 - It tests the store's own interface and runs on Linux here against the
-  primary mechanism (`fuse-overlayfs`). It is written without Linux-only
-  assumptions beyond what the check script covers, so it can run inside the
-  macOS Podman VM too: every mount goes through the store, not through raw
-  shell commands; the one host query it uses is `/proc/self/mounts` (inside the
-  Linux VM).
-- When a host has no `fuse-overlayfs`/`fusermount3` (a VM like the check script
-  anticipates), the mechanism-dependent tests skip with the store's own clear
+  mechanism (`fuse-overlayfs`). Every mount goes through the store, not through
+  raw shell commands; the one host query it uses is `/proc/self/mounts`.
+- When a host has no `fuse-overlayfs`/`fusermount3`, the mechanism-dependent tests skip with the store's own clear
   reason instead of failing silently; `fuseMechanism()` reports
-  `overlay_mechanism_unavailable`. The kernel-in-Container fallback is what the
-  macOS script proves; wiring it into the store as a second mechanism is
-  future work once the human's run shows which VMs need it.
+  `overlay_mechanism_unavailable`.
 - Container tests need rootless Podman (the VM has it) and skip when it is
   absent. The canonical-format test needs `python3` or `setfattr` to write
   `user.overlay.opaque=y` (see above) and skips with that reason when neither

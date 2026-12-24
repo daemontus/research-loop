@@ -923,11 +923,9 @@ test("a human message to the reviewer at awaiting_final_approval runs a turn in 
   assert.doesNotMatch(textOf(bash) + textOf(write), /could not start the Container/);
 
   // The Session is still waiting for Final approval, and the reviewer's
-  // Container is up; shortening the grace stops it again.
+  // Container goes with its throw-away view, without waiting for the grace.
   assert.equal((await sessionOfId(daemon, sessionId)).status, "awaiting_final_approval");
-  assert.equal(await containerStateOf(daemon, sessionId, "reviewer"), "running");
-  await setGrace(daemon, 0.3);
-  await waitForNoContainers(sessionId, "the idle reviewer's Container to be stopped after the grace");
+  await waitForNoContainers(sessionId, "the reviewer's Container to be removed with its view");
   const afterStop = await sessionOfId(daemon, sessionId);
   assert.equal(afterStop.status, "awaiting_final_approval");
   assert.equal(await containerStateOf(daemon, sessionId, "reviewer"), "stopped");

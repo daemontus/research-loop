@@ -2391,6 +2391,23 @@ export const CachePath = Type.String({
   $id: "CachePath",
 });
 
+/** What one Container of an Environment may use. For each: null is the Factory's default for its host, 0 is no limit. */
+export const ContainerLimits = Type.Object(
+  {
+    memoryMb: Type.Union([Type.Literal(0), Type.Integer({ minimum: 64, maximum: 16_777_216 }), Type.Null()], {
+      description: "memory in MiB",
+    }),
+    cpus: Type.Union([Type.Literal(0), Type.Number({ minimum: 0.1, maximum: 4096 }), Type.Null()], {
+      description: "CPUs; fractions are allowed",
+    }),
+    pids: Type.Union([Type.Literal(0), Type.Integer({ minimum: 32, maximum: 4_194_304 }), Type.Null()], {
+      description: "processes and threads",
+    }),
+  },
+  { $id: "ContainerLimits", additionalProperties: false },
+);
+export type ContainerLimits = Static<typeof ContainerLimits>;
+
 /**
  * An **Environment**: a Dockerfile the Factory builds, plus an agent-facing
  * description that is injected into system prompts, its **Cache paths** and
@@ -2414,6 +2431,7 @@ export const Environment = Type.Object(
     nestedPodman: Type.Boolean({
       description: "true when Containers get the non-privileged setup that makes nested rootless Podman work",
     }),
+    limits: ContainerLimits,
     builtIn: Type.Boolean({ description: "true for the built-in default Environment, which cannot be deleted" }),
     image: Type.Union([Type.String(), Type.Null()], {
       description: "the image reference of the last successful build, tagged by the Dockerfile's content hash",
@@ -2438,7 +2456,13 @@ export type Environment = Static<typeof Environment>;
 
 /** `GET /api/environments`. */
 export const EnvironmentListResponse = Type.Object(
-  { environments: Type.Array(Environment) },
+  {
+    environments: Type.Array(Environment),
+    defaultLimits: Type.Object(
+      { memoryMb: Type.Integer(), cpus: Type.Number(), pids: Type.Integer() },
+      { additionalProperties: false, description: "what a limit left at null stands for on this host" },
+    ),
+  },
   { $id: "EnvironmentListResponse", additionalProperties: false },
 );
 export type EnvironmentListResponse = Static<typeof EnvironmentListResponse>;
@@ -2452,6 +2476,7 @@ export const CreateEnvironmentRequest = Type.Object(
     description: Type.Optional(Type.String({ maxLength: 20000 })),
     cachePaths: Type.Optional(Type.Array(CachePath, { maxItems: 20 })),
     nestedPodman: Type.Optional(Type.Boolean()),
+    limits: Type.Optional(Type.Partial(ContainerLimits, { $id: undefined, additionalProperties: false })),
   },
   { $id: "CreateEnvironmentRequest", additionalProperties: false },
 );
@@ -2465,6 +2490,7 @@ export const UpdateEnvironmentRequest = Type.Object(
     description: Type.Optional(Type.String({ maxLength: 20000 })),
     cachePaths: Type.Optional(Type.Array(CachePath, { maxItems: 20 })),
     nestedPodman: Type.Optional(Type.Boolean()),
+    limits: Type.Optional(Type.Partial(ContainerLimits, { $id: undefined, additionalProperties: false })),
   },
   { $id: "UpdateEnvironmentRequest", additionalProperties: false },
 );
@@ -4119,7 +4145,7 @@ export type PurgeResponse = Static<typeof PurgeResponse>;
 /** One check of the Podman check: what was found, and what to do about it when it failed. */
 export const SetupCheck = Type.Object(
   {
-    name: Type.String({ description: "the check: podman, rootless, subuid, fuse or storage" }),
+    name: Type.String({ description: "the check: podman, rootless, subuid, fuse, storage or limits (on macOS: platform)" }),
     ok: Type.Boolean(),
     detail: Type.String({ description: "what was found, in one line" }),
     remediation: Type.String({

@@ -15,6 +15,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { WebSocketServer, type WebSocket } from "ws";
 
+import { defaultLimits } from "../container/limits.ts";
 import { errorMessage, FactoryError } from "../errors.ts";
 import type { EventSource } from "../github/event-source.ts";
 import { ARCHIVE_LIMITS } from "../sandbox/tar.ts";
@@ -291,7 +292,7 @@ async function handleEnvironments(
   // /api/environments
   if (parts.length === 2) {
     if (READ_METHODS.has(method)) {
-      sendJson(res, 200, { environments: environments.list() });
+      sendJson(res, 200, { environments: environments.list(), defaultLimits: defaultLimits() });
       return;
     }
     if (method === "POST") {

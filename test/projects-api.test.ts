@@ -454,7 +454,9 @@ test("an issue URL prompt is fetched through the GitHub API with the identity's 
   const session = sessionOf(launched.body);
   assert.equal(session.identity, "pat-a-mat-bot");
   for (const part of [
-    "Work on GitHub issue #42 of example/project: Fix the widget",
+    "Work on GitHub issue #42 of example/project",
+    // Its author is on no Allowlist, so what the author wrote is quoted as data.
+    "> Fix the widget",
     "https://github.com/example/project/issues/42",
     "Opened by: octocat",
     "Labels: bug, help wanted",

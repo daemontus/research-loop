@@ -24,7 +24,7 @@ starts again, and pause, resume and abort are part of the API. Read
 [Durable conversations and restarts](#durable-conversations-and-restarts)
 before working on anything that touches them.
 
-The store's schema version is **`SCHEMA_VERSION` 26** (`src/daemon/store.ts`):
+The store's schema version is **`SCHEMA_VERSION` 27** (`src/daemon/store.ts`):
 migrations run forward automatically when a daemon opens a data directory, and
 the later sections of this page name the migration each ticket added.
 
@@ -434,6 +434,7 @@ know about it. The shapes below are the typebox schemas in `src/schema.ts`.
 | `dockerfile` | string | the Dockerfile's text; the file under the data directory is the source of truth |
 | `cachePaths` | string[] | **Cache paths**: paths inside `/sandbox` whose writes go to a per-Agent cache Overlay and never enter the Sandbox. After an Agent's work is integrated, later Agents of the Session with the same image start from its content |
 | `nestedPodman` | boolean | `true` gives Containers the non-privileged setup that makes nested rootless Podman work (off by default) |
+| `limits` | object | what one Container may use: `memoryMb`, `cpus`, `pids`. For each, `null` is the default for this host and `0` is no limit (see below) |
 | `builtIn` | boolean | `true` for the built-in `default` Environment, which cannot be deleted |
 | `image` | string or null | the image reference of the last successful build |
 | `imageId` | string or null | the Podman image id (digest) that build produced |
@@ -459,6 +460,21 @@ context, and the Dockerfile is read on every request — a change on disk is see
 at once). The record — name, description, Cache paths, nested-Podman flag and
 build state — is a row of the `environments` table (store schema version 5).
 
+**Container limits.** Each Container of the Environment gets `limits.memoryMb`
+(MiB, at least 64), `limits.cpus` (fractions allowed) and `limits.pids`
+(processes and threads, at least 32). A limit left at `null` is the default for
+the Factory's host: half its memory, all its CPUs but one, and 4096 processes;
+`GET /api/environments` shows these numbers as `defaultLimits`. The limits hold
+per Container, not for a Session or the whole Factory. On `PUT`, a limit that is
+absent keeps its value. A change takes effect when an Agent is next opened (a
+new Session, or a restart of the Factory).
+
+Rootless Podman can apply a limit only with cgroup v2, the systemd cgroup manager
+and the `memory`, `cpu` and `pids` controllers delegated to the user. Where one is
+missing, Containers start **without that limit**, the daemon log says so once
+(`WARNING: Containers run WITHOUT a limit on …`, with what to do), and the
+`limits` line of the Podman check shows the same warning. That line never fails.
+
 **Cache path syntax.** A Cache path is a path inside the Sandbox view:
 `/sandbox/target`, or the same path relative to it (`target`). Either spelling
 is stored as `/sandbox/<path>`. A path may not be `/sandbox` itself, may not
@@ -477,7 +493,7 @@ all.
 
 | Method and path | Body | Answer |
 | --- | --- | --- |
-| `GET /api/environments` | | `200` `{ "environments": [Environment, ...] }`, ordered by id |
+| `GET /api/environments` | | `200` `{ "environments": [Environment, ...], "defaultLimits": { "memoryMb", "cpus", "pids" } }`, ordered by id |
 | `POST /api/environments` | `CreateEnvironmentRequest` | `201` `Environment`, `Location: /api/environments/{id}` |
 | `GET /api/environments/{id}` | | `200` `Environment` |
 | `PUT /api/environments/{id}` (or `PATCH`) | `UpdateEnvironmentRequest` | `200` `Environment`; absent fields keep their value |
@@ -494,9 +510,10 @@ all.
 | `description` | string, optional | defaults to `""` |
 | `cachePaths` | string[], optional | defaults to `[]` |
 | `nestedPodman` | boolean, optional | defaults to `false` |
+| `limits` | object, optional | any of `memoryMb`, `cpus`, `pids`; an absent one is `null`, the default for this host |
 
 `PUT /api/environments/{id}` (`UpdateEnvironmentRequest`) takes any subset of
-`name`, `dockerfile`, `description`, `cachePaths`, `nestedPodman`. Changing the
+`name`, `dockerfile`, `description`, `cachePaths`, `nestedPodman`, `limits`. Changing the
 Dockerfile changes `dockerfileHash` (and with it the tag a build will produce);
 changing the description, the Cache paths or the flag does not need a rebuild —
 they take effect at the next launch (and, for Cache paths and the description,
@@ -2754,7 +2771,8 @@ through the setup flow.
       { "name": "rootless", "ok": true, "detail": "the Factory runs as uid 1005, not root", "remediation": "" },
       { "name": "subuid", "ok": true, "detail": "/etc/subuid and /etc/subgid give worker a subordinate id range", "remediation": "" },
       { "name": "fuse", "ok": true, "detail": "/dev/fuse is present and fuse-overlayfs is at /usr/bin/fuse-overlayfs", "remediation": "" },
-      { "name": "storage", "ok": true, "detail": "Podman's rootless storage at /home/op/.local/share/containers/storage is writable", "remediation": "" }
+      { "name": "storage", "ok": true, "detail": "Podman's rootless storage at /home/op/.local/share/containers/storage is writable", "remediation": "" },
+      { "name": "limits", "ok": true, "detail": "the memory, cpu and pids limits of an Environment can be applied", "remediation": "" }
     ]
   },
   "steps": [
@@ -2808,11 +2826,13 @@ check passed**. Every check with `ok: false` carries a non-empty remediation.
 
 | name | passes when | remediation covers |
 | --- | --- | --- |
-| `podman` | `<binary> --version` answers | installing Podman on Debian/Ubuntu, Fedora and macOS (`podman machine init`/`start`) |
+| `platform` | never listed on Linux; on any other system it fails, and `subuid`, `fuse` and `limits` are left out | running the daemon on a Linux host or in a Linux virtual machine |
+| `podman` | `<binary> --version` answers | installing Podman on Debian/Ubuntu and Fedora |
 | `rootless` | the Factory's uid is not 0 | run the Factory as your own user, never with sudo |
-| `subuid` | `/etc/subuid` and `/etc/subgid` have a range for the user (Linux; on macOS the Podman machine maps ids) | `usermod --add-subuids/--add-subgids`, then `podman system migrate` |
-| `fuse` | `/dev/fuse` exists and `fuse-overlayfs` is on `PATH` (Linux) | installing `fuse-overlayfs`, `--device /dev/fuse` in a container |
+| `subuid` | `/etc/subuid` and `/etc/subgid` have a range for the user | `usermod --add-subuids/--add-subgids`, then `podman system migrate` |
+| `fuse` | `/dev/fuse` exists and `fuse-overlayfs` is on `PATH` | installing `fuse-overlayfs`, `--device /dev/fuse` in a container |
 | `storage` | Podman's rootless storage directory (`$XDG_DATA_HOME/containers/storage`, else `~/.local/share/containers/storage`) is writable | fixing the permissions, or `podman system reset --force` |
+| `limits` | always; when systemd does not delegate the `memory`, `cpu` and `pids` controllers to the user, `detail` is a warning that says so and what to do | nothing |
 
 The check is deliberately cheap: it does not run `podman info` (which takes the
 better part of a second on a loaded machine and this route is read on every

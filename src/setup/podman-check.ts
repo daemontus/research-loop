@@ -12,6 +12,9 @@
  * of a second on a loaded machine and the setup status is read on every
  * Dashboard load):
  *
+ *  - `platform` (only when it fails): the Factory runs on Linux, because it
+ *    mounts every Agent's Overlay itself, on the host it runs on. A Podman
+ *    machine does not help: its Containers cannot see mounts made outside it;
  *  - `podman`: the binary answers `--version` (the binary is `PAT_A_MAT_PODMAN`
  *    when that is set, exactly like the ContainerRuntime uses it);
  *  - `rootless`: the Factory is not running as root — rootless Podman is what
@@ -20,7 +23,10 @@
  *    subordinate id range, which rootless Podman needs to map container uids;
  *  - `fuse`: `/dev/fuse` exists and `fuse-overlayfs` is on `PATH` — the Sandbox
  *    store mounts each Agent's Overlay with it;
- *  - `storage`: Podman's rootless storage directory is writable by this user.
+ *  - `storage`: Podman's rootless storage directory is writable by this user;
+ *  - `limits`: systemd delegates the memory, cpu and pids cgroup controllers to
+ *    this user. It never fails, because Containers also run without limits, but
+ *    then its detail is a warning.
  *
  * A failing check never blocks the Operator: the Dashboard shows the
  * remediation and lets them retry or finish setup anyway.
@@ -30,6 +36,7 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
+import { DELEGATION_REMEDIATION } from "../container/limits.ts";
 import { podmanBinary } from "../container/podman.ts";
 import type { PodmanCheckReport, SetupCheck } from "../schema.ts";
 
@@ -55,8 +62,12 @@ export interface PodmanProbeOptions {
 }
 
 const INSTALL_REMEDIATION =
-  "Install Podman, or put it on PATH: Debian and Ubuntu `sudo apt-get install podman`, Fedora `sudo dnf install podman`, " +
-  "macOS `brew install podman && podman machine init && podman machine start`. Then retry this check.";
+  "Install Podman, or put it on PATH: Debian and Ubuntu `sudo apt-get install podman`, Fedora `sudo dnf install podman`. " +
+  "On macOS, run the Factory on a Linux host or in a Linux virtual machine instead. Then retry this check.";
+
+const PLATFORM_REMEDIATION =
+  "Run `pat-a-mat serve` on a Linux host, or inside a Linux virtual machine with its data directory on that machine's own " +
+  "disk, and open the Dashboard from here. Podman for macOS is not enough: its machine runs the Containers, but not the Factory.";
 
 const ROOTLESS_REMEDIATION =
   "The Factory must run as your own user, never as root or with sudo: rootless Podman is what keeps Agents unprivileged. " +
@@ -166,6 +177,15 @@ export async function checkPodman(options: PodmanProbeOptions = {}): Promise<Pod
   const run = options.run ?? defaultRun(env);
 
   const checks: SetupCheck[] = [];
+  const linux = platform === "linux";
+  if (!linux) {
+    checks.push({
+      name: "platform",
+      ok: false,
+      detail: `the Factory runs on ${platform === "darwin" ? "macOS" : platform}, but it can only run Sessions on Linux`,
+      remediation: PLATFORM_REMEDIATION,
+    });
+  }
 
   // 1. The binary answers `--version`.
   let version: string | null = null;
@@ -197,15 +217,8 @@ export async function checkPodman(options: PodmanProbeOptions = {}): Promise<Pod
     remediation: rootlessOk ? "" : ROOTLESS_REMEDIATION,
   });
 
-  // 3. A subordinate id range (Linux only: the Podman machine of macOS maps ids itself).
-  if (platform === "darwin") {
-    checks.push({
-      name: "subuid",
-      ok: true,
-      detail: "not needed on macOS: the Podman machine maps the container's ids itself",
-      remediation: "",
-    });
-  } else {
+  // 3. A subordinate id range.
+  if (linux) {
     const user = userName(uid);
     const subuid = readFile("/etc/subuid");
     const subgid = readFile("/etc/subgid");
@@ -223,14 +236,7 @@ export async function checkPodman(options: PodmanProbeOptions = {}): Promise<Pod
   }
 
   // 4. /dev/fuse and fuse-overlayfs (the Sandbox store's mount mechanism).
-  if (platform === "darwin") {
-    checks.push({
-      name: "fuse",
-      ok: true,
-      detail: "not needed on macOS: the Sandbox lives inside the Podman machine, which has fuse-overlayfs",
-      remediation: "",
-    });
-  } else {
+  if (linux) {
     const hasFuse = exists("/dev/fuse");
     const fuseOverlay = whichSync("fuse-overlayfs", dirs);
     const fuseOk = hasFuse && fuseOverlay !== null;
@@ -279,6 +285,22 @@ export async function checkPodman(options: PodmanProbeOptions = {}): Promise<Pod
       : `Fix the permissions of ${storage}, or reset Podman's rootless storage with \`podman system reset --force\` ` +
         "(that deletes every image and Container of the rootless Podman).",
   });
+
+  // 6. The cgroup controllers a memory, CPU or pids limit needs.
+  if (linux) {
+    const user = `/sys/fs/cgroup/user.slice/user-${uid}.slice/user@${uid}.service`;
+    const delegated = (readFile(`${user}/cgroup.controllers`) ?? "").trim().split(/\s+/);
+    const undelegated = ["memory", "cpu", "pids"].filter((name) => !delegated.includes(name));
+    checks.push({
+      name: "limits",
+      ok: true,
+      detail:
+        undelegated.length === 0
+          ? "the memory, cpu and pids limits of an Environment can be applied"
+          : `WARNING: Containers run without a limit on ${undelegated.join(", ")}: systemd does not delegate it to uid ${uid}. ${DELEGATION_REMEDIATION}`,
+      remediation: "",
+    });
+  }
 
   return {
     ok: checks.every((check) => check.ok),

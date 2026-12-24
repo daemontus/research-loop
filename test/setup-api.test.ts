@@ -57,7 +57,7 @@ test("a fresh data directory needs setup: the Podman check runs, and the steps s
   assert.match(status.podman.version ?? "", /^\d+\.\d+/);
   assert.deepEqual(
     status.podman.checks.map((check) => check.name),
-    ["podman", "rootless", "subuid", "fuse", "storage"],
+    ["podman", "rootless", "subuid", "fuse", "storage", "limits"],
   );
   for (const check of status.podman.checks) {
     assert.ok(check.detail.length > 5, `${check.name} says what it found`);
