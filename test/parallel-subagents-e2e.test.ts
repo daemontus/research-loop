@@ -62,6 +62,8 @@ function makeRepo(dir: string, files: Record<string, string>, gitignore: string)
   }
   fs.writeFileSync(path.join(dir, ".gitignore"), gitignore);
   gitIn(dir, ["init", "-q", "-b", "main"]);
+  gitIn(dir, ["config", "user.email", "fixture@example.invalid"]);
+  gitIn(dir, ["config", "user.name", "pat-a-mat test"]);
   gitIn(dir, ["add", "-A"]);
   gitIn(dir, ["commit", "-qm", "seed"]);
   return dir;

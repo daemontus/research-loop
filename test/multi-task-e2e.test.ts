@@ -23,6 +23,7 @@ import path from "node:path";
 import { test } from "node:test";
 
 import type { Session, Subagent, TranscriptEntry } from "../src/schema.ts";
+import { MAX_NUDGES } from "../src/workflows/engine.ts";
 import { getJson, postJson, putJson, removeTestHome, startDaemonProcess, waitFor } from "./helpers/daemon.ts";
 import { containersWithLabel } from "./helpers/podman.ts";
 import { flattenedHas, readFlattenedFile, readStoreState, sandboxRoot, sandboxStack } from "./helpers/sandbox.ts";
@@ -523,7 +524,7 @@ test("a Subagent that fails does not fail the Session: the orchestrator is told 
       orchestrator: [
         {
           toolCalls: [
-            { name: "propose_subagent", arguments: { subagents: [{ workflow: "one-shot", brief: "This child will run out of scripted turns." }] } },
+            { name: "propose_subagent", arguments: { subagents: [{ workflow: "one-shot", brief: "This child will never call a control tool." }] } },
           ],
         },
         {
@@ -539,9 +540,10 @@ test("a Subagent that fails does not fail the Session: the orchestrator is told 
         },
       ],
       "sa-1.worker": [
-        // One turn, then the script is exhausted: the second model request
-        // fails and the child Workflow fails.
+        // One write, then it only ends its turns: a Subagent that is stuck
+        // fails, and its parent decides what to do about it.
         { toolCalls: [{ name: "write_file", arguments: { path: "partial.txt", content: "half\n" } }] },
+        ...Array.from({ length: MAX_NUDGES + 2 }, () => ({ text: "I think it is fine." })),
       ],
       "sa-1.reviewer": [{ toolCalls: [{ name: "accept_result", arguments: { feedback: "never reached" } }] }],
       reviewer: [{ toolCalls: [{ name: "accept_result", arguments: { feedback: "accepted after the child failed" } }] }],
@@ -566,7 +568,7 @@ test("a Subagent that fails does not fail the Session: the orchestrator is told 
   assert.equal(sa1.result, null);
   assert.equal(sa1.verdict, null);
   assert.equal(sa1.integration, "none");
-  assert.match(sa1.error ?? "", /No more faux responses queued|model request failed/);
+  assert.match(sa1.error ?? "", /control tool/);
   assert.deepEqual(
     sa1.agents.map((agent) => `${agent.slot}:${agent.status}`),
     ["sa-1.worker:failed", "sa-1.reviewer:failed"],

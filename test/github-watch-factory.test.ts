@@ -446,7 +446,7 @@ test("a finished Binding ignores every later event: a merged Binding stays merge
     },
     {
       text: "Waiting again.",
-      toolCalls: [{ name: "wait", arguments: { for: ["github_comment", "github_state"] } }],
+      toolCalls: [{ name: "wait", arguments: { for: ["human_message"] } }],
     },
   ]);
   await waitForWaiting(h, sessionId);
