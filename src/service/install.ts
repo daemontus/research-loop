@@ -86,7 +86,7 @@ export interface InstallResult {
   /** The commands that enable and start the service, whether they ran or not. */
   commands: string[];
   /**
-   * What happened with enabling: `enabled`, `not enabled: --no-enable`,
+   * What happened with enabling: `enabled and started` (and, on a second line, what would stop it), `not enabled: --no-enable`,
    * `not enabled: written to a directory of your choosing`, or why the service
    * manager could not be reached (the Operator then runs `commands`).
    */
@@ -169,7 +169,9 @@ export async function installService(options: InstallServiceOptions): Promise<In
   const run = options.run ?? runCommand;
   const failure = await enableService(platform, file, env, run);
   if (failure === null) {
-    return { platform, file, text, written: true, enabled: true, commands, note: "enabled and started" };
+    const stops = platform === "linux" && !(await lingers(env, run));
+    const note = stops ? `enabled and started\n${LINGER_HINT}` : "enabled and started";
+    return { platform, file, text, written: true, enabled: true, commands, note };
   }
   return {
     platform,
@@ -180,6 +182,16 @@ export async function installService(options: InstallServiceOptions): Promise<In
     commands,
     note: `the file is written, but the service could not be enabled here (${failure}); run these commands yourself:\n  ${commands.join("\n  ")}`,
   };
+}
+
+/** What the Operator of a server has to know: by default a user's services end with their last login session. */
+export const LINGER_HINT =
+  "the service stops when you log out, and does not start with the machine; to keep it running: loginctl enable-linger";
+
+/** Whether systemd keeps this user's services running without a login session (true when nobody can say). */
+async function lingers(env: NodeJS.ProcessEnv, run: CommandRunner): Promise<boolean> {
+  const result = await run("loginctl", ["show-user", String(currentUid()), "--property=Linger"], env);
+  return result.code !== 0 || !/^Linger=no$/m.test(result.stdout);
 }
 
 /**
