@@ -398,6 +398,15 @@ test("a comment past the first page of a long conversation is told", async () =>
   assert.deepEqual((await h.cycle()).map((event) => event.body), ["the 251st"]);
 });
 
+test("a comment that opens a second page is told, although the first page did not change", async () => {
+  const h = setUp();
+  for (let index = 0; index < 100; index += 1) h.world.comment(7, "alice", `comment ${String(index)}`);
+  await h.watch();
+  await h.cycle();
+  h.world.comment(7, "alice", "number 101");
+  assert.deepEqual((await h.cycle()).map((event) => event.body), ["number 101"]);
+});
+
 test("a merged pull request is one merged event and a closed one a closed event; an issue closes too", async () => {
   const issue = target("issue", 8);
   const h = setUp({ targets: [target("pr", 7), issue] });

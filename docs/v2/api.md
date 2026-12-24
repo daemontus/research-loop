@@ -5535,7 +5535,8 @@ the mention counts as known.
 - For mentions, a comment by when it was **written**. An edit is not read again.
 
 **Requests.** Lists are followed through GitHub's `Link` header, 100 entries a
-page. Every read is conditional (`If-None-Match`): an answer that did not change
+page. Every read is conditional (`If-None-Match`), except that of a last page that
+is full, whose answer does not say when a next page is there: an answer that did not change
 is a `304`, which GitHub does not count. A read is logged only when it is not
 one.
 

@@ -223,7 +223,7 @@ export class GitHubWorld {
     const answer = this.#answer(url);
     if (answer === null) return send(404, { message: "Not Found" });
     const { body, next } = answer;
-    const etag = `W/"${crypto.createHash("sha256").update(JSON.stringify(body) + (next ?? "")).digest("hex")}"`;
+    const etag = `W/"${crypto.createHash("sha256").update(JSON.stringify(body)).digest("hex")}"`;
     const extra: Record<string, string> = { etag, ...(next === null ? {} : { link: `<${next}>; rel="next", <${next}>; rel="last"` }) };
     if (headers.get("if-none-match") === etag) return send(304, null, extra);
     return send(200, body, extra);
