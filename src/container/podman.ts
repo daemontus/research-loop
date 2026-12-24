@@ -1,7 +1,7 @@
 /**
  * The Podman implementation of the `ContainerRuntime` seam.
  *
- * One Container per Agent: `podman run -d ... sleep infinity`, with the
+ * One Container per Agent: `podman run -d` with an idle main process, with the
  * Sandbox mounted read-write (read-only for a reviewer) at `/sandbox` and the
  * Agent's own scratch space at `/scratch`, and one `podman exec` per tool
  * call. The Container starts lazily on the Agent's first tool call and is
@@ -13,12 +13,14 @@
  * (ticket 09) are the one addition, and they go on the **exec** — see
  * `PodmanContainer.exec`.
  */
+import crypto from "node:crypto";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 
 import { environmentTag, writeEnvironmentDockerfile } from "../environments/default-environment.ts";
 import { runProcess, type ProcessResult } from "../util/process.ts";
+import { EXEC_CLEANUP_TIMEOUT_MS, EXEC_MARKER, execCleanupArgv } from "./exec-cleanup.ts";
 import {
   HELPERS_MOUNT,
   SANDBOX_MOUNT,
@@ -86,6 +88,14 @@ export const NESTED_PODMAN_CONFIG = `# pat-a-mat: nested rootless Podman inside 
 [containers]
 cgroups = "disabled"
 `;
+
+/**
+ * A Container's main process. It does nothing but reap: a process whose parent
+ * was killed becomes a child of PID 1, and bash collects it where a bare
+ * `sleep` would leave a zombie. Podman's `--init` does the same but needs
+ * `catatonit` on the host; bash is in every Environment.
+ */
+const CONTAINER_MAIN: readonly string[] = ["bash", "-c", "trap 'exit 0' TERM; while :; do sleep infinity & wait; done"];
 
 const PODMAN_GLOBAL_ARGS = ["--log-level=error"];
 /** An environment variable name for `--env NAME` (a Secret's own name is validated where it is stored). */
@@ -160,6 +170,7 @@ class PodmanContainer implements Container {
       signal?: AbortSignal;
       maxOutputBytes?: number;
       env?: NodeJS.ProcessEnv;
+      terminate?: () => Promise<void>;
     } = {},
   ): Promise<ProcessResult> {
     return runProcess(this.#binary, [...PODMAN_GLOBAL_ARGS, ...args], {
@@ -168,6 +179,7 @@ class PodmanContainer implements Container {
       ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
       ...(options.signal === undefined ? {} : { signal: options.signal }),
       ...(options.maxOutputBytes === undefined ? {} : { maxOutputBytes: options.maxOutputBytes }),
+      ...(options.terminate === undefined ? {} : { terminate: options.terminate }),
     });
   }
 
@@ -219,7 +231,7 @@ class PodmanContainer implements Container {
       args.push("--volume", `${mount.host}:${mount.container}:${mount.readOnly ? "ro" : "rw"}`);
     }
     if (this.#spec.nestedPodman !== undefined) args.push(...NESTED_PODMAN_ARGS);
-    args.push(this.#spec.image, "sleep", "infinity");
+    args.push(this.#spec.image, ...CONTAINER_MAIN);
 
     const result = await this.#podman(args, { timeoutMs: 120_000 });
     if (result.code !== 0) {
@@ -243,9 +255,16 @@ class PodmanContainer implements Container {
    * - The value lives in that one `podman` child process for the length of one
    *   exec and nowhere else: no file to clean up, nothing written into the
    *   Container's state, and no later exec inherits it.
+   *
+   * An exec that times out, is aborted or passes the output cap leaves nothing
+   * running in the Container (`exec-cleanup.ts`).
    */
   async exec(argv: string[], options: ExecOptions = {}): Promise<ExecResult> {
     await this.ensureStarted();
+    if (options.signal?.aborted === true) {
+      const nothing = { exitCode: null, stdout: Buffer.alloc(0), stderr: "", spawnError: null };
+      return { ...nothing, timedOut: false, truncated: false, aborted: true };
+    }
     const args = ["exec", "-i"];
     if (options.cwd !== undefined) args.push("-w", options.cwd);
     const extraEnv: Record<string, string> = {};
@@ -256,8 +275,10 @@ class PodmanContainer implements Container {
       args.push("--env", name);
       extraEnv[name] = value;
     }
-    args.push(this.name, ...argv);
+    const marker = crypto.randomUUID();
+    args.push("--env", `${EXEC_MARKER}=${marker}`, this.name, ...argv);
     const result = await this.#podman(args, {
+      terminate: async () => await this.#endExec(marker),
       ...(options.stdin === undefined ? {} : { stdin: options.stdin }),
       ...(options.timeoutMs === undefined ? {} : { timeoutMs: options.timeoutMs }),
       ...(options.signal === undefined ? {} : { signal: options.signal }),
@@ -273,6 +294,17 @@ class PodmanContainer implements Container {
       aborted: result.aborted,
       spawnError: result.spawnError,
     };
+  }
+
+  /** End every process an exec started; a timeout, an abort or the output cap stopped it. */
+  async #endExec(marker: string): Promise<void> {
+    if (this.#removed) return;
+    const result = await this.#podman(["exec", this.name, ...execCleanupArgv(marker)], {
+      timeoutMs: EXEC_CLEANUP_TIMEOUT_MS,
+    });
+    if (result.code !== 0 && !this.#removed) {
+      this.#log(`container ${this.name}: a stopped command may still be running: ${describeFailure(result)}`);
+    }
   }
 
   /**

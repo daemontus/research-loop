@@ -34,6 +34,13 @@ export interface ProcessOptions {
   maxOutputBytes?: number;
   /** Kill the process when this signal aborts. */
   signal?: AbortSignal;
+  /**
+   * How to stop what the process started somewhere else (a command inside a
+   * Container outlives its `podman exec` client). It runs before the process
+   * itself is killed, on a timeout, an abort or the output cap; the process is
+   * killed once it settles, and the result waits for both.
+   */
+  terminate?: () => Promise<void>;
   cwd?: string;
   env?: NodeJS.ProcessEnv;
   /** Called with every chunk of output (standard output and standard error) as it arrives. */
@@ -82,6 +89,8 @@ export function runProcess(command: string, args: string[], options: ProcessOpti
     let aborted = false;
     let spawnError: string | null = null;
     let settled = false;
+    /** Set once the process is being stopped; the result waits for it. */
+    let stopping: Promise<void> | null = null;
 
     const finish = (code: number | null, signal: NodeJS.Signals | null): void => {
       if (settled) return;
@@ -100,20 +109,29 @@ export function runProcess(command: string, args: string[], options: ProcessOpti
       });
     };
 
-    const kill = (): void => {
+    const killChild = (): void => {
       try {
         child.kill("SIGKILL");
       } catch {
         // Already gone.
       }
     };
+    const kill = (): void => {
+      if (stopping !== null || settled) return;
+      if (options.terminate === undefined) {
+        killChild();
+        stopping = Promise.resolve();
+      } else stopping = options.terminate().then(killChild, killChild);
+    };
 
     const timer = setTimeout(() => {
+      if (stopping !== null) return;
       timedOut = true;
       kill();
     }, timeoutMs);
 
     const onAbort = (): void => {
+      if (stopping !== null) return;
       aborted = true;
       kill();
     };
@@ -130,10 +148,9 @@ export function runProcess(command: string, args: string[], options: ProcessOpti
 
     child.stdout?.on("data", (chunk: Buffer) => {
       stream(chunk);
-      if (stdoutBytes >= maxOutputBytes) return;
       const room = maxOutputBytes - stdoutBytes;
       if (chunk.length > room) {
-        stdoutChunks.push(chunk.subarray(0, room));
+        if (room > 0) stdoutChunks.push(chunk.subarray(0, room));
         stdoutBytes += room;
         truncated = true;
         kill();
@@ -156,7 +173,10 @@ export function runProcess(command: string, args: string[], options: ProcessOpti
       spawnError = error.message;
       finish(null, null);
     });
-    child.on("close", (code: number | null, signal: NodeJS.Signals | null) => finish(code, signal));
+    child.on("close", (code: number | null, signal: NodeJS.Signals | null) => {
+      if (stopping === null) finish(code, signal);
+      else void stopping.then(() => finish(code, signal));
+    });
 
     if (child.stdin !== null && child.stdin !== undefined) {
       child.stdin.on("error", () => {

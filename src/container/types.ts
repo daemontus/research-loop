@@ -3,7 +3,7 @@
  *
  * Podman is the primary implementation (`podman.ts`); a Docker backend can sit
  * behind the same interface later. One Container serves one Agent while it is
- * active: its own mounts, `sleep infinity` as the main process, and one exec
+ * active: its own mounts, an idle main process, and one exec
  * per tool call.
  *
  * Containers see a clean environment: the daemon never passes its own
