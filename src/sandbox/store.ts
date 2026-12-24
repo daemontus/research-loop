@@ -684,7 +684,12 @@ export class SandboxStore {
     this.#assertOpen();
     const spec: OpenOverlayOptions = typeof options === "string" ? { id: options } : options;
     const existingHandle = spec.id === undefined ? undefined : this.#openOverlays.get(spec.id);
-    if (existingHandle !== undefined) return existingHandle;
+    if (existingHandle !== undefined) {
+      // A Checkpoint whose reset failed half-way left the view unmounted.
+      const open = this.#state.overlays[existingHandle.id];
+      if (open?.resetPending === true) removeTree(this.#resetOverlay(open));
+      return existingHandle;
+    }
 
     let id = spec.id;
     if (id === undefined) {

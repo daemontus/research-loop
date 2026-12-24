@@ -99,6 +99,7 @@ test("a Checkpoint leaves ignored output out; the worker keeps it and the review
   store.discardOverlay(worker);
   const flat = await store.flattenAsync();
   assert.ok(!flat.layer.changes.some((change) => /node_modules|build\.log|pkg/.test(change.path)));
+  assert.equal(read(path.join(store.root, "layers", flat.layer.id, "tree"), "tracked.log"), "changed\n", "the change is accepted work");
   assert.deepEqual(copies(), []);
 });
 

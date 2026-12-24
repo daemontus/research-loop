@@ -44,7 +44,10 @@ three things those ADRs left open: **how several Subagents run at once**,
   Layer at all, and a dropped deletion is dropped too, so nothing of a
   Checkpoint can remove a file that is not in the Layer). The Checkpoint itself
   stays immutable and complete — a Review view of it still shows what its Agent
-  produced.
+  produced. *Amended:* a file that is already in the Sandbox and that a rule
+  matches by itself (a committed `Cargo.lock`) is not excluded. The reviewer
+  accepted that change, and dropping it left the Agent's commit and the working
+  tree in disagreement.
 - **The `.gitignore` evaluation is a pure matcher** (`src/sandbox/gitignore.ts`)
   reading `.gitignore` files out of the Sandbox's Layer trees on the host. No
   `git` binary runs on Sandbox content, so ticket 14's hardening rule has

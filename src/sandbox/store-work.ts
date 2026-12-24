@@ -15,6 +15,7 @@ import {
   copyMergedView,
   detectChanges,
   isDerivedPath,
+  lookupLower,
   manifestOf,
   pathsOverlap,
   type CopiedDelta,
@@ -182,7 +183,19 @@ export const STORE_WORK = {
         ruleError = errorMessage(error);
       }
     }
-    const plan = planIntegration(input, (rel, isDirectory) => isDerivedPath(rel, rules.derived) || ignored(rel, isDirectory));
+    // An ignored file that the Sandbox already holds (a committed `Cargo.lock`)
+    // is tracked all the same: a change to it is a change like any other. Not so
+    // inside an ignored directory: a `target/` that came with a copied source.
+    const below = rules.ignoreFrom?.slice(1) ?? [];
+    const tracked = (rel: string, isDirectory: boolean): boolean => {
+      const parent = path.posix.dirname(rel);
+      return !isDirectory && (parent === "." || !ignored(parent, true)) && lookupLower(below, rel) !== null;
+    };
+    const plan = planIntegration(
+      input,
+      (rel, isDirectory) =>
+        isDerivedPath(rel, rules.derived) || (ignored(rel, isDirectory) && !tracked(rel, isDirectory)),
+    );
     return { plan, ruleError };
   },
 

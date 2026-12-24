@@ -21,8 +21,9 @@ function newStore(t: TestContext): SandboxStore | null {
   });
   const source = path.join(dir, "in");
   fs.mkdirSync(path.join(source, ".git"), { recursive: true });
-  fs.writeFileSync(path.join(source, ".gitignore"), "*.log\n");
-  fs.writeFileSync(path.join(source, "tracked.log"), "0");
+  fs.writeFileSync(path.join(source, ".gitignore"), "logs/\n");
+  fs.mkdirSync(path.join(source, "logs"));
+  fs.writeFileSync(path.join(source, "logs", "old.log"), "0");
   fs.writeFileSync(path.join(source, "a.txt"), "0");
   return createSandbox({ root: path.join(dir, "sandbox"), source: { kind: "host-path", path: source }, importRoots: [dir] });
 }
@@ -32,10 +33,10 @@ test("a second round integrates on a first one that was filtered, or dropped who
   if (store === null) return;
   const worker = store.openOverlay({ id: "worker" });
   const write = (name: string, content: string): void => fs.writeFileSync(path.join(worker.view, name), content);
-  write("tracked.log", "1");
+  write("logs/old.log", "1");
   write("a.txt", "1");
   const first = await store.checkpointAsync(worker);
-  write("tracked.log", "2");
+  write("logs/old.log", "2");
   const second = await store.checkpointAsync(worker);
   write("a.txt", "3");
   const third = await store.checkpointAsync(worker);
