@@ -401,10 +401,10 @@ export function App(): JSX.Element {
       <header className="header">
         <h1>Factory</h1>
         <p className="subtitle">
-          pat-a-mat
-          {health === null ? null : (
+          {health === null ? (
+            "pat-a-mat"
+          ) : (
             <>
-              {" · "}
               <span data-testid="daemon-version">
                 {health.name} {health.version}
               </span>

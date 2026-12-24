@@ -92,11 +92,16 @@ test("the GitHub page shows the polling, every mention with its outcome, the Bin
   await page.route("**/api/github/status", (route) => route.fulfill({ json: STATUS }));
   await page.route("**/api/mentions?*", (route) => route.fulfill({ json: { mentions: MENTIONS } }));
   await page.route("**/api/bindings", (route) => route.fulfill({ json: { bindings: [BINDING] } }));
+  const issue = { owner: "example", repo: "widgets", number: 12, url: "https://github.com/example/widgets/issues/12" };
+  await page.route("**/api/sessions", (route) =>
+    route.fulfill({ json: { sessions: [{ id: "ses_0123456789ab", status: "worker_working", issue }, { id: "ses_1", issue: null }] } }),
+  );
   await page.route("**/api/git-identities/bot/check", (route) => route.fulfill({ json: CHECK }));
-  await page.goto(daemon.url, { waitUntil: "domcontentloaded" });
+  await page.goto(`${daemon.url}/#/github`, { waitUntil: "domcontentloaded" });
   await page.getByLabel("API token").fill(daemon.token);
   await page.getByRole("button", { name: "Unlock" }).click();
-  await page.getByTestId("nav-github").click();
+  assert.equal((await page.getByTestId("daemon-version").locator("..").textContent())?.match(/pat-a-mat/g)?.length, 1);
+  // A deep link: the overview behind it would need whole Sessions, not these stubs.
 
   const identity = page.locator('[data-testid="github-identity"][data-identity="bot"]');
   await identity.waitFor({ timeout: 60_000 });
@@ -112,6 +117,9 @@ test("the GitHub page shows the polling, every mention with its outcome, the Bin
   assert.equal(await page.getByTestId("mention-session").getAttribute("href"), "#/sessions/ses_0123456789ab");
   assert.match((await page.getByTestId("mentions").textContent()) ?? "", /mallory is not on the Allowlist/);
   assert.match((await page.getByTestId("bindings").textContent()) ?? "", /Pull request example\/widgets#5 open Fix the widget/);
+
+  await page.getByTestId("session-issues").waitFor({ timeout: 60_000 });
+  assert.deepEqual(await page.getByTestId("issue-session").allTextContents(), ["Issue example/widgets#12 worker working Session"]);
 
   await page.getByTestId("check-identity").click();
   await page.getByTestId("identity-check").waitFor({ timeout: 60_000 });

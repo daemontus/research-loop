@@ -5,14 +5,16 @@ import {
   fetchBindings,
   fetchGitHubStatus,
   fetchMentions,
+  fetchSessions,
   type Binding,
   type GitHubIdentityStatus,
   type GitHubRateBudget,
   type GitIdentityCheck,
   type Mention,
+  type Session,
 } from "../api.ts";
 import { Problems } from "../forms/fields.tsx";
-import { dateTimeLabel } from "../format.ts";
+import { dateTimeLabel, issueOf, statusLabel } from "../format.ts";
 import { useAction, useResource } from "../hooks.ts";
 
 const STATE_LABEL: Record<GitHubIdentityStatus["state"], string> = {
@@ -45,10 +47,13 @@ export function GitHubView({ token }: { token: string }): JSX.Element {
   const status = useResource((signal) => fetchGitHubStatus(token, signal), [token]);
   const mentions = useResource((signal) => fetchMentions(token, signal), [token]);
   const bindings = useResource((signal) => fetchBindings(token, signal), [token]);
+  const sessions = useResource((signal) => fetchSessions(token, signal), [token]);
+  const issues = (sessions.data ?? []).filter((session) => issueOf(session) !== null);
   const reload = (): void => {
     status.reload();
     mentions.reload();
     bindings.reload();
+    sessions.reload();
   };
   const interval = status.data?.intervalSeconds ?? null;
 
@@ -71,6 +76,7 @@ export function GitHubView({ token }: { token: string }): JSX.Element {
             ["The polling status", status.error],
             ["The mentions", mentions.error],
             ["The Bindings", bindings.error],
+            ["The Sessions", sessions.error],
           ]}
         />
         {status.data !== null && status.data.identities.length === 0 ? (
@@ -97,6 +103,17 @@ export function GitHubView({ token }: { token: string }): JSX.Element {
           </ul>
         )}
       </section>
+
+      {issues.length === 0 ? null : (
+        <section className="panel">
+          <h2>Issues with a Session</h2>
+          <ul className="github-list" data-testid="session-issues">
+            {issues.map((session) => (
+              <IssueRow key={session.id} session={session} />
+            ))}
+          </ul>
+        </section>
+      )}
 
       <section className="panel">
         <h2>Pull requests and issues of Agents</h2>
@@ -202,6 +219,21 @@ function MentionRow({ mention }: { mention: Mention }): JSX.Element {
           {mention.detail}
         </div>
       )}
+    </li>
+  );
+}
+
+/** An issue a Session was started from: it stays here with that Session's status, bound to an Agent or not. */
+function IssueRow({ session }: { session: Session }): JSX.Element | null {
+  const issue = issueOf(session);
+  if (issue === null) return null;
+  return (
+    <li data-testid="issue-session">
+      <a href={issue.url} target="_blank" rel="noreferrer">
+        Issue {issue.owner}/{issue.repo}#{issue.number}
+      </a>{" "}
+      <strong>{statusLabel(session.status)}</strong>{" "}
+      <a href={`#/sessions/${encodeURIComponent(session.id)}`}>Session</a>
     </li>
   );
 }
