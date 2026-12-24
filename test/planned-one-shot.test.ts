@@ -335,8 +335,8 @@ test("the planned one-shot Workflow: a Plan in three chunks, approval, two tasks
   ]);
   assert.deepEqual(recorded.logs, [
     "the worker began a Plan: Ship the notes",
-    "the worker added 1 task(s) to the Plan (now 1: t1)",
-    "the worker added 1 task(s) to the Plan (now 2: t1, t2)",
+    "the worker added or replaced 1 task(s) of the Plan (now 1: t1)",
+    "the worker added or replaced 1 task(s) of the Plan (now 2: t1, t2)",
     "the worker submitted the Plan (2 tasks)",
     "the reviewer approved the Plan (2 tasks: t1, t2; the worker starts on t1)",
     "the worker completed task t1; froze Checkpoint L0001",
