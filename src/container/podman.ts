@@ -462,6 +462,15 @@ ${log}`.trim(),
     return await this.#imageExists(tag);
   }
 
+  async runOnce(image: string, argv: readonly string[]): Promise<{ code: number | null; stdout: string }> {
+    const [command = "true", ...rest] = argv;
+    const result = await this.#podman(
+      ["run", "--rm", "--pull=never", "--network=none", "--label", CONTAINER_LABEL, "--entrypoint", command, image, ...rest],
+      { timeoutMs: 60_000 },
+    );
+    return { code: result.code, stdout: result.stdout.toString("utf8") };
+  }
+
   async #imageExists(tag: string): Promise<boolean> {
     const result = await this.#podman(["image", "exists", tag]);
     return result.code === 0;

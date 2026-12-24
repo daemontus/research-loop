@@ -6,6 +6,7 @@ import { Problems } from "../forms/fields.tsx";
 import { ProjectForm } from "../forms/ProjectForm.tsx";
 import { useReferences } from "../forms/references.ts";
 import { useAction, useResource } from "../hooks.ts";
+import { ReadinessNote } from "./ReadinessNote.tsx";
 
 interface Props {
   token: string;
@@ -99,6 +100,7 @@ export function ProjectsView({ token }: Props): JSX.Element {
                     {project.updatedAt === "" ? "" : ` · ${timeLabel(project.updatedAt)}`}
                   </span>
                 </div>
+                <ReadinessNote token={token} project={project} />
                 <div className="secret-row">
                   <button
                     type="button"

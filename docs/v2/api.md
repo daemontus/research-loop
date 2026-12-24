@@ -5191,6 +5191,21 @@ comment a trusted one from an untrusted one (ticket 31) and the one that gates
 command gets one polite reply on GitHub; off, the Factory posts nothing there.
 `options` holds Workflow options, checked against the Workflow's declared ones.
 
+### `GET /api/projects/{id}/readiness` — would a launch work now?
+
+`200` `{ "project": "widget", "ready": false, "checks": [{ "name", "ok",
+"detail", "remediation" }] }`; `404` for an unknown Project. What a Project
+names is checked when it is saved, and this checks it **again, now**:
+`environment` (it exists and is built), `environment-tools` (for a GitHub
+repository or a Project with an identity: the image has `git` and `gh`),
+`model` and `provider` (a default model whose Provider has a key), `secrets`,
+`skills`, `identity` (it has a token) and `mentions` (one Project per
+repository, an identity and a non-empty Allowlist). A failed check carries a
+`remediation`. It **warns and never blocks**: no launch is refused because of
+it. The Project's row and the launch form show the problems. For the tools the
+Factory starts the image once, without mounts or network, and remembers the
+answer by image id until the daemon stops.
+
 ### Launching in a Project: the merge rule of every field
 
 `POST /api/sessions` takes `project` (a Project id) and `identity` (a Git

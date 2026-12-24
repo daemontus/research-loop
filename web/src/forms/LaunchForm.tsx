@@ -37,6 +37,7 @@ import {
   SlotFields,
 } from "./fields.tsx";
 import { useReferences } from "./references.ts";
+import { ReadinessNote } from "../views/ReadinessNote.tsx";
 import { EMPTY_SOURCE, SourceFields, sourceReady, type SourceDraft } from "./SourceFields.tsx";
 
 interface Props {
@@ -122,6 +123,7 @@ export function LaunchForm({ token, onLaunched }: Props): JSX.Element {
   const { environments, workflows, definitions, skills, secrets, identities } = references;
   const workflow = workflows.find((entry) => entry.name === draft.workflow) ?? workflows[0] ?? null;
   const identity = identities.find((entry) => entry.id === draft.identity) ?? null;
+  const chosen = projects.data?.find((entry) => entry.id === draft.project) ?? null;
   const operatorEmail = settings.data?.smtp.operatorEmail ?? "";
 
   // The Provider select follows the model string: a model names its Provider.
@@ -218,6 +220,7 @@ export function LaunchForm({ token, onLaunched }: Props): JSX.Element {
             untick or clear is withheld, not taken from the Project again.
           </p>
         )}
+        {chosen === null ? null : <ReadinessNote token={token} project={chosen} />}
         <IdentityField prefix="launch" identities={identities} value={draft.identity} onChange={(id) => change({ identity: id })} />
         <label htmlFor="launch-prompt">Prompt</label>
         <textarea

@@ -224,9 +224,11 @@ authentication error, never that the token is sent to another host.
 
 ### The Environment image must ship `git` and `gh`
 
-The Factory authenticates them but does not install them. An Environment whose
-Dockerfile installs both works; the built-in `default` Environment is a bare
-`debian:stable-slim` and has neither. On Debian and Ubuntu:
+The Factory authenticates them but does not install them into your images. The
+built-in `default` Environment has both; an Environment of your own needs them
+in its Dockerfile. (A `default` Environment from an older Factory gains them at
+the next start unless you edited its Dockerfile.) The Project's row and the
+launch form warn when an image lacks one. On Debian and Ubuntu:
 
 ```dockerfile
 FROM debian:stable-slim
@@ -235,7 +237,7 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/*
 ```
 
-Create it on the `#/environments` page (press **New Environment**
+Create such an Environment on the `#/environments` page (press **New Environment**
 (`new-environment`), fill `environment-id`, `environment-name` and the
 `environment-dockerfile`, press **Save Environment** (`save-environment`), then
 **Build** (`build-environment`)) or with `POST /api/environments` and `POST

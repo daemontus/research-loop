@@ -30,6 +30,8 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 import { test } from "node:test";
+
+import { LIMIT_FIELDS } from "../web/src/forms/draft.ts";
 import { Value } from "typebox/value";
 
 import { findCommand, optionsOf } from "../src/cli/spec.ts";
@@ -56,7 +58,15 @@ function webSource(): string {
     }
   };
   walk(path.join(REPO_ROOT, "web", "src"));
-  return out.join("\n");
+  const text = out.join("\n");
+  // The launch form and the Project form share their parts: the start of a
+  // shared control's id is the form's name.
+  const slots = text.replaceAll("${id}-", "${prefix}-slot-${slot.id}-");
+  const forms = ["launch", "project"].flatMap((form) => [
+    slots.replaceAll("${prefix}", form),
+    ...LIMIT_FIELDS.map((field) => `"${form}-${field.id}"`),
+  ]);
+  return [text, ...forms].join("\n");
 }
 
 /** Every file of `src` as one text. */
