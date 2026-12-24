@@ -204,6 +204,19 @@ test("one compaction per request: the record carries the estimates, the budget a
   assert.equal(state.records.size, 2);
 });
 
+test("a context the model's window refused shrinks the budget from then on", async () => {
+  const { host, records, logs } = fakeHost();
+  const provider = createCompactionProvider({ host, entry: truncationEntry(), budget: contextBudgetFor({ contextWindow: 100_000, maxTokens: 1000 }) });
+  const messages = bigConversation();
+  assert.equal(await provider.compact(messages, { requestIndex: 1 }), null, "by the estimate it fits");
+  const estimate = estimateMessagesTokens(messages);
+  const outcome = await provider.compact(messages, { requestIndex: 2, overflowed: true });
+  assert.ok(outcome !== null && outcome.tokensAfter < estimate * 0.7);
+  assert.equal(records.size, 1);
+  assert.match(logs.join("\n"), /did not fit its model's window/);
+  assert.ok((await provider.compact(messages, { requestIndex: 3 })) !== null, "the next request is kept small too");
+});
+
 test("no thrash: a strategy whose result is still over the budget runs once and the request proceeds", async () => {
   const state = fakeHost();
   let runs = 0;

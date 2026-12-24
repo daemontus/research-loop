@@ -270,6 +270,17 @@ export interface CompactionRecord {
   notes: string | null;
 }
 
+/** What the runtime says about the request a compaction is asked for. */
+export interface CompactionRequestContext {
+  /** The ordinal of the model request within the conversation. */
+  requestIndex: number;
+  /**
+   * True when the previous attempt was refused because the context did not fit
+   * the model's window: the estimate was wrong, so the budget has to shrink.
+   */
+  overflowed?: boolean;
+}
+
 /**
  * The hook the `AgentRuntime` asks before every model request (the Factory
  * implements it; `src/compaction/provider.ts` is the implementation): given the
@@ -281,5 +292,5 @@ export interface CompactionProvider {
   readonly strategy: string;
   /** The Agent's context budget. */
   readonly budget: ContextBudget;
-  compact(messages: readonly Message[], context: { requestIndex: number }): Promise<CompactionOutcome | null>;
+  compact(messages: readonly Message[], context: CompactionRequestContext): Promise<CompactionOutcome | null>;
 }

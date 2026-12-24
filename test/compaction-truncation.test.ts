@@ -10,19 +10,18 @@ import { test } from "node:test";
 import type { Message } from "@earendil-works/pi-ai";
 
 import {
-  COMPACTION_MARKER_PREFIX,
-  COMPACTION_NOTE_RESERVE_TOKENS,
-  COMPACTION_NOTE_SHRUNK,
   COMPACTION_STRATEGY_NAME,
   CompactionRegistry,
   DEFAULT_COMPACTION_STRATEGY,
   DEFAULT_CONTEXT_WINDOW,
   DEFAULT_MAX_OUTPUT_TOKENS,
+  IMAGE_TOKENS,
   MAX_TOOL_ARG_STRING,
   MESSAGES_DROPPED_PREFIX,
   PLANNED_COMPACTION_STRATEGIES,
   RECENT_TOOL_RESULT_MAX_CHARS,
   TOOL_ARGS_OMITTED,
+  TRUNCATION_TARGET_SHARE,
   TOOL_OUTPUT_CLIPPED,
   TOOL_OUTPUT_OMITTED,
   clipToolResultContent,
@@ -30,20 +29,14 @@ import {
   defaultCompactionRegistry,
   estimateMessageTokens,
   estimateMessagesTokens,
-  isCompactionMarker,
-  lastTurnToolCallIds,
   messagesDroppedNote,
   needsCompaction,
-  previousSessionStartIndex,
   repairPairing,
-  shrinkCompactionNote,
   stripAssistantReasoning,
   stripAssistantToolArgs,
   stripToolResultContent,
   truncateMessages,
   truncationStrategy,
-  trimToTokenBudget,
-  trimToTokenBudgetWithCount,
   userMessageText,
 } from "../src/compaction/index.ts";
 import type { CompactionStrategyEntry } from "../src/compaction/index.ts";
@@ -56,9 +49,6 @@ import {
   toolResultMessage,
   userMessage,
 } from "./helpers/compaction.ts";
-
-/** v1's character budget, in tokens: a char budget of N is `ceil(N / 4)` tokens. */
-const tokensFor = (chars: number): number => Math.ceil(chars / 4);
 
 /** A conversation with a system prompt, an opening, and `rounds` tool turns. */
 function conversation(rounds: number, payload = 400): Message[] {
@@ -218,7 +208,7 @@ test("truncation never leaves a result in front of its call, and repairPairing f
   const messages: Message[] = [userMessage("bootstrap")];
   for (let index = 0; index < 20; index += 1) messages.push(call(`c${index}`), result(`c${index}`));
   for (const limit of [1200, 2000, 3000, 12000]) {
-    const out = trimToTokenBudget(messages, limit);
+    const out = truncateMessages(messages, limit).messages;
     assert.deepEqual(pairingProblems(out), [], `paired at ${limit} tokens`);
     if (out.length > 1) assert.notEqual(out[1]?.role, "toolResult", "the kept tail never starts with a result");
   }
@@ -295,25 +285,57 @@ test("an empty, a one-message and a huge history are all handled", async () => {
 // v1's heuristics, ported: the parity tests
 // ---------------------------------------------------------------------------
 
-test("v1 parity: tool output bodies are stripped and the last turn's results are kept (clipped)", () => {
-  const call = (id: string): Message => assistantMessage("", [{ id, name: "list_goals", arguments: {} }]);
-  const messages: Message[] = [
-    userMessage("bootstrap"),
-    call("a"),
-    toolResultMessage("a", "OLD"),
-    call("b"),
-    toolResultMessage("b", "G1 G2 G3"),
-  ];
-  const out = truncateMessages(messages, 0);
-  assert.equal(userMessageText(out.messages[2]), TOOL_OUTPUT_OMITTED, "an older result's body is omitted");
-  assert.equal(userMessageText(out.messages[4]), "G1 G2 G3", "the last turn's result is kept");
+/** One turn: a tool call and its result. */
+const turn = (id: string, result: string, args: Record<string, unknown> = {}): Message[] => [
+  assistantMessage(`turn ${id}`, [{ id, name: "bash", arguments: args }]),
+  toolResultMessage(id, result),
+];
+const resultText = (messages: readonly Message[], id: string): string | null => {
+  const message = messages.find((entry) => (entry as { toolCallId?: string }).toolCallId === id);
+  return message === undefined ? null : userMessageText(message);
+};
 
-  // The last turn's result is clipped at v1's limit, with v1's note.
-  const big = truncateMessages([userMessage("b"), call("c"), toolResultMessage("c", "z".repeat(20_000))], 0);
-  const text = userMessageText(big.messages[2]);
+test("the oldest tool output goes first, and only as much of it as is needed", () => {
+  const messages = [userMessage("bootstrap"), ...[..."abcdefghij"].flatMap((id) => turn(id, id.repeat(4000)))];
+  const total = estimateMessagesTokens(messages);
+  const budget = total - 1;
+  const out = truncateMessages(messages, budget);
+  const kept = [..."abcdefghij"].filter((id) => resultText(out.messages, id) === id.repeat(4000)).join("");
+  assert.equal(out.dropped, 0, "nothing is dropped while forgetting output is enough");
+  assert.equal(out.messages.length, messages.length);
+  assert.match("abcdefghij", new RegExp(`${kept}$`), "what stays whole is the newest part");
+  assert.ok(kept.length >= 5, `most of a small excess stays: ${kept}`);
+  assert.equal(resultText(out.messages, "a"), TOOL_OUTPUT_OMITTED);
+  const size = estimateMessagesTokens(out.messages);
+  assert.ok(size <= budget * TRUNCATION_TARGET_SHARE, "there is room for the next turns");
+});
+
+test("a growing conversation keeps its compacted prefix until the budget is reached again", () => {
+  const budget = 12_000;
+  const messages: Message[] = [userMessage("bootstrap")];
+  let previous: Message[] = [];
+  let rebuilt = 0;
+  const requests = 60;
+  for (let index = 0; index < requests; index += 1) {
+    messages.push(...turn(`t${index}`, "r".repeat(3000)));
+    const out = truncateMessages(messages, budget).messages;
+    assert.ok(estimateMessagesTokens(out) <= budget);
+    const samePrefix = previous.every((message, at) => JSON.stringify(message) === JSON.stringify(out[at]));
+    if (!samePrefix) rebuilt += 1;
+    previous = out;
+  }
+  // A Provider's prompt cache holds the prefix: most requests must not change it.
+  assert.ok(rebuilt > 0 && rebuilt <= requests / 4, `the prefix changed ${rebuilt} times in ${requests} requests`);
+});
+
+test("the newest turn's output is clipped only when nothing older is left to forget", () => {
+  const big = "z".repeat(20_000);
+  const out = truncateMessages([userMessage("b"), ...turn("old", "o".repeat(20_000)), ...turn("new", big)], 8000);
+  assert.equal(resultText(out.messages, "new"), big, "forgetting the older output was enough");
+  const alone = truncateMessages([userMessage("b"), ...turn("new", big)], 100);
+  const text = resultText(alone.messages, "new") ?? "";
   assert.ok(text.length < RECENT_TOOL_RESULT_MAX_CHARS + 200);
   assert.ok(text.includes(TOOL_OUTPUT_CLIPPED));
-  // A result with an image keeps its text and says the rest was dropped.
   const withImage = clipToolResultContent({
     role: "toolResult",
     toolCallId: "i",
@@ -328,156 +350,59 @@ test("v1 parity: tool output bodies are stripped and the last turn's results are
   assert.match(userMessageText(withImage), /non-text tool output omitted/);
 });
 
-test("v1 parity: long tool-call arguments are truncated in every message", () => {
-  const big = "x".repeat(5000);
-  const messages: Message[] = [
-    userMessage("bootstrap"),
-    assistantMessage("writing", [{ id: "c1", name: "write_file", arguments: { path: "src/a.rs", content: big } }]),
-    toolResultMessage("c1", "done"),
-  ];
-  const out = truncateMessages(messages, 0);
-  const assistant = out.messages[1] as { content: Array<{ type: string; arguments?: { path: string; content: string } }> };
-  const call = assistant.content.find((block) => block.type === "toolCall");
-  assert.equal(call?.arguments?.path, "src/a.rs", "short arguments are untouched");
-  assert.ok((call?.arguments?.content.length ?? 0) < big.length, "the long argument is cut");
-  assert.ok(call?.arguments?.content.includes("truncated"));
-  // …and the nested values of an argument object too.
+test("an outlined turn keeps what was done, without long arguments and reasoning", () => {
+  const thinking = assistantMessage("ok", [{ id: "c1", name: "write_file", arguments: { path: "a.rs", content: "x".repeat(5000) } }]);
+  (thinking as { content: unknown[] }).content.unshift({ type: "thinking", thinking: "long thoughts" });
+  const messages = [userMessage("b"), thinking, toolResultMessage("c1", "done"), ...turn("c2", "fine")];
+  const before = JSON.stringify(messages);
+  const out = truncateMessages(messages, 600);
+  assert.equal(JSON.stringify(messages), before, "the input is not mutated");
+  const blocks = (out.messages[1] as { content: Array<{ type: string; arguments?: { path: string; content: string } }> }).content;
+  assert.deepEqual(blocks.map((block) => block.type), ["text", "toolCall"]);
+  assert.equal(blocks[1]?.arguments?.path, "a.rs");
+  assert.ok((blocks[1]?.arguments?.content.length ?? 0) < 1000);
   const nested = stripAssistantToolArgs(
     assistantMessage("x", [{ id: "c2", name: "edit_file", arguments: { edits: [{ text: "y".repeat(900) }] } }]),
   ) as { content: Array<{ type: string; arguments?: { edits?: Array<{ text: string }> } }> };
   const edits = nested.content.find((block) => block.type === "toolCall")?.arguments?.edits;
   assert.ok((edits?.[0]?.text.length ?? 0) < 900);
-  assert.match(edits?.[0]?.text ?? "", new RegExp(TOOL_ARGS_OMITTED.slice(0, 20).replace(/[[\]]/g, "\\$&")));
+  assert.ok(edits?.[0]?.text.includes(TOOL_ARGS_OMITTED));
   assert.ok(MAX_TOOL_ARG_STRING < 1000);
 });
 
-test("v1 parity: thinking is dropped from sessions older than the previous one, and kept after the marker", () => {
-  const withThinking = (thinking: string): Message =>
-    ({
-      role: "assistant",
-      content: [
-        { type: "thinking", thinking },
-        { type: "text", text: "ok" },
-        { type: "toolCall", id: "c1", name: "bash", arguments: { command: "ls" } },
-      ],
-      api: "faux",
-      provider: "faux",
-      model: "m1",
-      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
-      stopReason: "toolUse",
-      timestamp: 2,
-    }) as unknown as Message;
-  const messages: Message[] = [
-    userMessage("bootstrap"),
-    withThinking("old-session-reason"),
-    toolResultMessage("c1", "A"),
-    userMessage(`${COMPACTION_MARKER_PREFIX}1]`),
-    withThinking("prev-session-reason"),
-    toolResultMessage("c1", "B"),
-  ];
-  const out = truncateMessages(messages, 0);
-  const blockTypes = (message: Message | undefined): string[] =>
-    ((message as { content?: Array<{ type: string }> })?.content ?? []).map((block) => block.type);
-  assert.deepEqual(blockTypes(out.messages[1]), ["text", "toolCall"], "the older session lost its thinking");
-  assert.ok(
-    ((out.messages[4] as { content: Array<{ type: string; thinking?: string }> }).content).some(
-      (block) => block.type === "thinking" && block.thinking === "prev-session-reason",
-    ),
-    "the previous session keeps its thinking",
-  );
-  // With no marker in the conversation the whole history is "the previous
-  // session", which is what a v2 compaction always sees: no thinking is lost.
-  const noMarker = truncateMessages([userMessage("bootstrap"), withThinking("r"), toolResultMessage("c1", "A")], 0);
-  assert.deepEqual(blockTypes(noMarker.messages[1]), ["thinking", "text", "toolCall"]);
+test("the oldest turns are dropped when their outline is still too much; the head and the last turn stay", () => {
+  const system = { role: "system", content: "ctx", timestamp: 0 } as Message;
+  const messages: Message[] = [system, userMessage("bootstrap")];
+  for (let index = 0; index < 20; index += 1) {
+    messages.push(assistantMessage("t".repeat(1000), [{ id: `c${index}`, name: "bash" }]), toolResultMessage(`c${index}`, "r"));
+  }
+  const limit = 1250;
+  const { messages: out, dropped } = truncateMessages(messages, limit);
+  assert.deepEqual(out.slice(0, 2), messages.slice(0, 2));
+  assert.ok(dropped > 0);
+  assert.equal(userMessageText(out[2]), userMessageText(messagesDroppedNote(dropped, 0)));
+  assert.equal(out[3]?.role, "assistant", "the kept tail must not start with an orphaned result");
+  assert.equal((out.at(-1) as { toolCallId?: string }).toolCallId, "c19");
+  assert.ok(estimateMessagesTokens(out) <= limit);
+  assert.deepEqual(truncateMessages(messages, 10_000_000).messages, messages, "under budget: untouched");
+  const tiny = truncateMessages(messages, 3);
+  assert.equal(tiny.messages.filter((message) => message.role === "assistant").length, 1, "the last turn always stays");
 });
 
-test("v1 parity: earlier compaction notes shrink to their marker line, and the marker is recognised", () => {
-  const out = truncateMessages(
-    [
-      userMessage("bootstrap"),
-      userMessage(`${COMPACTION_MARKER_PREFIX}1]\n\nlots of stale snapshot and reasoning`),
-      assistantMessage("r"),
-    ],
-    0,
-  );
-  assert.equal(userMessageText(out.messages[1]), `${COMPACTION_MARKER_PREFIX}1]\n${COMPACTION_NOTE_SHRUNK}`);
-  assert.equal(isCompactionMarker(out.messages[1]), true);
-  assert.equal(isCompactionMarker(userMessage("hello")), false);
-  // A note that is already its marker line is left alone.
-  const short = userMessage(`${COMPACTION_MARKER_PREFIX}2]`);
-  assert.equal(shrinkCompactionNote(short), short);
-  // The last marker decides where the previous session starts.
-  assert.equal(
-    previousSessionStartIndex([
-      userMessage("a"),
-      userMessage(`${COMPACTION_MARKER_PREFIX}1]`),
-      userMessage("b"),
-      userMessage(`${COMPACTION_MARKER_PREFIX}2]`),
-      userMessage("c"),
-    ]),
-    4,
-  );
-  assert.equal(previousSessionStartIndex([userMessage("only")]), 0);
+test("an image counts as a flat number of tokens, whatever its file size", () => {
+  const picture = (bytes: number): Message =>
+    ({ role: "user", content: [{ type: "image", data: "A".repeat(bytes), mimeType: "image/png" }], timestamp: 1 }) as Message;
+  assert.equal(estimateMessageTokens(picture(4_000_000)), estimateMessageTokens(picture(4)));
+  assert.ok(estimateMessageTokens(picture(4)) >= IMAGE_TOKENS);
 });
 
-test("v1 parity: the oldest messages are dropped to fit, the head and the last turn stay", () => {
-  const call = (id: string): Message =>
-    assistantMessage("t".repeat(1000), [{ id, name: "bash", arguments: {} }]);
-  const messages: Message[] = [userMessage("bootstrap")];
-  for (let index = 0; index < 20; index += 1) messages.push(call(`c${index}`), toolResultMessage(`c${index}`, "r"));
-  const limit = tokensFor(5000);
-  const out = trimToTokenBudget(messages, limit);
-  assert.equal(userMessageText(out[0]), "bootstrap");
-  assert.ok(userMessageText(out[1]).startsWith(MESSAGES_DROPPED_PREFIX));
-  assert.notEqual(out[2]?.role, "toolResult", "the kept tail must not start with an orphaned result");
-  assert.equal((out[out.length - 1] as { toolCallId?: string })?.toolCallId, "c19");
-  assert.ok(estimateMessagesTokens(out) <= limit, "the result fits the char budget v1 asked for");
-  // The drop count is reported, and the note says how many messages went.
-  const counted = trimToTokenBudgetWithCount(messages, limit);
-  assert.ok(counted.dropped > 0, "the fixture had to drop messages");
-  assert.equal(counted.messages.length, out.length);
-  assert.equal(
-    userMessageText(counted.messages[1]),
-    userMessageText(messagesDroppedNote(counted.dropped, 0)),
-    "the note says how many messages went",
-  );
-  // Injected context before the bootstrap stays too.
-  const withSystem = trimToTokenBudget([{ role: "system", content: "ctx", timestamp: 0 } as Message, ...messages], limit);
-  assert.equal(withSystem[0]?.role, "system");
-  assert.equal(userMessageText(withSystem[1]), "bootstrap");
-  assert.ok(userMessageText(withSystem[2]).startsWith(MESSAGES_DROPPED_PREFIX));
-  // Under budget: untouched.
-  const untouched = trimToTokenBudget(messages, 10_000_000);
-  assert.deepEqual(JSON.parse(JSON.stringify(untouched)), JSON.parse(JSON.stringify(messages)));
-  // A tiny budget: the last turn still stays.
-  const tiny = trimToTokenBudget(messages, tokensFor(10));
-  const lastAssistant = tiny.filter((message) => message.role === "assistant").at(-1);
-  assert.ok(lastAssistant !== undefined, "the last assistant turn always stays");
-  // The note reserves its own room (v1's 200 characters).
-  assert.equal(COMPACTION_NOTE_RESERVE_TOKENS, 50);
-});
-
-test("v1 parity: the helper functions behave as they did", () => {
-  // stripAssistantReasoning removes thinking only.
-  const stripped = stripAssistantReasoning(
-    assistantMessage("y", [{ id: "1" }]) as unknown as Message,
-  );
+test("the helper functions replace only what they name", () => {
+  const stripped = stripAssistantReasoning(assistantMessage("y", [{ id: "1" }]) as unknown as Message);
   assert.equal(stripped.role, "assistant");
-  // stripToolResultContent replaces the body and keeps the metadata.
   const result = stripToolResultContent(toolResultMessage("x", "big"));
-  assert.equal(result.role, "toolResult");
   assert.equal(userMessageText(result), TOOL_OUTPUT_OMITTED);
   assert.equal((result as { toolName?: string }).toolName, "bash");
   assert.equal((result as { toolCallId?: string }).toolCallId, "x");
-  // The ids of the last assistant message's calls.
-  const ids = lastTurnToolCallIds([
-    userMessage("a"),
-    assistantMessage("b", [{ id: "one" }, { id: "two" }]),
-    toolResultMessage("one", "1"),
-  ]);
-  assert.deepEqual([...ids].sort(), ["one", "two"]);
-  assert.deepEqual([...lastTurnToolCallIds([userMessage("a")])], []);
-  // The text of a user message: a string, or its text blocks joined.
   assert.equal(userMessageText({ role: "user", content: "plain" }), "plain");
   assert.equal(userMessageText({ role: "user", content: [{ type: "text", text: "a" }, { type: "text", text: "b" }] }), "a\nb");
 });

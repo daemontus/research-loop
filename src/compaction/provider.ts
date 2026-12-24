@@ -49,6 +49,7 @@ import type {
   CompactionOptions,
   CompactionProvider,
   CompactionRecord,
+  CompactionRequestContext,
   CompactionResult,
   CompactionRunContext,
   CompactionStrategyEntry,
@@ -137,6 +138,9 @@ export interface CompactionProviderOptions {
   options?: CompactionOptions | undefined;
 }
 
+/** What is left of the budget after the model's window turned out to be smaller than estimated. */
+const OVERFLOW_BUDGET_SHARE = 0.7;
+
 /** The deterministic id of one compaction record. */
 export function compactionRecordId(sessionId: string, slot: string, seq: number): string {
   return `cmp_${sessionId}_${slot}_${seq}`;
@@ -151,7 +155,10 @@ export function compactionUsageKey(sessionId: string, slot: string, seq: number)
  * Build the hook for one Agent. `compact` is the only method the runtime calls.
  */
 export function createCompactionProvider(options: CompactionProviderOptions): CompactionProvider {
-  const { host, entry, budget } = options;
+  const { host, entry } = options;
+  // Shrinks when the model refuses a context the estimate said would fit; it is
+  // learnt again after a restart, at the price of one refused request.
+  let budget = options.budget;
   // The model the strategy calls: the Slot's compaction model, or — for a
   // `handoff` strategy whose Slot named none — the Agent's own model
   // (ticket 29). The record reports what the Slot named.
@@ -163,9 +170,21 @@ export function createCompactionProvider(options: CompactionProviderOptions): Co
 
   return {
     strategy: entry.name,
-    budget,
-    async compact(messages: readonly Message[], context: { requestIndex: number }) {
+    get budget() {
+      return budget;
+    },
+    async compact(messages: readonly Message[], context: CompactionRequestContext) {
       const tokensBefore = estimateMessagesTokens(messages);
+      if (context.overflowed === true) {
+        budget = {
+          ...budget,
+          promptBudget: Math.floor(Math.min(tokensBefore, budget.promptBudget) * OVERFLOW_BUDGET_SHARE),
+        };
+        host.log(
+          `session ${host.sessionId}: the context of ${host.slot} did not fit its model's window at an estimate of ` +
+            `${tokensBefore} tokens; it is kept under ${budget.promptBudget} from now on`,
+        );
+      }
       if (!needsCompaction(tokensBefore, budget)) return null;
       const seq = host.countCompactions() + 1;
       const id = compactionRecordId(host.sessionId, host.slot, seq);

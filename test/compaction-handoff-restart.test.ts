@@ -62,7 +62,6 @@ import {
   handoffRestartEntry,
   handoffRestartStrategy,
   handoffStateMessage,
-  isCompactionMarker,
   isHandoffContinue,
   isHandoffMessage,
   isHandoffNote,
@@ -444,9 +443,6 @@ test("the marked messages are not compaction markers, so truncation never shrink
     stateText: STATE,
     timestamp: 0,
   });
-  for (const message of fresh.messages.slice(2)) {
-    assert.equal(isCompactionMarker(message), false, `${text(message).split("\n")[0]} is not the truncation marker`);
-  }
   assert.equal(HANDOFF_NOTE_PREFIX.startsWith("[context compaction "), false);
   assert.equal(HANDOFF_STATE_PREFIX.startsWith("[context compaction "), false);
   // A later truncation compaction over a fresh context (no assistant turn yet)
