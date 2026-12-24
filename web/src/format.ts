@@ -27,6 +27,12 @@ export function timeLabel(iso: string): string {
   return Number.isNaN(date.getTime()) ? iso : date.toLocaleTimeString();
 }
 
+/** The GitHub issue a Session was started from and delivers as one pull request; null for any other Session. */
+export function issueOf(session: Session): { owner: string; repo: string; number: number; url: string } | null {
+  // Optional here: a daemon older than the field does not send it.
+  return (session as { issue?: { owner: string; repo: string; number: number; url: string } | null }).issue ?? null;
+}
+
 /** A short local date and time for an ISO timestamp, for what may be days old. */
 export function dateTimeLabel(iso: string): string {
   const date = new Date(iso);
