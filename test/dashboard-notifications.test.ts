@@ -126,7 +126,7 @@ async function unlock(page: Page, url: string, token: string): Promise<void> {
   await page.goto(url, { waitUntil: "domcontentloaded" });
   await page.getByLabel("API token").fill(token);
   await page.getByRole("button", { name: "Unlock" }).click();
-  await page.getByTestId("launch-prompt").waitFor({ timeout: 60_000 });
+  await page.getByTestId("nav-sessions").waitFor({ timeout: 60_000 });
   await page.locator('[data-testid="connection-status"][data-status="live"]').waitFor({ timeout: 60_000 });
 }
 
@@ -248,6 +248,7 @@ test("the Gmail preset, the write-only SMTP password, the launch recipients, the
 
   // -- the launch form: the recipients field, defaulting to the Operator -----
   await page.getByTestId("nav-sessions").click();
+  await page.getByTestId("nav-launch").click();
   const prompt = page.getByTestId("launch-prompt");
   await prompt.waitFor({ timeout: 60_000 });
   // The launch form reads the setting when it opens: wait for it to arrive.

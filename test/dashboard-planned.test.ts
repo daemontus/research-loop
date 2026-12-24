@@ -101,10 +101,11 @@ test("the Dashboard shows a planned one-shot Session's Plan with a status per ta
   await page.goto(daemon.url, { waitUntil: "domcontentloaded" });
   await page.getByLabel("API token").fill(daemon.token);
   await page.getByRole("button", { name: "Unlock" }).click();
-  await page.getByTestId("launch-prompt").waitFor({ timeout: 60_000 });
+  await page.getByTestId("nav-sessions").waitFor({ timeout: 60_000 });
 
   // The launch form lists both Workflows, and choosing the planned one shows
   // its two Slots' binding controls.
+  await page.getByTestId("nav-launch").click();
   await waitFor("the Workflow select's options", async () =>
     (await page.getByTestId("launch-workflow").locator('option[value="planned-one-shot"]').count()) === 1 ? true : null,
   );

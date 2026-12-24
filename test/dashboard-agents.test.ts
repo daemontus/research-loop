@@ -43,7 +43,7 @@ test("the Dashboard lists, edits, resets, creates and deletes Agent definitions,
   await page.goto(daemon.url, { waitUntil: "domcontentloaded" });
   await page.getByLabel("API token").fill(daemon.token);
   await page.getByRole("button", { name: "Unlock" }).click();
-  await page.getByTestId("launch-prompt").waitFor({ timeout: 60_000 });
+  await page.getByTestId("nav-sessions").waitFor({ timeout: 60_000 });
 
   // The Agent definitions page lists the five bundled definitions with their Roles.
   await page.getByTestId("nav-agents").click();
@@ -116,6 +116,7 @@ test("the Dashboard lists, edits, resets, creates and deletes Agent definitions,
 
   // Launch a Session from the overview with the reviewer Slot bound to it.
   await page.getByTestId("nav-sessions").click();
+  await page.getByTestId("nav-launch").click();
   await page.getByTestId("launch-prompt").waitFor({ timeout: 60_000 });
   await page.getByTestId("launch-slot-reviewer").waitFor({ timeout: 60_000 });
   // The selects offer only definitions of the Slot's Role.

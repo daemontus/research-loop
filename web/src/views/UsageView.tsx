@@ -7,6 +7,8 @@ import {
   type UsageReport,
   type UsageTotals,
 } from "../api.ts";
+import { useSideReads } from "../hooks.ts";
+import { Problems } from "../forms/fields.tsx";
 import { costLabel, requestsLabel, tokenBreakdown, tokensLabel } from "../cost.ts";
 import { useEventView, type EventClient } from "../events.ts";
 
@@ -71,6 +73,7 @@ function UsageRow({
 export function UsageView({ token, events }: Props): JSX.Element {
   const [report, setReport] = useState<UsageReport | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const { problems: readProblems, read } = useSideReads();
   /** The Session ids a delete left a Tombstone for (ticket 14). */
   const [tombstoned, setTombstoned] = useState<Set<string>>(new Set());
   const refreshTimer = useRef<number | null>(null);
@@ -92,15 +95,14 @@ export function UsageView({ token, events }: Props): JSX.Element {
 
   const refreshTombstones = useCallback(
     (signal?: AbortSignal) => {
-      fetchTombstones(token, signal)
-        .then((list) => {
-          setTombstoned(new Set(list.map((tombstone) => tombstone.sessionId)));
-        })
-        .catch(() => {
-          // The markers are informational: the totals are what the page is for.
-        });
+      read(
+        "Which Sessions were deleted",
+        fetchTombstones(token, signal),
+        (list) => setTombstoned(new Set(list.map((tombstone) => tombstone.sessionId))),
+        signal,
+      );
     },
-    [token],
+    [read, token],
   );
 
   useEffect(() => {
@@ -145,6 +147,7 @@ export function UsageView({ token, events }: Props): JSX.Element {
     <div className="stack">
       <section className="panel">
         <h2>Usage and cost</h2>
+        <Problems of={readProblems} />
         {error !== null ? (
           <p className="error" role="alert" data-testid="usage-error">
             {error}

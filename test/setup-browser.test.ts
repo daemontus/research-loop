@@ -99,7 +99,7 @@ test("a fresh data directory leads to the setup flow, and finishing it opens the
 
   // Finish: the flow is recorded and the page opens the overview.
   await page.getByTestId("setup-finish").click();
-  await page.getByTestId("launch-prompt").waitFor({ timeout: 60_000 });
+  await page.getByTestId("sessions-empty").waitFor({ timeout: 60_000 });
   assert.equal(await page.getByTestId("setup-wizard").count(), 0, "the setup flow is gone");
   assert.equal(new URL(page.url()).hash, "#/", "the page is on the overview");
   const finished = await setupStatus(daemon);
@@ -111,7 +111,7 @@ test("a fresh data directory leads to the setup flow, and finishing it opens the
 
   // A reload goes straight to the overview: the flow is not shown again.
   await page.reload({ waitUntil: "domcontentloaded" });
-  await page.getByTestId("launch-prompt").waitFor({ timeout: 60_000 });
+  await page.getByTestId("sessions-empty").waitFor({ timeout: 60_000 });
   assert.equal(await page.getByTestId("setup-wizard").count(), 0);
   assert.equal(new URL(page.url()).hash, "#/");
 
@@ -126,7 +126,7 @@ test("a fresh data directory leads to the setup flow, and finishing it opens the
   t.after(() => second.stop());
   const page2 = await browser.newPage();
   await unlock(page2, second);
-  await page2.getByTestId("launch-prompt").waitFor({ timeout: 60_000 });
+  await page2.getByTestId("sessions-empty").waitFor({ timeout: 60_000 });
   assert.equal(await page2.getByTestId("setup-wizard").count(), 0, "a configured data directory skips the flow");
   assert.equal(new URL(page2.url()).hash, "", "and stays on the overview");
 });
@@ -163,7 +163,7 @@ test("a failing Podman check shows the remediation, and the Operator can still s
 
   // The failure does not block the Operator: skipping finishes the flow.
   await page.getByTestId("setup-skip").click();
-  await page.getByTestId("launch-prompt").waitFor({ timeout: 60_000 });
+  await page.getByTestId("sessions-empty").waitFor({ timeout: 60_000 });
   assert.equal(await page.getByTestId("setup-wizard").count(), 0);
 
   const status = await setupStatus(daemon);

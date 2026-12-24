@@ -62,6 +62,7 @@ test("the Dashboard pauses, resumes and aborts a Session from its buttons", asyn
   await page.getByRole("button", { name: "Unlock" }).click();
 
   // Launch a Session from the form; the Session page opens.
+  await page.getByTestId("nav-launch").click();
   const prompt = page.getByTestId("launch-prompt");
   await prompt.waitFor({ timeout: 60_000 });
   await prompt.fill("Write notes.txt with a greeting.");

@@ -25,7 +25,8 @@ import {
   type TranscriptEntry,
 } from "../api.ts";
 import { formatCostMicros, formatTokens } from "../cost.ts";
-import { useLiveRecord } from "../hooks.ts";
+import { useLiveRecord, useSideReads } from "../hooks.ts";
+import { Problems } from "../forms/fields.tsx";
 import { appendEntries } from "../transcript-entries.ts";
 import { useEventView, type EventClient, type ResyncInfo } from "../events.ts";
 import { entryRoleTitle, isTerminalStatus, readMessage, skipsSessionPage } from "../format.ts";
@@ -235,6 +236,7 @@ export function TranscriptView({
   const [busyOlder, setBusyOlder] = useState(false);
   const [partial, setPartial] = useState<PartialMessage | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const { problems: readProblems, read } = useSideReads();
   /** The human message the Operator is typing for this Agent (ticket 12). */
   const [humanText, setHumanText] = useState<string>("");
   const [sending, setSending] = useState(false);
@@ -265,31 +267,17 @@ export function TranscriptView({
   /** Read this Agent's Jobs over REST (the initial load, and after a reconnect). */
   const refreshJobs = useCallback(
     (signal?: AbortSignal): void => {
-      fetchJobs(token, sessionId, slot, signal)
-        .then((list) => {
-          if (signal?.aborted === true) return;
-          setJobs(list);
-        })
-        .catch(() => {
-          // The transcript's own error covers a Session that cannot be read yet.
-        });
+      read("The Agent's Jobs", fetchJobs(token, sessionId, slot, signal), setJobs, signal);
     },
-    [sessionId, slot, token],
+    [read, sessionId, slot, token],
   );
 
   /** Read this Agent's compactions over REST (the initial load, and after a reconnect). */
   const refreshCompactions = useCallback(
     (signal?: AbortSignal): void => {
-      fetchCompactions(token, sessionId, slot, signal)
-        .then((list) => {
-          if (signal?.aborted === true) return;
-          setCompactions(list);
-        })
-        .catch(() => {
-          // The transcript's own error covers a Session that cannot be read yet.
-        });
+      read("The Agent's compactions", fetchCompactions(token, sessionId, slot, signal), setCompactions, signal);
     },
-    [sessionId, slot, token],
+    [read, sessionId, slot, token],
   );
 
   /** One compaction happened (a `compaction` event): replace it, or add it if it is new. */
@@ -622,6 +610,7 @@ export function TranscriptView({
           {slot} transcript{" "}
           {session === null ? null : <span className="muted">· {session.prompt}</span>}
         </h2>
+        <Problems of={readProblems} />
         {error !== null ? (
           <p className="error" role="alert">
             {error}

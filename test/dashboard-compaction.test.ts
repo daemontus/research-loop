@@ -69,6 +69,7 @@ test("the agent page shows the Agent's compactions, and the launch form binds a 
 
   // The launch form offers the Slot's compaction strategy and a compaction
   // model field, under the Slot binding section.
+  await page.getByTestId("nav-launch").click();
   const prompt = page.getByTestId("launch-prompt");
   await prompt.waitFor({ timeout: 60_000 });
   await prompt.fill("Read the numbers and report.");

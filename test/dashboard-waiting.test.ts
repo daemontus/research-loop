@@ -48,6 +48,7 @@ test("an Agent that is waiting shows as waiting on the Session page, and wakes l
   await page.getByRole("button", { name: "Unlock" }).click();
 
   // Launch a one-shot Session from the form: it opens the worker's transcript.
+  await page.getByTestId("nav-launch").click();
   const prompt = page.getByTestId("launch-prompt");
   await prompt.waitFor({ timeout: 60_000 });
   await prompt.fill("Wait for a message from the Operator, then submit.");

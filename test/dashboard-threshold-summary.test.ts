@@ -77,6 +77,7 @@ test("the launch form takes threshold-summary's X and N, and the Session and age
   await page.getByLabel("API token").fill(daemon.token);
   await page.getByRole("button", { name: "Unlock" }).click();
 
+  await page.getByTestId("nav-launch").click();
   const prompt = page.getByTestId("launch-prompt");
   await prompt.waitFor({ timeout: 60_000 });
   await prompt.fill("Read the numbers and report.");
@@ -193,6 +194,7 @@ test("options left empty resolve to the strategy's defaults, and the form refuse
   await page.goto(daemon.url, { waitUntil: "domcontentloaded" });
   await page.getByLabel("API token").fill(daemon.token);
   await page.getByRole("button", { name: "Unlock" }).click();
+  await page.getByTestId("nav-launch").click();
   const prompt = page.getByTestId("launch-prompt");
   await prompt.waitFor({ timeout: 60_000 });
   await prompt.fill("Do the task.");
@@ -222,6 +224,7 @@ test("options left empty resolve to the strategy's defaults, and the form refuse
   // browser refuses an out-of-range value before any request is made; the
   // daemon's own 400 invalid_compaction_option is tested over HTTP elsewhere.
   await page.goto(daemon.url, { waitUntil: "domcontentloaded" });
+  await page.getByTestId("nav-launch").click();
   await page.getByTestId("launch-prompt").waitFor({ timeout: 60_000 });
   await page.getByTestId("launch-slot-worker-compaction-strategy").selectOption("threshold-summary");
   const xInput = page.getByTestId("launch-slot-worker-compaction-option-thresholdPercent");

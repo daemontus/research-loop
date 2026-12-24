@@ -38,12 +38,13 @@ body {
 
 .header h1 {
   margin: 0;
+  padding-right: 9rem;
   font-size: 2rem;
   letter-spacing: -0.02em;
 }
 
 .subtitle {
-  margin: 0.25rem 0 1.5rem;
+  margin: 0.25rem 0 1rem;
   color: var(--muted);
   font-size: 0.95rem;
 }
@@ -325,9 +326,24 @@ pre.thinking {
 /* Providers and Provider limits (ticket 05). */
 
 .nav {
-  display: inline-flex;
-  gap: 0.75rem;
-  margin-right: 1rem;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.35rem 0.9rem;
+  margin: 0 0 1.25rem;
+}
+
+.nav a {
+  color: var(--muted);
+  text-decoration: none;
+}
+
+.nav a:hover {
+  text-decoration: underline;
+}
+
+.nav a[aria-current="page"] {
+  color: var(--fg);
+  font-weight: 600;
 }
 
 .footer {

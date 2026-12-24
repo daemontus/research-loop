@@ -37,11 +37,12 @@ test("the Dashboard adds a Provider, masks its key and offers it in the launch f
   await page.goto(daemon.url, { waitUntil: "domcontentloaded" });
   await page.getByLabel("API token").fill(daemon.token);
   await page.getByRole("button", { name: "Unlock" }).click();
-  await page.getByTestId("launch-prompt").waitFor({ timeout: 60_000 });
+  await page.getByTestId("nav-sessions").waitFor({ timeout: 60_000 });
 
   // The launch form offers the Providers the API reports, starting with the
   // built-in faux Provider. The select holds a "(no Provider configured)"
   // placeholder until the list lands, so wait for a real Provider option.
+  await page.getByTestId("nav-launch").click();
   const providerSelect = page.getByTestId("launch-provider");
   await waitFor("the Provider choice to be filled", async () =>
     (await providerSelect.locator('option[value="faux"]').count()) === 1 ? true : null,
@@ -124,6 +125,7 @@ test("the Dashboard adds a Provider, masks its key and offers it in the launch f
 
   // The launch form now offers the Provider and its models.
   await page.getByTestId("nav-sessions").click();
+  await page.getByTestId("nav-launch").click();
   await page.getByTestId("launch-provider").waitFor({ timeout: 60_000 });
   await waitFor("the new Provider in the launch form", async () =>
     (await page.getByTestId("launch-provider").locator('option[value="anthropic"]').count()) === 1 ? true : null,

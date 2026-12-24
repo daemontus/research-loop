@@ -88,6 +88,7 @@ test("the Dashboard launches a Session from a host path with a prompt file, and 
   await page.getByLabel("API token").fill(daemon.token);
   await page.getByRole("button", { name: "Unlock" }).click();
 
+  await page.getByTestId("nav-launch").click();
   const prompt = page.getByTestId("launch-prompt");
   await prompt.waitFor({ timeout: 60_000 });
 
@@ -131,6 +132,7 @@ test("the Dashboard launches a Session from a host path with a prompt file, and 
 
   // Back to the launch form: a host-path source, and the prompt from a file.
   await page.getByTestId("nav-sessions").click();
+  await page.getByTestId("nav-launch").click();
   await prompt.waitFor({ timeout: 60_000 });
   await page.getByTestId("launch-source").selectOption("host-path");
   await page.getByTestId("launch-host-path").fill(project);

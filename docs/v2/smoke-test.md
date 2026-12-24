@@ -193,11 +193,11 @@ The page lists four steps, and the ones you can do here are done in order:
    GitHub (`docs/v2/github-setup.md`).
 
 Press **Finish setup**. Success: the page lands on the overview (`#/`) with
-the launch form and "No Sessions yet. Launch one above."
+"No Sessions yet. Launch one." and the pages listed in the header.
 
 ### 5. Launch a one-shot Session
 
-In the launch form:
+Open **Launch** in the header (`#/launch`) and fill in the form:
 
 - **Prompt**: `Write notes.txt in the Sandbox and submit the result.`
 - **Model**: `faux/m1` (the combobox takes a `<provider>/<model>` string; the
@@ -211,8 +211,8 @@ In the launch form:
 
 Success: the page does **not** show a Session page — a one-shot Session skips
 it (ticket 11) and opens its Agent's transcript:
-`#/sessions/<id>/agents/worker`. The header shows the Connection status
-`live` and the footer's `Needs you` badge.
+`#/sessions/<id>/agents/worker`. The footer shows the Connection status
+`live` and the header the `Needs you` badge.
 
 ### 6. Watch the transcript stream
 
@@ -231,7 +231,7 @@ it (ticket 11) and opens its Agent's transcript:
 ### 7. The needs-you inbox
 
 While the Session waits for Final approval, the header's **Needs you** badge
-reads **1**. Click it (or the footer's **Needs you**): the inbox lists one
+reads **1**. Click it (or **Needs you** in the navigation): the inbox lists one
 item, `Write notes.txt in the Sandbox and submit the result. — Final approval
 needed`. An item is derived from the Session's state, never stored: it clears
 itself when the Session is approved or resumed.
@@ -550,7 +550,7 @@ reads the file in a fresh Review view of that task's Checkpoint and calls
 worker writes the second line and completes `t2`, and the reviewer approves it.
 The `delayMs` values leave each stage on screen long enough to see.
 
-On the overview (`#/`) in the launch form:
+On the launch page (`#/launch`):
 
 - **Workflow**: `planned-one-shot` (the form then shows its two Slots:
   `worker` → `worker` and `reviewer` → `reviewer`, the Workflow's own defaults)
@@ -854,7 +854,7 @@ both sides, writes `one` and `two` into `shared.txt`, has its own reviewer
 accept, and integrates; the Session's reviewer then accepts the orchestrator's
 result.
 
-On the overview (`#/`) in the launch form:
+On the launch page (`#/launch`):
 
 - **Workflow**: `multi-task` (its Slots are `orchestrator` → `orchestrator`
   and `reviewer` → `reviewer`, the Workflow's own defaults)
@@ -927,9 +927,8 @@ Session's Containers.
 - **An epic run** — an epic needs a **Git identity** and a Project whose
   repository is a GitHub URL, and `POST /api/sessions { "project": "<id>",
   "workflow": "multi-task", "epic": "<slug>" }` reads the epic's issues and
-  their `blocked_by` edges from GitHub. (`pat-a-mat launch --epic <slug>` exists
-  but has no `--project` or `--identity` flag to name the Project an epic
-  needs, so the API is the CLI-less path today.) It is not part of
+  their `blocked_by` edges from GitHub. (`pat-a-mat launch --project <id> --epic <slug>` and the launch form's epic
+  field do the same.) It is not part of
   the scripted run because nothing in it may contact GitHub: the whole path is
   exercised against the loopback fake GitHub API and the fake `EventSource` by
   `test/epic-factory.test.ts` and `test/epic-e2e.test.ts` (see `docs/v2/api.md`

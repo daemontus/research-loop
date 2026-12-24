@@ -518,10 +518,11 @@ async function main() {
     record("setup: git identity", (await page.getByTestId("setup-git-identity-note").textContent())?.trim() ?? "");
 
     await page.getByTestId("setup-finish").click();
-    await page.getByTestId("launch-prompt").waitFor();
+    await page.getByTestId("sessions-empty").waitFor();
     record("setup: finish", `landed on the overview (${page.url()})`);
 
     // -- launch and watch ---------------------------------------------------
+    await page.getByTestId("nav-launch").click();
     await page.getByTestId("launch-prompt").fill("Write notes.txt in the Sandbox and submit the result.");
     await page.getByTestId("launch-model").fill("faux/m1");
     await page.getByRole("button", { name: "Launch", exact: true }).click();
@@ -639,6 +640,7 @@ async function main() {
     // The second Session reads the script file at its launch: point the same
     // daemon at the planned script, then launch from the form.
     useScript(PLANNED_SCRIPT);
+    await page.getByTestId("nav-launch").click();
     await page.getByTestId("launch-prompt").waitFor();
     await page.getByTestId("launch-workflow").selectOption("planned-one-shot");
     await page.getByTestId("launch-slot-worker-definition").waitFor();
@@ -708,6 +710,7 @@ async function main() {
 
     useScript(MULTI_TASK_SCRIPT);
     await page.goto(`${url}/#/`, { waitUntil: "domcontentloaded" });
+    await page.getByTestId("nav-launch").click();
     await page.getByTestId("launch-workflow").waitFor();
     await page.getByTestId("launch-workflow").selectOption("multi-task");
     await page.getByTestId("launch-slot-orchestrator-definition").waitFor();

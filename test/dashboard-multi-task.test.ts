@@ -79,7 +79,7 @@ test("the Dashboard shows a multi-task Session's Subagent tree, live, and opens 
   await page.goto(daemon.url, { waitUntil: "domcontentloaded" });
   await page.getByLabel("API token").fill(daemon.token);
   await page.getByRole("button", { name: "Unlock" }).click();
-  await page.getByTestId("launch-prompt").waitFor({ timeout: 60_000 });
+  await page.getByTestId("nav-sessions").waitFor({ timeout: 60_000 });
 
   const launched = await postJson(`${daemon.url}/api/sessions`, daemon.token, {
     prompt: "Run a multi-task Session for the Subagent tree.",

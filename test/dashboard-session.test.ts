@@ -68,6 +68,7 @@ test("the Dashboard launches a Session from the form, takes Final approval and s
   await page.getByRole("button", { name: "Unlock" }).click();
 
   // The launch form asks for a prompt and a model, nothing else.
+  await page.getByTestId("nav-launch").click();
   const prompt = page.getByTestId("launch-prompt");
   await prompt.waitFor({ timeout: 60_000 });
   assert.equal(await page.getByTestId("launch-model").count(), 1);

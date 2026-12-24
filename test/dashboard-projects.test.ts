@@ -51,7 +51,7 @@ test("the Dashboard registers a Git identity (token write-only), edits a Project
   await page.goto(daemon.url, { waitUntil: "domcontentloaded" });
   await page.getByLabel("API token").fill(daemon.token);
   await page.getByRole("button", { name: "Unlock" }).click();
-  await page.getByTestId("launch-prompt").waitFor({ timeout: 60_000 });
+  await page.getByTestId("nav-sessions").waitFor({ timeout: 60_000 });
 
   // ---- the Git identities page -------------------------------------------
   await page.getByTestId("nav-identities").click();
@@ -184,6 +184,7 @@ test("the Dashboard registers a Git identity (token write-only), edits a Project
 
   // ---- the launch form: choosing the Project pre-fills it ----------------
   await page.getByTestId("nav-sessions").click();
+  await page.getByTestId("nav-launch").click();
   await page.getByTestId("launch-project").waitFor({ timeout: 60_000 });
   await page.getByTestId("launch-project").selectOption("widget-factory");
   await waitFor(

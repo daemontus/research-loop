@@ -71,6 +71,7 @@ test("the agent page shows an Agent's Jobs and their status changes live", async
 
   // Launch a Session from the form; a one-shot Session opens its worker's
   // transcript page (the agent page) straight away.
+  await page.getByTestId("nav-launch").click();
   const prompt = page.getByTestId("launch-prompt");
   await prompt.waitFor({ timeout: 60_000 });
   await prompt.fill("Run a background Job.");

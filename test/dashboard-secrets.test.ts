@@ -50,9 +50,11 @@ test("the Dashboard stores a Secret without ever showing its value, warns before
   await page.goto(daemon.url, { waitUntil: "domcontentloaded" });
   await page.getByLabel("API token").fill(daemon.token);
   await page.getByRole("button", { name: "Unlock" }).click();
-  await page.getByTestId("launch-prompt").waitFor({ timeout: 60_000 });
+  await page.getByTestId("nav-sessions").waitFor({ timeout: 60_000 });
 
   // With no Secret stored there is nothing to grant, and no grant warning.
+  await page.getByTestId("nav-launch").click();
+  await page.getByTestId("launch-secrets-empty").waitFor({ timeout: 60_000 });
   assert.equal(await page.getByTestId("launch-secrets-empty").count(), 1, "the launch form says there are no Secrets");
   assert.equal(await page.getByTestId("launch-secrets-warning").count(), 0, "and shows no grant warning yet");
 
@@ -103,6 +105,7 @@ test("the Dashboard stores a Secret without ever showing its value, warns before
 
   // The launch form now offers the Secret to grant, with a prominent warning.
   await page.getByTestId("nav-sessions").click();
+  await page.getByTestId("nav-launch").click();
   const warning = page.getByTestId("launch-secrets-warning");
   await warning.waitFor({ timeout: 60_000 });
   assert.match(
@@ -143,6 +146,7 @@ test("the Dashboard stores a Secret without ever showing its value, warns before
   assert.equal(fs.readFileSync(path.join(daemon.home, "secrets.json"), "utf8").includes(ROTATED), false);
   assert.equal((await page.content()).includes(ROTATED), false);
   await page.getByTestId("nav-sessions").click();
+  await page.getByTestId("nav-launch").click();
   await page.getByTestId("launch-secrets-empty").waitFor({ timeout: 60_000 });
   assert.equal(await page.getByTestId("launch-secrets-warning").count(), 0, "no Secret, nothing to warn about");
 });
