@@ -41,7 +41,8 @@ import {
   type LayerInfo,
   type LowerLayer,
 } from "./format.ts";
-import { emptyDir, isMounted, mountsUnder, mountView, moveEntry, removeTree, unmountView } from "./fuse.ts";
+import { emptyDir, isMounted, mountsUnder, mountView, removeTree, unmountView } from "./fuse.ts";
+import { moveIgnored } from "./ignored.ts";
 import { offload } from "./offload.ts";
 import { applySandboxSource, cloneSource, type CloneCredentials } from "./sources.ts";
 import {
@@ -90,6 +91,8 @@ interface OverlayRecord {
   keys: Record<string, string>;
   /** True between recording a Checkpoint and finishing the Overlay's reset. */
   resetPending: boolean;
+  /** While the reset is pending: the git-ignored paths that move to the new upper directory. */
+  carried?: string[];
   createdAt: string;
 }
 
@@ -121,6 +124,11 @@ export function sandboxStoreRoot(home: string, sessionId: string): string {
 /** Where one Layer's tree lives. */
 export function layerTreePath(root: string, layerId: string): string {
   return path.join(root, "layers", layerId, "tree");
+}
+
+/** Where a Checkpoint keeps its Overlay's git-ignored output for Review views. */
+function ignoredTreePath(root: string, layerId: string): string {
+  return path.join(root, "layers", layerId, "ignored");
 }
 
 /** Where one Overlay's fuse-overlayfs view is mounted. */
@@ -725,25 +733,34 @@ export class SandboxStore {
   }
 
   /**
-   * Give an Overlay an empty upper directory over its recorded stack. What the
-   * upper held is moved aside, not deleted: the caller removes the returned
-   * directory, which can take long.
+   * Give an Overlay a fresh upper directory over its recorded stack, holding
+   * only the git-ignored paths its last Checkpoint left behind. Every step can
+   * be repeated, so a crash in the middle is finished by the next open. The
+   * caller removes the returned directory, which can take long.
    */
   #resetOverlay(record: OverlayRecord): string {
     const view = overlayViewPath(this.root, record.id);
     const upper = overlayUpperPath(this.root, record.id);
     const work = path.join(this.root, "overlays", record.id, "work");
-    const old = path.join(this.root, "tmp", `reset-${record.id}-${crypto.randomBytes(4).toString("hex")}`);
+    const old = path.join(this.root, "overlays", record.id, "old");
     unmountView(view);
-    fs.mkdirSync(old, { recursive: true, mode: 0o700 });
-    if (fs.existsSync(upper)) {
-      for (const name of fs.readdirSync(upper)) moveEntry(path.join(upper, name), path.join(old, name));
+    if (!fs.existsSync(old)) {
+      if (fs.existsSync(upper)) fs.renameSync(upper, old);
+      else fs.mkdirSync(old, { recursive: true, mode: 0o700 });
     }
+    fs.mkdirSync(upper, { recursive: true, mode: 0o700 });
+    fs.chmodSync(upper, fs.statSync(old).mode & 0o7777);
+    moveIgnored(old, upper, record.carried ?? []);
+    const tmp = path.join(this.root, "tmp");
+    fs.mkdirSync(tmp, { recursive: true, mode: 0o700 });
+    const trash = path.join(tmp, `reset-${record.id}-${crypto.randomBytes(4).toString("hex")}`);
+    fs.renameSync(old, trash);
     emptyDir(work);
     mountView(this.#layerTrees(record.stack), upper, work, view);
     record.resetPending = false;
+    delete record.carried;
     this.#persist();
-    return old;
+    return trash;
   }
 
   // -------------------------------------------------------------------------
@@ -799,14 +816,17 @@ export class SandboxStore {
     const layerId = this.#nextLayerId();
     const tmpDir = path.join(this.root, "tmp", `freeze-${layerId}-${crypto.randomBytes(4).toString("hex")}`);
     const tmpTree = path.join(tmpDir, "tree");
-    let old: string | null = null;
+    const tmpIgnored = path.join(tmpDir, "ignored");
+    let old: string;
     let entries: number;
     let changed: number;
+    let ignored: number;
     try {
       const frozen = yield* work(
         "freeze",
         overlayUpperPath(this.root, overlayId),
         tmpTree,
+        tmpIgnored,
         this.#topFirst(record.stack),
         layerId,
         this.#derived,
@@ -816,6 +836,8 @@ export class SandboxStore {
       }
       entries = frozen.copied.entries;
       changed = frozen.changes.length;
+      ignored = frozen.ignored.length;
+      for (const note of frozen.notes) this.#log(`sandbox ${this.root}: Checkpoint ${layerId}: ${note}`);
       this.#adoptLayer(tmpTree, {
         id: layerId,
         kind: "checkpoint",
@@ -827,10 +849,14 @@ export class SandboxStore {
         ...manifestFields(frozen.manifest),
         origin: overlayId,
       });
+      if (fs.existsSync(tmpIgnored)) fs.renameSync(tmpIgnored, ignoredTreePath(this.root, layerId));
+      // Only the newest Checkpoint is reviewed: the older ones' copies go.
+      record.checkpoints.forEach((id, index) => this.#retireIgnored(id, path.join(tmpDir, `retired-${index}`)));
       record.stack = [...record.stack, layerId];
       record.checkpoints = [...record.checkpoints, layerId];
       if (key !== undefined) record.keys[key] = layerId;
       record.resetPending = true;
+      record.carried = frozen.ignored;
       this.#persist();
       // Reset the Overlay over its own Checkpoint: a fresh, empty upper directory.
       old = this.#resetOverlay(record);
@@ -840,11 +866,19 @@ export class SandboxStore {
     }
     this.#log(
       `sandbox ${this.root}: froze Overlay ${overlayId} into Checkpoint ${layerId} ` +
-        `(${entries} entries, ${changed} changed paths); the Overlay was reset over it`,
+        `(${entries} entries, ${changed} changed paths` +
+        `${ignored === 0 ? "" : `, ${ignored} git-ignored left out`}); the Overlay was reset over it`,
     );
     const checkpoint = asCheckpoint(this.#recordOf(layerId));
     yield* this.#removeLeftovers([tmpDir, old]);
     return checkpoint;
+  }
+
+  /** Move a Checkpoint's copy of ignored output away, unless a Review view shows it. */
+  #retireIgnored(layerId: string, to: string): void {
+    if ([...this.#views.values()].some((view) => view.checkpointId === layerId)) return;
+    const tree = ignoredTreePath(this.root, layerId);
+    if (fs.existsSync(tree)) fs.renameSync(tree, to);
   }
 
   #nextLayerId(): string {
@@ -1015,6 +1049,8 @@ export class SandboxStore {
     const record = this.#recordOf(cpId);
     const stack = [...record.base, cpId];
     const trees = this.#layerTrees(stack);
+    const ignored = ignoredTreePath(this.root, cpId);
+    if (fs.existsSync(ignored)) trees.push(ignored);
     const viewId = `V${String(this.#state.nextView).padStart(4, "0")}`;
     this.#state.nextView += 1;
     const base = path.join(this.root, "views", viewId);

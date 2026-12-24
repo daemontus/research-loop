@@ -23,7 +23,7 @@ import fs from "node:fs";
 import path from "node:path";
 
 import { errorMessage } from "../errors.ts";
-import { isWithin } from "./format.ts";
+import { copyDirAttributes, copyFile, copySymlink, isWithin } from "./format.ts";
 import { removeTree } from "./fuse.ts";
 import { ARCHIVE_LIMITS, extractTarFile } from "./tar.ts";
 import { SandboxError, type SandboxSource } from "./types.ts";
@@ -456,11 +456,12 @@ function copyHostPath(requested: string, tree: string, options: SourceOptions): 
       if (st.isDirectory()) {
         fs.mkdirSync(dest, { mode: 0o700 });
         copy(source, dest, rel);
+        copyDirAttributes(dest, st);
         fs.chmodSync(dest, (st.mode & 0o777) | 0o700);
         continue;
       }
       if (st.isFile()) {
-        fs.copyFileSync(source, dest);
+        copyFile(source, dest, st);
         fs.chmodSync(dest, st.mode & 0o777);
         continue;
       }
@@ -481,7 +482,7 @@ function copyHostPath(requested: string, tree: string, options: SourceOptions): 
               "a host-path import never follows a link out of the Import root",
           );
         }
-        fs.symlinkSync(target, dest);
+        copySymlink(source, dest, st);
         continue;
       }
       throw new SandboxError(

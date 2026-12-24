@@ -248,8 +248,22 @@ content). The rules are read from the tree the Checkpoint would leave behind
 itself adds, changes or deletes counts in that same Integration. Excluded
 paths are dropped from the Checkpoint being integrated; a Checkpoint whose
 changes are all excluded adds no Layer, and a dropped deletion never removes a
-file. The Checkpoint itself is never filtered, and a Review view of it still
-shows everything its Agent produced.
+file. The Checkpoint itself is not filtered by an Integration.
+
+**Git-ignored output is not in a Checkpoint either** (`src/sandbox/ignored.ts`).
+Freezing leaves out every path that a `.gitignore` matches *and* that is new to
+the Sandbox (a tracked file that a rule matches is a change like any other).
+Those paths are moved, not copied, into the Overlay's next upper directory, so
+the worker keeps its `node_modules/` or `target/`; if the rules change later,
+the next Checkpoint picks them up. The paths are recorded with the pending
+reset, so a crash in between loses nothing. For the reviewer a copy is kept in
+`layers/<Checkpoint>/ignored/` and is part of its Review views; it shares blocks
+where the file system has reflinks (XFS, Btrfs), and elsewhere it is skipped,
+with a log line, above 1 GiB. Only the newest Checkpoint of an Overlay keeps one.
+
+Copies keep **mtimes** (whole microseconds) as well as modes: build tools
+compare them, and a Checkpoint must not cost a full rebuild. The manifest hash
+does not cover them.
 
 ## Cache paths: derived paths that are never in a Layer (ticket 08)
 

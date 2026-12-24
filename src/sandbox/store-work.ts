@@ -8,6 +8,7 @@
 import fs from "node:fs";
 import path from "node:path";
 
+import { errorMessage } from "../errors.ts";
 import {
   copyDeltaTree,
   copyLayerPaths,
@@ -22,6 +23,7 @@ import {
 } from "./format.ts";
 import { mountView, removeTree, unmountView } from "./fuse.ts";
 import { ignoreRulesOfLayers } from "./gitignore.ts";
+import { copyIgnoredForReview, ignoredPaths } from "./ignored.ts";
 import { applySandboxSource } from "./sources.ts";
 import type { Change, SandboxSource } from "./types.ts";
 
@@ -129,17 +131,41 @@ export const STORE_WORK = {
     return manifestOf(tree);
   },
 
-  /** Copy an Overlay's delta into a clean Layer tree. */
+  /**
+   * Copy an Overlay's delta into a clean Layer tree, without its git-ignored
+   * output: `ignored` lists that, and `ignoredTree` gets a copy for Review views.
+   */
   freeze(
     upper: string,
     tree: string,
+    ignoredTree: string,
     lowers: readonly LowerLayer[],
     layerId: string,
     derived: DerivedPaths,
-  ): { changes: Change[]; copied: CopiedDelta; manifest: Manifest } {
-    const changes = detectChanges(upper, lowers, derived);
-    const copied = copyDeltaTree(upper, tree, lowers, layerId, derived);
-    return { changes, copied, manifest: manifestOf(tree) };
+  ): { changes: Change[]; copied: CopiedDelta; manifest: Manifest; ignored: string[]; notes: string[] } {
+    const notes: string[] = [];
+    let ignored: string[] = [];
+    try {
+      ignored = ignoredPaths(upper, lowers, derived);
+    } catch (error) {
+      notes.push(`could not read the .gitignore rules, so ignored files are part of it: ${errorMessage(error)}`);
+    }
+    const carried = new Set(ignored);
+    const changes = detectChanges(upper, lowers, derived, carried);
+    const copied = copyDeltaTree(upper, tree, lowers, layerId, derived, carried);
+    if (ignored.length > 0) {
+      let missing: string | null;
+      try {
+        missing = copyIgnoredForReview(upper, ignoredTree, ignored);
+      } catch (error) {
+        missing = errorMessage(error);
+      }
+      if (missing !== null) {
+        removeTree(ignoredTree);
+        notes.push(`its Review views will not show the git-ignored output: ${missing}`);
+      }
+    }
+    return { changes, copied, manifest: manifestOf(tree), ignored, notes };
   },
 
   planIntegration(
@@ -153,7 +179,7 @@ export const STORE_WORK = {
         const matcher = ignoreRulesOfLayers(rules.ignoreFrom);
         ignored = (rel, isDirectory) => matcher.isIgnored(rel, isDirectory);
       } catch (error) {
-        ruleError = error instanceof Error ? error.message : String(error);
+        ruleError = errorMessage(error);
       }
     }
     const plan = planIntegration(input, (rel, isDirectory) => isDerivedPath(rel, rules.derived) || ignored(rel, isDirectory));
