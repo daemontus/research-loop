@@ -43,7 +43,7 @@ import { FactoryStore } from "../src/daemon/store.ts";
 import type { Binding, HumanMessage, Session, TranscriptPage } from "../src/schema.ts";
 import { EVENT_SOURCE_ENV } from "../src/github/fake-event-source.ts";
 import type { GitHubEvent } from "../src/github/event-source.ts";
-import { mentionEvent } from "../src/github/fake-event-source.ts";
+import { githubEvent, mentionEvent } from "../src/github/fake-event-source.ts";
 import { getJson, postJson, putJson, startDaemonProcess, waitFor, type DaemonHandle } from "./helpers/daemon.ts";
 import { hostIpv4, makeBareRepo, startFakeGitHub, startGitHttpServer } from "./helpers/github.ts";
 import { sessionOf, writeScript } from "./helpers/session.ts";
@@ -160,6 +160,11 @@ test("an @mention command starts a bound Session, mentions on the bound issue an
             },
           ],
         },
+        { text: "Waiting for the merge.", toolCalls: [{ name: "wait", arguments: { for: ["github_state"] } }] },
+        {
+          text: "It was merged.",
+          toolCalls: [{ name: "finish_issue", arguments: { summary: "merged", report: "Pull request 1 was merged." } }],
+        },
       ],
       reviewer: [{ toolCalls: [{ name: "accept_result", arguments: { feedback: "accepted", verification: [] } }] }],
     },
@@ -227,7 +232,9 @@ test("an @mention command starts a bound Session, mentions on the bound issue an
   assert.equal(session.project, "widget");
   assert.equal(session.identity, LOGIN);
   assert.equal(session.workflow, "one-shot");
-  assert.equal(session.prompt, "Add the missing test");
+  assert.match(session.prompt, /Work on GitHub issue #\d+ of example\/project: Add the missing test/);
+  assert.match(session.prompt, /## Instructions from @octocat\n[^]*\nAdd the missing test$/);
+  assert.equal(session.issue?.baseBranch, "main");
   assert.equal(session.model, "faux/m1");
   assert.deepEqual(session.recipients, ["owner@example.com"]);
   assert.equal(session.autoApproveFinal, false, "Final approval stays the Operator's");
@@ -355,13 +362,16 @@ test("an @mention command starts a bound Session, mentions on the bound issue an
     true,
   );
 
-  // The worker submits, its reviewer accepts, and the Session waits for the
-  // Operator's Final approval — no second Session, no second issue Binding.
+  // The worker submits, its reviewer accepts, and the worker stays with its
+  // pull request — no second Session, no second issue Binding.
   await waitFor(
-    "the Session to wait for Final approval",
+    "the Session to wait for its pull request",
     async () => {
       const current = sessionOf((await getJson(api(`/api/sessions/${session.id}`), daemon.token)).body as Session);
-      return current.status === "awaiting_final_approval" ? true : null;
+      return current.status === "issue_pull_request" &&
+        current.agents.find((agent) => agent.slot === "worker")?.status === "waiting"
+        ? true
+        : null;
     },
     { timeoutMs: 240_000 },
   );
@@ -375,10 +385,28 @@ test("an @mention command starts a bound Session, mentions on the bound issue an
   assert.equal((finalList.body as { bindings: Binding[] }).bindings.length, 2, "one issue Binding and one pull request Binding");
   assert.equal(fakeApi.comments.length, 0, "nothing was posted on GitHub for a routed mention");
 
-  // The Operator signs off; the Session is completed.
-  const approval = await postJson(api(`/api/sessions/${session.id}/final-approval`), daemon.token, {});
-  assert.equal(approval.status, 200, JSON.stringify(approval.body));
-  assert.equal(sessionOf(approval.body as Session).status, "completed");
+  // The human merges: that is the Final approval, and the Session is completed.
+  const pullBinding = (finalList.body as { bindings: Binding[] }).bindings.find((binding) => binding.kind === "pr");
+  assert.ok(pullBinding !== undefined);
+  emitEvent(
+    eventsFile,
+    githubEvent({
+      kind: "merged",
+      id: "merged",
+      bindingId: pullBinding.id,
+      sessionId: session.id,
+      agent: "worker",
+      url: PR_URL,
+    }),
+  );
+  await waitFor(
+    "the Session to complete on the merge",
+    async () => {
+      const current = sessionOf((await getJson(api(`/api/sessions/${session.id}`), daemon.token)).body as Session);
+      return current.status === "completed" ? true : null;
+    },
+    { timeoutMs: 120_000 },
+  );
 
   // ---- 3. A repository that is not a Project: nothing, and no reply -------
   // Replies are turned on first, so "no reply" is the rule and not the default.

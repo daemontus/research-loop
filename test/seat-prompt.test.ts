@@ -15,8 +15,8 @@ import { WAIT_EVENT_KINDS } from "../src/sessions/bus.ts";
 import { BUILTIN_WORKFLOWS } from "../src/workflows/registry.ts";
 import { effectiveSlot } from "../src/workflows/index.ts";
 
-const NOTHING = { epic: false, "git-identity": false };
-const EVERYTHING = { epic: true, "git-identity": true };
+const NOTHING = { epic: false, issue: false, "git-identity": false };
+const EVERYTHING = { epic: true, issue: true, "git-identity": true };
 
 function seatOf(workflowName: string, slotId: string, options: Partial<AgentSeat> & { has?: typeof NOTHING } = {}): AgentSeat {
   const workflow = BUILTIN_WORKFLOWS.find((entry) => entry.name === workflowName);

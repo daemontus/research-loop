@@ -39,6 +39,8 @@ import {
   IssueSet as IssueSetSchema,
   Epic as EpicSchema,
   type Epic,
+  SessionIssue as SessionIssueSchema,
+  type SessionIssue,
   type IssueSet,
   type Plan,
   type ResolvedSlotBinding,
@@ -53,7 +55,7 @@ import { normalizeSessionLimits } from "../sessions/limits.ts";
 import { utcDayOf } from "../usage/cost.ts";
 
 /** Schema version written by this build. */
-export const SCHEMA_VERSION = 27;
+export const SCHEMA_VERSION = 28;
 
 const MIGRATIONS: string[] = [
   // 1: the configuration records and the Factory's own metadata.
@@ -588,6 +590,11 @@ const MIGRATIONS: string[] = [
      AND json_extract(limits, '$.throttle.maxMs') = 30000
      AND json_extract(limits, '$.throttle.maxRetries') = 4;
   `,
+  // 28: the GitHub issue a Session was started from and delivers as one pull
+  // request, as JSON (`SessionIssue`). NULL for every other Session.
+  `
+  ALTER TABLE sessions ADD COLUMN issue TEXT;
+  `,
 ];
 
 /** One Slot's resolved binding as stored on a Session (ticket 18). */
@@ -631,6 +638,8 @@ export interface SessionRow {
   issueSet: IssueSet | null;
   /** The issue graph of an epic run (ticket 33), read from GitHub at launch; null for every other Session. */
   epic: Epic | null;
+  /** The GitHub issue the Session delivers as one pull request; null for every other Session. */
+  issue: SessionIssue | null;
   /** The Tiers defined at launch (ticket 20), by name. */
   tiers: Tier[];
   /** The Session's Subagents (ticket 20), in proposal order; their Agents are read from the agents table. */
@@ -1287,6 +1296,8 @@ export interface NewSession {
   tokenBudget?: number | null;
   /** The issue graph of an epic run (ticket 33), read from GitHub before the Session is recorded. */
   epic?: Epic | null;
+  /** The GitHub issue the Session delivers as one pull request. */
+  issue?: SessionIssue | null;
 }
 
 /** What is needed to record a new Agent. */
@@ -1329,6 +1340,7 @@ interface RawSession {
   plan: string | null;
   issue_set: string | null;
   epic: string | null;
+  issue: string | null;
   tiers: string;
   subagents: string;
   options: string;
@@ -1630,7 +1642,7 @@ function toProviderModelRow(row: RawProviderModel): ProviderModelRow {
 }
 
 const SESSION_COLUMNS =
-  "SELECT id, workflow, prompt, model, project, identity, auto_approve_final, status, paused, pause_reason, pause_detail, recipients, environment, image, secrets, skills, bindings, plan, issue_set, epic, tiers, subagents, options, limits, token_budget, error, archived, archived_at, finished_at, created_at, updated_at";
+  "SELECT id, workflow, prompt, model, project, identity, auto_approve_final, status, paused, pause_reason, pause_detail, recipients, environment, image, secrets, skills, bindings, plan, issue_set, epic, issue, tiers, subagents, options, limits, token_budget, error, archived, archived_at, finished_at, created_at, updated_at";
 const GIT_IDENTITY_COLUMNS = "SELECT id, login, name, email, host, token_secret, created_at, updated_at";
 const PROJECT_COLUMNS =
   "SELECT id, name, repo_url, repo_branch, environment, workflow, model, bindings, skills, secrets, identity, recipients, allowlist, reply_to_mentions, options, limits, token_budget, created_at, updated_at";
@@ -1805,6 +1817,17 @@ function parseEpic(raw: string | null | undefined): Epic | null {
   }
 }
 
+/** Parse the issue a Session delivers; anything unreadable is dropped rather than crashing the daemon. */
+function parseSessionIssue(raw: string | null | undefined): SessionIssue | null {
+  if (raw === null || raw === undefined || raw.trim() === "") return null;
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return Value.Check(SessionIssueSchema, parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Parse stored Tiers (ticket 20); anything unreadable is dropped rather than crashing the daemon. */
 function parseTiers(raw: string | null | undefined): Tier[] {
   if (raw === null || raw === undefined || raw.trim() === "") return [];
@@ -1910,6 +1933,7 @@ function toSessionRow(row: RawSession): SessionRow {
     plan: parsePlan(row.plan),
     issueSet: parseIssueSet(row.issue_set),
     epic: parseEpic(row.epic),
+    issue: parseSessionIssue(row.issue),
     tiers: parseTiers(row.tiers),
     subagents: parseSubagents(row.subagents),
     options: parseOptions(row.options),
@@ -2640,8 +2664,8 @@ export class FactoryStore {
         `INSERT INTO sessions
            (id, workflow, prompt, model, project, identity, auto_approve_final, status, paused, pause_reason,
             recipients, environment, image, secrets, skills, bindings, tiers, subagents, options, limits,
-            token_budget, epic, error, archived, archived_at, finished_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, NULL, 0, NULL, ?, ?, ?)`,
+            token_budget, epic, issue, error, archived, archived_at, finished_at, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, ?, NULL, 0, NULL, ?, ?, ?)`,
       )
       .run(
         session.id,
@@ -2664,6 +2688,7 @@ export class FactoryStore {
         JSON.stringify(normalizeSessionLimits(session.limits)),
         session.tokenBudget ?? null,
         session.epic === undefined || session.epic === null ? null : JSON.stringify(session.epic),
+        session.issue === undefined || session.issue === null ? null : JSON.stringify(session.issue),
         finished,
         now,
         now,

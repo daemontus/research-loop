@@ -89,8 +89,8 @@ export interface ControlToolSpec {
   subscribe?: boolean;
   /**
    * What the run must have for the tool to be offered at all: `epic` for a tool
-   * that only means something in an epic run, `git-identity` for one that needs
-   * the Session's Git identity. An Agent never sees a tool that could only ever
+   * that only means something in an epic run, `issue` for one that only does in
+   * a run that delivers a GitHub issue, `git-identity` for one that needs the Session's Git identity. An Agent never sees a tool that could only ever
    * refuse it.
    */
   needs?: ControlToolNeed;
@@ -99,7 +99,7 @@ export interface ControlToolSpec {
 }
 
 /** What a run may lack that makes a control tool pointless (see `ControlToolSpec.needs`). */
-export type ControlToolNeed = "epic" | "git-identity";
+export type ControlToolNeed = "epic" | "issue" | "git-identity";
 
 /** Who the control tools are for: the Agent's Role and what its run has. */
 export interface ControlToolSeat {

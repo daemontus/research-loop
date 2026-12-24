@@ -70,6 +70,7 @@ function outcome(overrides: Partial<SubagentOutcome> & { id: string }): Subagent
     conflictPaths: [],
     conflictReport: null,
     error: null,
+    pullRequest: null,
     ...overrides,
   };
 }
@@ -1245,9 +1246,11 @@ function fakeEffects(options: {
       effects.push({ effect: "installSkill", args: [proposal] });
       return { ok: true, name: proposal.name, description: "a skill" };
     },
+    runningSubagents: () => [],
     savePlan: async (plan) => {
       effects.push({ effect: "savePlan", args: [plan] });
     },
+    issue: null,
     saveIssueSet: async () => {},
     epic: { graph: () => null, validateStart: () => null, bindingOf: () => null },
     skillLookup: (name) => {

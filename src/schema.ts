@@ -985,6 +985,13 @@ export const EpicIssue = Type.Object(
         "the numbers of open issues that block this one and are not part of this epic: this run cannot start the " +
         "issue",
     }),
+    trusted: Type.Optional(
+      Type.Boolean({
+        description:
+          "true when its author is on the Project's Allowlist or is the Session's own bot account; the text of any " +
+          "other issue is handed to its worker as untrusted data",
+      }),
+    ),
     inCycle: Type.Boolean({
       description:
         "true when the issue can never start because of a dependency cycle: it sits in one, or it waits (directly " +
@@ -1009,6 +1016,9 @@ export const Epic = Type.Object(
     label: Type.String({ description: "the epic's GitHub label, `epic/<slug>`" }),
     owner: Type.String({ description: "the GitHub owner of the repository the epic's issues live in" }),
     repo: Type.String({ description: "the GitHub repository the epic's issues live in" }),
+    baseBranch: Type.Optional(
+      Type.String({ description: "the branch the issues' pull requests go into: the Project's base branch" }),
+    ),
     issues: Type.Array(EpicIssue, {
       description: "the epic's open issues, in GitHub's order (oldest first)",
     }),
@@ -1016,6 +1026,25 @@ export const Epic = Type.Object(
   { $id: "Epic", additionalProperties: false },
 );
 export type Epic = Static<typeof Epic>;
+
+/**
+ * The GitHub issue a Session was started from (a mention on it, or its URL as
+ * the prompt) and delivers as **one pull request**: the Session works on
+ * `branch`, opens a pull request into `baseBranch` once its own reviewer
+ * accepted the work, and stays active until a human merges or closes it.
+ */
+export const SessionIssue = Type.Object(
+  {
+    owner: Type.String({ description: "the GitHub owner of the issue's repository" }),
+    repo: Type.String({ description: "the GitHub repository of the issue" }),
+    number: Type.Integer({ minimum: 1, description: "the issue's number" }),
+    url: Type.String({ description: "the issue's web URL" }),
+    baseBranch: Type.String({ description: "the branch the pull request goes into" }),
+    branch: Type.String({ description: "the branch the work is done on" }),
+  },
+  { $id: "SessionIssue", additionalProperties: false },
+);
+export type SessionIssue = Static<typeof SessionIssue>;
 
 /**
  * The result a Subagent handed back to its parent: the accepted result of the
@@ -1206,6 +1235,11 @@ export const Session = Type.Object(
       description:
         "the issue graph of an epic run (ticket 33): the open issues of the launch's `epic` label and their " +
         "`blocked_by` edges, read from GitHub at launch; null for every Session that was not launched on an epic",
+    }),
+    issue: Type.Union([SessionIssue, Type.Null()], {
+      description:
+        "the GitHub issue this Session was started from and delivers as one pull request; null for every other " +
+        "Session",
     }),
     tiers: Type.Array(Tier, {
       description:

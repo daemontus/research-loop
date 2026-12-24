@@ -171,9 +171,11 @@ function fakeHost(options: {
       runSubagent: async () => {
         throw new Error("the planner Workflow spawns no Subagents");
       },
+      runningSubagents: () => [],
       savePlan: async (plan) => {
         effects.push({ effect: "savePlan", args: [plan] });
       },
+      issue: null,
       saveIssueSet: async (issueSet) => {
         effects.push({ effect: "saveIssueSet", args: [issueSet === null ? null : issueSet.status] });
         // A snapshot: the Workflow mutates its own data as it goes.

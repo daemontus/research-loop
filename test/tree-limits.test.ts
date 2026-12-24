@@ -277,7 +277,9 @@ function oneShotHost(options: {
         effects.push(`deleteNotes ${name}`);
       },
       installSkill: async () => ({ ok: true, name: "s", description: "d" }),
+      runningSubagents: () => [],
       savePlan: async () => {},
+      issue: null,
       saveIssueSet: async () => {},
       epic: { graph: () => null, validateStart: () => null, bindingOf: () => null },
       skillLookup: () => ({ library: null, inSession: false }),

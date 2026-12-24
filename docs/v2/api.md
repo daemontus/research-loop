@@ -389,6 +389,7 @@ content byte for byte.
 | `plan` | `Plan` or null | the Plan of a planned one-shot Session (ticket 19) |
 | `issueSet` | `IssueSet` or null | the issue set of a planner Session (ticket 32) |
 | `epic` | `Epic` or null | the epic graph an epic run read at launch (ticket 33) |
+| `issue` | `SessionIssue` or null | the GitHub issue the Session was started from and delivers as one pull request: `owner`, `repo`, `number`, `url`, `baseBranch`, `branch` ("A Session started from an issue") |
 | `tiers` | `Tier[]` | the Tiers defined at launch (ticket 20) |
 | `subagents` | `Subagent[]` | every Subagent of the tree (ticket 20; the record's fields are in "Multi-task, Subagents and Tiers") |
 | `agents` | `AgentSummary[]` | the Session's own Agents, in Slot order (a Subagent's Agents are on `Subagent.agents`) |
@@ -4380,8 +4381,11 @@ without it.
   proposal order. The multi-task Workflow refreshes `data.outcomes` from it when
   the orchestrator submits, so the **reviewer** sees the outcomes of Subagents
   the orchestrator never awaited.
-- A Session that completes or aborts with a background child still running
-  **stops it** (bounded wait, then the child's run is ended and its record keeps
+- The multi-task Workflow **refuses `submit_result`** while a background child of
+  the orchestrator is running (`host.runningSubagents()`): its work is not in the
+  Sandbox yet, and the end of the Session would stop it.
+- A Session that ends with a background child still running (it is aborted, or
+  its Workflow does not check) **stops it** (bounded wait, then the child's run is ended and its record keeps
   the state it was in). The child's Integrations are applied when its batch is
   over, in proposal order, as for `runSubagents`.
 - `parseSubagentProposals` refuses a `wait` that is not a boolean; `'wait`,
@@ -5282,7 +5286,7 @@ injected**: `PAT_A_MAT_GITHUB_API_URL` (or `FactoryOptions.githubApiUrl`), and
 the default is the real API (`https://api.github.com`). No test code path falls
 back to it: every test points the variable at a loopback fake server.
 
-The composed prompt (`src/github/api.ts` `composeIssuePrompt`):
+The composed prompt (`src/github/issue-prompt.ts` `composeIssuePrompt`):
 
 ```
 Work on GitHub issue #42 of example/project: Fix the widget
@@ -5295,6 +5299,48 @@ Labels: bug, help wanted
 
 (`Opened by: (unknown)` when the API gives no user, `Labels: (none)` when it has
 none, `(the issue has no description)` for an empty body.)
+
+That is the prompt when the issue's author is **trusted**: on the Project's
+Allowlist, or the Session's own bot account. For anyone else the title and the
+description are not instructions: the prompt names the author as not on the
+Allowlist and quotes both, each line behind `> `, between `--- begin untrusted
+issue (author: …) ---` and `--- end untrusted issue ---`, as the wake for an
+untrusted comment does. A launch without a Project has no Allowlist, so it
+trusts only the bot's own issues.
+
+A **mention** on an issue launches with the same prompt, followed by
+`## Instructions from @<login>` and the instructions of the command. They are
+trusted whoever wrote the issue: only an Allowlist user can give a command.
+
+### A Session started from an issue
+
+Such a Session **delivers the issue as one pull request** (`docs/adr/0015`). It
+records the issue as `Session.issue`:
+
+| field | meaning |
+| --- | --- |
+| `owner`, `repo`, `number`, `url` | the issue |
+| `baseBranch` | the branch the pull request goes into: the Project's base branch (or the clone source's `branch`), else the repository's default |
+| `branch` | the branch the work is done on, `issue/<n>-<six characters of the Session id>` |
+
+1. The worker works on that branch and commits; nothing is pushed.
+2. The Session's own reviewer accepts the work, or sends it back.
+3. The status becomes `issue_pull_request`: the worker pushes, opens one pull
+   request, binds itself to it with `watch`, waits, and answers reviews,
+   comments and failed CI on the same branch.
+4. When the human merged or closed it, the worker calls `finish_issue` and the
+   Session is `completed`. **The merge or close is the Final approval**: none is
+   asked for on top of it. `finish_issue` is refused while the pull request is
+   open. Work that changed no file is finished with `noPullRequest: "<why>"`,
+   and the Operator then gives Final approval.
+
+This holds for `one-shot`, `planned-one-shot` and `epic-issue`. A `multi-task`
+Session starts one `epic-issue` Subagent over its accepted work, which does the
+same; a delivery that fails goes back to the orchestrator. `issue` stays `null`,
+and the Session ends with Final approval as any other, for the `planner`, for an
+epic run, without a Git identity, and when the Sandbox is not a clone of the
+issue's repository. A clone that is on no branch, with no base branch named, is
+refused with `400 invalid_request`.
 
 Failures are errors **before anything is created** — there is no fallback to
 the raw prompt:
@@ -5966,7 +6012,8 @@ The result is `Session.epic`:
 | --- | --- |
 | `slug`, `label` | the epic's slug and its label, `epic/<slug>` |
 | `owner`, `repo` | the GitHub repository the issues live in |
-| `issues[]` | the epic's open issues, in GitHub's order: `number`, `title`, `url`, `author`, `labels`, `body`, `blockedBy[]`, `externalBlockers[]`, `inCycle` |
+| `issues[]` | the epic's open issues, in GitHub's order: `number`, `title`, `url`, `author`, `labels`, `body`, `trusted` (its author is on the Allowlist or is the bot), `blockedBy[]`, `externalBlockers[]`, `inCycle` |
+| `baseBranch` | the branch the issues' pull requests go into: the Project's base branch, else the repository's default |
 
 What the graph means is decided once, when it is built (`src/epic/graph.ts`):
 
@@ -6051,19 +6098,20 @@ Workflow and it can also be launched on its own for a single issue.
 | `completed`, `failed`, `aborted` | — | terminal | — |
 
 1. **`issue_working`** — the worker implements the issue in /sandbox on a
-   branch named `issue/<n>`, cut from `origin/main`
-   (`git fetch origin && git checkout -B issue/<n> origin/main`), commits on it
-   and calls `submit_result`.
+   branch named `issue/<n>`, cut from the epic's base branch
+   (`git fetch origin && git checkout -B issue/<n> origin/<base>`), commits on
+   it and calls `submit_result`.
 2. **`issue_reviewing`** — the worker's Overlay is frozen into a Checkpoint
    (key `issue-submit:<n>`) and the reviewer inspects a fresh Review view of it
    beside its Notes: `accept_result` or `request_result_changes` (a review
    rejection, counted by ticket 22's `maxReviewRejections`; at most
    `MAX_ISSUE_ROUNDS` = 25 rounds when the Session sets no limit).
 3. **`issue_pull_request`** — the worker pushes its branch, opens **exactly
-   one** pull request with `gh pr create --base main --head issue/<n>`, binds
-   itself to it with `watch { "github": "pr", "ref": <url> }`, waits for the
-   human with `wait { "for": ["github_state"] }`, and when it is woken that the
-   pull request was merged or closed calls `finish_issue`. The state **refuses**
+   one** pull request with `gh pr create --base <base> --head issue/<n>`, binds
+   itself to it with `watch { "github": "pr", "ref": <url> }`, waits, answers
+   its reviews and failed CI on the same branch, and when it is woken that the
+   pull request was merged or closed calls `finish_issue`. This phase is shared
+   with every Session started from an issue (`src/workflows/deliver.ts`). The state **refuses**
    `finish_issue` while the pull request's Binding is still `open`, and when no
    pull request Binding exists at all: nothing starts a dependent issue on an
    unmerged main.
@@ -6085,10 +6133,10 @@ Three things it deliberately does not do:
 step: that is where the git credential helper lives, and the Factory never runs
 git against Sandbox content on the host (ticket 14's hardening rule). Because
 a blocked issue's Subagent is not started until its blocker's pull request was
-merged, its `git fetch origin` sees the merged main when it starts. The issue's
-brief (`issueWorkerBrief`) names the command, the branch, the pull request and
-the never-merge rule, so a worker that reads only its brief knows the whole
-road; the bundle's `github` skill carries the same recipe
+merged, its `git fetch origin` sees the merged work when it starts. The issue
+worker's first message names the command, the branch, the base branch and the
+never-merge rule (`deliverySection`), and its brief (`issueWorkerBrief`) holds
+the issue; the bundle's `github` skill carries the same recipe
 (`running-an-epic.md`).
 
 ### Who waits, and how the merge is heard
@@ -6104,10 +6152,10 @@ ever emits events for a **Binding's own** resource. The chain is therefore:
    since it started A: A's outcome wakes it, and only now does it call
    `start_issues` for B, which the Factory accepts because A's pull request
    Binding says `merged`;
-4. B's worker fetches, cuts `issue/<n>` from the updated `origin/main`, and
+4. B's worker fetches, cuts `issue/<n>` from the updated base branch, and
    works.
 
-So the **blocker's** worker waits with `wait { "for": ["github_state"] }` for
+So the **blocker's** worker waits for
 its own pull request's `merged` event, and the **orchestrator** waits with
 `wait { "for": ["child_finished"] }` for that Subagent to finish. A waiting
 Agent uses no tokens, no Provider slot and (after the idle grace) no Container.
@@ -6251,7 +6299,7 @@ unclosed fence is **not a command** — nothing is started.
 
 | The comment | What the Factory does |
 | --- | --- |
-| a command on an issue of a Project with **no Binding**, from an allowlisted user | starts a Session through `Factory.launch` — the Project's defaults, the named Workflow, the instructions as the prompt, Final approval still the Operator's — and binds the Session's **first Slot** to the issue (`worker` for `one-shot`, `planned-one-shot` and `epic-issue`; `orchestrator` for `multi-task`; `planner` for `planner`) |
+| a command on an issue of a Project with **no Binding**, from an allowlisted user | starts a Session through `Factory.launch` — the Project's defaults, the named Workflow, the issue and the instructions as the prompt — and binds the Session's **first Slot** to the issue (`worker` for `one-shot`, `planned-one-shot` and `epic-issue`; `orchestrator` for `multi-task`; `planner` for `planner`) |
 | a mention on an issue or pull request that **has a Binding**, from an allowlisted user | passed to the bound Agent as a **human message** (`origin: "github"`): it wakes a waiting Agent, reaches a working one at its next turn boundary and wakes one parked at Final approval — never a second Session, whatever the comment says |
 | a mention on a bound resource, from someone **not** on the Allowlist | ticket 31's untrusted-comment rule, unchanged: the wake marks it `UNTRUSTED` and fences it |
 | a mention from someone not on the Allowlist (or under an **empty** Allowlist) on an unbound resource | never a command: nothing is started, passed on or replied to |

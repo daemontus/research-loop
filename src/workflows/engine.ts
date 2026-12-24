@@ -274,13 +274,16 @@ export async function runWorkflow<D>(
 }
 
 /**
- * The state's legal control tools as this run has them: a tool only an epic
- * run is offered is not named to an Agent whose run has no epic.
+ * The state's legal control tools as this run has them: a tool that is not
+ * offered because the run has no epic or no issue is not named as legal either.
  */
 function legalHere<D>(workflow: WorkflowDefinition<D>, state: AgentState<D>, effects: WorkflowHost): readonly string[] {
-  const epicOnly = new Set(workflow.controlTools.filter((spec) => spec.needs === "epic").map((spec) => spec.name));
-  if (!state.legal.some((name) => epicOnly.has(name)) || effects.epic.graph() !== null) return state.legal;
-  return state.legal.filter((name) => !epicOnly.has(name));
+  return state.legal.filter((name) => {
+    const needs = workflow.controlTools.find((spec) => spec.name === name)?.needs;
+    if (needs === "epic") return effects.epic.graph() !== null;
+    if (needs === "issue") return effects.issue !== null;
+    return true;
+  });
 }
 
 /** True when the handoff is one of the Workflow's review-rejection control tools (ticket 22). */
