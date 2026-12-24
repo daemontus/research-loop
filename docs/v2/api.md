@@ -64,7 +64,7 @@ Responses also carry `Cache-Control: no-store`.
 | 400 | `unknown_provider` | `POST /api/providers` asked for a `catalog` id pi-ai's catalog does not have |
 | 400 | `discovery_failed` | a custom endpoint could not be asked for its model list |
 | 400 | `faux_script_missing`, `faux_script_invalid` | a `faux/...` model needs `PAT_A_MAT_FAUX_SCRIPT`, and the script is missing or malformed |
-| 400 | `invalid_source` | the launch `source` cannot be used: a bad clone URL or branch, a clone that failed, a missing host path, an upload that is not there, a corrupt or unsafe archive |
+| 400 | `invalid_source` | the launch `source` cannot be used: a bad clone URL or branch, a clone that was refused, a missing host path, an upload that is not there, a corrupt or unsafe archive |
 | 400 | `import_root_denied` | a `host-path` source is outside the Import roots, uses `..`, or resolves outside them through a symlink |
 | 400 | `invalid_import_root` | `PUT /api/settings` named an Import root that is not an absolute path to an existing directory, or listed one twice |
 | 400 | `archive_too_large` | an uploaded archive is over the documented caps (entries, declared content, decompressed size) |
@@ -95,6 +95,7 @@ Responses also carry `Cache-Control: no-store`.
 | 413 | `payload_too_large` | the body is over 1 MiB (or over 32 MiB on `POST /api/uploads`) |
 | 500 | `container_runtime_unavailable` | the default Environment image could not be prepared |
 | 500 | `internal_error` | anything else; the message says what |
+| 502 | `source_unavailable` | a launch whose clone failed for the network, the server or its timeout; nothing is left behind, and the same launch may work later |
 | 502 | `skill_install_failed` | the `skills` CLI failed or timed out, reported no installed skill or several, or reported an install path outside its working directory (ticket 10) |
 | 503 | `skills_cli_unavailable` | there is no `skills` CLI and no `npx` on the PATH, or `PAT_A_MAT_SKILLS_CLI` names a file that does not exist (ticket 10) |
 
@@ -272,7 +273,9 @@ the Agents use it.
   is stopped after 20 minutes; the launch request answers when it is done, and
   the daemon serves everything else meanwhile. A URL that starts with `-` or names a git remote
   helper (`ext::…`) is refused: a helper runs a command. A bad URL, a missing
-  branch or a failed clone is `400 invalid_source`.
+  branch or a repository that refuses the clone is `400 invalid_source`; a clone
+  that the network or the server failed (no connection, a 5xx or 429, the timeout)
+  is `502 source_unavailable`, and the same launch may work later.
 - **`host-path`** — a copy of the host directory `path`, which must be inside
   one of the **Import roots** from the settings (`GET /api/settings`). The
   path must be absolute and hold no `..` component; it is compared with the
@@ -6444,7 +6447,8 @@ of the same one changes nothing.
 
 - **a restart takes it up again**, after the recovery of the Sessions;
 - **an error that may pass** (GitHub does not answer, answers 5xx or is
-  rate-limited; the Container runtime fails) is tried again after 30 s, 1, 2, 5,
+  rate-limited; the clone fails for the network, the server or its timeout; the
+  disk guard refuses launches; the Container runtime fails) is tried again after 30 s, 1, 2, 5,
   10, 20 and 30 minutes (`MENTION_RETRY_DELAYS_MS`), and then it has `failed`;
 - **the Session it started is stored with it**, in the same write that creates
   the Session: another try finds it and goes on with the Binding, so one mention

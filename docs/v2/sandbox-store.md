@@ -73,7 +73,7 @@ differs. A source that cannot be used throws and **leaves no store behind**
 | Source | What it does | Refusals |
 | --- | --- | --- |
 | `empty` | an empty base Layer | — |
-| `clone { url, branch? }` | `git clone` into the Layer; keeps `.git` | `invalid_source` for a bad URL/branch, a remote-helper URL, a failed clone, a clone over `CLONE_TIMEOUT_MS` (20 min) |
+| `clone { url, branch? }` | `git clone` into the Layer; keeps `.git` | `invalid_source` for a bad URL/branch, a remote-helper URL, a clone that was refused; `source_unavailable` for one the network or the server failed, or over `CLONE_TIMEOUT_MS` (20 min) |
 | `host-path { path }` | copies a host directory | `import_root_denied`, `invalid_source`, `unsupported_entry` |
 | `archive { file }` | extracts a tar (or tar.gz) | `invalid_source`, `unsupported_entry`, `archive_too_large` |
 

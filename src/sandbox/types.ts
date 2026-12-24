@@ -77,6 +77,8 @@ export type SandboxErrorCode =
   | "already_exists"
   /** The source cannot be used: a bad URL, branch, missing path, corrupt archive. */
   | "invalid_source"
+  /** A clone the network or the server failed, or that was stopped: the same one may work later. */
+  | "source_unavailable"
   /** A host path (or a symlink inside one) is outside the configured Import roots. */
   | "import_root_denied"
   /** An archive is over the documented size, entry or content cap. */

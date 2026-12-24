@@ -93,9 +93,12 @@ function labelOf(event: { owner: string; repo: string; number: number }): string
   return `${event.owner}/${event.repo}#${String(event.number)}`;
 }
 
+/** The refusals of a launch that say nothing about the launch itself. */
+const PASSING_REFUSALS: readonly string[] = ["shutting_down", "disk_guard_active"];
+
 function isPassing(error: unknown): boolean {
   if (error instanceof PassingError || isTransientGitHubError(error)) return true;
-  return error instanceof FactoryError && (error.status >= 500 || error.code === "shutting_down");
+  return error instanceof FactoryError && (error.status >= 500 || PASSING_REFUSALS.includes(error.code));
 }
 
 /** The Binding event an untrusted mention on a bound resource is delivered as. */
