@@ -617,7 +617,9 @@ test("a crash with Overlay and Review views mounted leaves no stale mount: the n
   assert.ok(interruptedBash !== undefined);
   assert.match(textOf(interruptedBash), /^Interrupted:/);
   assert.equal(toolResults(reviewer, "accept_result").length, 1);
-  assert.equal(processRunning("slee[p] 46"), false, "the interrupted command is gone");
+  // The command itself: the dead daemon's `podman exec` client, which has the
+  // command in its arguments, may take seconds to notice that it is over.
+  assert.equal(processRunning("^slee[p] 46"), false, "the interrupted command is gone");
 
   // The resumed Session completed on the worker's Checkpoint: the Sandbox is
   // one flattened Layer with the worker's work, not the reviewer's discarded
