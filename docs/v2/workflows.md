@@ -200,7 +200,7 @@ const tools: readonly ControlToolSpec[] = [
   the model can call a legal tool on its own.
 - A turn that ends **without** any control tool is not an error: the Factory
   sends a nudge (`nudgeMessage`, purpose `nudge`) naming the state and the
-  legal tools, and pauses the Session (`agent_stuck`) after `MAX_NUDGES` (3) nudges in a row without any work in between; a Subagent fails to its parent instead.
+  legal tools, and pauses the Session (`agent_stuck`) after `MAX_NUDGES` (3) nudges in a row without any work in between; a Subagent fails to its parent instead, unless it delivers the Session's own issue.
 
 ### What the Agent is told
 

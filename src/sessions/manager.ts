@@ -647,6 +647,10 @@ export class Factory {
         bindings: this.#bindings,
         launch: (request, origin) => this.launch(request, origin),
         abort: (sessionId) => this.abort(sessionId),
+        issueBound: (sessionId) => {
+          const running = this.#running.get(sessionId);
+          if (running !== undefined) this.#subagents.issueToDeliverer(running);
+        },
         sendMessage: (sessionId, agent, text) => this.sendHumanMessage(sessionId, agent, text, { origin: "github" }).id,
         log: this.#log,
       },

@@ -2692,6 +2692,33 @@ export class FactoryStore {
     return this.getBinding(id);
   }
 
+  /**
+   * Give a Binding to another Agent of its Session, with the messages from GitHub
+   * the first one was not told yet. A message of the Operator's stays with the
+   * Agent it was sent to.
+   */
+  handOverBinding(id: string, agent: string): void {
+    this.transaction(() => {
+      const binding = this.getBinding(id);
+      if (binding === null || binding.agent === agent) return;
+      this.#db
+        .prepare("UPDATE bindings SET agent = ?, updated_at = ? WHERE id = ?")
+        .run(agent, new Date().toISOString(), id);
+      this.#db
+        .prepare(
+          `UPDATE OR IGNORE wait_wakes SET agent_slot = ?
+           WHERE session_id = ? AND agent_slot = ? AND delivered_at IS NULL AND kind LIKE 'github\\_%' ESCAPE '\\'`,
+        )
+        .run(agent, binding.sessionId, binding.agent);
+      this.#db
+        .prepare(
+          `UPDATE human_messages SET slot = ?
+           WHERE session_id = ? AND slot = ? AND delivered_at IS NULL AND origin = 'github'`,
+        )
+        .run(agent, binding.sessionId, binding.agent);
+    });
+  }
+
   // -- What the GitHub poller has read ---------------------------------------
 
   #cursor<T>(sql: string, key: string): T | null {

@@ -10,7 +10,14 @@ import { BindingService, sameResource } from "../github/bindings.ts";
 import { ProjectsService } from "../projects/service.ts";
 import { conflictEntries, renderConflictReport } from "../sandbox/conflicts.ts";
 import { sandboxStoreRoot } from "../sandbox/store.ts";
-import type { AgentStatus, ResolvedSlotBinding, SessionLimits, SessionStatus, Subagent } from "../schema.ts";
+import {
+  type AgentStatus,
+  DEFAULT_GITHUB_HOST,
+  type ResolvedSlotBinding,
+  type SessionLimits,
+  type SessionStatus,
+  type Subagent,
+} from "../schema.ts";
 import { SecretsService } from "../secrets/service.ts";
 import { SkillsService } from "../skills/service.ts";
 import { type PhaseRequest, type WorkflowEngineHost, effectiveSlot, runWorkflow } from "../workflows/engine.ts";
@@ -630,6 +637,31 @@ export class Subagents {
     return [...running.background.values()].filter((batch) => batch.parent === scope.id).flatMap((batch) => batch.ids);
   }
 
+  /**
+   * Make an Agent the one that answers for the issue a run stands for: while a
+   * Subagent delivers it, the orchestrator has no phase, and nothing written on
+   * the issue would be read.
+   */
+  #giveIssueTo(running: RunningSession, scope: RunScope, agentKey: string): void {
+    const issue = scope.issue;
+    if (issue === null) return;
+    const binding = this.#store.getBindingByResource(DEFAULT_GITHUB_HOST, issue.owner, issue.repo, "issue", issue.number);
+    if (binding === null || binding.sessionId !== running.id || binding.agent === agentKey) return;
+    if (this.#store.getBindingForAgent(running.id, agentKey, "issue") !== null) return;
+    this.#store.handOverBinding(binding.id, agentKey);
+    this.#log(`session ${running.id}: the Binding ${binding.id} to ${binding.url} is now the ${agentKey}'s`);
+  }
+
+  /** Give the Session's issue to the Subagent that delivers it now, if one does: its Binding may be younger. */
+  issueToDeliverer(running: RunningSession): void {
+    for (const scope of running.scopes.values()) {
+      const record = running.subagents.find((entry) => entry.id === scope.id);
+      if (!scope.delivers || record === undefined || isTerminalStatus(record.status)) continue;
+      const worker = scope.workflow.slots.find((slot) => slot.role === "worker");
+      if (worker !== undefined) this.#giveIssueTo(running, scope, agentKeyOf(scope.id, worker.id));
+    }
+  }
+
   #outcomeOf(sessionId: string, record: Subagent): SubagentOutcome {
     return outcomeOfSubagent(
       record,
@@ -669,6 +701,15 @@ export class Subagents {
       );
     }
     const id = this.#subagentIdOf(parentScope, request);
+    const delivers =
+      parentScope.issue !== null && request.issue !== undefined && request.issue.url === parentScope.issue.url;
+    // The issue goes back to the Agent a Session started for it is bound as.
+    const parentSlot = parentScope.workflow.slots[0]?.id;
+    const giveIssueBack = (): void => {
+      if (delivers && parentSlot !== undefined) {
+        this.#giveIssueTo(running, parentScope, agentKeyOf(parentScope.id, parentSlot));
+      }
+    };
     const existing = running.subagents.find((entry) => entry.id === id);
     if (existing !== undefined) {
       const terminal = existing.status === "completed" || existing.status === "failed" || existing.status === "aborted";
@@ -681,7 +722,7 @@ export class Subagents {
       // asked, and the Integration is idempotent.
       const integrationLost =
         existing.status === "completed" && existing.integration === "none" && existing.checkpoints.length > 0;
-      if (terminal && !integrationLost) return;
+      if (terminal && !integrationLost) return giveIssueBack();
     }
     const brief = request.brief;
     const tierName = request.tier === undefined || request.tier === "" ? null : request.tier;
@@ -780,6 +821,7 @@ export class Subagents {
       return;
     }
     const scope = newRunScope(id, childWorkflow, slots, childWorkflow.initialData(), brief, request.issue ?? null);
+    scope.delivers = delivers;
     running.scopes.set(id, scope);
     const effects = this.#host.scopeEffects(running, scope);
     // The child Workflow's Slots as this Session's options select them (ticket
@@ -823,6 +865,7 @@ export class Subagents {
         }),
       );
     }
+    this.issueToDeliverer(running);
     const host: WorkflowEngineHost<unknown> = {
       prompt: brief,
       // A Subagent's own reviewer acceptance completes it: the Final approval
@@ -909,5 +952,6 @@ export class Subagents {
       this.#store.setAgentStatus(sessionId, agent.slot, agentStatus);
       this.#host.setAgentIdle(running, agent, true);
     }
+    giveIssueBack();
   }
 }

@@ -80,6 +80,8 @@ export interface MentionHost {
   /** Launch the Session of one mention. `origin.mentionKey` is stored with the Session, in one write. */
   launch: (request: LaunchSessionRequest, origin: IssueOrigin & { mentionKey: string }) => Promise<Session>;
   abort: (sessionId: string) => Promise<unknown>;
+  /** The Session's issue has its Binding: a Subagent that delivers it already takes it over. */
+  issueBound: (sessionId: string) => void;
   /** Pass a text to an Agent as a human message; the answer is the message's id. */
   sendMessage: (sessionId: string, agent: string, text: string) => string;
   log: (line: string) => void;
@@ -568,6 +570,7 @@ export class MentionHandler implements MentionSink {
       if (outcome.transient) throw new PassingError(outcome.message);
       throw new Error(outcome.message);
     }
+    this.#host.issueBound(sessionId);
     await this.#settle(
       event,
       "started",

@@ -10,7 +10,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
 
-import { FactoryStore, MIGRATIONS, SCHEMA_VERSION } from "../src/daemon/store.ts";
+import { type BindingRow, FactoryStore, MIGRATIONS, SCHEMA_VERSION } from "../src/daemon/store.ts";
 import { BindingService } from "../src/github/bindings.ts";
 import { newRepositoryCursor, type BindingCursor } from "../src/github/diff.ts";
 import type { WatchTarget } from "../src/github/event-source.ts";
@@ -129,6 +129,32 @@ test("a mention whose message was never read is unsettled again when its Session
   assert.match(store.getMention("comment:1")?.detail ?? "", /ses_a was over before its Agent read this/);
   assert.equal(store.getMention("comment:2")?.action, "routed");
   assert.equal(store.getMention("comment:3")?.action, "routed");
+});
+
+test("an issue Binding is handed to another Agent with what the first one was not told yet, and back", (t) => {
+  const store = openStore(t);
+  bind(store, "b1", "ses_a");
+  const wake = (id: string, kind: string, slot: string): void => {
+    store.createWaitWake({ id, sessionId: "ses_a", slot, kind, ref: id, waitId: null, text: id, createdAt: "2026-01-01T00:00:00.000Z" });
+  };
+  const first = store.listBindings()[0] as BindingRow;
+  const owed = (slot: string): string[] => [
+    ...store.pendingWaitWakes("ses_a", slot).map((row) => row.id),
+    ...store.pendingHumanMessages("ses_a").filter((row) => row.slot === slot).map((row) => row.origin),
+  ];
+  wake("w1", "github_comment", first.agent);
+  wake("w2", "child_finished", first.agent);
+  store.createHumanMessage({ sessionId: "ses_a", slot: first.agent, text: "from GitHub", origin: "github" });
+  store.createHumanMessage({ sessionId: "ses_a", slot: first.agent, text: "from the Operator", origin: "operator" });
+
+  store.handOverBinding("b1", "sa-1.worker");
+  assert.equal(store.getBinding("b1")?.agent, "sa-1.worker");
+  assert.deepEqual(owed("sa-1.worker"), ["w1", "github"]);
+  assert.deepEqual(owed(first.agent), ["w2", "operator"]);
+  store.handOverBinding("b1", "sa-1.worker");
+  store.handOverBinding("b1", first.agent);
+  assert.deepEqual(owed(first.agent), ["w1", "w2", "github", "operator"]);
+  assert.deepEqual(owed("sa-1.worker"), []);
 });
 
 test("a transaction that fails leaves nothing, a nested one included", (t) => {

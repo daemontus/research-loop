@@ -5360,7 +5360,11 @@ records the issue as `Session.issue`:
 
 This holds for `one-shot`, `planned-one-shot` and `epic-issue`. A `multi-task`
 Session starts one `epic-issue` Subagent over its accepted work, which does the
-same; a delivery that fails goes back to the orchestrator. `issue` stays `null`,
+same. While it runs, the Binding to the issue is that Subagent's worker's: what is
+written there, and what the orchestrator was not told yet, reaches the worker. An
+Agent of the delivery that is stuck pauses the Session (`agent_stuck`), as the
+Session's own Agents do; a delivery that fails for another reason goes back to the
+orchestrator, and so does the Binding. `issue` stays `null`,
 and the Session ends with Final approval as any other, for the `planner`, for an
 epic run, without a Git identity, and when the Sandbox is not a clone of the
 issue's repository. A clone that is on no branch, with no base branch named, is
@@ -6379,7 +6383,7 @@ unclosed fence is **not a command** — nothing is started.
 
 | The comment | What the Factory does |
 | --- | --- |
-| a command on an issue of a Project with **no Binding**, from an allowlisted user | starts a Session through `Factory.launch` — the Project's defaults, the named Workflow, the issue and the instructions as the prompt — and binds the Session's **first Slot** to the issue (`worker` for `one-shot`, `planned-one-shot` and `epic-issue`; `orchestrator` for `multi-task`; `planner` for `planner`) |
+| a command on an issue of a Project with **no Binding**, from an allowlisted user | starts a Session through `Factory.launch` — the Project's defaults, the named Workflow, the issue and the instructions as the prompt — and binds the Session's **first Slot** to the issue (`worker` for `one-shot`, `planned-one-shot` and `epic-issue`; `orchestrator` for `multi-task`, and the worker of its delivering Subagent while there is one; `planner` for `planner`) |
 | a mention on an issue or pull request that **has a Binding**, from an allowlisted user | passed to the bound Agent as a **human message** (`origin: "github"`): it wakes a waiting Agent, reaches a working one at its next turn boundary and wakes one parked at Final approval — never a second Session, whatever the comment says |
 | a mention on a bound resource, from someone **not** on the Allowlist | ticket 31's untrusted-comment rule, unchanged: the wake marks it `UNTRUSTED` and fences it |
 | a mention from someone not on the Allowlist (or under an **empty** Allowlist) on an unbound resource | never a command: nothing is started, passed on or replied to |

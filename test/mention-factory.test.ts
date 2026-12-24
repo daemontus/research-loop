@@ -1119,6 +1119,93 @@ test("a command passed to an Agent that never took another turn starts a new Ses
   assert.equal(h.sessions().length, 2);
 });
 
+/** A multi-task Session a mention started, whose accepted result its Subagent `sa-1` delivers. */
+async function startDelivery(h: Harness, script: string, delivering: unknown[]): Promise<string> {
+  h.setScript(
+    writeScript(h.dir, script, {
+      agents: {
+        orchestrator: [{ toolCalls: [{ name: "submit_result", arguments: { summary: "done", report: "All of it." } }] }],
+        reviewer: [{ toolCalls: [{ name: "accept_result", arguments: { feedback: "accepted", verification: [] } }] }],
+        "sa-1.worker": delivering,
+      },
+    }),
+  );
+  emit(h, { commentId: 1500, owner: "example", repo: "project", number: 12, actor: "octocat", body: '@pat-a-mat-bot multi-task "Add the test"' });
+  return (await waitForSession(h, "the multi-task Session")).id;
+}
+
+test("while a Subagent delivers a multi-task Session's issue, what is written on the issue reaches that Subagent", async (t) => {
+  const h = await harness(t);
+  const wait = { toolCalls: [{ name: "wait", arguments: { for: ["human_message"] } }] };
+  const sessionId = await startDelivery(h, "faux-deliver-route.json", [
+    { toolCalls: [{ name: "submit_result", arguments: { summary: "s", report: "r" } }] },
+    wait,
+    wait,
+    wait,
+  ]);
+  const deliverer = "sa-1.worker";
+  await waitFor(
+    "the delivering Agent to wait",
+    async () => (h.store.getAgent(sessionId, deliverer)?.status === "waiting" ? true : null),
+    { timeoutMs: 60_000, intervalMs: 20 },
+  );
+  emit(h, { commentId: 1501, owner: "example", repo: "project", number: 12, actor: "octocat", body: "@pat-a-mat-bot also update the changelog" });
+  const heard = (pattern: RegExp): Promise<true> =>
+    waitFor(
+      `the delivering Agent to be told ${String(pattern)}`,
+      async () => (h.transcript(sessionId, deliverer).some((entry) => pattern.test(textOf(entry))) ? true : null),
+      { timeoutMs: 30_000, intervalMs: 20 },
+    );
+  await heard(/also update the changelog/);
+
+  const binding = h.store.getBindingByResource("github.com", "example", "project", "issue", 12);
+  assert.equal(binding?.agent, deliverer);
+  h.events.emit(
+    githubEvent({
+      kind: "comment",
+      id: "comment:1502",
+      bindingId: binding?.id as string,
+      sessionId,
+      agent: deliverer,
+      url: `${ISSUE_URL}#issuecomment-1502`,
+      actor: "octocat",
+      body: "And the readme.",
+    }),
+  );
+  await heard(/And the readme/);
+  assert.deepEqual(h.factory.humanMessages(sessionId, "orchestrator"), []);
+  assert.equal(h.sessions().length, 1);
+});
+
+test("a delivery whose Agent is stuck pauses the Session for the Operator, and goes on after the resume", async (t) => {
+  const h = await harness(t);
+  const idle = { text: "Hm." };
+  const sessionId = await startDelivery(h, "faux-deliver-stuck.json", [
+    idle,
+    idle,
+    idle,
+    idle,
+    { toolCalls: [{ name: "submit_result", arguments: { summary: "s", report: "r" } }] },
+    { toolCalls: [{ name: "wait", arguments: { for: ["human_message"] } }] },
+  ]);
+  const paused = await waitFor(
+    "the Session to be paused",
+    async () => {
+      const row = h.store.getSession(sessionId);
+      return row?.paused === true ? row : null;
+    },
+    { timeoutMs: 60_000, intervalMs: 20 },
+  );
+  assert.equal(paused.pauseReason, "agent_stuck");
+  h.factory.resume(sessionId);
+  await waitFor(
+    "the same delivery to get to its pull request",
+    async () => (h.store.getAgent(sessionId, "sa-1.worker")?.status === "waiting" ? true : null),
+    { timeoutMs: 30_000, intervalMs: 20 },
+  );
+  assert.deepEqual(h.factory.getSession(sessionId).subagents.map((entry) => entry.id), ["sa-1"]);
+});
+
 test("a refused launch leaves no Session, no Binding and no Sandbox, and the refusal is logged and replied to", async (t) => {
   // The Project names no model, so the mention's launch is refused: the
   // Project's defaults are validated by `Factory.launch` itself.

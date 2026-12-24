@@ -89,6 +89,12 @@ export interface RunScope {
   workflow: RegisteredWorkflow;
   /** The GitHub issue this run delivers as one pull request; null for every other run. */
   issue: SessionIssue | null;
+  /**
+   * True for a Subagent that delivers its parent run's own issue. The parent
+   * cannot do better than the Operator about it, so an Agent of it that is stuck
+   * pauses the Session: failing would open a second pull request.
+   */
+  delivers: boolean;
   /** What each of this run's Slots runs with. */
   slots: Map<string, RunningSlot>;
   /** Each Slot's Agent of this run, by Slot id. */
@@ -185,6 +191,8 @@ export interface PhaseSpec {
   agent: AgentRun;
   /** The Subagent the phase belongs to, or null for the Session's own Workflow run (ticket 20). */
   scopeId: string | null;
+  /** `RunScope.delivers` of the phase's run. */
+  delivers: boolean;
   /** The Session status the phase runs in (also the Workflow's state name). */
   status: string;
   /** The control tools the Agent may call in this phase. */
@@ -291,6 +299,7 @@ export function newRunScope(
     data,
     prompt,
     issue,
+    delivers: false,
     replayedHandoff: false,
     lastAgent: null,
   };

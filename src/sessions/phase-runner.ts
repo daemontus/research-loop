@@ -185,6 +185,7 @@ export class PhaseRunner {
     const spec: PhaseSpec = {
       agent,
       scopeId: scope.id,
+      delivers: scope.delivers,
       status: request.state,
       legal: request.legal,
       purpose: request.purpose,
@@ -647,8 +648,9 @@ export class PhaseRunner {
               : null;
         if (stuck !== null) {
           // A Subagent's parent decides what to do about it; the Session's own
-          // Agents have nobody above them but the Operator.
-          if (spec.scopeId !== null) throw new Error(stuck);
+          // Agents, and those that deliver its issue, have nobody above them
+          // but the Operator.
+          if (spec.scopeId !== null && !spec.delivers) throw new Error(stuck);
           await this.#pauseUntilResumed(running, agent, "agent_stuck", stuck);
           nudgesFrom = agent.entries.length;
           requests = 0;
