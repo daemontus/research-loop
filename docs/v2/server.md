@@ -63,7 +63,8 @@ Without the last one the service stops when you log out. Look at it with
 `systemctl --user status pat-a-mat` and `journalctl --user -u pat-a-mat -f`.
 
 After an update of the code: `npm ci && npm run build && systemctl --user restart pat-a-mat`.
-Sessions survive the restart and carry on where they were.
+Sessions survive the restart and carry on where they were. Running
+`install-service` again also updates the service file.
 
 ## 4. The Dashboard from your own machine
 
@@ -82,9 +83,22 @@ connection is plain HTTP and the token gives full control: never put it on the i
 ## 5. First run
 
 The setup flow checks the host, adds a Provider and builds the `default` Environment. Its image
-has `git` and `gh`. A project in another language needs an Environment with its toolchain: for
-Rust, add a Dockerfile under **Environments** and list `/usr/local/cargo/registry` and the
-project's `target` directory as Cache paths.
+has `git` and `gh`. A project in another language needs an Environment with its toolchain. For
+Rust, add one under **Environments** with this Dockerfile and the Cache path `/sandbox/target`,
+and choose it in the Project:
+
+```dockerfile
+FROM docker.io/library/rust:1-slim
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends git gh ca-certificates pkg-config \
+ && rm -rf /var/lib/apt/lists/*
+RUN rustup component add clippy rustfmt
+ENV CARGO_HOME=/scratch/cargo
+```
+
+`CARGO_HOME` in `/scratch` keeps an Agent's downloaded crates when its idle Container stops. A
+Cache path keeps the build output out of the Sandbox, and later Agents start from what accepted
+work built.
 
 Then, for GitHub, [`github-setup.md`](github-setup.md): the bot account, its token, the Git
 identity and the Project.

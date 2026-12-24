@@ -110,12 +110,16 @@ test("the Dashboard creates, builds and edits an Environment and launches a Sess
 
   // Edit the description and save it.
   await page.getByTestId("environment-description").fill(`${DESCRIPTION} Edited in the browser.`);
+  await page.getByTestId("environment-limit-memoryMb").fill("2048");
+  await page.getByTestId("environment-limit-cpus").fill("1.5");
   await page.getByTestId("save-environment").click();
   await page.getByTestId("environment-notice").waitFor({ timeout: 60_000 });
   const edited = (await getJson(`${daemon.url}/api/environments/browser`, daemon.token)).body as {
     description: string;
     built: boolean;
+    limits: unknown;
   };
+  assert.deepEqual(edited.limits, { memoryMb: 2048, cpus: 1.5, pids: null });
   assert.equal(edited.description, `${DESCRIPTION} Edited in the browser.`);
   assert.equal(edited.built, true, "editing the description does not need a rebuild");
 

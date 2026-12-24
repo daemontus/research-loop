@@ -5,8 +5,10 @@ import {
   createEnvironment,
   deleteEnvironment,
   errorText,
+  fetchDefaultLimits,
   fetchEnvironments,
   updateEnvironment,
+  type ContainerLimits,
   type Environment,
 } from "../api.ts";
 import { timeLabel } from "../format.ts";
@@ -25,7 +27,15 @@ interface Draft {
   description: string;
   cachePaths: string;
   nestedPodman: boolean;
+  /** As typed: empty is the Factory's default, 0 is no limit. */
+  limits: Record<keyof ContainerLimits, string>;
 }
+
+const LIMIT_FIELDS: ReadonlyArray<{ key: keyof ContainerLimits; label: string }> = [
+  { key: "memoryMb", label: "Memory (MiB)" },
+  { key: "cpus", label: "CPUs" },
+  { key: "pids", label: "Processes and threads" },
+];
 
 const EMPTY_DRAFT: Draft = {
   id: null,
@@ -35,6 +45,7 @@ const EMPTY_DRAFT: Draft = {
   description: "",
   cachePaths: "",
   nestedPodman: false,
+  limits: { memoryMb: "", cpus: "", pids: "" },
 };
 
 function draftOf(environment: Environment): Draft {
@@ -46,7 +57,20 @@ function draftOf(environment: Environment): Draft {
     description: environment.description,
     cachePaths: environment.cachePaths.join("\n"),
     nestedPodman: environment.nestedPodman,
+    limits: {
+      memoryMb: String(environment.limits.memoryMb ?? ""),
+      cpus: String(environment.limits.cpus ?? ""),
+      pids: String(environment.limits.pids ?? ""),
+    },
   };
+}
+
+function limitsOf(draft: Draft): ContainerLimits {
+  const read = (key: keyof ContainerLimits): number | null => {
+    const text = draft.limits[key].trim();
+    return text === "" ? null : Number(text);
+  };
+  return { memoryMb: read("memoryMb"), cpus: read("cpus"), pids: read("pids") };
 }
 
 function cachePathsOf(draft: Draft): string[] {
@@ -64,6 +88,7 @@ function cachePathsOf(draft: Draft): string[] {
 export function EnvironmentsView({ token }: Props): JSX.Element {
   const [environments, setEnvironments] = useState<Environment[] | null>(null);
   const [draft, setDraft] = useState<Draft>(EMPTY_DRAFT);
+  const [defaults, setDefaults] = useState<ContainerLimits | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [buildLog, setBuildLog] = useState<string>("");
@@ -92,6 +117,13 @@ export function EnvironmentsView({ token }: Props): JSX.Element {
     load(controller.signal);
     return () => controller.abort();
   }, [load]);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    // Only the placeholders need it: the list's own request reports a failure.
+    fetchDefaultLimits(token, controller.signal).then(setDefaults, () => {});
+    return () => controller.abort();
+  }, [token]);
 
   const selected = draft.id === null ? null : (environments ?? []).find((entry) => entry.id === draft.id) ?? null;
 
@@ -137,6 +169,7 @@ export function EnvironmentsView({ token }: Props): JSX.Element {
         description: draft.description,
         cachePaths: cachePathsOf(draft),
         nestedPodman: draft.nestedPodman,
+        limits: limitsOf(draft),
       };
       const request =
         draft.id === null
@@ -318,6 +351,27 @@ export function EnvironmentsView({ token }: Props): JSX.Element {
             />{" "}
             Nested rootless Podman (off by default)
           </label>
+          <fieldset className="secret-grants">
+            <legend>Limits of each Container</legend>
+            <p className="muted">
+              Empty is the default for this host, 0 is no limit. Several Agents run at once, each in its own Container.
+            </p>
+            {LIMIT_FIELDS.map(({ key, label }) => (
+              <div key={key}>
+                <label htmlFor={`environment-limit-${key}`}>{label}</label>
+                <input
+                  id={`environment-limit-${key}`}
+                  data-testid={`environment-limit-${key}`}
+                  type="number"
+                  min={0}
+                  step={key === "cpus" ? "any" : 1}
+                  placeholder={defaults === null ? "default" : `default: ${defaults[key] ?? "none"}`}
+                  value={draft.limits[key]}
+                  onChange={(event) => setDraft({ ...draft, limits: { ...draft.limits, [key]: event.target.value } })}
+                />
+              </div>
+            ))}
+          </fieldset>
           <button type="submit" data-testid="save-environment" disabled={busy}>
             {busy ? "Saving…" : draft.id === null ? "Create" : "Save"}
           </button>

@@ -27,9 +27,17 @@ export const HELPERS_DIR_NAME = "helpers";
 /** The login-shell drop-in's file name inside the helper directory. */
 export const HELPERS_PROFILE_FILE = "profile.sh";
 
-/** The login-shell drop-in: a login shell rebuilds `PATH` from `/etc/profile`. */
-export const HELPERS_PROFILE = `# pat-a-mat harness helpers: keep them first on PATH in a login shell.
-export PATH=/usr/local/lib/pat-a-mat/bin:$PATH
+/**
+ * The login-shell drop-in. `/etc/profile` replaces `PATH`, and with it what the
+ * image set (`/usr/local/cargo/bin` in the Rust images, `/usr/local/go/bin` in
+ * the Go ones). The shell's first environment still holds that value.
+ */
+export const HELPERS_PROFILE = `# pat-a-mat: the harness helpers first, then the PATH of the image, then the login shell's own.
+pat_a_mat_path=$(tr '\\0' '\\n' 2>/dev/null </proc/$$/environ | while IFS= read -r entry; do
+  case $entry in PATH=*) printf %s "\${entry#PATH=}:"; break ;; esac
+done)
+export PATH="/usr/local/lib/pat-a-mat/bin:$pat_a_mat_path$PATH"
+unset pat_a_mat_path
 `;
 
 /** Where the `rg` binary ships inside the `@vscode/ripgrep-<platform>-<arch>` package. */

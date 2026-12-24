@@ -20,6 +20,7 @@ import type {
   CreateGitIdentityRequest,
   CreateProjectRequest,
   CreateProviderRequest,
+  ContainerLimits,
   Environment,
   GitHazardReport,
   GitHubStatusResponse,
@@ -301,6 +302,16 @@ export async function fetchEnvironments(token: string, signal?: AbortSignal): Pr
     signal === undefined ? {} : { signal },
   );
   return body.environments;
+}
+
+/** What a Container gets where its Environment sets no limit; null is no limit. */
+export async function fetchDefaultLimits(token: string, signal?: AbortSignal): Promise<ContainerLimits> {
+  const body = await request<{ defaultLimits: ContainerLimits }>(
+    token,
+    "/api/environments",
+    signal === undefined ? {} : { signal },
+  );
+  return body.defaultLimits;
 }
 
 /** `POST /api/environments`: create an Environment. */

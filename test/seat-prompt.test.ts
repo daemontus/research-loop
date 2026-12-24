@@ -97,10 +97,12 @@ test("the Waiting section names only what the Agent can wait for, and says that 
     description: "",
     cachePaths: [],
     nestedPodman: false,
+    limits: { memoryMb: 1536, cpus: 1, pids: null },
   } as unknown as Parameters<typeof systemPromptFor>[1];
   const prompt = systemPromptFor("ROLE", environment, [], { seat: seatOf("one-shot", "worker"), watch: false });
   const order = ["ROLE", "## Workspace", "## Control tools", "## Environment", "## Waiting"].map((part) => prompt.indexOf(part));
   assert.ok(order.every((at, index) => at >= 0 && (index === 0 || at > (order[index - 1] as number))), order.join());
+  assert.match(prompt, /at most 1\.5 GB of memory and 1 CPU, .*exit code 137/s);
   assert.equal(prompt.includes("child_finished"), false, "a worker starts no Subagents");
 });
 

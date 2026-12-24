@@ -4,7 +4,7 @@
  *
  * An Environment's agent-facing description (ticket 08) is injected into the
  * system prompt of every Agent of a Session that runs in it, together with the
- * Environment's Cache paths and whether nested Podman is available — an Agent
+ * Environment's Cache paths, its limits and whether nested Podman is available — an Agent
  * that does not know a path is a Cache path will not use it for build output,
  * and one that does not know nested Podman is on will not try it.
  *
@@ -13,6 +13,7 @@
  * heading, only when the Session has any. Every Skill listing in pat-a-mat
  * (agent definitions' default skills, ticket 18) uses this format.
  */
+import { resolveLimits } from "../container/limits.ts";
 import type { Environment } from "../schema.ts";
 import type { SkillListing } from "../skills/skill-files.ts";
 import { controlToolsSection, workspaceSection, type AgentSeat } from "./seat-prompt.ts";
@@ -26,9 +27,21 @@ export function environmentSection(environment: Environment): string {
     lines.push(
       "",
       "Cache paths: put build output there, not elsewhere in the Sandbox. A Cache path lives outside the " +
-        "Sandbox: what you write there is yours while you run, and is discarded when you finish — it is never " +
-        "part of the Sandbox, a Checkpoint or the result.",
+        "Sandbox and is never part of a Checkpoint or the result. It may already hold the build output of earlier " +
+        "accepted work; if that ever looks wrong, clean it and build again.",
       ...environment.cachePaths.map((path) => `- ${path}`),
+    );
+  }
+  const { memoryMb, cpus } = resolveLimits(environment.limits);
+  if (memoryMb !== null || cpus !== null) {
+    const parts = [
+      ...(memoryMb === null ? [] : [`${Number((memoryMb / 1024).toFixed(1))} GB of memory`]),
+      ...(cpus === null ? [] : [`${cpus} CPU${cpus === 1 ? "" : "s"}`]),
+    ];
+    lines.push(
+      "",
+      `Your Container may use at most ${parts.join(" and ")}, whatever the tools in it detect. A program that dies ` +
+        "with signal 9 or exit code 137 most likely ran out of memory: run fewer jobs at once.",
     );
   }
   if (environment.nestedPodman) {

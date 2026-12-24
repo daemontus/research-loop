@@ -1764,7 +1764,7 @@ exec** of its Container, and nowhere else.
 - **Per exec, never in the Container.** The value is added to the environment
   of the one `podman exec` a tool call runs — `Container.exec(argv,
   { env })` — and to nothing else. `podman run`'s own `--env` is still just
-  `HOME=/scratch`, `TERM=dumb` and the helper `PATH`, so `podman inspect`
+  `HOME=/scratch` and `TERM=dumb`, so `podman inspect`
   (`Config.Env`) and `/proc/1/environ` of the Container hold no Secret and no
   grant; a later exec that is granted nothing inherits nothing.
 - **How it is passed.** `podman exec --env NAME` (without `=VALUE`): Podman
