@@ -212,7 +212,8 @@ function forgetItemIds(message: Message): Message {
     const [callId = message.toolCallId, itemId] = message.toolCallId.split("|");
     return itemId === undefined ? message : { ...message, toolCallId: callId };
   }
-  if (message.role !== "assistant" || !message.api.includes("responses")) return message;
+  // `api` is missing in a transcript that something other than the Factory wrote.
+  if (message.role !== "assistant" || message.api?.includes("responses") !== true) return message;
   const content = message.content.map((block) => {
     if (block.type === "toolCall") return { ...block, id: block.id.split("|")[0] ?? block.id };
     if (block.type !== "text") return block;
