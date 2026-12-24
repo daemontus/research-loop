@@ -27,6 +27,12 @@ export function timeLabel(iso: string): string {
   return Number.isNaN(date.getTime()) ? iso : date.toLocaleTimeString();
 }
 
+/** A short local date and time for an ISO timestamp, for what may be days old. */
+export function dateTimeLabel(iso: string): string {
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime()) ? iso : date.toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" });
+}
+
 /** One block of a message's content. */
 interface Block {
   type?: unknown;

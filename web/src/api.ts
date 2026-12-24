@@ -10,6 +10,8 @@ import type {
   AgentDefinition,
   AgentDefinitionListResponse,
   ApiError as ApiErrorBody,
+  Binding,
+  BindingListResponse,
   CatalogProviderSummary,
   Compaction,
   CompactionStrategyListResponse,
@@ -20,13 +22,17 @@ import type {
   CreateProviderRequest,
   Environment,
   GitHazardReport,
+  GitHubStatusResponse,
   GitIdentity,
+  GitIdentityCheck,
   HealthResponse,
   HumanMessage,
   InboxDismissResponse,
   InboxResponse,
   Job,
   LaunchSessionRequest,
+  Mention,
+  MentionListResponse,
   ModelMetadataPatch,
   Notification,
   NotificationListResponse,
@@ -639,6 +645,31 @@ export async function fetchTombstones(token: string, signal?: AbortSignal): Prom
     signal === undefined ? {} : { signal },
   );
   return body.tombstones;
+}
+
+/** `GET /api/github/status`: how reading GitHub goes, per Git identity. */
+export async function fetchGitHubStatus(token: string, signal?: AbortSignal): Promise<GitHubStatusResponse> {
+  return await request<GitHubStatusResponse>(token, "/api/github/status", signal === undefined ? {} : { signal });
+}
+
+/** `GET /api/mentions`: the newest mentions of the bot and what came of each. */
+export async function fetchMentions(token: string, signal?: AbortSignal): Promise<Mention[]> {
+  const body = await request<MentionListResponse>(token, "/api/mentions?limit=100", signal === undefined ? {} : { signal });
+  return body.mentions;
+}
+
+/** `GET /api/bindings`: the pull requests and issues Agents are responsible for. */
+export async function fetchBindings(token: string, signal?: AbortSignal): Promise<Binding[]> {
+  const body = await request<BindingListResponse>(token, "/api/bindings", signal === undefined ? {} : { signal });
+  return body.bindings;
+}
+
+/** `POST /api/git-identities/{id}/check`: ask GitHub whether the identity's token works. */
+export async function checkGitIdentity(token: string, id: string): Promise<GitIdentityCheck> {
+  return await request<GitIdentityCheck>(token, `/api/git-identities/${encodeURIComponent(id)}/check`, {
+    method: "POST",
+    body: "{}",
+  });
 }
 
 /** `GET /api/notices`: the owner notices, newest first. */

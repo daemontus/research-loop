@@ -669,9 +669,6 @@ their schemas.
 
 - **A mention on a pull request that has no Binding**: a command on a pull
   request does nothing (section 6.3); only an issue starts a Session.
-- **A Dashboard page for mentions**: `replyToMentions` is on the Projects
-  page, but there is no page listing the mentions the Factory handled (the
-  daemon log and the stored records have them) and no API route for them.
 - **Webhooks and the GitHub App**: v2 polls the notifications and REST APIs
   every 60 seconds; `EventSource` is the seam a webhook source or a GitHub App
   would implement. There is no webhook route, no App id and no installation
@@ -684,8 +681,8 @@ their schemas.
   itself (`gh pr ready <number>`).
 - **An approval from the bot**: impossibly by GitHub's own rule; your approval
   is the one that counts. **No merge path exists in pat-a-mat at all.**
-- **A Dashboard page for Bindings** and live GitHub events on the WebSocket:
-  `GET /api/bindings` is the read; no `github.*` event kind is published.
+- **Live GitHub events on the WebSocket**: no `github.*` event kind is
+  published, so the Dashboard's GitHub page (`#/github`) has a Reload button.
 - **A `planner` that starts its own epic**: the planner Session ends with its
   issues created; running them is a second launch with `epic`.
 - **An Allowlist entry for bots or teams**: only GitHub user logins are
