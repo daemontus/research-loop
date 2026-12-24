@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type FormEvent, type JSX } fr
 
 import {
   createSecret,
+  errorText,
   fetchSettings,
   saveSettings,
   setSecretValue,
@@ -95,7 +96,7 @@ export function SettingsView({ token, onOpenSetup }: Props): JSX.Element {
         })
         .catch((cause: unknown) => {
           if (signal.aborted) return;
-          setError(cause instanceof Error ? cause.message : String(cause));
+          setError(errorText(cause));
         });
     },
     [applySmtp, token],
@@ -175,7 +176,7 @@ export function SettingsView({ token, onOpenSetup }: Props): JSX.Element {
         })
         .catch((cause: unknown) => {
           setSaved(false);
-          setError(cause instanceof Error ? cause.message : String(cause));
+          setError(errorText(cause));
         })
         .finally(() => setBusy(false));
     },

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState, type JSX } from "react";
 
 import {
   dismissInboxItem,
+  errorText,
   fetchInbox,
   giveFinalApproval,
   type InboxItem,
@@ -72,7 +73,7 @@ export function InboxView({ token, events, onOpenSession, onChanged }: Props): J
         })
         .catch((cause: unknown) => {
           if (signal?.aborted === true) return;
-          setError(cause instanceof Error ? cause.message : String(cause));
+          setError(errorText(cause));
         });
     },
     [token],
@@ -126,7 +127,7 @@ export function InboxView({ token, events, onOpenSession, onChanged }: Props): J
           refresh();
           onChanged?.();
         })
-        .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)))
+        .catch((cause: unknown) => setError(errorText(cause)))
         .finally(() => setBusyId(null));
     },
     [onChanged, refresh, token],
@@ -141,7 +142,7 @@ export function InboxView({ token, events, onOpenSession, onChanged }: Props): J
           refresh();
           onChanged?.();
         })
-        .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)))
+        .catch((cause: unknown) => setError(errorText(cause)))
         .finally(() => setBusyId(null));
     },
     [onChanged, refresh, token],

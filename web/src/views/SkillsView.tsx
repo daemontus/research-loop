@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState, type FormEvent, type JSX } from "reac
 
 import {
   addLocalSkill,
+  errorText,
   fetchSkills,
   installSkillFromRegistry,
   pinSkill,
@@ -42,7 +43,7 @@ export function SkillsView({ token }: Props): JSX.Element {
         })
         .catch((cause: unknown) => {
           if (signal.aborted) return;
-          setError(cause instanceof Error ? cause.message : String(cause));
+          setError(errorText(cause));
         });
     },
     [token],
@@ -63,7 +64,7 @@ export function SkillsView({ token }: Props): JSX.Element {
   );
 
   const failed = useCallback((cause: unknown) => {
-    setError(cause instanceof Error ? cause.message : String(cause));
+    setError(errorText(cause));
   }, []);
 
   const installFromRegistry = useCallback(

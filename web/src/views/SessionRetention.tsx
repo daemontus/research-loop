@@ -3,6 +3,7 @@ import { useCallback, useState, type JSX } from "react";
 import {
   archiveSession,
   deleteSession,
+  errorText,
   fetchSessionHazards,
   purgeSession,
   type GitHazardReport,
@@ -62,7 +63,7 @@ export function SessionRetention({ token, session, onArchived, onRemoved, onErro
           // A Sandbox that cannot be scanned does not block the action; the
           // confirmation says the scan failed rather than claiming it is clean.
           setHazards(null);
-          onError(cause instanceof Error ? cause.message : String(cause));
+          onError(errorText(cause));
         });
     },
     [onError, sessionId, token],
@@ -86,7 +87,7 @@ export function SessionRetention({ token, session, onArchived, onRemoved, onErro
               onRemoved("purge", null);
             });
     run
-      .catch((cause: unknown) => onError(cause instanceof Error ? cause.message : String(cause)))
+      .catch((cause: unknown) => onError(errorText(cause)))
       .finally(() => {
         setBusy(false);
         setPending(null);

@@ -3,13 +3,14 @@ import { useCallback, useEffect, useMemo, useState, type FormEvent, type JSX } f
 import {
   createAgentDefinition,
   deleteAgentDefinition,
+  errorText,
   fetchAgentDefinitions,
   fetchEnvironments,
   fetchSkills,
   resetAgentDefinition,
   updateAgentDefinition,
   type AgentDefinition,
-  type AgentDefinitionInput,
+  type CreateAgentDefinitionRequest,
   type AgentDefinitionProblem,
   type AgentRole,
   type Environment,
@@ -101,7 +102,7 @@ export function AgentsView({ token }: Props): JSX.Element {
         })
         .catch((cause: unknown) => {
           if (signal.aborted) return;
-          setError(cause instanceof Error ? cause.message : String(cause));
+          setError(errorText(cause));
         });
     },
     [token],
@@ -166,7 +167,7 @@ export function AgentsView({ token }: Props): JSX.Element {
       setBusy(true);
       setError(null);
       setNotice(null);
-      const input: AgentDefinitionInput = {
+      const input: CreateAgentDefinitionRequest = {
         name: draft.name.trim(),
         role: draft.role,
         skills: draft.skills,
@@ -184,7 +185,7 @@ export function AgentsView({ token }: Props): JSX.Element {
           setDraft(draftOf(saved));
           reload(`Saved ${saved.id}.`);
         })
-        .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)))
+        .catch((cause: unknown) => setError(errorText(cause)))
         .finally(() => setBusy(false));
     },
     [draft, reload, token],
@@ -201,7 +202,7 @@ export function AgentsView({ token }: Props): JSX.Element {
         setDraft(null);
         reload(`Deleted ${removed}.`);
       })
-      .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)))
+      .catch((cause: unknown) => setError(errorText(cause)))
       .finally(() => setBusy(false));
   }, [draft, reload, token]);
 
@@ -215,7 +216,7 @@ export function AgentsView({ token }: Props): JSX.Element {
         setDraft(draftOf(restored));
         reload(`Reset ${restored.id} to the bundled text.`);
       })
-      .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)))
+      .catch((cause: unknown) => setError(errorText(cause)))
       .finally(() => setBusy(false));
   }, [draft, reload, token]);
 

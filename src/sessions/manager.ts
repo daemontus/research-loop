@@ -4326,24 +4326,27 @@ export class Factory {
     // were checked when it was written and are checked again here, so a Secret
     // or a skill deleted since then is the same `400` any launch would give.
     const project = request.project === undefined ? null : this.#projects.requireForLaunch(request.project);
+    // An `exact` launch is taken as it is: the Session is still in its Project,
+    // and none of the Project's defaults is added to what the launch names.
+    const defaults = request.exact === true ? null : project;
     // The Git identity the Session acts as (ticket 30): the launch's own
     // (`null` meaning none even when the Project names one), else the
     // Project's. Its token Secret is granted to the Session, so its value is on
     // every tool exec and redacted everywhere, and the bundled `github` skill
     // is attached.
-    const identityRef = request.identity !== undefined ? request.identity : (project?.identity ?? null);
+    const identityRef = request.identity !== undefined ? request.identity : (defaults?.identity ?? null);
     const resolvedIdentity = identityRef === null ? null : this.#requireIdentity(identityRef);
     const identity = resolvedIdentity === null ? null : resolvedIdentity.identity;
     // The model: the launch's, else the Project's. Every Slot gets it unless
     // its binding or its Agent definition names one.
-    const model = request.model ?? project?.model ?? null;
+    const model = request.model ?? defaults?.model ?? null;
     if (model === null) {
       throw invalid(
         "the launch names no model: give `model` (`<provider>/<model>`), or launch in a Project that has a default " +
           "model",
       );
     }
-    const workflowName: string = request.workflow ?? (project?.workflow as string | null) ?? ONE_SHOT_WORKFLOW;
+    const workflowName: string = request.workflow ?? (defaults?.workflow as string | null) ?? ONE_SHOT_WORKFLOW;
     const workflow = this.#workflows.get(workflowName);
     if (workflow === null) {
       throw invalid(
@@ -4406,7 +4409,7 @@ export class Factory {
     // and no Sandbox behind. Only the names are kept. A Project's grants come
     // first (the union), then the launch's own, then the identity's token.
     const grantNames = [
-      ...(project?.secrets ?? []),
+      ...(defaults?.secrets ?? []),
       ...(request.secrets ?? []),
       ...(resolvedIdentity === null ? [] : [resolvedIdentity.tokenSecret]),
     ];
@@ -4416,7 +4419,7 @@ export class Factory {
     // that is not a plain email address is `400 invalid_recipient` before
     // anything is created; no Operator address and no list means no email.
     const recipientsInput =
-      request.recipients ?? (project !== null && project.recipients.length > 0 ? project.recipients : undefined);
+      request.recipients ?? (defaults !== null && defaults.recipients.length > 0 ? defaults.recipients : undefined);
     const recipients = normalizeEmailRecipients(recipientsInput, this.#settings.operatorEmail());
 
     // The per-Slot bindings (ticket 18), resolved and validated before anything
@@ -4430,7 +4433,7 @@ export class Factory {
     // itself (per Slot, the launch's binding replaces the Project's whole
     // binding): the two binding sets merged, the Project's underneath.
     const mergedBindings: SlotBindings = {
-      ...(project?.bindings ?? {}),
+      ...(defaults?.bindings ?? {}),
       ...(request.bindings ?? {}),
     };
     // The skills: the union of the Project's, the launch's and each Slot's
@@ -4438,7 +4441,7 @@ export class Factory {
     // with a Git identity.
     const mergedSkills: string[] = [];
     for (const name of [
-      ...(project?.skills ?? []),
+      ...(defaults?.skills ?? []),
       ...(request.skills ?? []),
       ...(resolvedIdentity === null ? [] : [GITHUB_SKILL_NAME]),
     ]) {
@@ -4452,21 +4455,21 @@ export class Factory {
       model,
       bindings: mergedBindings,
       skills: mergedSkills,
-      ...(request.environment === undefined && project?.environment !== null && project?.environment !== undefined
-        ? { environment: project.environment }
+      ...(request.environment === undefined && defaults?.environment !== null && defaults?.environment !== undefined
+        ? { environment: defaults.environment }
         : {}),
     };
-    const options = resolveWorkflowOptions(workflow, { ...(project?.options ?? {}), ...(request.options ?? {}) });
+    const options = resolveWorkflowOptions(workflow, { ...(defaults?.options ?? {}), ...(request.options ?? {}) });
     // The tree limits and the token budget (ticket 22) are checked before
     // anything exists: a value that is not a positive whole number (or null for
     // unlimited) is a `400 invalid_request`, leaving no Session, no Sandbox and
     // no consumed upload behind. A Project's limits apply field by field under
     // the launch's own.
-    const limitsOutcome = resolveSessionLimits({ ...(project?.limits ?? {}), ...(request.limits ?? {}) });
+    const limitsOutcome = resolveSessionLimits({ ...(defaults?.limits ?? {}), ...(request.limits ?? {}) });
     if (!limitsOutcome.ok) throw invalid(limitsOutcome.reason);
     const limits = limitsOutcome.limits;
     const budgetOutcome = resolveTokenBudget(
-      request.tokenBudget !== undefined ? request.tokenBudget : (project?.tokenBudget ?? null),
+      request.tokenBudget !== undefined ? request.tokenBudget : (defaults?.tokenBudget ?? null),
     );
     if (!budgetOutcome.ok) throw invalid(budgetOutcome.reason);
     const tokenBudget = budgetOutcome.tokenBudget;
@@ -4479,9 +4482,9 @@ export class Factory {
     // repository (with its base branch when it names one).
     const source: SandboxSourceSpec | undefined =
       request.source ??
-      (project === null
+      (defaults === null
         ? undefined
-        : { kind: "clone", url: project.repo.url, ...(project.repo.branch === null ? {} : { branch: project.repo.branch }) });
+        : { kind: "clone", url: defaults.repo.url, ...(defaults.repo.branch === null ? {} : { branch: defaults.repo.branch }) });
 
     // An **issue URL as the prompt** (ticket 30): a prompt that is a GitHub
     // issue reference is fetched through the GitHub API client — with the

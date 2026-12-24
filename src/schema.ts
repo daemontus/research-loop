@@ -2012,6 +2012,15 @@ export const LaunchSessionRequest = Type.Object(
       }),
     ),
     project: Type.Optional(ProjectId),
+    exact: Type.Optional(
+      Type.Boolean({
+        description:
+          "take the launch exactly as it is (default false): the Session is in `project`, and none of the Project's " +
+          "defaults — its Secrets and skills included — is added to what the launch names. A field left out then " +
+          "has the default a launch outside any Project gives it. The token Secret of the Session's Git identity " +
+          "is granted either way",
+      }),
+    ),
     identity: Type.Optional(Type.Union([GitIdentityId, Type.Null()])),
     workflow: Type.Optional(WorkflowName),
     bindings: Type.Optional(

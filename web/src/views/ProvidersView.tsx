@@ -6,6 +6,7 @@ import {
   deleteProvider,
   deleteProviderKey,
   discoverModels,
+  errorText,
   fetchCatalog,
   fetchProviders,
   putModelMetadata,
@@ -143,7 +144,7 @@ function ModelRow({
         onError(null);
         setOpen(false);
       })
-      .catch((cause: unknown) => onError(cause instanceof Error ? cause.message : String(cause)))
+      .catch((cause: unknown) => onError(errorText(cause)))
       .finally(() => setBusy(false));
   }, [
     contextWindow,
@@ -167,7 +168,7 @@ function ModelRow({
         onChanged(next);
         onError(null);
       })
-      .catch((cause: unknown) => onError(cause instanceof Error ? cause.message : String(cause)))
+      .catch((cause: unknown) => onError(errorText(cause)))
       .finally(() => setBusy(false));
   }, [model.id, onChanged, onError, provider.id, token]);
 
@@ -332,7 +333,7 @@ function ProviderEditor({
           setKey("");
           onError(null);
         })
-        .catch((cause: unknown) => onError(cause instanceof Error ? cause.message : String(cause)))
+        .catch((cause: unknown) => onError(errorText(cause)))
         .finally(() => setBusy(false));
     },
     [key, onChanged, onError, provider.id, token],
@@ -345,7 +346,7 @@ function ProviderEditor({
         onChanged(next);
         onError(null);
       })
-      .catch((cause: unknown) => onError(cause instanceof Error ? cause.message : String(cause)))
+      .catch((cause: unknown) => onError(errorText(cause)))
       .finally(() => setBusy(false));
   }, [onChanged, onError, provider.id, token]);
 
@@ -380,7 +381,7 @@ function ProviderEditor({
           onChanged(next);
           onError(null);
         })
-        .catch((cause: unknown) => onError(cause instanceof Error ? cause.message : String(cause)))
+        .catch((cause: unknown) => onError(errorText(cause)))
         .finally(() => setBusy(false));
     },
     [
@@ -406,7 +407,7 @@ function ProviderEditor({
         onChanged(next);
         onError(null);
       })
-      .catch((cause: unknown) => onError(cause instanceof Error ? cause.message : String(cause)))
+      .catch((cause: unknown) => onError(errorText(cause)))
       .finally(() => setBusy(false));
   }, [onChanged, onError, provider.id, token]);
 
@@ -606,7 +607,7 @@ export function ProvidersView({ token }: Props): JSX.Element {
         })
         .catch((cause: unknown) => {
           if (signal.aborted) return;
-          setError(cause instanceof Error ? cause.message : String(cause));
+          setError(errorText(cause));
         });
     },
     [token],
@@ -670,7 +671,7 @@ export function ProvidersView({ token }: Props): JSX.Element {
           setDiscover(false);
           setError(null);
         })
-        .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)))
+        .catch((cause: unknown) => setError(errorText(cause)))
         .finally(() => setBusy(false));
     },
     [apiKey, baseUrl, catalogId, customId, customName, discover, kind, models, token],
@@ -685,7 +686,7 @@ export function ProvidersView({ token }: Props): JSX.Element {
           setSelected((current) => (current === id ? null : current));
           setError(null);
         })
-        .catch((cause: unknown) => setError(cause instanceof Error ? cause.message : String(cause)))
+        .catch((cause: unknown) => setError(errorText(cause)))
         .finally(() => setBusy(false));
     },
     [token],

@@ -18,7 +18,7 @@ import { test } from "node:test";
 import { chromium } from "playwright";
 
 import type { Project, Session } from "../src/schema.ts";
-import { completeSetup, getJson, postJson, startDaemonProcess, waitFor } from "./helpers/daemon.ts";
+import { completeSetup, getJson, postJson, putJson, startDaemonProcess, waitFor } from "./helpers/daemon.ts";
 import { makeBareRepo } from "./helpers/github.ts";
 import { sessionOf, writeScript } from "./helpers/session.ts";
 
@@ -102,7 +102,10 @@ test("the Dashboard registers a Git identity (token write-only), edits a Project
   await page.getByTestId("project-reply-to-mentions").check();
   const workerSlot = page.getByTestId("project-slot-worker-definition");
   await workerSlot.waitFor({ timeout: 60_000 });
-  await workerSlot.fill("worker");
+  await waitFor("the Slot's Agent definitions", async () =>
+    (await workerSlot.locator('option[value="worker"]').count()) === 1 ? true : null,
+  );
+  await workerSlot.selectOption("worker");
   await page.getByTestId("save-project").click();
   const projectRow = page.locator('[data-testid="project"][data-project-id="widget-factory"]');
   await projectRow.waitFor({ timeout: 60_000 });
@@ -118,6 +121,28 @@ test("the Dashboard registers a Git identity (token write-only), edits a Project
     /mentions answered/,
     "the Project's row says its mentions are answered",
   );
+
+  // Things the form shows rarely or not at all, set through the API: an edit
+  // of another field must keep every one of them.
+  assert.equal(
+    (await postJson(`${daemon.url}/api/secrets`, daemon.token, { name: "PROJECT_KEY", value: "project-key-0123" })).status,
+    201,
+  );
+  const rich = {
+    secrets: ["PROJECT_KEY"],
+    bindings: {
+      worker: {
+        definition: "worker",
+        compaction: { strategy: "threshold-summary", model: "faux/m1", options: { thresholdPercent: 70 } },
+      },
+    },
+    limits: { maxDepth: 2, maxTotalSpawned: null },
+    tokenBudget: 900_000,
+  };
+  const enriched = await putJson(`${daemon.url}/api/projects/widget-factory`, daemon.token, rich);
+  assert.equal(enriched.status, 200, JSON.stringify(enriched.body));
+  await page.reload({ waitUntil: "domcontentloaded" });
+  await projectRow.waitFor({ timeout: 60_000 });
 
   // Edit it: the form is filled with what was stored, and the name changes.
   await projectRow.getByTestId("edit-project").click();
@@ -144,6 +169,11 @@ test("the Dashboard registers a Git identity (token write-only), edits a Project
   const edited = (await getJson(`${daemon.url}/api/projects/widget-factory`, daemon.token)).body as Project;
   assert.equal(edited.name, "Widget factory 2");
   assert.equal(edited.replyToMentions, false, "unticking the box turns the replies off again");
+  assert.deepEqual(
+    { secrets: edited.secrets, bindings: edited.bindings, limits: edited.limits, tokenBudget: edited.tokenBudget },
+    rich,
+    "saving keeps what the Operator did not touch",
+  );
   assert.equal(
     /mentions answered/.test((await projectRow.textContent()) ?? ""),
     false,
@@ -174,6 +204,15 @@ test("the Dashboard registers a Git identity (token write-only), edits a Project
     { timeoutMs: 60_000 },
   );
 
+  // The Project's Secret is ticked and can be withheld; the identity's own
+  // token comes with the identity and cannot.
+  const projectKey = page.locator('[data-testid="launch-secret"][data-secret-name="PROJECT_KEY"]');
+  const identityToken = page.locator('[data-testid="launch-secret"][data-secret-name="GH_TOKEN"]');
+  assert.equal(await projectKey.isChecked(), true);
+  assert.equal(await identityToken.isChecked(), true);
+  assert.equal(await identityToken.isDisabled(), true, "the identity's token is locked");
+  await projectKey.uncheck();
+
   // Launch from the pre-filled form.
   await page.getByTestId("launch-prompt").fill("Do the widget work.");
   await page.getByRole("button", { name: "Launch", exact: true }).click();
@@ -191,7 +230,10 @@ test("the Dashboard registers a Git identity (token write-only), edits a Project
   assert.equal(session.model, "faux/m1");
   assert.deepEqual(session.recipients, ["project-owner@example.com"]);
   assert.deepEqual(session.skills.map((skill) => skill.name), ["github"], "the identity attaches the bundled github skill");
-  assert.deepEqual(session.secrets, ["GH_TOKEN"]);
+  assert.deepEqual(session.secrets, ["GH_TOKEN"], "the unticked Secret is withheld");
+  assert.equal(session.limits.maxDepth, 2);
+  assert.equal(session.tokenBudget, 900_000);
+  assert.deepEqual(session.bindings.find((entry) => entry.slot === "worker")?.compaction.options.thresholdPercent, 70);
   // The Session ran on the Project's repository: the Sandbox has its README.
   const layers = path.join(daemon.home, "sessions", session.id, "sandbox", "layers");
   const trees = fs.readdirSync(layers).map((id) => path.join(layers, id, "tree"));
