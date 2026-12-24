@@ -192,6 +192,24 @@ export function removeTree(dir: string): void {
   }
 }
 
+/**
+ * Rename an entry out of a directory that is about to be thrown away. A
+ * read-only directory can neither lose an entry nor change its parent, so both
+ * are made writable when the plain rename is refused.
+ */
+export function moveEntry(from: string, to: string): void {
+  try {
+    fs.renameSync(from, to);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EACCES") throw error;
+    fs.chmodSync(path.dirname(from), 0o700);
+    const stats = fs.lstatSync(from);
+    if (stats.isDirectory()) fs.chmodSync(from, 0o700);
+    fs.renameSync(from, to);
+    if (stats.isDirectory()) fs.chmodSync(to, stats.mode & 0o7777);
+  }
+}
+
 /** Empty a directory in place, keeping the directory itself. */
 export function emptyDir(dir: string): void {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });

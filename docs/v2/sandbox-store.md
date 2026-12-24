@@ -73,7 +73,7 @@ differs. A source that cannot be used throws and **leaves no store behind**
 | Source | What it does | Refusals |
 | --- | --- | --- |
 | `empty` | an empty base Layer | — |
-| `clone { url, branch? }` | `git clone` into the Layer; keeps `.git` | `invalid_source` for a bad URL/branch, a remote-helper URL, a failed clone, a clone over `CLONE_TIMEOUT_MS` (60 s) |
+| `clone { url, branch? }` | `git clone` into the Layer; keeps `.git` | `invalid_source` for a bad URL/branch, a remote-helper URL, a failed clone, a clone over `CLONE_TIMEOUT_MS` (20 min) |
 | `host-path { path }` | copies a host directory | `import_root_denied`, `invalid_source`, `unsupported_entry` |
 | `archive { file }` | extracts a tar (or tar.gz) | `invalid_source`, `unsupported_entry`, `archive_too_large` |
 
@@ -238,7 +238,7 @@ changes nothing.
 **Cache paths and `.gitignore`** (ADR-0003: they never take part in
 Integration): the store provides the hook — `exclude: (path) => boolean` keeps
 paths out of the Conflict check **and** out of the Layer an Integration adds —
-and the Factory passes one (`#integrationExclude` in `src/sessions/manager.ts`):
+and `integrateAsync`, which the Factory uses, builds one from rules instead:
 the Session's **Cache paths** (`isDerivedPath(path, derived)`, ticket 08) and
 every file matched by a `.gitignore` of the Sandbox's Layers
 (`ignoreRulesOfLayers` in `src/sandbox/gitignore.ts`, ticket 21 — a pure
@@ -248,8 +248,22 @@ content). The rules are read from the tree the Checkpoint would leave behind
 itself adds, changes or deletes counts in that same Integration. Excluded
 paths are dropped from the Checkpoint being integrated; a Checkpoint whose
 changes are all excluded adds no Layer, and a dropped deletion never removes a
-file. The Checkpoint itself is never filtered, and a Review view of it still
-shows everything its Agent produced.
+file. The Checkpoint itself is not filtered by an Integration.
+
+**Git-ignored output is not in a Checkpoint either** (`src/sandbox/ignored.ts`).
+Freezing leaves out every path that a `.gitignore` matches *and* that is new to
+the Sandbox (a tracked file that a rule matches is a change like any other).
+Those paths are moved, not copied, into the Overlay's next upper directory, so
+the worker keeps its `node_modules/` or `target/`; if the rules change later,
+the next Checkpoint picks them up. The paths are recorded with the pending
+reset, so a crash in between loses nothing. For the reviewer a copy is kept in
+`layers/<Checkpoint>/ignored/` and is part of its Review views; it shares blocks
+where the file system has reflinks (XFS, Btrfs), and elsewhere it is skipped,
+with a log line, above 1 GiB. Only the newest Checkpoint of an Overlay keeps one.
+
+Copies keep **mtimes** (whole microseconds) as well as modes: build tools
+compare them, and a Checkpoint must not cost a full rebuild. The manifest hash
+does not cover them.
 
 ## Cache paths: derived paths that are never in a Layer (ticket 08)
 
@@ -389,6 +403,41 @@ recording it) are removed, and a Checkpoint key already recorded is returned
 instead of freezing again. `openOverlay` re-mounts from the recorded stack over
 the existing upper directory and finishes a pending Overlay reset.
 
+A launch that died while its source was still being copied leaves a Session
+directory with nothing but a `sandbox/` without `store.json`; the sweep removes
+it whole.
+
+## Heavy work runs on worker threads
+
+Copying, walking and hashing trees takes seconds to minutes, and the daemon has
+one event loop. `createSandboxAsync`, `checkpointAsync`, `integrateAsync` and
+`flattenAsync` do that part on one of two worker threads (`offload.ts`); a clone
+runs as its own `git` process. The plain `createSandbox`, `checkpoint`,
+`integrate` and `flatten` do the same in place and are for tests and scripts.
+
+- An operation is written once, as a generator that yields each piece of heavy
+  work (`store-work.ts`: plain functions of paths). `store.json` and the
+  in-memory state change only between two pieces, on the main thread.
+- Each open store has one queue: its operations never overlap. An in-place
+  operation while a queued one runs is refused.
+- Other calls (`openOverlay`, `discardOverlay`, `close`) are not queued. So an
+  operation checks again after each piece of work that its Overlay, the stack
+  and the safe point are still what it started from, and fails without a trace
+  when they are not.
+- `export`, the git hazard scan, `archive` and mounting a view still run in
+  place.
+
+## Mount propagation
+
+Podman must see the views the daemon mounts. Rootless Podman keeps its own
+mount namespace, which receives new mounts only when the host's mounts are
+*shared* (the default under systemd, not inside another container). Otherwise a
+Container's `/sandbox` is the empty directory below the view and everything the
+Agent writes there is lost. So the start of a Container checks that each
+mounted view is a FUSE mount inside it (`src/container/view-check.ts`), and a
+Container that fails this is removed and the Agent gets the error. The fix is
+`mount --make-rshared /` as root, then `podman system migrate`.
+
 ## Limits and operational notes (from ticket 01)
 
 - Kernel overlayfs supports 500 lower Layers (`OVL_MAX_STACK`); the store
@@ -401,7 +450,7 @@ the existing upper directory and finishes a pending Overlay reset.
 - Keep Podman's run root (`XDG_RUNTIME_DIR`) short: a long path pushes conmon's
   socket over the `sun_path` limit and makes every `podman run` take ~20 s.
 - Remove running Containers with `podman rm -f -t 0` (a plain `stop`/`rm -f` on
-  `sleep infinity` took ~10 s here).
+  main process that ignores SIGTERM takes ~10 s).
 - Kernel overlayfs leaves `work/work` with mode 000; `removeTree`/`emptyDir`
   chmod before deleting.
 - `fuse-overlayfs` denies non-root Container users unless `user_allow_other` is

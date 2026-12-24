@@ -34,8 +34,8 @@ import type { AgentTool } from "@earendil-works/pi-agent-core";
 export const MAX_READ_BYTES = 8 * 1024 * 1024;
 /** Largest image `read_image` will load. */
 export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
-/** How long `bash` runs when the Agent does not say. */
-export const DEFAULT_BASH_TIMEOUT_MS = 120_000;
+/** How long `bash` runs when the Agent does not say: enough for an ordinary build. */
+export const DEFAULT_BASH_TIMEOUT_MS = 600_000;
 /** Largest image `read_image` accepts, by extension. */
 export const IMAGE_MIME: Record<string, string> = {
   ".png": "image/png",
@@ -364,7 +364,10 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
         if (result.aborted) return textResult(truncateMiddle(["command aborted", body].filter(Boolean).join("\n")));
         if (result.exitCode === 0 && !result.timedOut && !result.truncated) return textResult(body || "(no output)");
         const header = result.timedOut
-          ? `command timed out after ${timeoutMs}ms`
+          ? `command timed out after ${timeoutMs}ms and was stopped, with everything it started. For a longer command ` +
+            (startBackground === undefined
+              ? "pass a larger `timeoutMs`"
+              : "use `background: true` (no timeout; you get a message when it ends) or pass a larger `timeoutMs`")
           : result.truncated
             ? "command produced too much output and was stopped"
             : `command failed: ${failureText({ ...result, stderr: redact.text(result.stderr) })}`;

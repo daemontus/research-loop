@@ -516,7 +516,7 @@ export type SessionSkill = Static<typeof SessionSkill>;
 /**
  * Whether an Agent's Container exists right now (ticket 12):
  *
- * - `running`: a Container for the Agent is there (its `sleep infinity` runs
+ * - `running`: a Container for the Agent is there (its idle main process runs
  *   and tool calls execute in it);
  * - `stopped`: there is none — it never started, it was stopped after the idle
  *   grace period, or it was removed with the Session.
@@ -3873,7 +3873,8 @@ export const LayerStorage = Type.Object(
 export type LayerStorage = Static<typeof LayerStorage>;
 
 /**
- * What one Session uses on disk right now: every category under
+ * `GET /api/sessions/{id}/storage`, and one row of `GET /api/storage`: what
+ * one Session uses on disk: every category under
  * `<data dir>/sessions/<sessionId>/` and each of its Sandbox Layers. A Session
  * with no directory any more (never ran, or purged) is all zeros.
  */
@@ -3881,6 +3882,7 @@ export const SessionStorage = Type.Object(
   {
     sessionId: Type.String(),
     archived: Type.Boolean({ description: "true when the Session is archived: its Layers, caches and scratch are gone" }),
+    measuredAt: Type.String({ format: "date-time", description: "when the numbers were measured: they are reused for a short while" }),
     totalBytes: Type.Integer({ minimum: 0, description: "apparent bytes of the whole Session directory" }),
     totalDiskBytes: Type.Integer({ minimum: 0, description: "allocated bytes of the whole Session directory" }),
     categories: Type.Array(StorageBreakdown, {
