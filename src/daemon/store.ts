@@ -54,7 +54,7 @@ import { normalizeSessionLimits } from "../sessions/limits.ts";
 import { utcDayOf } from "../usage/cost.ts";
 
 /** Schema version written by this build. */
-export const SCHEMA_VERSION = 26;
+export const SCHEMA_VERSION = 27;
 
 const MIGRATIONS: string[] = [
   // 1: the configuration records and the Factory's own metadata.

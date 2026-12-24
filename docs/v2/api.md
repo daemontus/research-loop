@@ -2510,7 +2510,7 @@ No response carries a Secret's value.
   `session_failed:<sessionId>`,
   `session_blocked:<sessionId>:<reason>:<crossing>` (the crossings are
   `disk_guard:<crossing>` (ticket 14), `token_budget:<budget>:<used>` and
-  `review_limit:<rejections>:<limit>` (ticket 22)),
+  `review_limit:<total>:<limit>` (ticket 22)),
   `disk_guard:<crossing's activatedAt>`, `crash:<the previous run's startedAt>`
   and, for a pull request ready for review, `pr_ready:<sessionId>:<pull request
   number>` (ticket 31).
@@ -3491,7 +3491,7 @@ not a limit value (v1 wrote `0` for unlimited; here the unlimited marker is
 | `maxDepth` | how deep Subagents may nest | 6 | 1–32, or `null` |
 | `maxConcurrentActiveAgents` | Agents of the Session working or queued at once | 16 | 1–1000, or `null` |
 | `maxTotalSpawned` | Subagent records the Session creates, at every level | `null` (unlimited) | 1–100000, or `null` |
-| `maxReviewRejections` | review rejections of one Workflow run | `null` (unlimited) | 1–1000, or `null` |
+| `maxReviewRejections` | review rejections of one reviewed item since it was last accepted | 5 | 1–1000, or `null` |
 
 `Session.limits` is the **effective** set (the defaults with the launch's
 values applied); `Session.tokenBudget` is the budget in tokens or `null`.
@@ -3579,9 +3579,12 @@ researcher simply tried again.
 
 Ticket 22 ports that:
 
-- The limit is `Session.limits.maxReviewRejections`, default **unlimited** (v1's
-  default was unlimited too). The engine counts a run's accepted review
-  rejections (`ControlToolSpec.reviewRejection` marks the tools).
+- The limit is `Session.limits.maxReviewRejections`, default **5**. The engine
+  counts the accepted review rejections (`ControlToolSpec.reviewRejection` marks
+  the tools, `reject_amendment` and `reject_skill_install` included) of each
+  **reviewed item**: the result, the Plan, one task of it, the amendments
+  proposed during one task, a skill, an issue set. Accepting the item starts its
+  count again.
 - **The Session's own run** — at the cap the run does **not** loop silently: the
   rejection still stands (the worker has the reviewer's required changes) and
   the Session is **blocked** for the Operator: paused with
@@ -3591,22 +3594,17 @@ Ticket 22 ports that:
   gate, so no further model request is made. Resuming the Session
   (`POST /api/sessions/{id}/resume`) lets the work go on; the reviewer's next
   rejection blocks it again (the count is not reset), and each crossing is its
-  own notification (`session_blocked:<id>:review_limit:<rejections>:<limit>`).
+  own notification (`session_blocked:<id>:review_limit:<total>:<limit>`, where
+  `<total>` counts every rejection of the run).
 - **A Subagent's run** — the run **fails** with the reason, the Subagent's record
   says `failed` with that error, and its parent orchestrator is told in the
-  Subagent's outcome (`Why it did not complete: the reviewer called
+  Subagent's outcome (`Why it did not complete: the reviewer rejected the work: it called
   request_result_changes 1 time(s), reaching this Session's maxReviewRejections
   limit of 1: the run stops asking the worker for changes`). The Session itself
   is not blocked. (v1 ended the child's session; a v2 Workflow cannot end in
   `aborted` by itself, so `failed` is the v2 equivalent.)
-- **The Workflows' own per-loop guards defer to it.** Each built-in Workflow has
-  a `MAX_*_ROUNDS` guard of 25 per review loop (one-shot's review loop, the
-  planned one-shot's plan loop and per-task loop, multi-task's overall loop).
-  Those guards now apply **only when the Session sets no
-  `maxReviewRejections`**: a Session that sets a limit is capped by the engine
-  instead, so `maxReviewRejections: 30` is not cut short at 25. Reconciled, not
-  left as two limits (see `docs/v2/workflows.md` → "Tree limits and the token
-  budget").
+- **It is the only cap on a review loop**: the Workflows have no guard of their
+  own, so `maxReviewRejections: null` really is unlimited.
 - A replayed rejection is not a new one: after a crash the engine counts the
   same rejections from the transcripts, and the Factory does not block a Session
   again for a rejection the transcript already held (so a Session the Operator
@@ -5888,8 +5886,8 @@ own data only.
   with a fake host: the chunks, the changes round, the approval of version 2,
   the creation, the Final approval and the auto-approved path; a **changes
   round creates nothing** (only `saveIssueSet` is ever called, and
-  `planner_creating` is never entered); every refusal above; the round guard
-  and its deference to `maxReviewRejections`; `dependencyOrder`; the epic label
+  `planner_creating` is never entered); every refusal above; the fifth
+  rejection blocking the Session; `dependencyOrder`; the epic label
   scheme, the issue body and the creation commands, pinned; a recovery replay.
 - `test/planner-factory.test.ts` — a real Factory with a fake Container
   runtime: `400 identity_required` for a planner Session with no identity; a
@@ -6048,8 +6046,8 @@ Workflow and it can also be launched on its own for a single issue.
 2. **`issue_reviewing`** — the worker's Overlay is frozen into a Checkpoint
    (key `issue-submit:<n>`) and the reviewer inspects a fresh Review view of it
    beside its Notes: `accept_result` or `request_result_changes` (a review
-   rejection, counted by ticket 22's `maxReviewRejections`; at most
-   `MAX_ISSUE_ROUNDS` = 25 rounds when the Session sets no limit).
+   rejection, counted by ticket 22's `maxReviewRejections`; 5 by
+   default).
 3. **`issue_pull_request`** — the worker pushes its branch, opens **exactly
    one** pull request with `gh pr create --base <base> --head issue/<n>`, binds
    itself to it with `watch { "github": "pr", "ref": <url> }`, waits, answers

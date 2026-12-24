@@ -496,15 +496,17 @@ test("an epic run starts one Subagent per issue, refuses a blocked issue until i
   assert.match(firstOpening, /- #2 — Show the commits — blocked by #1/);
   assert.match(firstOpening, /They can start in this order, one wave after another: #1 and #3, then #2\./);
   assert.match(firstOpening, /nothing merges automatically|Nothing merges automatically/i);
-  const briefB = textOf(
-    (h.transcripts(session.id)["sa-3.worker"] ?? []).find(
-      (entry) => entry.role === "user" && entry.purpose === "issue-task",
-    ) as TranscriptEntry,
-  );
+  const openingB = (purpose: string): string =>
+    textOf(
+      (h.transcripts(session.id)["sa-3.worker"] ?? []).find(
+        (entry) => entry.role === "user" && entry.purpose === purpose,
+      ) as TranscriptEntry,
+    );
+  const briefB = openingB("issue-task");
   assert.match(briefB, /## Epic `epic\/m3-github` — issue #2 of example\/project/);
   assert.match(briefB, /`git fetch origin && git checkout -B issue\/2 origin\/main`/);
-  assert.match(briefB, /agents never merge a pull request/i);
-  assert.match(briefB, /`finish_issue`/);
+  assert.match(briefB, /Never merge a pull request: the human does/);
+  assert.match(openingB("issue-pull-request"), /finish_issue/);
 });
 
 test("a blocker whose pull request was closed without merging leaves its dependent issue refused, and the orchestrator reports it", async (t) => {

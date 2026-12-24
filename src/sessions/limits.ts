@@ -223,9 +223,9 @@ export function subagentLimitRefusal(counts: SubagentLimitCounts): string | null
  * resumed, and the next rejection blocks it again) and a Subagent's run fails
  * with this message, which its parent orchestrator is told.
  */
-export function reviewRejectionLimitMessage(limit: number, rejections: number, tool: string): string {
+export function reviewRejectionLimitMessage(limit: number, rejections: number, tool: string, item: string): string {
   return (
-    `the reviewer called ${tool} ${rejections} time(s), reaching this Session's maxReviewRejections limit of ${limit}: ` +
+    `the reviewer rejected ${item}: it called ${tool} ${rejections} time(s), reaching this Session's maxReviewRejections limit of ${limit}: ` +
     "the run stops asking the worker for changes"
   );
 }

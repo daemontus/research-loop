@@ -31,7 +31,7 @@ import {
   type IssueSetIssue,
 } from "../src/schema.ts";
 import type { Handoff } from "../src/sessions/control-tools.ts";
-import type { PhaseRequest, WorkflowEngineHost } from "../src/workflows/engine.ts";
+import type { PhaseRequest, ReviewRejectionBlock, WorkflowEngineHost } from "../src/workflows/engine.ts";
 import { runWorkflow, validateWorkflowDefinition } from "../src/workflows/engine.ts";
 import {
   checkNewIssues,
@@ -51,7 +51,6 @@ import {
   APPROVE_ISSUE_SET,
   BEGIN_ISSUE_SET,
   ISSUES_CREATED,
-  MAX_ISSUE_ROUNDS,
   PLANNER_CONTROL_TOOLS,
   PLANNER_DEFINITION,
   PLANNER_WORKFLOW,
@@ -95,6 +94,7 @@ interface Recorded {
   effects: Array<{ effect: string; args: unknown[] }>;
   finalApprovals: Array<{ state: string; result: unknown }>;
   issueSets: Array<IssueSet | null>;
+  blocks: ReviewRejectionBlock[];
 }
 
 /** A fake host: scripted handoffs per (state, slot, round), and every effect recorded. */
@@ -102,7 +102,6 @@ function fakeHost(options: {
   handoffs: Record<string, Handoff>;
   prompt?: string;
   autoApproveFinal?: boolean;
-  maxReviewRejections?: number | null;
 }): Recorded {
   const phases: PhaseRequest[] = [];
   const statuses: string[] = [];
@@ -110,11 +109,14 @@ function fakeHost(options: {
   const effects: Array<{ effect: string; args: unknown[] }> = [];
   const finalApprovals: Array<{ state: string; result: unknown }> = [];
   const issueSets: Array<IssueSet | null> = [];
+  const blocks: ReviewRejectionBlock[] = [];
   const host: WorkflowEngineHost<unknown> = {
     prompt: options.prompt ?? "the prompt",
     autoApproveFinal: options.autoApproveFinal === true,
     subagentId: null,
-    blockForReviewRejectionLimit: () => {},
+    blockForReviewRejectionLimit: (detail) => {
+      blocks.push(detail);
+    },
     data: () => null,
     runPhase: async (request) => {
       phases.push(request);
@@ -134,10 +136,7 @@ function fakeHost(options: {
     },
     effects: {
       options: {},
-      limits:
-        options.maxReviewRejections === undefined
-          ? DEFAULT_SESSION_LIMITS
-          : { ...DEFAULT_SESSION_LIMITS, maxReviewRejections: options.maxReviewRejections },
+      limits: DEFAULT_SESSION_LIMITS,
       log: (line) => {
         logs.push(line);
       },
@@ -184,7 +183,7 @@ function fakeHost(options: {
       epic: { graph: () => null, validateStart: () => null, bindingOf: () => null },
     },
   };
-  return { host, phases, statuses, logs, effects, finalApprovals, issueSets };
+  return { host, phases, statuses, logs, effects, finalApprovals, issueSets, blocks };
 }
 
 function handoff(tool: string, params: Record<string, unknown>): Handoff {
@@ -419,52 +418,26 @@ test("a recovery replay walks the same phases and rebuilds the same issue set", 
   );
 });
 
-test("too many changes rounds fail the Session instead of looping forever", async () => {
+test("the fifth rejection of an issue set blocks the Session for the Operator, and nothing is created", async () => {
   const handoffs: Record<string, Handoff> = {
     "planner_planning:planner:1": handoff(BEGIN_ISSUE_SET, { epic: "m3", title: "M3", summary: "s" }),
     "planner_planning:planner:2": handoff(ADD_ISSUES, { issues: [I1] }),
     "planner_planning:planner:3": handoff(SUBMIT_ISSUE_SET, {}),
   };
-  let round = 4;
-  for (let review = 1; review <= MAX_ISSUE_ROUNDS + 1; review += 1) {
-    handoffs[`reviewer_issue_review:reviewer:${review}`] = handoff(REQUEST_ISSUE_CHANGES, {
-      feedback: "again",
-      required: ["do it again"],
-    });
-    handoffs[`planner_planning:planner:${round}`] = handoff(SUBMIT_ISSUE_SET, {});
-    round += 1;
-  }
-  const recorded = fakeHost({ handoffs });
-  await assert.rejects(
-    () => runWorkflow(PLANNER_DEFINITION as WorkflowDefinition<unknown>, recorded.host),
-    new RegExp(`the reviewer asked for issue set changes ${MAX_ISSUE_ROUNDS} times; the Session is giving up`),
-  );
-  assert.equal(recorded.phases.some((phase) => phase.state === "planner_creating"), false, "nothing was created");
-});
-
-test("the Workflow's own round guard defers to a Session's maxReviewRejections limit (ticket 22)", async () => {
-  // With a limit of 1 the engine blocks the Session at the first rejection;
-  // the fake host's blockForReviewRejectionLimit is a no-op, so the run goes
-  // on. The guard must not throw at MAX_ISSUE_ROUNDS + 1.
-  const handoffs: Record<string, Handoff> = {
-    "planner_planning:planner:1": handoff(BEGIN_ISSUE_SET, { epic: "m3", title: "M3", summary: "s" }),
-    "planner_planning:planner:2": handoff(ADD_ISSUES, { issues: [I1] }),
-    "planner_planning:planner:3": handoff(SUBMIT_ISSUE_SET, {}),
-  };
-  let round = 4;
-  const last = MAX_ISSUE_ROUNDS + 2;
-  for (let review = 1; review <= last; review += 1) {
+  for (let review = 1; review <= 6; review += 1) {
     handoffs[`reviewer_issue_review:reviewer:${review}`] =
-      review === last
+      review === 6
         ? handoff(APPROVE_ISSUE_SET, { version: 1, feedback: "done" })
         : handoff(REQUEST_ISSUE_CHANGES, { feedback: "again", required: ["again"] });
-    handoffs[`planner_planning:planner:${round}`] = handoff(SUBMIT_ISSUE_SET, {});
-    round += 1;
+    handoffs[`planner_planning:planner:${review + 3}`] = handoff(SUBMIT_ISSUE_SET, {});
   }
-  handoffs[`planner_creating:planner:1`] = handoff(ISSUES_CREATED, { issues: [{ id: "i1", number: 7 }] });
-  const recorded = fakeHost({ handoffs, autoApproveFinal: true, maxReviewRejections: 100 });
+  handoffs["planner_creating:planner:1"] = handoff(ISSUES_CREATED, { issues: [{ id: "i1", number: 7 }] });
+  const recorded = fakeHost({ handoffs, autoApproveFinal: true });
   const result = await runWorkflow(PLANNER_DEFINITION as WorkflowDefinition<unknown>, recorded.host);
-  assert.equal(result.outcome, "completed");
+  assert.deepEqual(recorded.blocks, [
+    { item: "the issue set", rejections: 5, total: 5, limit: 5, tool: REQUEST_ISSUE_CHANGES },
+  ]);
+  assert.equal(result.outcome, "completed", "the run goes on once the Operator resumes it");
   assert.equal((result.data as PlannerData).issueSet?.issues[0]?.created?.number, 7);
 });
 

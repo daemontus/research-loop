@@ -86,5 +86,5 @@ export {
   type WorkflowEngineHost,
   type WorkflowRunResult,
 } from "./engine.ts";
-export { stringListParam, stringParam } from "./params.ts";
+export { requiredChanges, stringListParam, stringParam } from "./params.ts";
 export type { ControlToolSpec, Handoff } from "../sessions/control-tools.ts";

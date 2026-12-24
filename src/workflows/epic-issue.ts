@@ -44,13 +44,10 @@ import {
   finishIssueTool,
   type DeliveryData,
 } from "./deliver.ts";
-import { stringListParam, stringParam, type OpeningMessage, type WorkflowDefinition } from "./index.ts";
+import { requiredChanges, stringListParam, stringParam, type OpeningMessage, type WorkflowDefinition } from "./index.ts";
 
 /** The epic-issue Workflow's name. */
 export const EPIC_ISSUE_WORKFLOW = "epic-issue";
-
-/** How many times the reviewer may send one issue's work back before the Subagent fails. */
-export const MAX_ISSUE_ROUNDS = 25;
 
 /** Control tool names of the epic-issue Workflow. */
 export const ISSUE_SUBMIT_RESULT = "submit_result";
@@ -89,12 +86,10 @@ export const EPIC_ISSUE_CONTROL_TOOLS: readonly ControlToolSpec[] = [
       "Send the work on this issue back to the worker with the changes it must make. Use it when the work does " +
       "not yet do what the issue asks. The worker gets another round.",
     roles: ["reviewer"],
-    // A review rejection (ticket 22): the engine counts these for the Session's
-    // `maxReviewRejections` limit.
     reviewRejection: true,
     parameters: Type.Object({
       feedback: Type.String({ description: "What is wrong, and why." }),
-      required: Type.Array(Type.String(), { description: "The concrete changes the worker must make." }),
+      required: requiredChanges("The concrete changes the worker must make."),
     }),
     accepted: "Changes requested. The worker gets your required changes and another round.",
   },
@@ -255,12 +250,6 @@ export const EPIC_ISSUE_DEFINITION: WorkflowDefinition<EpicIssueData> = {
           await host.deleteNotes("reviewer");
           host.log(`the reviewer accepted the issue's work: ${data.verdict}`);
           return DELIVER_STATE;
-        }
-        // The Workflow's own guard on one review loop, for a Session with no
-        // review-rejection limit of its own (ticket 22): a Session that set
-        // `maxReviewRejections` is capped by the engine instead.
-        if (host.limits.maxReviewRejections === null && data.submits >= MAX_ISSUE_ROUNDS) {
-          throw new Error(`the reviewer asked for changes ${MAX_ISSUE_ROUNDS} times; the issue is giving up`);
         }
         data.changes = handoff;
         data.opening = "changes-requested";

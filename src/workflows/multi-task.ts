@@ -52,8 +52,7 @@
  * (a fresh Agent of the Session's reviewer Slot) sees the prompt, the
  * orchestrator's submission and the recorded Subagents' reports and verdicts —
  * and nothing else of them: no transcript, no Notes and no Overlay. It accepts
- * (`accept_result`) or asks for changes (`request_result_changes`, at most
- * `MAX_REVIEW_ROUNDS` rounds).
+ * (`accept_result`) or asks for changes (`request_result_changes`).
  */
 import { Type } from "typebox";
 
@@ -83,8 +82,6 @@ import { ONE_SHOT_CONTROL_TOOLS } from "./one-shot.ts";
 
 /** The multi-task Workflow's name. */
 export const MULTI_TASK_WORKFLOW = "multi-task";
-/** How many times the reviewer may send the orchestrator's result back before the Session fails. */
-const MAX_ORCHESTRATOR_ROUNDS = 25;
 /** How many Subagents one `propose_subagent` call may propose (ticket 21). */
 export const MAX_SUBAGENTS_PER_BATCH = 8;
 
@@ -881,14 +878,6 @@ export const MULTI_TASK_DEFINITION: WorkflowDefinition<MultiTaskData> = {
           return approval;
         }
         data.rounds += 1;
-        // The Workflow's own guard on one review loop, for a Session with no
-        // review-rejection limit of its own (ticket 22): a Session that set
-        // `maxReviewRejections` is capped by the engine instead.
-        if (host.limits.maxReviewRejections === null && data.rounds > MAX_ORCHESTRATOR_ROUNDS) {
-          throw new Error(
-            `the reviewer asked for changes ${MAX_ORCHESTRATOR_ROUNDS} times; the Session is giving up`,
-          );
-        }
         data.changes = handoff;
         data.opening = "changes-requested";
         host.log(`the reviewer requested changes to the orchestrator's result (round ${data.rounds})`);
