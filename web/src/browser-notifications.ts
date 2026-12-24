@@ -33,6 +33,7 @@ export const BROWSER_NOTIFIED_KINDS: readonly NotificationKind[] = [
   "disk_guard",
   "crash",
   "pr_ready",
+  "github_access",
 ];
 
 /** True when this browser has the Notification API at all. */

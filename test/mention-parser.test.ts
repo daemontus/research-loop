@@ -226,14 +226,11 @@ test("every refusal has a polite reply that says why nothing happened", () => {
   const closed = mentionReplyText({ kind: "finished-binding", state: "closed" }, options);
   assert.match(closed, /has finished \(it was closed\)/);
 
-  const over = mentionReplyText({ kind: "session-finished", status: "completed" }, options);
-  assert.match(over, /The Session bound to this issue is over \(completed\)/);
-
   const failed = mentionReplyText({ kind: "launch-failed", reason: "the launch names no model" }, options);
   assert.match(failed, /could not start a Session for it: the launch names no model/);
   assert.match(failed, /with one of the Workflows/);
   // Every reply is polite and none of them is empty.
-  for (const text of [notAllowlisted, pullRequest, merged, closed, over, failed]) {
+  for (const text of [notAllowlisted, pullRequest, merged, closed, failed]) {
     assert.ok(text.length > 60, "a reply is a real sentence, not a stub");
     assert.match(text, /^Thanks for the mention/);
   }

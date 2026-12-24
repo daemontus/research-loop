@@ -970,7 +970,7 @@ export interface PurgeResponse {
 /** An owner notice: a durable message for the Operator only (ticket 14, ticket 15's crash). */
 export interface OwnerNotice {
   id: string;
-  kind: "disk_guard" | "crash";
+  kind: "disk_guard" | "crash" | "github_access";
   title: string;
   message: string;
   sessionId: string | null;
@@ -986,7 +986,8 @@ export type NotificationKind =
   | "session_failed"
   | "disk_guard"
   | "crash"
-  | "pr_ready";
+  | "pr_ready"
+  | "github_access";
 
 /** How the email for one notification went (ticket 15). */
 export interface NotificationDelivery {
@@ -1012,7 +1013,7 @@ export interface Notification {
 export interface InboxItem {
   /** `approval:<sessionId>`, `blocked:<sessionId>` or `notice:<noticeId>`. */
   id: string;
-  kind: "final_approval_needed" | "session_blocked" | "disk_guard" | "crash";
+  kind: "final_approval_needed" | "session_blocked" | "disk_guard" | "crash" | "github_access";
   sessionId: string | null;
   title: string;
   text: string;

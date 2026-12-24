@@ -238,8 +238,6 @@ export type MentionReplyProblem =
   | { kind: "pull-request" }
   /** The resource this mention is on has a Binding that is over (merged or closed). */
   | { kind: "finished-binding"; state: "merged" | "closed" }
-  /** The issue already has an Agent, and that Session is over (terminal or archived). */
-  | { kind: "session-finished"; status: string }
   /** The command was read, and the launch was refused: why. */
   | { kind: "launch-failed"; reason: string };
 
@@ -296,13 +294,6 @@ export function mentionReplyText(problem: MentionReplyProblem, options: MentionR
         "",
         `To start new work, write \`${how}\` on an issue.`,
       ].join("\n");
-    case "session-finished":
-      return [
-        `Thanks for the mention. The Session bound to this issue is over (${problem.status}), so there is nobody ` +
-          "left to pass a message to.",
-        "",
-        `To start new work, write \`${how}\` on an issue.`,
-      ].join("\n");
     case "launch-failed":
       return [
         `Thanks for the mention. The command was read, and I could not start a Session for it: ${problem.reason}`,
@@ -327,6 +318,11 @@ export interface MentionRoutedInput {
   resourceKind: "issue" | "pr";
   /** The instructions of the command the comment reads as, when it reads as one. */
   command: { workflow: string; instructions: string } | null;
+  /** The comment's own URL. */
+  commentUrl?: string;
+  /** The file and line of an inline review comment. */
+  path?: string | null;
+  line?: number | null;
 }
 
 /**
@@ -355,6 +351,10 @@ export function mentionRoutedText(input: MentionRoutedInput): string {
         "has an Agent is never started a second time: the text is yours to act on.",
     );
   }
+  if (input.path !== undefined && input.path !== null) {
+    lines.push("", `It is an inline comment on \`${input.path}${input.line == null ? "" : `:${String(input.line)}`}\`.`);
+  }
+  if (input.commentUrl !== undefined && input.commentUrl !== "") lines.push("", input.commentUrl);
   lines.push("", `--- comment from @${actor ?? "unknown"} ---`, clipped === "" ? "(no text)" : clipped, "--- end of comment ---");
   return lines.join("\n");
 }

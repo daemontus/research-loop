@@ -9,13 +9,17 @@
  * JSON. The default base URL is the real API (`https://api.github.com`) and no
  * test code path may fall back to it.
  *
- * Ticket 30 fetched one **issue** — what an issue-URL prompt needs. Ticket 31
- * adds the reads its polling `EventSource` needs on the same client: the
- * notifications API, a pull request, an issue's timeline events, issue
- * comments, review comments, reviews and a commit's check runs. Ticket 32 adds
- * creating issues and labels, ticket 33 the dependency graph: `listIssues`
- * (the open issues of one label) and `listBlockedBy` (the issues that block
- * one issue — GitHub's native `blocked_by` dependencies).
+ * It reads issues and pull requests, their comments, reviews and CI (check runs
+ * and commit statuses), what is new in a whole repository since a time, the
+ * dependency graph (`listIssues`, `listBlockedBy`) and who a token belongs to.
+ * The one write is a comment.
+ *
+ * **Lists are complete.** A list follows the `Link: rel="next"` header until it
+ * ends (or `MAX_LIST_PAGES`), so the 101st comment is read like the first.
+ *
+ * **Conditional requests.** A read with `conditional: true` sends the `ETag` of
+ * the last answer to the same URL; GitHub's `304 Not Modified` costs nothing of
+ * the primary rate limit and is answered from memory.
  *
  * **Authentication.** Every request carries the Session's Git identity token
  * as `Authorization: Bearer <token>`; the token is never put in a URL, a log
@@ -37,6 +41,12 @@ export const GITHUB_API_URL_ENV = "PAT_A_MAT_GITHUB_API_URL";
 /** How long one GitHub API request may take. */
 const GITHUB_API_TIMEOUT_MS = 20_000;
 
+/** The most pages one list reads (100 entries each). */
+export const MAX_LIST_PAGES = 30;
+
+/** How many answers the client keeps for conditional requests. */
+const MAX_CACHED_ANSWERS = 400;
+
 /** One issue, as the Factory needs it. */
 export interface GitHubIssue {
   owner: string;
@@ -48,6 +58,12 @@ export interface GitHubIssue {
   author: string;
   labels: string[];
   url: string;
+}
+
+/** An issue with its times: what tells a newly opened one from an edited one. */
+export interface GitHubDatedIssue extends GitHubIssue {
+  createdAt: string | null;
+  updatedAt: string | null;
 }
 
 /** One pull request, as the Factory and its poller need it (ticket 31). */
@@ -62,6 +78,8 @@ export interface GitHubPull {
   merged: boolean;
   /** When it was merged (ISO), or null. */
   mergedAt: string | null;
+  /** When it was closed, merged or not (ISO), or null. */
+  closedAt: string | null;
   /** True while it is a draft: a draft pull request is not ready for review. */
   draft: boolean;
   /** The head commit's SHA (what the CI checks ran on). */
@@ -72,22 +90,6 @@ export interface GitHubPull {
   baseRef: string;
   author: string;
   url: string;
-}
-
-/** One notification of the notifications API (ticket 31). */
-export interface GitHubNotification {
-  id: string;
-  unread: boolean;
-  reason: string;
-  updatedAt: string | null;
-  lastReadAt: string | null;
-  subjectTitle: string;
-  /** `PullRequest`, `Issue`, `CheckSuite`, … */
-  subjectType: string;
-  /** The API URL of the subject, e.g. `https://api.github.com/repos/o/r/pulls/1`. */
-  subjectUrl: string;
-  owner: string;
-  repo: string;
 }
 
 /** One comment: an issue comment or an inline review comment (ticket 31). */
@@ -105,6 +107,10 @@ export interface GitHubComment {
   reviewId: number | null;
   /** The comment this one replies to in its thread (null for a thread's first comment). */
   inReplyToId: number | null;
+  /** The issue or pull request the comment is on, as the answer names it (null when it does not). */
+  number: number | null;
+  /** Whether that is a pull request or an issue (null when the answer does not say). */
+  resourceKind: "issue" | "pr" | null;
 }
 
 /** One review of a pull request (ticket 31). */
@@ -118,16 +124,6 @@ export interface GitHubReview {
   url: string;
 }
 
-/** One event of an issue's or pull request's timeline (ticket 31). */
-export interface GitHubIssueEvent {
-  id: number;
-  /** `closed`, `reopened`, `merged`, `labeled`, `commented`, … */
-  event: string;
-  actor: string;
-  createdAt: string | null;
-  commitId: string | null;
-}
-
 /** One check run of a commit (ticket 31). */
 export interface GitHubCheckRun {
   id: number;
@@ -137,15 +133,30 @@ export interface GitHubCheckRun {
   url: string;
 }
 
-/** The CI state of one commit, as one summary (ticket 31). */
-export interface GitHubCheckSummary {
-  ref: string;
-  total: number;
-  /** `completed` when every check run has finished, else `queued` or `in_progress`. */
-  status: string;
-  /** The overall conclusion once completed (`success`, `failure`, …), else null. */
-  conclusion: string | null;
-  runs: GitHubCheckRun[];
+/** One commit status: what CI outside GitHub Actions and Checks reports with. */
+export interface GitHubCommitStatus {
+  id: number;
+  /** What reported it, e.g. `ci/circleci: build`. */
+  context: string;
+  /** `pending`, `success`, `failure` or `error`. */
+  state: string;
+  description: string;
+  url: string;
+}
+
+/** Who a token belongs to, and the scopes GitHub says it has (null for a token without scopes). */
+export interface GitHubTokenOwner {
+  login: string;
+  scopes: string[] | null;
+}
+
+/** A repository as the authenticated user sees it. */
+export interface GitHubRepository {
+  owner: string;
+  repo: string;
+  private: boolean;
+  /** `permissions.push`; null when the answer does not carry it. */
+  push: boolean | null;
 }
 
 /**
@@ -178,6 +189,24 @@ export class GitHubApiError extends Error {
   }
 }
 
+/** What a series of requests cost: the poller spreads its budget over these numbers. */
+export class RequestMeter {
+  /** Requests sent. */
+  requests = 0;
+  /** Requests that count against the primary rate limit (every one but a `304`). */
+  charged = 0;
+  /** The tightest budget an answer carried. */
+  rateLimit: GitHubRateLimit | null = null;
+
+  record(status: number, rateLimit: GitHubRateLimit | null): void {
+    this.requests += 1;
+    if (status !== 304) this.charged += 1;
+    if (rateLimit === null || rateLimit.remaining === null) return;
+    const lowest = this.rateLimit?.remaining ?? null;
+    if (lowest === null || rateLimit.remaining <= lowest) this.rateLimit = rateLimit;
+  }
+}
+
 /** What a GitHub API call may be given. */
 interface GitHubApiOptions {
   /** The API's base URL; `https://api.github.com` in production, a loopback fake in tests. */
@@ -199,12 +228,41 @@ export interface GitHubRequestOptions {
   query?: Record<string, string | number | boolean | undefined>;
   /** The JSON body of a POST (ticket 34: the one write the client makes so far). */
   body?: unknown;
+  /** Send the last answer's `ETag` and reuse that answer on a `304`. */
+  conditional?: boolean;
+  /** Where the request is counted. */
+  meter?: RequestMeter;
 }
 
 /** One answer, with the rate-limit headers that came with it. */
 interface GitHubAnswer {
   data: unknown;
   rateLimit: GitHubRateLimit | null;
+  /** The URL of the list's next page, when there is one. */
+  next: string | null;
+  scopes: string[] | null;
+}
+
+/** An answer kept for conditional requests. */
+interface CachedAnswer {
+  etag: string;
+  data: unknown;
+  next: string | null;
+}
+
+/** The `rel="next"` URL of a `Link` header, or null. */
+function nextPageOf(header: string | null): string | null {
+  if (header === null) return null;
+  for (const part of header.split(",")) {
+    const match = /<([^>]+)>\s*;(.*)/.exec(part);
+    if (match !== null && /\brel="?next"?/.test(match[2] as string)) return match[1] as string;
+  }
+  return null;
+}
+
+/** The path of a repository's API. */
+function repoPath(owner: string, repo: string): string {
+  return `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}`;
 }
 
 function headerNumber(headers: Headers, name: string): number | null {
@@ -243,6 +301,8 @@ export class GitHubApiClient {
   #log: (line: string) => void;
   #timeoutMs: number;
   #lastRateLimit: GitHubRateLimit | null = null;
+  /** The answers kept for conditional requests, least recently used first. */
+  #cache = new Map<string, CachedAnswer>();
 
   constructor(options: GitHubApiOptions = {}) {
     const raw = (options.baseUrl ?? DEFAULT_GITHUB_API_URL).trim();
@@ -268,14 +328,14 @@ export class GitHubApiClient {
     repo: string,
     number: number,
     options: GitHubRequestOptions = {},
-  ): Promise<GitHubIssue> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${number}`;
+  ): Promise<GitHubIssue & { closedAt: string | null }> {
+    const path = `${repoPath(owner, repo)}/issues/${number}`;
     const body = asRecord(await this.#get(path, options), path);
     const issue = issueOf({ ...body, number: body.number ?? number }, owner, repo);
     if (issue === null) {
       throw new GitHubApiError(200, `the GitHub API answer for ${path} is not an issue`, JSON.stringify(body).slice(0, 500));
     }
-    return { ...issue, number };
+    return { ...issue, number, closedAt: isoOrNull(body.closed_at) };
   }
 
   /**
@@ -292,15 +352,15 @@ export class GitHubApiClient {
     repo: string,
     options: GitHubRequestOptions & { labels?: readonly string[]; state?: "open" | "closed" | "all" } = {},
   ): Promise<GitHubIssue[]> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues`;
+    const path = `${repoPath(owner, repo)}/issues`;
     const labels = options.labels ?? [];
     const query: Record<string, string | number | boolean | undefined> = {
       state: options.state ?? "open",
       per_page: 100,
       ...(labels.length === 0 ? {} : { labels: labels.join(",") }),
     };
-    const data = await this.#get(path, { ...options, query });
-    return issueListOf(data, path, owner, repo, { requireLabels: labels });
+    const data = await this.#list(path, { ...options, query });
+    return issueListOf(data, owner, repo, { requireLabels: labels });
   }
 
   /**
@@ -316,9 +376,31 @@ export class GitHubApiClient {
     options: GitHubRequestOptions = {},
   ): Promise<GitHubIssue[]> {
     const path =
-      `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${number}/dependencies/blocked_by`;
-    const data = await this.#get(path, { ...options, query: { per_page: 100 } });
-    return issueListOf(data, path, owner, repo, { requireLabels: [] });
+      `${repoPath(owner, repo)}/issues/${number}/dependencies/blocked_by`;
+    const data = await this.#list(path, options);
+    return issueListOf(data, owner, repo, { requireLabels: [] });
+  }
+
+  /**
+   * The issues of a repository updated at or after `since`, oldest update
+   * first, whatever their state. Pull requests are left out.
+   */
+  async listIssuesSince(
+    owner: string,
+    repo: string,
+    since: string,
+    options: GitHubRequestOptions = {},
+  ): Promise<GitHubDatedIssue[]> {
+    const query = { state: "all", since, sort: "updated", direction: "asc", per_page: 100 };
+    const out: GitHubDatedIssue[] = [];
+    for (const raw of await this.#list(`${repoPath(owner, repo)}/issues`, { ...options, query })) {
+      const record = recordOf(raw);
+      if (record.pull_request !== undefined) continue;
+      const issue = issueOf(record, owner, repo);
+      if (issue === null) continue;
+      out.push({ ...issue, createdAt: isoOrNull(record.created_at), updatedAt: isoOrNull(record.updated_at) });
+    }
+    return out;
   }
 
   /** One pull request (ticket 31). A 404 or an unusable answer is a `GitHubApiError`. */
@@ -328,7 +410,7 @@ export class GitHubApiClient {
     number: number,
     options: GitHubRequestOptions = {},
   ): Promise<GitHubPull> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${number}`;
+    const path = `${repoPath(owner, repo)}/pulls/${number}`;
     const body = asRecord(await this.#get(path, options), path);
     const title = typeof body.title === "string" ? body.title : "";
     if (title === "" || typeof body.number !== "number") {
@@ -343,7 +425,8 @@ export class GitHubApiClient {
       title,
       state: stringOr(body.state, "open"),
       merged: body.merged === true,
-      mergedAt: typeof body.merged_at === "string" && body.merged_at !== "" ? body.merged_at : null,
+      mergedAt: isoOrNull(body.merged_at),
+      closedAt: isoOrNull(body.closed_at),
       draft: body.draft === true,
       headSha: stringOr(head.sha, ""),
       headRef: stringOr(head.ref, ""),
@@ -351,47 +434,6 @@ export class GitHubApiClient {
       author: loginOf(body.user),
       url: stringOr(body.html_url, pullUrlOf(owner, repo, number)),
     };
-  }
-
-  /**
-   * The authenticated user's notifications (ticket 31): the cheap "did
-   * anything happen?" call the poller makes once per cycle. `since` limits it
-   * to notifications updated after that ISO time.
-   */
-  async listNotifications(
-    options: GitHubRequestOptions & { since?: string | null } = {},
-  ): Promise<GitHubNotification[]> {
-    const query: Record<string, string | number | boolean | undefined> = {
-      all: "true",
-      per_page: 100,
-      ...(options.since === undefined || options.since === null ? {} : { since: options.since }),
-    };
-    const data = await this.#get("/notifications", { ...options, query });
-    if (!Array.isArray(data)) {
-      throw new GitHubApiError(200, "the GitHub API answer for /notifications is not a list", JSON.stringify(data).slice(0, 500));
-    }
-    const out: GitHubNotification[] = [];
-    for (const raw of data) {
-      if (typeof raw !== "object" || raw === null) continue;
-      const entry = raw as Record<string, unknown>;
-      const subject = recordOf(entry.subject);
-      const repository = recordOf(entry.repository);
-      const fullName = stringOr(repository.full_name, "");
-      const slash = fullName.indexOf("/");
-      out.push({
-        id: String(entry.id ?? ""),
-        unread: entry.unread === true,
-        reason: stringOr(entry.reason, ""),
-        updatedAt: typeof entry.updated_at === "string" ? entry.updated_at : null,
-        lastReadAt: typeof entry.last_read_at === "string" ? entry.last_read_at : null,
-        subjectTitle: stringOr(subject.title, ""),
-        subjectType: stringOr(subject.type, ""),
-        subjectUrl: stringOr(subject.url, ""),
-        owner: slash < 0 ? "" : fullName.slice(0, slash),
-        repo: slash < 0 ? "" : fullName.slice(slash + 1),
-      });
-    }
-    return out;
   }
 
   /**
@@ -410,9 +452,9 @@ export class GitHubApiClient {
     body: string,
     options: GitHubRequestOptions = {},
   ): Promise<GitHubComment> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${number}/comments`;
+    const path = `${repoPath(owner, repo)}/issues/${number}/comments`;
     const data = await this.#request("POST", path, { ...options, body: { body } });
-    const parsed = commentsOf(Array.isArray(data.data) ? data.data : [data.data], path);
+    const parsed = commentsOf(Array.isArray(data.data) ? data.data : [data.data]);
     const created = parsed[0];
     if (created === undefined) {
       throw new GitHubApiError(200, `the GitHub API answer for ${path} is not a comment`, JSON.stringify(data.data).slice(0, 500));
@@ -427,8 +469,7 @@ export class GitHubApiClient {
     number: number,
     options: GitHubRequestOptions = {},
   ): Promise<GitHubComment[]> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${number}/comments`;
-    return commentsOf(await this.#get(path, { ...options, query: { per_page: 100 } }), path);
+    return commentsOf(await this.#list(`${repoPath(owner, repo)}/issues/${number}/comments`, options));
   }
 
   /** The inline review comments of a pull request (ticket 31). */
@@ -438,8 +479,29 @@ export class GitHubApiClient {
     number: number,
     options: GitHubRequestOptions = {},
   ): Promise<GitHubComment[]> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${number}/comments`;
-    return commentsOf(await this.#get(path, { ...options, query: { per_page: 100 } }), path);
+    return commentsOf(await this.#list(`${repoPath(owner, repo)}/pulls/${number}/comments`, options));
+  }
+
+  /** The conversation comments of a whole repository updated at or after `since`, oldest update first. */
+  async listIssueCommentsSince(
+    owner: string,
+    repo: string,
+    since: string,
+    options: GitHubRequestOptions = {},
+  ): Promise<GitHubComment[]> {
+    const query = { since, sort: "updated", direction: "asc", per_page: 100 };
+    return commentsOf(await this.#list(`${repoPath(owner, repo)}/issues/comments`, { ...options, query }));
+  }
+
+  /** The inline review comments of a whole repository updated at or after `since`, oldest update first. */
+  async listReviewCommentsSince(
+    owner: string,
+    repo: string,
+    since: string,
+    options: GitHubRequestOptions = {},
+  ): Promise<GitHubComment[]> {
+    const query = { since, sort: "updated", direction: "asc", per_page: 100 };
+    return commentsOf(await this.#list(`${repoPath(owner, repo)}/pulls/comments`, { ...options, query }));
   }
 
   /** The reviews of a pull request (ticket 31). */
@@ -449,11 +511,7 @@ export class GitHubApiClient {
     number: number,
     options: GitHubRequestOptions = {},
   ): Promise<GitHubReview[]> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/pulls/${number}/reviews`;
-    const data = await this.#get(path, { ...options, query: { per_page: 100 } });
-    if (!Array.isArray(data)) {
-      throw new GitHubApiError(200, `the GitHub API answer for ${path} is not a list`, JSON.stringify(data).slice(0, 500));
-    }
+    const data = await this.#list(`${repoPath(owner, repo)}/pulls/${number}/reviews`, options);
     const out: GitHubReview[] = [];
     for (const raw of data) {
       if (typeof raw !== "object" || raw === null) continue;
@@ -470,49 +528,16 @@ export class GitHubApiClient {
     return out;
   }
 
-  /** The timeline events of an issue or pull request (`closed`, `merged`, …; ticket 31). */
-  async listIssueEvents(
-    owner: string,
-    repo: string,
-    number: number,
-    options: GitHubRequestOptions = {},
-  ): Promise<GitHubIssueEvent[]> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/issues/${number}/events`;
-    const data = await this.#get(path, { ...options, query: { per_page: 100 } });
-    if (!Array.isArray(data)) {
-      throw new GitHubApiError(200, `the GitHub API answer for ${path} is not a list`, JSON.stringify(data).slice(0, 500));
-    }
-    const out: GitHubIssueEvent[] = [];
-    for (const raw of data) {
-      if (typeof raw !== "object" || raw === null) continue;
-      const entry = raw as Record<string, unknown>;
-      out.push({
-        id: Number(entry.id ?? 0),
-        event: stringOr(entry.event, ""),
-        actor: loginOf(entry.actor ?? entry.user),
-        createdAt: typeof entry.created_at === "string" ? entry.created_at : null,
-        commitId: typeof entry.commit_id === "string" && entry.commit_id !== "" ? entry.commit_id : null,
-      });
-    }
-    return out;
-  }
-
-  /**
-   * The check runs of one commit, summarised (ticket 31). The overall status
-   * is `completed` only when every check run finished, and the conclusion is
-   * `success` only when none of them failed.
-   */
+  /** The check runs of one commit: the latest of each. */
   async listCheckRuns(
     owner: string,
     repo: string,
     ref: string,
     options: GitHubRequestOptions = {},
-  ): Promise<GitHubCheckSummary> {
-    const path = `/repos/${encodeURIComponent(owner)}/${encodeURIComponent(repo)}/commits/${encodeURIComponent(ref)}/check-runs`;
-    const data = asRecord(await this.#get(path, { ...options, query: { per_page: 100 } }), path);
-    const rawRuns = Array.isArray(data.check_runs) ? data.check_runs : [];
+  ): Promise<GitHubCheckRun[]> {
+    const path = `${repoPath(owner, repo)}/commits/${encodeURIComponent(ref)}/check-runs`;
     const runs: GitHubCheckRun[] = [];
-    for (const raw of rawRuns) {
+    for (const raw of await this.#list(path, options, "check_runs")) {
       if (typeof raw !== "object" || raw === null) continue;
       const entry = raw as Record<string, unknown>;
       runs.push({
@@ -523,7 +548,79 @@ export class GitHubApiClient {
         url: stringOr(entry.html_url, stringOr(entry.details_url, "")),
       });
     }
-    return { ref, runs, ...summariseChecks(runs) };
+    return runs;
+  }
+
+  /**
+   * The commit statuses of one commit: the latest of each context. The answer's
+   * own overall `state` is not read: it is `pending` when there is no status.
+   */
+  async listCommitStatuses(
+    owner: string,
+    repo: string,
+    ref: string,
+    options: GitHubRequestOptions = {},
+  ): Promise<GitHubCommitStatus[]> {
+    const path = `${repoPath(owner, repo)}/commits/${encodeURIComponent(ref)}/status`;
+    const statuses: GitHubCommitStatus[] = [];
+    for (const raw of await this.#list(path, options, "statuses")) {
+      if (typeof raw !== "object" || raw === null) continue;
+      const entry = raw as Record<string, unknown>;
+      statuses.push({
+        id: Number(entry.id ?? 0),
+        context: stringOr(entry.context, ""),
+        state: stringOr(entry.state, "pending"),
+        description: stringOr(entry.description, ""),
+        url: stringOr(entry.target_url, ""),
+      });
+    }
+    return statuses;
+  }
+
+  /** Who the token belongs to. */
+  async getTokenOwner(options: GitHubRequestOptions = {}): Promise<GitHubTokenOwner> {
+    const answer = await this.#request("GET", "/user", options);
+    return { login: loginOf(answer.data), scopes: answer.scopes };
+  }
+
+  /** One repository, with what the authenticated user may do in it. */
+  async getRepository(owner: string, repo: string, options: GitHubRequestOptions = {}): Promise<GitHubRepository> {
+    const path = repoPath(owner, repo);
+    const body = asRecord(await this.#get(path, options), path);
+    const permissions = recordOf(body.permissions);
+    return {
+      owner,
+      repo,
+      private: body.private === true,
+      push: typeof permissions.push === "boolean" ? permissions.push : null,
+    };
+  }
+
+  /**
+   * Every entry of a list, page after page. `field` names the array inside the
+   * answer when the answer is an object (`check_runs`, `statuses`).
+   */
+  async #list(path: string, options: GitHubRequestOptions = {}, field: string | null = null): Promise<unknown[]> {
+    const out: unknown[] = [];
+    let target: string | null = path;
+    let query: GitHubRequestOptions["query"] = options.query ?? { per_page: 100 };
+    for (let page = 0; target !== null && page < MAX_LIST_PAGES; page += 1) {
+      const answer: GitHubAnswer = await this.#request("GET", target, { ...options, query });
+      const entries = field === null ? answer.data : recordOf(answer.data)[field];
+      if (!Array.isArray(entries)) {
+        throw new GitHubApiError(
+          200,
+          `the GitHub API answer for ${path} is not a list`,
+          JSON.stringify(answer.data).slice(0, 500),
+        );
+      }
+      out.push(...entries);
+      target = answer.next;
+      // The next page's URL carries the query already.
+      query = undefined;
+    }
+    if (target !== null) this.#log(`github: ${path} has more than ${MAX_LIST_PAGES} pages; the rest is not read`);
+    return out;
   }
 
   /** One GET request to a path, returning the parsed JSON (`GitHubApiError` for any failure). */
@@ -534,7 +631,7 @@ export class GitHubApiClient {
   /**
    * One request. A non-2xx answer is a `GitHubApiError` carrying the status
    * and the rate-limit headers; the token is never part of a message or a log
-   * line.
+   * line. `path` is a path of the API, or the whole URL of a list's next page.
    */
   async #request(method: string, path: string, options: GitHubRequestOptions = {}): Promise<GitHubAnswer> {
     const token = options.token === undefined ? this.#token : options.token;
@@ -548,13 +645,17 @@ export class GitHubApiClient {
       const encoded = search.toString();
       if (encoded !== "") query = `?${encoded}`;
     }
-    const url = `${this.baseUrl}${path}${query}`;
+    const url = path.startsWith("/") ? `${this.baseUrl}${path}${query}` : path;
     const headers: Record<string, string> = {
       Accept: "application/vnd.github+json",
       "User-Agent": "pat-a-mat",
       "X-GitHub-Api-Version": "2022-11-28",
     };
     if (token !== null && token !== "") headers.Authorization = `Bearer ${token}`;
+    // One token's answer is never another's: the key holds both.
+    const cacheKey = options.conditional === true && method === "GET" ? `${token ?? ""}\n${url}` : null;
+    const cached = cacheKey === null ? undefined : this.#cache.get(cacheKey);
+    if (cached !== undefined) headers["If-None-Match"] = cached.etag;
     let payload: string | undefined;
     if (options.body !== undefined) {
       headers["Content-Type"] = "application/json";
@@ -562,7 +663,8 @@ export class GitHubApiClient {
     }
     const timeout = AbortSignal.timeout(this.#timeoutMs);
     const combined = options.signal === undefined ? timeout : AbortSignal.any([options.signal, timeout]);
-    this.#log(`github: ${method} ${url}${token === null ? " (no token)" : ""}`);
+    // A conditional request is one of the poller's: logged below, and only when it brought something.
+    if (cacheKey === null) this.#log(`github: ${method} ${url}${token === null ? " (no token)" : ""}`);
     let response: Response;
     try {
       response = await this.#fetch(url, {
@@ -572,11 +674,25 @@ export class GitHubApiClient {
         ...(payload === undefined ? {} : { body: payload }),
       });
     } catch (error) {
+      options.meter?.record(0, null);
       throw new GitHubApiError(0, `the GitHub API request ${method} ${url} failed: ${errorMessage(error)}`);
     }
     const rateLimit = rateLimitOf(response.headers);
     this.#lastRateLimit = rateLimit;
-    const text = await response.text();
+    options.meter?.record(response.status, rateLimit);
+    const scopeHeader = response.headers.get("x-oauth-scopes");
+    const scopes = scopeHeader === null ? null : scopeHeader.split(",").map((scope) => scope.trim()).filter((scope) => scope !== "");
+    let text: string;
+    try {
+      text = await response.text();
+    } catch (error) {
+      throw new GitHubApiError(0, `the GitHub API answer for ${method} ${url} broke off: ${errorMessage(error)}`);
+    }
+    if (cacheKey !== null && response.status !== 304) this.#log(`github: ${method} ${url} -> ${response.status}`);
+    if (response.status === 304 && cached !== undefined && cacheKey !== null) {
+      this.#remember(cacheKey, cached);
+      return { data: cached.data, rateLimit, next: cached.next, scopes };
+    }
     if (!response.ok) {
       throw new GitHubApiError(
         response.status,
@@ -586,7 +702,16 @@ export class GitHubApiClient {
       );
     }
     try {
-      return { data: JSON.parse(text) as unknown, rateLimit };
+      const data = JSON.parse(text) as unknown;
+      // A next page on another host would be sent the token: it is not followed.
+      const link = nextPageOf(response.headers.get("link"));
+      const next = link !== null && link.startsWith(`${this.baseUrl}/`) ? link : null;
+      const etag = response.headers.get("etag");
+      if (cacheKey !== null) {
+        if (etag !== null && etag !== "") this.#remember(cacheKey, { etag, data, next });
+        else this.#cache.delete(cacheKey);
+      }
+      return { data, rateLimit, next, scopes };
     } catch (error) {
       throw new GitHubApiError(
         response.status,
@@ -596,22 +721,15 @@ export class GitHubApiClient {
       );
     }
   }
-}
 
-/** The overall CI state of a list of check runs. */
-function summariseChecks(runs: readonly GitHubCheckRun[]): { total: number; status: string; conclusion: string | null } {
-  const total = runs.length;
-  if (total === 0) return { total, status: "completed", conclusion: null };
-  if (runs.some((run) => run.status !== "completed")) {
-    const queued = runs.every((run) => run.status === "queued");
-    return { total, status: queued ? "queued" : "in_progress", conclusion: null };
+  /** Keep one answer for the next conditional request, dropping the least recently used one. */
+  #remember(key: string, answer: CachedAnswer): void {
+    this.#cache.delete(key);
+    this.#cache.set(key, answer);
+    if (this.#cache.size <= MAX_CACHED_ANSWERS) return;
+    const oldest = this.#cache.keys().next().value;
+    if (oldest !== undefined) this.#cache.delete(oldest);
   }
-  const failing = new Set(["failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale"]);
-  if (runs.some((run) => run.conclusion !== null && failing.has(run.conclusion))) {
-    return { total, status: "completed", conclusion: "failure" };
-  }
-  if (runs.some((run) => run.conclusion === null)) return { total, status: "completed", conclusion: "neutral" };
-  return { total, status: "completed", conclusion: "success" };
 }
 
 function recordOf(raw: unknown): Record<string, unknown> {
@@ -620,6 +738,10 @@ function recordOf(raw: unknown): Record<string, unknown> {
 
 function stringOr(value: unknown, fallback: string): string {
   return typeof value === "string" && value !== "" ? value : fallback;
+}
+
+function isoOrNull(value: unknown): string | null {
+  return typeof value === "string" && value !== "" ? value : null;
 }
 
 function loginOf(raw: unknown): string {
@@ -636,15 +758,11 @@ function labelsOf(raw: unknown): string[] {
 
 /** One issue of an issue list (`requireLabels`: every one of them must be on it). */
 function issueListOf(
-  raw: unknown,
-  path: string,
+  raw: readonly unknown[],
   owner: string,
   repo: string,
   options: { requireLabels: readonly string[] },
 ): GitHubIssue[] {
-  if (!Array.isArray(raw)) {
-    throw new GitHubApiError(200, `the GitHub API answer for ${path} is not a list`, JSON.stringify(raw).slice(0, 500));
-  }
   const out: GitHubIssue[] = [];
   for (const entry of raw) {
     if (typeof entry !== "object" || entry === null) continue;
@@ -676,10 +794,17 @@ function issueOf(body: Record<string, unknown>, owner: string, repo: string): Gi
   };
 }
 
-function commentsOf(raw: unknown, path: string): GitHubComment[] {
-  if (!Array.isArray(raw)) {
-    throw new GitHubApiError(200, `the GitHub API answer for ${path} is not a list`, JSON.stringify(raw).slice(0, 500));
-  }
+/** The issue or pull request a comment is on: its number and kind, from the URLs the answer carries. */
+function commentResourceOf(record: Record<string, unknown>): { number: number | null; resourceKind: "issue" | "pr" | null } {
+  const html = /\/(issues|pull)\/(\d+)(?:#|$)/.exec(stringOr(record.html_url, ""));
+  const api = /\/(?:issues|pulls)\/(\d+)$/.exec(stringOr(record.issue_url, stringOr(record.pull_request_url, "")));
+  const number = api?.[1] ?? html?.[2] ?? null;
+  const resourceKind =
+    html !== null ? (html[1] === "pull" ? "pr" : "issue") : typeof record.pull_request_url === "string" ? "pr" : null;
+  return { number: number === null ? null : Number.parseInt(number, 10), resourceKind };
+}
+
+function commentsOf(raw: readonly unknown[]): GitHubComment[] {
   const out: GitHubComment[] = [];
   for (const entry of raw) {
     if (typeof entry !== "object" || entry === null) continue;
@@ -688,8 +813,8 @@ function commentsOf(raw: unknown, path: string): GitHubComment[] {
       id: Number(record.id ?? 0),
       author: loginOf(record.user),
       body: typeof record.body === "string" ? record.body : "",
-      createdAt: typeof record.created_at === "string" ? record.created_at : null,
-      updatedAt: typeof record.updated_at === "string" ? record.updated_at : null,
+      createdAt: isoOrNull(record.created_at),
+      updatedAt: isoOrNull(record.updated_at),
       url: stringOr(record.html_url, ""),
       path: typeof record.path === "string" && record.path !== "" ? record.path : null,
       line:
@@ -700,6 +825,7 @@ function commentsOf(raw: unknown, path: string): GitHubComment[] {
             : null,
       reviewId: typeof record.pull_request_review_id === "number" ? record.pull_request_review_id : null,
       inReplyToId: typeof record.in_reply_to_id === "number" ? record.in_reply_to_id : null,
+      ...commentResourceOf(record),
     });
   }
   return out;

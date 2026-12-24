@@ -25,6 +25,7 @@ import {
   type BindingKind,
   type BindingState,
   type HumanMessageOrigin,
+  type MentionAction,
   type JobStatus,
   type ModelPricing,
   type UsageAgentTotal,
@@ -47,14 +48,16 @@ import {
   type Subagent,
   type Tier,
 } from "../schema.ts";
+import type { BindingCursor, RepositoryCursor } from "../github/diff.ts";
+import type { MentionGitHubEvent, MentionPlace } from "../github/event-source.ts";
 import type { CompactionRecord } from "../compaction/types.ts";
 import { normalizeSessionLimits } from "../sessions/limits.ts";
 import { utcDayOf } from "../usage/cost.ts";
 
 /** Schema version written by this build. */
-export const SCHEMA_VERSION = 26;
+export const SCHEMA_VERSION = 29;
 
-const MIGRATIONS: string[] = [
+export const MIGRATIONS: readonly string[] = [
   // 1: the configuration records and the Factory's own metadata.
   `
   CREATE TABLE meta (
@@ -577,6 +580,78 @@ const MIGRATIONS: string[] = [
   );
   CREATE INDEX mention_commands_session ON mention_commands(session_id);
   `,
+  // 27: what the GitHub poller has read, so that a restart goes on where the
+  // last run stopped: one cursor per Binding (gone with it) and one per
+  // repository and bot login (`mentionCursorKey`), as JSON (`src/github/diff.ts`).
+  `
+  CREATE TABLE binding_cursors (
+    binding_id TEXT PRIMARY KEY REFERENCES bindings(id) ON DELETE CASCADE,
+    cursor TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE TABLE repository_cursors (
+    key TEXT PRIMARY KEY,
+    cursor TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  `,
+  // 28: mentions keyed by what they are. GitHub numbers conversation comments
+  // and inline review comments separately, so `mention_commands`' comment id
+  // could name two; `key` is `mentionKeyOf`. A row holds the whole event (JSON),
+  // so one that is still `received` can be worked on again after a restart, with
+  // the number of tries and the time of the next. A row the old table left
+  // `received` has no text to work on: it is closed as failed.
+  `
+  CREATE TABLE mentions (
+    key TEXT PRIMARY KEY,
+    place TEXT NOT NULL,
+    owner TEXT NOT NULL,
+    repo TEXT NOT NULL,
+    number INTEGER NOT NULL,
+    resource_kind TEXT NOT NULL,
+    actor TEXT,
+    event TEXT,
+    action TEXT NOT NULL,
+    session_id TEXT,
+    detail TEXT,
+    reply_comment_id INTEGER,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    next_attempt_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+  );
+  CREATE INDEX mentions_session ON mentions(session_id);
+  CREATE INDEX mentions_action ON mentions(action);
+  INSERT INTO mentions (key, place, owner, repo, number, resource_kind, actor, action, session_id, detail,
+      reply_comment_id, created_at, updated_at)
+    SELECT 'comment:' || comment_id, 'issue', owner, repo, number, resource_kind, actor,
+      CASE action WHEN 'received' THEN 'failed' ELSE action END, session_id,
+      CASE action WHEN 'received' THEN 'the Factory stopped while it worked on this mention' ELSE detail END,
+      reply_comment_id, created_at, updated_at
+    FROM mention_commands;
+  DROP TABLE mention_commands;
+  `,
+  // 29: a Binding is released when its Session ends (`released_at`): the row
+  // stays, for the pull request links a Tombstone and an email name, and its
+  // resource is free. So `bindings_resource` is about the unreleased ones only,
+  // and it ignores case, as GitHub's owner and repository names do. Two rows
+  // the old key let in for one resource are settled in favour of the older one.
+  `
+  ALTER TABLE bindings ADD COLUMN released_at TEXT;
+  UPDATE bindings SET released_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+    WHERE session_id IN (SELECT id FROM sessions WHERE archived = 1 OR status IN ('completed', 'failed', 'aborted'));
+  UPDATE bindings SET released_at = strftime('%Y-%m-%dT%H:%M:%fZ', 'now')
+    WHERE released_at IS NULL AND EXISTS (
+      SELECT 1 FROM bindings AS older
+      WHERE older.released_at IS NULL AND older.rowid < bindings.rowid
+        AND older.host = bindings.host COLLATE NOCASE AND older.owner = bindings.owner COLLATE NOCASE
+        AND older.repo = bindings.repo COLLATE NOCASE AND older.kind = bindings.kind AND older.number = bindings.number
+    );
+  DROP INDEX bindings_resource;
+  CREATE UNIQUE INDEX bindings_resource
+    ON bindings(host COLLATE NOCASE, owner COLLATE NOCASE, repo COLLATE NOCASE, kind, number)
+    WHERE released_at IS NULL;
+  `,
 ];
 
 /** One Slot's resolved binding as stored on a Session (ticket 18). */
@@ -760,6 +835,8 @@ export interface BindingRow {
   createdAt: string;
   updatedAt: string;
   finishedAt: string | null;
+  /** When its Session ended and the resource became free; null while the Binding holds it. */
+  releasedAt: string | null;
 }
 
 /** What is needed to record a Binding (its id, times and state are filled in). */
@@ -792,10 +869,11 @@ interface RawBinding {
   created_at: string;
   updated_at: string;
   finished_at: string | null;
+  released_at: string | null;
 }
 
 const BINDING_COLUMNS =
-  "SELECT id, session_id, agent, host, owner, repo, kind, number, url, title, state, created_at, updated_at, finished_at";
+  "SELECT id, session_id, agent, host, owner, repo, kind, number, url, title, state, created_at, updated_at, finished_at, released_at";
 
 function toBindingRow(row: RawBinding): BindingRow {
   return {
@@ -813,80 +891,72 @@ function toBindingRow(row: RawBinding): BindingRow {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
     finishedAt: row.finished_at ?? null,
+    releasedAt: row.released_at ?? null,
   };
 }
 
-/** What one `@mention` command came to (ticket 34). */
-export type MentionAction = "received" | "started" | "routed" | "replied" | "refused" | "ignored" | "failed";
-
-/** One GitHub comment that named the bot, as stored (ticket 34). */
-export interface MentionCommandRow {
-  /** The GitHub comment's id: the record's key and the reply's dedupe key. */
-  commentId: number;
-  mentionId: string;
+/** One mention of the bot, as stored. */
+export interface MentionRow {
+  /** What makes it unique (`mentionKeyOf`). */
+  key: string;
+  place: MentionPlace;
   owner: string;
   repo: string;
   number: number;
   resourceKind: "issue" | "pr";
   actor: string | null;
+  /** The whole event; null for a row from before events were stored. */
+  event: MentionGitHubEvent | null;
   action: MentionAction;
-  /** The Session the mention started or was routed to, when it named one. */
+  /** The Session the mention started or was passed to, when there is one. */
   sessionId: string | null;
   /** What happened, in a sentence for the log and the record. */
   detail: string | null;
   /** The comment the Factory posted in reply, when it posted one. */
   replyCommentId: number | null;
+  /** How often working on it failed and was put off. */
+  attempts: number;
+  nextAttemptAt: string | null;
   createdAt: string;
   updatedAt: string;
 }
 
-/** What is needed to claim one mention (its action and times are filled in). */
-export interface NewMentionCommand {
-  commentId: number;
-  mentionId: string;
-  owner: string;
-  repo: string;
-  number: number;
-  resourceKind: "issue" | "pr";
-  actor: string | null;
-}
-
-/** One mention row as SQLite returns it (ticket 34). */
-interface RawMentionCommand {
-  comment_id: number;
-  mention_id: string;
+/** One mention row as SQLite returns it. */
+interface RawMention {
+  key: string;
+  place: string;
   owner: string;
   repo: string;
   number: number;
   resource_kind: string;
   actor: string | null;
+  event: string | null;
   action: string;
   session_id: string | null;
   detail: string | null;
   reply_comment_id: number | null;
+  attempts: number;
+  next_attempt_at: string | null;
   created_at: string;
   updated_at: string;
 }
 
-const MENTION_COLUMNS =
-  "SELECT comment_id, mention_id, owner, repo, number, resource_kind, actor, action, session_id, detail, reply_comment_id, created_at, updated_at";
-
-const MENTION_ACTIONS: readonly MentionAction[] = ["received", "started", "routed", "replied", "refused", "ignored", "failed"];
-
-function toMentionCommandRow(row: RawMentionCommand): MentionCommandRow {
-  const action = MENTION_ACTIONS.includes(row.action as MentionAction) ? (row.action as MentionAction) : "received";
+function toMentionRow(row: RawMention): MentionRow {
   return {
-    commentId: Number(row.comment_id),
-    mentionId: row.mention_id,
+    key: row.key,
+    place: row.place as MentionPlace,
     owner: row.owner,
     repo: row.repo,
     number: Number(row.number),
     resourceKind: row.resource_kind === "pr" ? "pr" : "issue",
     actor: row.actor ?? null,
-    action,
+    event: row.event === null ? null : (JSON.parse(row.event) as MentionGitHubEvent),
+    action: row.action as MentionAction,
     sessionId: row.session_id ?? null,
     detail: row.detail ?? null,
     replyCommentId: row.reply_comment_id === null ? null : Number(row.reply_comment_id),
+    attempts: Number(row.attempts),
+    nextAttemptAt: row.next_attempt_at ?? null,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
@@ -1274,6 +1344,8 @@ export interface NewSession {
   tokenBudget?: number | null;
   /** The issue graph of an epic run (ticket 33), read from GitHub before the Session is recorded. */
   epic?: Epic | null;
+  /** The mention this Session is started for (`mentions.key`): linked to it in the same write. */
+  mentionKey?: string;
 }
 
 /** What is needed to record a new Agent. */
@@ -2156,6 +2228,7 @@ export class FactoryStore {
    * Dashboard's WebSocket subscribers).
    */
   #changeListener: ((sessionId: string) => void) | null = null;
+  #inTransaction = false;
 
   constructor(file: string) {
     this.file = path.resolve(file);
@@ -2192,6 +2265,23 @@ export class FactoryStore {
 
   #changed(sessionId: string): void {
     this.#changeListener?.(sessionId);
+  }
+
+  /** Run `work` (no `await` in it) so that all of its writes are stored, or none. Nested calls join the outer one. */
+  transaction<T>(work: () => T): T {
+    if (this.#inTransaction) return work();
+    this.#db.exec("BEGIN IMMEDIATE");
+    this.#inTransaction = true;
+    try {
+      const result = work();
+      this.#db.exec("COMMIT");
+      return result;
+    } catch (error) {
+      this.#db.exec("ROLLBACK");
+      throw error;
+    } finally {
+      this.#inTransaction = false;
+    }
   }
 
   /** The schema version of the database on disk (0 for an empty database). */
@@ -2424,8 +2514,8 @@ export class FactoryStore {
 
   /**
    * Record a Binding. The store's own two unique keys are the rules: one
-   * Binding per `(host, owner, repo, kind, number)` — **at most one Agent per
-   * pull request** (and per issue) — and **one Binding per kind per Agent**
+   * unreleased Binding per `(host, owner, repo, kind, number)` — **at most one
+   * Agent per pull request** (and per issue) — and **one Binding per kind per Agent**
    * (`(session_id, agent, kind)`, ticket 33: an epic's issue worker is bound to
    * its issue and to its own pull request). An insert that would break either
    * throws (the Factory checks first and turns the same conflict into `409
@@ -2468,13 +2558,14 @@ export class FactoryStore {
   }
 
   /**
-   * The Binding that already holds this resource, whichever Session or Agent
+   * The Binding that holds this resource now, whichever Session or Agent
    * made it — what a second Binding to the same pull request or issue
-   * collides with.
+   * collides with. GitHub's owner and repository names are case-insensitive.
    */
   getBindingByResource(host: string, owner: string, repo: string, kind: BindingKind, number: number): BindingRow | null {
     const row = this.#db
-      .prepare(`${BINDING_COLUMNS} FROM bindings WHERE host = ? AND owner = ? AND repo = ? AND kind = ? AND number = ?`)
+      .prepare(`${BINDING_COLUMNS} FROM bindings WHERE host = ? AND owner = ? COLLATE NOCASE
+           AND repo = ? COLLATE NOCASE AND kind = ? AND number = ? AND released_at IS NULL`)
       .get(host, owner, repo, kind, number) as unknown as RawBinding | undefined;
     return row === undefined ? null : toBindingRow(row);
   }
@@ -2505,10 +2596,10 @@ export class FactoryStore {
     return (rows ?? []).map(toBindingRow);
   }
 
-  /** The Bindings whose resource is still open: what the poller still watches (ticket 31). */
+  /** The unreleased Bindings whose resource is still open: what the poller watches. */
   listOpenBindings(): BindingRow[] {
     const rows = this.#db
-      .prepare(`${BINDING_COLUMNS} FROM bindings WHERE state = 'open' ORDER BY created_at, rowid`)
+      .prepare(`${BINDING_COLUMNS} FROM bindings WHERE state = 'open' AND released_at IS NULL ORDER BY created_at, rowid`)
       .all() as unknown as RawBinding[];
     return rows.map(toBindingRow);
   }
@@ -2537,73 +2628,130 @@ export class FactoryStore {
     return this.getBinding(id);
   }
 
-  // -- Mention commands (ticket 34) -----------------------------------------
+  // -- What the GitHub poller has read ---------------------------------------
+
+  #cursor<T>(sql: string, key: string): T | null {
+    const row = this.#db.prepare(sql).get(key) as unknown as { cursor: string } | undefined;
+    if (row === undefined) return null;
+    try {
+      return JSON.parse(row.cursor) as T;
+    } catch {
+      return null;
+    }
+  }
+
+  /** What was reported about one Binding's resource, or null before the first look. */
+  bindingCursor(bindingId: string): BindingCursor | null {
+    return this.#cursor("SELECT cursor FROM binding_cursors WHERE binding_id = ?", bindingId);
+  }
+
+  /** Move one Binding's cursor. A Binding that was deleted in the meantime has none to move. */
+  setBindingCursor(bindingId: string, cursor: BindingCursor): void {
+    this.#db
+      .prepare(
+        `INSERT INTO binding_cursors (binding_id, cursor, updated_at)
+         SELECT id, ?, ? FROM bindings WHERE id = ?
+         ON CONFLICT(binding_id) DO UPDATE SET cursor = excluded.cursor, updated_at = excluded.updated_at`,
+      )
+      .run(JSON.stringify(cursor), new Date().toISOString(), bindingId);
+  }
+
+  /** What was read of one repository for mentions, or null before the first look. */
+  repositoryCursor(key: string): RepositoryCursor | null {
+    return this.#cursor("SELECT cursor FROM repository_cursors WHERE key = ?", key);
+  }
+
+  setRepositoryCursor(key: string, cursor: RepositoryCursor): void {
+    this.#db
+      .prepare(
+        `INSERT INTO repository_cursors (key, cursor, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(key) DO UPDATE SET cursor = excluded.cursor, updated_at = excluded.updated_at`,
+      )
+      .run(key, JSON.stringify(cursor), new Date().toISOString());
+  }
+
+  // -- Mentions of the bot ----------------------------------------------------
 
   /**
-   * Claim one GitHub comment that named the bot. `INSERT OR IGNORE` on the
-   * comment's own id, so **exactly one** caller ever gets `true` for a comment:
-   * that is the durable rule that a mention is handled once — across a re-poll,
-   * a restart that replays the event file, and two readers of the same comment.
+   * Record one mention, unsettled. Exactly one caller ever gets the row for a
+   * key; every other one gets null. That is the durable rule that a mention is
+   * handled once.
    */
-  claimMentionCommand(mention: NewMentionCommand): boolean {
+  claimMention(key: string, event: MentionGitHubEvent): MentionRow | null {
     const now = new Date().toISOString();
     const result = this.#db
       .prepare(
-        `INSERT OR IGNORE INTO mention_commands (comment_id, mention_id, owner, repo, number, resource_kind, actor,
-            action, session_id, detail, reply_comment_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, 'received', NULL, NULL, NULL, ?, ?)`,
+        `INSERT OR IGNORE INTO mentions (key, place, owner, repo, number, resource_kind, actor, event, action,
+            created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'received', ?, ?)`,
       )
       .run(
-        mention.commentId,
-        mention.mentionId,
-        mention.owner,
-        mention.repo,
-        mention.number,
-        mention.resourceKind,
-        mention.actor,
+        key,
+        event.commentKind,
+        event.owner,
+        event.repo,
+        event.number,
+        event.resourceKind,
+        event.actor,
+        JSON.stringify(event),
         now,
         now,
       );
-    return Number(result.changes) > 0;
+    return Number(result.changes) > 0 ? this.getMention(key) : null;
   }
 
-  /** Record what a claimed mention came to: its action, Session, detail and the reply posted. */
-  updateMentionCommand(
-    commentId: number,
-    changes: { action?: MentionAction; sessionId?: string | null; detail?: string | null; replyCommentId?: number | null },
-  ): MentionCommandRow | null {
-    const existing = this.getMentionCommand(commentId);
-    if (existing === null) return null;
+  /** Record where a mention stands. Absent fields keep their value. */
+  updateMention(
+    key: string,
+    changes: Partial<
+      Pick<MentionRow, "action" | "sessionId" | "detail" | "replyCommentId" | "attempts" | "nextAttemptAt">
+    >,
+  ): void {
+    const existing = this.getMention(key);
+    if (existing === null) return;
+    const next = { ...existing, ...changes };
     this.#db
       .prepare(
-        `UPDATE mention_commands SET action = ?, session_id = ?, detail = ?, reply_comment_id = ?, updated_at = ?
-         WHERE comment_id = ?`,
+        `UPDATE mentions SET action = ?, session_id = ?, detail = ?, reply_comment_id = ?, attempts = ?,
+           next_attempt_at = ?, updated_at = ? WHERE key = ?`,
       )
       .run(
-        changes.action ?? existing.action,
-        changes.sessionId === undefined ? existing.sessionId : changes.sessionId,
-        changes.detail === undefined ? existing.detail : changes.detail,
-        changes.replyCommentId === undefined ? existing.replyCommentId : changes.replyCommentId,
+        next.action,
+        next.sessionId,
+        next.detail,
+        next.replyCommentId,
+        next.attempts,
+        next.nextAttemptAt,
         new Date().toISOString(),
-        commentId,
+        key,
       );
-    return this.getMentionCommand(commentId);
   }
 
-  /** One mention record by the GitHub comment's id, or null. */
-  getMentionCommand(commentId: number): MentionCommandRow | null {
-    const row = this.#db
-      .prepare(`${MENTION_COLUMNS} FROM mention_commands WHERE comment_id = ?`)
-      .get(commentId) as unknown as RawMentionCommand | undefined;
-    return row === undefined ? null : toMentionCommandRow(row);
+  /** One mention by its key, or null. */
+  getMention(key: string): MentionRow | null {
+    const row = this.#db.prepare("SELECT * FROM mentions WHERE key = ?").get(key) as unknown as RawMention | undefined;
+    return row === undefined ? null : toMentionRow(row);
   }
 
-  /** Every mention record, oldest first. */
-  listMentionCommands(): MentionCommandRow[] {
+  /** The mentions, newest first. */
+  listMentions(options: { sessionId?: string; limit?: number } = {}): MentionRow[] {
+    const limit = options.limit ?? 100;
+    const rows = (
+      options.sessionId === undefined
+        ? this.#db.prepare("SELECT * FROM mentions ORDER BY created_at DESC, rowid DESC LIMIT ?").all(limit)
+        : this.#db
+            .prepare("SELECT * FROM mentions WHERE session_id = ? ORDER BY created_at DESC, rowid DESC LIMIT ?")
+            .all(options.sessionId, limit)
+    ) as unknown as RawMention[];
+    return rows.map(toMentionRow);
+  }
+
+  /** The mentions nothing has come of yet, oldest first. */
+  listUnsettledMentions(): MentionRow[] {
     const rows = this.#db
-      .prepare(`${MENTION_COLUMNS} FROM mention_commands ORDER BY created_at, rowid`)
-      .all() as unknown as RawMentionCommand[];
-    return rows.map(toMentionCommandRow);
+      .prepare("SELECT * FROM mentions WHERE action = 'received' ORDER BY created_at, rowid")
+      .all() as unknown as RawMention[];
+    return rows.map(toMentionRow);
   }
 
   // -- Sessions -----------------------------------------------------------
@@ -2616,39 +2764,42 @@ export class FactoryStore {
   createSession(session: NewSession): SessionRow {
     const now = new Date().toISOString();
     const finished = (TERMINAL_SESSION_STATUSES as readonly string[]).includes(session.status) ? now : null;
-    this.#db
-      .prepare(
-        `INSERT INTO sessions
-           (id, workflow, prompt, model, project, identity, auto_approve_final, status, paused, pause_reason,
-            recipients, environment, image, secrets, skills, bindings, tiers, subagents, options, limits,
-            token_budget, epic, error, archived, archived_at, finished_at, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, NULL, 0, NULL, ?, ?, ?)`,
-      )
-      .run(
-        session.id,
-        session.workflow,
-        session.prompt,
-        session.model,
-        session.project ?? null,
-        session.identity ?? null,
-        session.autoApproveFinal ? 1 : 0,
-        session.status,
-        session.paused === true ? 1 : 0,
-        JSON.stringify([...(session.recipients ?? [])]),
-        session.environment ?? "default",
-        session.image ?? null,
-        JSON.stringify([...(session.secrets ?? [])]),
-        JSON.stringify([...(session.skills ?? [])]),
-        JSON.stringify([...(session.bindings ?? [])]),
-        JSON.stringify([...(session.tiers ?? [])]),
-        JSON.stringify({ ...(session.options ?? {}) }),
-        JSON.stringify(normalizeSessionLimits(session.limits)),
-        session.tokenBudget ?? null,
-        session.epic === undefined || session.epic === null ? null : JSON.stringify(session.epic),
-        finished,
-        now,
-        now,
-      );
+    this.transaction(() => {
+      this.#db
+        .prepare(
+          `INSERT INTO sessions
+             (id, workflow, prompt, model, project, identity, auto_approve_final, status, paused, pause_reason,
+              recipients, environment, image, secrets, skills, bindings, tiers, subagents, options, limits,
+              token_budget, epic, error, archived, archived_at, finished_at, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, ?, ?, ?, ?, ?, ?, ?, '[]', ?, ?, ?, ?, NULL, 0, NULL, ?, ?, ?)`,
+        )
+        .run(
+          session.id,
+          session.workflow,
+          session.prompt,
+          session.model,
+          session.project ?? null,
+          session.identity ?? null,
+          session.autoApproveFinal ? 1 : 0,
+          session.status,
+          session.paused === true ? 1 : 0,
+          JSON.stringify([...(session.recipients ?? [])]),
+          session.environment ?? "default",
+          session.image ?? null,
+          JSON.stringify([...(session.secrets ?? [])]),
+          JSON.stringify([...(session.skills ?? [])]),
+          JSON.stringify([...(session.bindings ?? [])]),
+          JSON.stringify([...(session.tiers ?? [])]),
+          JSON.stringify({ ...(session.options ?? {}) }),
+          JSON.stringify(normalizeSessionLimits(session.limits)),
+          session.tokenBudget ?? null,
+          session.epic === undefined || session.epic === null ? null : JSON.stringify(session.epic),
+          finished,
+          now,
+          now,
+        );
+      if (session.mentionKey !== undefined) this.updateMention(session.mentionKey, { sessionId: session.id });
+    });
     const row = this.getSession(session.id);
     if (row === null) throw new Error(`the Session ${session.id} was not stored`);
     this.#changed(session.id);
@@ -2674,19 +2825,30 @@ export class FactoryStore {
    *
    * The first time a Session reaches a terminal status its `finished_at` is
    * recorded (ticket 14): a finished Session never changes status again, so
-   * that is when it was over, and the Tombstone a delete keeps reports it.
+   * that is when it was over, and the Tombstone a delete keeps reports it. Its
+   * Bindings are released in the same write.
    */
   setSessionStatus(id: string, status: string, error: string | null = null): void {
     const now = new Date().toISOString();
-    this.#db
-      .prepare("UPDATE sessions SET status = ?, error = ?, updated_at = ? WHERE id = ?")
-      .run(status, error, now, id);
-    if ((TERMINAL_SESSION_STATUSES as readonly string[]).includes(status)) {
+    this.transaction(() => {
       this.#db
-        .prepare("UPDATE sessions SET finished_at = COALESCE(finished_at, ?) WHERE id = ?")
-        .run(now, id);
-    }
+        .prepare("UPDATE sessions SET status = ?, error = ?, updated_at = ? WHERE id = ?")
+        .run(status, error, now, id);
+      if ((TERMINAL_SESSION_STATUSES as readonly string[]).includes(status)) {
+        this.#db
+          .prepare("UPDATE sessions SET finished_at = COALESCE(finished_at, ?) WHERE id = ?")
+          .run(now, id);
+        this.#releaseBindings(id, now);
+      }
+    });
     this.#changed(id);
+  }
+
+  /** A Session that is over holds no pull request or issue any more. */
+  #releaseBindings(sessionId: string, now: string): void {
+    this.#db
+      .prepare("UPDATE bindings SET released_at = ?, updated_at = ? WHERE session_id = ? AND released_at IS NULL")
+      .run(now, now, sessionId);
   }
 
   /**
@@ -2701,6 +2863,7 @@ export class FactoryStore {
           "UPDATE sessions SET archived = 1, archived_at = COALESCE(archived_at, ?), updated_at = ? WHERE id = ?",
         )
         .run(now, now, id);
+      this.#releaseBindings(id, now);
     } else {
       this.#db
         .prepare("UPDATE sessions SET archived = 0, archived_at = NULL, updated_at = ? WHERE id = ?")

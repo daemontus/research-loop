@@ -179,12 +179,12 @@ test("the store records usage, keeps the rates applied and rolls totals up per A
   // handled and a human message's origin.
   assert.equal(
     SCHEMA_VERSION,
-    26,
+    29,
     "the usage records are migration 9; retention is 10, notices 11, notifications and recipients 12, " +
       "bindings 13, the Plan 14, Tiers and Subagents 15, Workflow options 16, limits and token budget 17, " +
       "background Jobs 18, waits and wakes 19, the compaction log 20, the compaction options 21, " +
       "Git identities and Projects 22, the GitHub Bindings 23, the issue set 24, the epic graph 25, " +
-      "`@mention` commands 26",
+      "`@mention` commands 26, the poller's cursors 27, the mentions 28, released Bindings 29",
   );
   assert.deepEqual(store.usageTotals(), emptyUsageTotals(), "no requests yet");
 
