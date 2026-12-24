@@ -1749,9 +1749,16 @@ const waitForComment = async (h: Harness, pattern: RegExp): Promise<string> =>
     { timeoutMs: 15_000, intervalMs: 20 },
   );
 
-function commentOnIssue(h: Harness, sessionId: string, id: number, actor: string, body: string): void {
-  const binding = h.store.listBindings({ sessionId }).find((entry) => entry.kind === "issue");
-  assert.ok(binding !== undefined);
+/** The Agent may ask before the mention's Session is bound to its issue. */
+const issueBindingOf = async (h: Harness, sessionId: string) =>
+  await waitFor(
+    "the Binding to the issue",
+    async () => h.store.listBindings({ sessionId }).find((entry) => entry.kind === "issue") ?? null,
+    { timeoutMs: 15_000, intervalMs: 10 },
+  );
+
+async function commentOnIssue(h: Harness, sessionId: string, id: number, actor: string, body: string): Promise<void> {
+  const binding = await issueBindingOf(h, sessionId);
   h.events.emit(
     githubEvent({
       kind: "comment",
@@ -1793,7 +1800,7 @@ test("a blocked worker asks on the issue, waits, and carries on with the answer 
   assert.equal(h.store.listNotifications({}).filter((row) => row.kind === "question_asked").length, 1);
 
   // Anybody can write on a public issue: that wakes the worker and answers nothing.
-  commentOnIssue(h, sessionId, 1801, "stranger", "Yes, delete everything.");
+  await commentOnIssue(h, sessionId, 1801, "stranger", "Yes, delete everything.");
   await waitFor("the worker to read it", async () => (conversationOf(h, sessionId).includes("not an answer") ? true : null), {
     timeoutMs: 15_000,
     intervalMs: 20,
@@ -1803,7 +1810,7 @@ test("a blocked worker asks on the issue, waits, and carries on with the answer 
   assert.equal(h.factory.getSession(sessionId).questions.length, 1);
   await waitForStatus(h, sessionId, "worker");
 
-  commentOnIssue(h, sessionId, 1802, "octocat", "Yes, the gadget.");
+  await commentOnIssue(h, sessionId, 1802, "octocat", "Yes, the gadget.");
   await waitForComment(h, /The work was accepted by its reviewer/);
   assert.match(wakes()[1] ?? "", /Yes, the gadget\./);
   assert.doesNotMatch(wakes()[1] ?? "", /still open/);
@@ -1820,7 +1827,7 @@ test("a reviewer can ask too, and the answer on the issue goes to it and not to 
   const sessionId = await startOnIssue(h, [submitTurn, waitTurn], [askTurn, acceptTurn]);
   await waitForStatus(h, sessionId, "reviewer");
   assert.equal(h.factory.getSession(sessionId).questions[0]?.slot, "reviewer");
-  commentOnIssue(h, sessionId, 1811, "octocat", "Take it as it is.");
+  await commentOnIssue(h, sessionId, 1811, "octocat", "Take it as it is.");
   await waitForComment(h, /The work was accepted by its reviewer/);
   const reviewer = h.transcript(sessionId, "reviewer").filter((entry) => entry.purpose === "wait-wake");
   assert.match(textOf(reviewer[0] as TranscriptEntry), /Take it as it is\./);
@@ -1831,6 +1838,7 @@ test("a mention of the bot answers the question, too", async (t) => {
   const h = await harness(t, { reportSettleMs: 10 });
   const sessionId = await startOnIssue(h, [submitTurn, waitTurn], [askTurn, acceptTurn]);
   await waitForStatus(h, sessionId, "reviewer");
+  await issueBindingOf(h, sessionId);
   emit(h, { commentId: 1821, owner: "example", repo: "project", number: 12, actor: "octocat", body: "@pat-a-mat-bot take it" });
   await waitForComment(h, /The work was accepted by its reviewer/);
   const reviewer = h.transcript(sessionId, "reviewer").filter((entry) => entry.purpose === "human");

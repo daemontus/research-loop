@@ -532,11 +532,12 @@ export class BindingService {
     const trusted = isAllowlisted(event.actor, context.allowlist);
     const kind = waitKindOfEvent(event.kind);
     // While an Agent waits for an answer, what a trusted person writes is for it,
-    // also when another Agent holds the Binding. An event that was recorded before
-    // stays with the Agent it went to.
+    // also when another Agent holds the Binding. What was recorded before stays with
+    // the Agent it went to. (Only writing has an id of its own: every merge is `merged`.)
     const isWriting = event.kind === "comment" || event.kind === "review_comment" || event.kind === "review";
     const asker = trusted && isWriting ? this.#store.openQuestions(session.id)[0]?.slot : undefined;
-    const agent = this.#store.findWaitWake(session.id, kind, event.id)?.slot ?? asker ?? binding.agent;
+    const before = isWriting ? this.#store.findWaitWake(session.id, kind, event.id) : null;
+    const agent = before?.slot ?? asker ?? binding.agent;
     const id = newWakeId();
     const row = this.#store.createWaitWake({
       id,
