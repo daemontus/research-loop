@@ -35,7 +35,7 @@
  * the daemon shutting down) rejects at once, clears its timer and empties its
  * queues, so nothing keeps the process alive.
  */
-import { createAssistantMessageEventStream } from "@earendil-works/pi-ai";
+import { createAssistantMessageEventStream, isContextOverflow } from "@earendil-works/pi-ai";
 import type {
   Api,
   AssistantMessage,
@@ -921,7 +921,9 @@ export function limitedStream(options: LimitedStreamOptions): StreamFn {
           failure = thrownMessage(model, new Error("the model stream ended without a response"));
         }
 
-        const kind = classifyFailure(failure);
+        // A request too big for the model fails the same way every time, though
+        // some Providers word it like an outage: the runtime has to shrink it.
+        const kind = isContextOverflow(failure) ? "fatal" : classifyFailure(failure);
         const text = failure.errorMessage ?? "unknown error";
         const effective = limiter.effective(options.modelId);
         const name = `${limiter.providerId}/${options.modelId}`;

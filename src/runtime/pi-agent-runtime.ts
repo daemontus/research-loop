@@ -373,7 +373,8 @@ class PiAgentConversation implements AgentConversation {
         continue;
       }
       const kind = classifyFailure(last);
-      const brokeOff = last.content.some((block) => block.type !== "text" || block.text !== "");
+      // Even an empty block means the answer had begun, so the Provider layer did not retry it.
+      const brokeOff = last.content.length > 0;
       if (brokeOff && (kind === "outage" || kind === "throttle") && brokenAnswers < MAX_BROKEN_ANSWER_RETRIES) {
         brokenAnswers += 1;
         continue;

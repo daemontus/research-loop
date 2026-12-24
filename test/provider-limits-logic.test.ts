@@ -256,6 +256,21 @@ test("a fatal error is handed to the Agent loop at once, without a retry", async
   assert.match(final.errorMessage ?? "", /No more faux responses queued/);
 });
 
+test("a request too long for the model is no outage, however the Provider words it", async () => {
+  for (const text of [
+    "400 Provider returned error: This endpoint's maximum context length is 131072 tokens",
+    "Your input exceeds the context window of this model. Please adjust your input and try again.",
+    "500 the request exceeds the available context size, try increasing it",
+  ]) {
+    const { stream, calls } = scripted([errorMessage(text), okMessage()]);
+    const { final } = await drain(
+      limitedStream({ limiter: limiterWith({}), modelId: "m1", underlying: stream })(MODEL, CONTEXT, {}) as AssistantMessageEventStream,
+    );
+    assert.equal(calls(), 1, text);
+    assert.equal(final.errorMessage, text);
+  }
+});
+
 test("a 429 that the Agent is aborted during does not wait out its backoff", async () => {
   const limiter = limiterWith(
     { throttle: { baseMs: 60_000, maxMs: 60_000, maxRetries: 3, jitter: 0 } },

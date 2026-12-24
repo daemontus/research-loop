@@ -389,6 +389,35 @@ test("the oldest turns are dropped when their outline is still too much; the hea
   assert.equal(tiny.messages.filter((message) => message.role === "assistant").length, 1, "the last turn always stays");
 });
 
+test("what the Agent was told outlives what it did", () => {
+  const messages: Message[] = [userMessage("bootstrap")];
+  for (let index = 0; index < 40; index += 1) {
+    messages.push(assistantMessage("t".repeat(1000), [{ id: `c${index}`, name: "bash" }]), toolResultMessage(`c${index}`, "r"));
+    if (index === 3) messages.push(userMessage("the reviewer approved your Plan; do task 2"));
+  }
+  const { messages: out, dropped } = truncateMessages(messages, 1250);
+  assert.ok(dropped > 20);
+  assert.equal(dropped, messages.length - (out.length - 1), "the note counts what went");
+  assert.deepEqual(
+    out.filter((message) => message.role === "user").map((message) => userMessageText(message)),
+    ["bootstrap", userMessageText(messagesDroppedNote(dropped, 0)), "the reviewer approved your Plan; do task 2"],
+  );
+});
+
+test("an outlined turn of an OpenAI model loses the item ids that point at its reasoning", () => {
+  const call = { type: "toolCall", id: "call_1|fc_1", name: "bash", arguments: {} };
+  const answer = {
+    ...assistantMessage("ok", []),
+    api: "openai-responses",
+    content: [{ type: "thinking", thinking: "hm", thinkingSignature: "{}" }, { type: "text", text: "ok", textSignature: "msg_1" }, call],
+  } as unknown as Message;
+  const messages = [userMessage("b"), answer, toolResultMessage("call_1|fc_1", "o".repeat(20_000)), ...turn("new", "fine")];
+  const out = truncateMessages(messages, 1500).messages;
+  assert.deepEqual((out[1] as { content: unknown }).content, [{ type: "text", text: "ok" }, { ...call, id: "call_1" }]);
+  assert.equal((out[2] as { toolCallId?: string }).toolCallId, "call_1");
+  assert.deepEqual(truncateMessages(messages, 1_000_000).messages, messages);
+});
+
 test("an image counts as a flat number of tokens, whatever its file size", () => {
   const picture = (bytes: number): Message =>
     ({ role: "user", content: [{ type: "image", data: "A".repeat(bytes), mimeType: "image/png" }], timestamp: 1 }) as Message;

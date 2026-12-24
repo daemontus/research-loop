@@ -9,8 +9,9 @@
  *    note, long tool-call arguments are cut, reasoning is dropped. The Agent
  *    still sees what it did, and can run a tool again for the data;
  * 2. if that is not enough to fit, the newest turn's output is **clipped**;
- * 3. if that is not enough either, the oldest interactions are **dropped**, and
- *    a short note says how many messages went.
+ * 3. if that is not enough either, the oldest turns of the Agent are **dropped**,
+ *    and a short note says how many messages went. What it was told stays: its
+ *    task, a reviewer's changes, the Operator's messages.
  *
  * The **bootstrap** (everything before the first assistant message) and the
  * newest turn always stay, and a tool call always keeps its result.
@@ -201,15 +202,36 @@ export interface TruncationOutcome {
   clipped: boolean;
 }
 
+/**
+ * OpenAI's Responses API remembers which reasoning a text or a tool call
+ * followed, by the item's id, and refuses the item without it. An outlined turn
+ * has lost its reasoning, so its items lose their ids: `call_1|fc_1` is `call_1`.
+ */
+function forgetItemIds(message: Message): Message {
+  if (message.role === "toolResult") {
+    const [callId = message.toolCallId, itemId] = message.toolCallId.split("|");
+    return itemId === undefined ? message : { ...message, toolCallId: callId };
+  }
+  if (message.role !== "assistant" || !message.api.includes("responses")) return message;
+  const content = message.content.map((block) => {
+    if (block.type === "toolCall") return { ...block, id: block.id.split("|")[0] ?? block.id };
+    if (block.type !== "text") return block;
+    const { textSignature: _forgotten, ...text } = block;
+    return text;
+  });
+  return { ...message, content };
+}
+
 /** An old interaction without its bulk: what was done, not what came back. */
 function outline(message: Message): Message {
-  return stripAssistantReasoning(stripAssistantToolArgs(stripToolResultContent(message)));
+  return forgetItemIds(stripAssistantReasoning(stripAssistantToolArgs(stripToolResultContent(message))));
 }
 
 /** One interaction unit of the history while a truncation decides about it. */
 interface TruncationUnit {
   messages: Message[];
   tokens: number;
+  gone?: boolean;
 }
 
 /**
@@ -231,6 +253,7 @@ export function truncateMessages(messages: readonly Message[], maxTokens: number
   // the context as it stands: the bootstrap, the note and the units so far.
   let outlined = 0;
   let dropped = 0;
+  let gone = 0;
   let stripped = false;
   let clipped = false;
   let note: Message | null = null;
@@ -261,9 +284,13 @@ export function truncateMessages(messages: readonly Message[], maxTokens: number
     if (change(units[newest] as TruncationUnit, (message) => clipToolResultContent(message))) clipped = true;
     if (size <= maxTokens) return;
     while (size > target && dropped < newest) {
-      size -= (units[dropped] as TruncationUnit).tokens;
+      const unit = units[dropped] as TruncationUnit;
       dropped += 1;
-      const gone = units.slice(0, dropped).reduce((sum, unit) => sum + unit.messages.length, 0);
+      // What the Agent was told (its task, a review, the Operator) outlives what it did.
+      if (unit.messages[0]?.role !== "assistant") continue;
+      size -= unit.tokens;
+      unit.gone = true;
+      gone += unit.messages.length;
       size -= note === null ? 0 : estimateMessageTokens(note);
       note = messagesDroppedNote(gone, units[dropped]?.messages[0]?.timestamp ?? 0);
       size += estimateMessageTokens(note);
@@ -279,11 +306,11 @@ export function truncateMessages(messages: readonly Message[], maxTokens: number
   }
   fit(units.length);
 
-  const kept = units.slice(dropped);
+  const kept = units.filter((unit) => unit.gone !== true);
   const result = [...bootstrap, ...(note === null ? [] : [note]), ...kept.flatMap((unit) => unit.messages)];
   return {
     messages: repairPairing(result),
-    dropped: units.slice(0, dropped).reduce((sum, unit) => sum + unit.messages.length, 0),
+    dropped: gone,
     stripped,
     clipped,
   };
