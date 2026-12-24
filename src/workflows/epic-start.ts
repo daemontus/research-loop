@@ -234,8 +234,8 @@ export function epicOpeningSection(epic: Epic): string {
       "only then.",
     `- Start the issues that can start now in ONE call, in the background: \`${START_ISSUES} { "issues": [<numbers>], ` +
       '"wait": false }\`, then `wait { "for": ["child_finished", "human_message"] }`. Their Subagents then run ' +
-      "in parallel and you use no tokens while waiting; naming `human_message` wakes you too, when the Operator " +
-      "sends you a message while you wait.",
+      "in parallel and you use no tokens while waiting. A message from the Operator ends the wait too, whatever " +
+      "`for` names.",
     "- An issue whose blocker is not merged yet **waits**: the `child_finished` wake you get when a blocker's " +
       "Subagent finishes is what tells you that its pull request was merged (or closed without being merged). Then " +
       `start the issues it unblocks with \`${START_ISSUES}\`. The Factory refuses an issue whose blockers are not ` +
@@ -266,7 +266,7 @@ export function issuesStartedMessage(epic: Epic, issues: readonly number[], ids:
     "",
     "Their outcomes reach you when their pull requests are settled: call the `wait` control tool with " +
       '`{ "for": ["child_finished", "human_message"] }` to sleep until one finishes (you use no tokens and no ' +
-      "Provider slot while you wait; `human_message` wakes you too, when the Operator sends you something), or " +
+      "Provider slot while you wait; a message from the Operator ends the wait too), or " +
       "keep working and an outcome is delivered at your next turn boundary. Then start the issues that the " +
       "finished one unblocks, and when every issue is over call the multi-task Workflow's result control tool.",
   ];
