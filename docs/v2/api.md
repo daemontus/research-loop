@@ -807,7 +807,7 @@ When it is delivered:
   `Correction:` tool result and changes nothing. A model error pauses the
   Session, like any other model error, and a turn that a restart cut off is
   carried on after it. An event on a pull request or issue the Agent watches wakes
-  it in the same way.
+  it in the same way, unless it is the end of it.
 - An Agent in a **phase** (`worker_working`, `reviewer_reviewing`,
   `reviewer_skill_review`) gets the message at its **next turn boundary**:
   after the turn in progress ends and after the phase's opening message has

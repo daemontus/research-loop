@@ -1157,6 +1157,23 @@ test("a comment on a watched pull request reaches its Agent at Final approval", 
   );
   assert.equal(h.transcript(sessionId).filter((entry) => /Why this way/.test(textOf(entry))).length, 1);
   assert.equal(h.store.getSession(sessionId)?.status, "awaiting_final_approval");
+
+  // The merge asks nothing of it any more: no turn is spent on it.
+  const entries = h.transcript(sessionId).length;
+  h.events.emit(
+    githubEvent({
+      kind: "merged",
+      id: "merged:1602",
+      bindingId: binding?.id as string,
+      sessionId,
+      agent: "worker",
+      url: PR_URL,
+      actor: "octocat",
+    }),
+  );
+  await waitForLog(h, /merged merged:1602/, "the merge to be recorded");
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal(h.transcript(sessionId).length, entries);
 });
 
 test("a message turn at Final approval that a restart cut off goes on after it, once", async (t) => {

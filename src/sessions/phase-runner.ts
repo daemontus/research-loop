@@ -391,14 +391,23 @@ export class PhaseRunner {
 
   /**
    * An Agent to wake at Final approval, or null. What an Agent started itself (a
-   * Job, a Subagent) wakes nobody here: the result it was for is accepted.
+   * Job, a Subagent) wakes nobody here: the result it was for is accepted. Nor
+   * does the end of what it watched, which asks nothing of it any more.
    */
   #agentWithMessage(running: RunningSession): AgentRun | null {
     const human = this.#pendingHumanMessage(running)?.slot;
+    const watching = new Set(
+      this.#store
+        .listBindings({ sessionId: running.id })
+        .filter((binding) => binding.state === "open")
+        .map((binding) => binding.agent),
+    );
     return (
       running.agents.find(
         (agent) =>
-          agent.slot === human || this.#host.pendingWaitWake(running, agent.slot)?.kind.startsWith("github_") === true,
+          agent.slot === human ||
+          (watching.has(agent.slot) &&
+            this.#host.pendingWaitWake(running, agent.slot)?.kind.startsWith("github_") === true),
       ) ?? null
     );
   }
