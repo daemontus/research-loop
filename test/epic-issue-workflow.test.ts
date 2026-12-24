@@ -14,8 +14,7 @@
  * - **`finish_issue` is refused while the pull request's Binding is open** (and
  *   when there is none), through `host.epic.bindingOf`: the call is a
  *   `Correction:` and no transition runs;
- * - the Workflow's own review-round guard applies only when the Session set no
- *   `maxReviewRejections` (ticket 22's rule);
+ * - the run fails at the Session's `maxReviewRejections`, 5 by default;
  * - `start_issues`'s parser, the issue brief, the epic's opening and the
  *   "workers started" message: the words an epic's Agents read, including the
  *   never-merge rule.
@@ -38,7 +37,6 @@ import {
   EPIC_ISSUE_WORKFLOW,
   issueChangesRequestedMessage,
   issueTaskMessage,
-  MAX_ISSUE_ROUNDS,
   issueBranchName,
 } from "../src/workflows/epic-issue.ts";
 import {
@@ -298,7 +296,7 @@ function openHost(engine: WorkflowEngineHost<unknown>): WorkflowHost {
   return engine.effects;
 }
 
-test("the review-round guard defers to a Session's maxReviewRejections, and fires on its own when the Session set none", async () => {
+test("an issue worker's run fails at the review-rejection limit, which is 5 when the Session set none", async () => {
   /** Enough rounds of rejection for a run that loops until something stops it. */
   const rejectingRounds = (count: number): Record<string, Handoff> => {
     const map: Record<string, Handoff> = {};
@@ -323,8 +321,6 @@ test("the review-round guard defers to a Session's maxReviewRejections, and fire
     state: "merged",
   };
 
-  // A Session with a `maxReviewRejections` is capped by the **engine**: a
-  // rejection below the cap does not trip the Workflow's own guard.
   const below = fakeHost(rejectingRounds(1), {
     limits: { ...DEFAULT_SESSION_LIMITS, maxReviewRejections: 2 },
     pr: merged,
@@ -340,13 +336,10 @@ test("the review-round guard defers to a Session's maxReviewRejections, and fire
   assert.equal(capped.outcome, "failed");
   assert.match(capped.message ?? "", /maxReviewRejections|rejected the work/i);
 
-  // With no limit set the Workflow's own guard is what stops a loop that never
-  // converges: MAX_ISSUE_ROUNDS rejections.
-  const endless = fakeHost(rejectingRounds(MAX_ISSUE_ROUNDS + 2), { pr: merged });
-  await assert.rejects(
-    () => run(endless),
-    /the reviewer asked for changes 25 times; the issue is giving up/,
-  );
+  assert.equal((await run(fakeHost(rejectingRounds(4), { pr: merged }))).outcome, "completed");
+  const byDefault = await run(fakeHost(rejectingRounds(5), { pr: merged }));
+  assert.equal(byDefault.outcome, "failed");
+  assert.match(byDefault.message ?? "", /5 time\(s\), reaching this Session's maxReviewRejections limit of 5/);
 });
 
 test("start_issues is parsed strictly: whole issue numbers, at most eight, no duplicates, an optional wait", () => {

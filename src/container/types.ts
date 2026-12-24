@@ -13,6 +13,8 @@
  * never into the Container's own configuration (ticket 09).
  */
 
+import type { ResolvedLimits } from "./limits.ts";
+
 /** Where the Sandbox is mounted inside every Container. */
 export const SANDBOX_MOUNT = "/sandbox";
 /** Where an Agent's own scratch space is mounted inside every Container. */
@@ -185,6 +187,8 @@ export interface ContainerSpec {
    * work inside the Container. Absent when the Environment has the flag off.
    */
   nestedPodman?: { config: string };
+  /** What the Container may use; without it, no limit is asked for. */
+  limits?: ResolvedLimits;
 }
 
 /**

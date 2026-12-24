@@ -258,6 +258,8 @@ function writeQuickScript(h: Harness, name: string): string {
             },
           ],
         },
+        // The delivery: it stays with its (imagined) pull request.
+        ...[1, 2, 3].map(() => ({ toolCalls: [{ name: "wait", arguments: { for: ["human_message"] } }] })),
       ],
       reviewer: [{ toolCalls: [{ name: "accept_result", arguments: { feedback: "accepted", verification: [] } }] }],
     },

@@ -25,6 +25,8 @@ import { SkillName, type SessionIssue } from "../schema.ts";
 import { Type } from "typebox";
 import { resultFromHandoff } from "../notifications/content.ts";
 import {
+  changesRequestedText,
+  requiredChanges,
   stringListParam,
   stringParam,
   type OpeningMessage,
@@ -44,8 +46,6 @@ import {
 
 /** The one-shot Workflow's name. */
 export const ONE_SHOT_WORKFLOW = "one-shot";
-/** How many times the reviewer may send the result back before the Session fails. */
-export const MAX_REVIEW_ROUNDS = 25;
 
 /** Control tool names of the one-shot Workflow. */
 export const SUBMIT_RESULT = "submit_result";
@@ -83,12 +83,10 @@ export const ONE_SHOT_CONTROL_TOOLS: readonly ControlToolSpec[] = [
       "Send the result back to the worker with the changes it must make. Use it when the result " +
       "does not yet do what the task asked. The worker gets another round.",
     roles: ["reviewer"],
-    // A review rejection (ticket 22): the engine counts these for the Session's
-    // `maxReviewRejections` limit. The multi-task Workflow shares this tool.
     reviewRejection: true,
     parameters: Type.Object({
       feedback: Type.String({ description: "What is wrong, and why." }),
-      required: Type.Array(Type.String(), { description: "The concrete changes the worker must make." }),
+      required: requiredChanges("The concrete changes the worker must make."),
     }),
     accepted: "Changes requested. The worker gets your required changes and another round.",
   },
@@ -149,6 +147,7 @@ export const ONE_SHOT_CONTROL_TOOLS: readonly ControlToolSpec[] = [
       "Reject the worker's pending skill proposal. Nothing is installed, the skill stays unavailable in this " +
       "Session, and the worker is told why on its next turn. A control tool must be the only tool call in its turn.",
     roles: ["reviewer"],
+    reviewRejection: true,
     parameters: Type.Object({
       reason: Type.String({ minLength: 1, description: "Why the skill is not wanted or cannot be installed." }),
     }),
@@ -170,20 +169,9 @@ export function workerTaskMessage(prompt: string, issue: SessionIssue | null = n
 
 /** The message that sends the worker back with the reviewer's required changes. */
 export function changesRequestedMessage(handoff: Handoff): string {
-  const feedback = typeof handoff.params.feedback === "string" ? handoff.params.feedback : "";
-  const required = stringListParam(handoff.params.required);
-  const list = required.map((item) => `- ${item}`).join("\n");
-  return [
-    "The reviewer requested changes to your result.",
-    "",
-    "## Feedback",
-    feedback,
-    "",
-    "## Required changes",
-    list === "" ? "- (none listed)" : list,
-    "",
+  return changesRequestedText("The reviewer requested changes to your result.", handoff, [
     `Fix what is required in /sandbox, then call ${SUBMIT_RESULT} again with your updated report.`,
-  ].join("\n");
+  ]);
 }
 
 /** The message that gives the reviewer the task and the worker's submission. */
@@ -399,6 +387,7 @@ export const ONE_SHOT_DEFINITION: WorkflowDefinition<OneShotData> = {
       kind: "agent",
       slot: "reviewer",
       legal: [APPROVE_SKILL_INSTALL, REJECT_SKILL_INSTALL],
+      reviewItem: (data) => `the skill ${(data.proposal as SkillProposal).name}`,
       // A skill review reads the proposal, not the Sandbox: a throw-away view
       // over the current stack, discarded with the turn.
       view: () => ({ kind: "scratch", id: "skillreview", label: "skill review" }),
@@ -449,12 +438,6 @@ export const ONE_SHOT_DEFINITION: WorkflowDefinition<OneShotData> = {
           await host.deleteNotes("reviewer");
           if (host.issue === null) await host.integrate("worker");
           return afterAcceptance(host, autoApproveFinal);
-        }
-        // The Workflow's own guard on one review loop, for a Session with no
-        // review-rejection limit of its own (ticket 22): a Session that set
-        // `maxReviewRejections` is capped by the engine instead.
-        if (host.limits.maxReviewRejections === null && data.submits >= MAX_REVIEW_ROUNDS) {
-          throw new Error(`the reviewer asked for changes ${MAX_REVIEW_ROUNDS} times; the Session is giving up`);
         }
         data.changes = handoff;
         data.workerOpening = "changes-requested";

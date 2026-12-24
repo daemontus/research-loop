@@ -58,7 +58,7 @@ import { normalizeSessionLimits } from "../sessions/limits.ts";
 import { utcDayOf } from "../usage/cost.ts";
 
 /** Schema version written by this build. */
-export const SCHEMA_VERSION = 31;
+export const SCHEMA_VERSION = 32;
 
 export const MIGRATIONS: readonly string[] = [
   // 1: the configuration records and the Factory's own metadata.
@@ -598,7 +598,11 @@ export const MIGRATIONS: readonly string[] = [
   `
   ALTER TABLE sessions ADD COLUMN issue TEXT;
   `,
-  // 29: what the GitHub poller has read, so that a restart goes on where the
+  // 29: the memory, CPU and process limits of an Environment's Containers.
+  `
+  ALTER TABLE environments ADD COLUMN limits TEXT NOT NULL DEFAULT '{}';
+  `,
+  // 30: what the GitHub poller has read, so that a restart goes on where the
   // last run stopped: one cursor per Binding (gone with it) and one per
   // repository and bot login (`mentionCursorKey`), as JSON (`src/github/diff.ts`).
   `
@@ -613,7 +617,7 @@ export const MIGRATIONS: readonly string[] = [
     updated_at TEXT NOT NULL
   );
   `,
-  // 30: mentions keyed by what they are. GitHub numbers conversation comments
+  // 31: mentions keyed by what they are. GitHub numbers conversation comments
   // and inline review comments separately, so `mention_commands`' comment id
   // could name two; `key` is `mentionKeyOf`. A row holds the whole event (JSON),
   // so one that is still `received` can be worked on again after a restart, with
@@ -649,7 +653,7 @@ export const MIGRATIONS: readonly string[] = [
     FROM mention_commands;
   DROP TABLE mention_commands;
   `,
-  // 31: a Binding is released when its Session ends (`released_at`): the row
+  // 32: a Binding is released when its Session ends (`released_at`): the row
   // stays, for the pull request links a Tombstone and an email name, and its
   // resource is free. So `bindings_resource` is about the unreleased ones only,
   // and it ignores case, as GitHub's owner and repository names do. Two rows
@@ -1117,6 +1121,8 @@ export interface EnvironmentRow {
   /** JSON array of the Environment's Cache paths. */
   cachePaths: string;
   nestedPodman: boolean;
+  /** JSON object of the limits that are set; an absent one is the host's default. */
+  limits: string;
   builtIn: boolean;
   /** The image reference of the last successful build. */
   image: string | null;
@@ -1137,6 +1143,7 @@ export interface NewEnvironment {
   description: string;
   cachePaths: string;
   nestedPodman: boolean;
+  limits?: string;
   builtIn?: boolean;
 }
 
@@ -1146,6 +1153,7 @@ export interface EnvironmentPatch {
   description?: string;
   cachePaths?: string;
   nestedPodman?: boolean;
+  limits?: string;
 }
 
 /** An Agent as stored. */
@@ -1476,6 +1484,7 @@ interface RawEnvironment {
   description: string;
   cache_paths: string;
   nested_podman: number;
+  limits: string;
   built_in: number;
   image: string | null;
   image_id: string | null;
@@ -1725,7 +1734,7 @@ const NOTIFICATION_COLUMNS =
 const SKILL_COLUMNS =
   "SELECT name, description, source_kind, source_ref, source_skill, version, content_hash, pinned, installed_at, updated_at";
 const ENVIRONMENT_COLUMNS =
-  "SELECT id, name, description, cache_paths, nested_podman, built_in, image, image_id, built_hash, built_at, build_log, build_error, created_at, updated_at";
+  "SELECT id, name, description, cache_paths, nested_podman, limits, built_in, image, image_id, built_hash, built_at, build_log, build_error, created_at, updated_at";
 const AGENT_COLUMNS = "SELECT id, session_id, slot, role, model, status, subagent_id, created_at, updated_at";
 
 function parseSecretNames(raw: string | null | undefined): string[] {
@@ -2074,6 +2083,7 @@ function toEnvironmentRow(row: RawEnvironment): EnvironmentRow {
     description: row.description,
     cachePaths: row.cache_paths,
     nestedPodman: row.nested_podman === 1,
+    limits: row.limits,
     builtIn: row.built_in === 1,
     image: row.image,
     imageId: row.image_id,
@@ -3813,9 +3823,9 @@ export class FactoryStore {
     this.#db
       .prepare(
         `INSERT INTO environments
-           (id, name, description, cache_paths, nested_podman, built_in, image, image_id, built_hash,
+           (id, name, description, cache_paths, nested_podman, limits, built_in, image, image_id, built_hash,
             built_at, build_log, build_error, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, '', NULL, ?, ?)`,
+         VALUES (?, ?, ?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, '', NULL, ?, ?)`,
       )
       .run(
         environment.id,
@@ -3823,6 +3833,7 @@ export class FactoryStore {
         environment.description,
         environment.cachePaths,
         environment.nestedPodman ? 1 : 0,
+        environment.limits ?? "{}",
         environment.builtIn === true ? 1 : 0,
         now,
         now,
@@ -3853,7 +3864,7 @@ export class FactoryStore {
     this.#db
       .prepare(
         `UPDATE environments
-            SET name = ?, description = ?, cache_paths = ?, nested_podman = ?, updated_at = ?
+            SET name = ?, description = ?, cache_paths = ?, nested_podman = ?, limits = ?, updated_at = ?
           WHERE id = ?`,
       )
       .run(
@@ -3861,6 +3872,7 @@ export class FactoryStore {
         patch.description ?? current.description,
         patch.cachePaths ?? current.cachePaths,
         (patch.nestedPodman ?? current.nestedPodman) ? 1 : 0,
+        patch.limits ?? current.limits,
         new Date().toISOString(),
         id,
       );

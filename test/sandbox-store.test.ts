@@ -16,11 +16,8 @@
  * - export (deterministic tar), the git hazard scan and archive.
  *
  * These tests call the store's own mechanism (fuse-overlayfs views). They are
- * written to run inside a macOS Podman VM too: nothing is Linux-only beyond
- * what `scripts/v2/check-macos-overlay.sh` covers, and when the VM lacks
- * `/dev/fuse` or `fuse-overlayfs` the mechanism-dependent tests skip with the
- * documented reason (see `docs/v2/sandbox-store.md`). Container tests need
- * rootless Podman and skip when it is unavailable.
+ * skipped with the documented reason on a host that cannot mount them (see
+ * `docs/v2/sandbox-store.md`). Container tests need rootless Podman and skip when it is unavailable.
  */
 import assert from "node:assert/strict";
 import fs from "node:fs";

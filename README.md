@@ -34,6 +34,10 @@ repository root.
 
 ## Requirements
 
+- **Linux** (x86-64 or arm64). The Factory mounts every Agent's view of its Sandbox itself, so
+  the daemon has to run on the Linux host its Containers run on. On macOS the Dashboard, the
+  CLI and the unit tests work, but a Session cannot run: use a Linux machine or a Linux virtual
+  machine. [`docs/v2/server.md`](docs/v2/server.md) sets up a server step by step.
 - **Node.js 22.18 or newer** (developed and tested on Node 26). The daemon is strict
   TypeScript that Node runs directly by stripping types — there is no build step and no
   bundler for it.
@@ -123,6 +127,9 @@ pat-a-mat install-service --platform darwin     # generate the launchd agent any
   for example) the file stays written and the exact commands to enable it are printed;
   the command still exits 0. `--target-dir`, `--print` and `--no-enable` never enable
   anything.
+- A systemd **user** service ends when its user logs out, and does not start with the
+  machine, until you run `loginctl enable-linger` once. The command tells you when that is
+  the case.
 - After the file is in place, open the Dashboard and follow the **first-run setup** (below).
 
 ### First-run setup
@@ -131,16 +138,14 @@ A fresh data directory has nothing configured, so the Dashboard opens the **setu
 (`#/setup`) instead of the overview. It walks through the four things a **Factory** needs:
 
 1. **Podman** — the Factory checks the host and lists every failure with what to do about
-   it (installing Podman per distro or `podman machine init`/`start` on macOS, subordinate
-   id ranges, `/dev/fuse` and `fuse-overlayfs`, the rootless storage directory). A failure
-   does not block anything: retry the check, or finish setup and fix it before the first
+   it (a host that is not Linux, installing Podman per distro, subordinate id ranges,
+   `/dev/fuse` and `fuse-overlayfs`, the rootless storage directory). A failure does not block anything: retry the check, or finish setup and fix it before the first
    Session.
 2. **The first Provider** — a catalog Provider and its API key. The key is write-only: it
    goes to the owner-only secrets file and the page only ever shows it masked.
 3. **The first Environment** — the built-in `default` Environment is built here, with its
    build log streamed into the page.
-4. **A Git identity** (optional) — a GitHub bot account and its fine-grained token (a
-   **Secret**). The step is **done** as soon as one exists; the panel links to the **Git
+4. **A Git identity** (optional) — a GitHub bot account and its token (a **Secret**; [`docs/v2/github-setup.md`](docs/v2/github-setup.md) says which kind). The step is **done** as soon as one exists; the panel links to the **Git
    identities** page (`#/identities`), where the first one is made. A Factory runs
    Sessions fine without one, so the step never holds the flow back.
 
@@ -570,8 +575,8 @@ src/environments/        Environments: records, image builds, harness helpers, t
 src/skills/              the Skill library, the skills.sh CLI seam and the bundled `github` skill
 src/compaction/          the Compaction framework and its four strategies (truncation, threshold-summary,
                          triage-walk, handoff-restart)
-src/github/              the GitHub API client, the credential helper, polling and fake EventSources,
-                         `watch`'s texts and the `@mention` parser
+src/github/              the GitHub API client, the credential helper, the poller (snapshot, diff, cursors),
+                         Bindings, `watch`'s texts, `@mention` parsing and handling
 src/projects/            Projects and their defaults
 src/notifications/       notification records and text, recipients, the SMTP/JSONL mail transports
 src/usage/               token counts, the estimated cost and the usage rollups

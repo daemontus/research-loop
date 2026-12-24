@@ -183,7 +183,7 @@ test("the launch refuses an unusable limit before anything exists, and stores th
     maxDepth: 6,
     maxConcurrentActiveAgents: 16,
     maxTotalSpawned: null,
-    maxReviewRejections: null,
+    maxReviewRejections: 5,
   });
   assert.equal(plain.tokenBudget, null);
 

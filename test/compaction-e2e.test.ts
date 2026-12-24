@@ -133,8 +133,8 @@ test("a Session crossing the context threshold compacts, continues, and records 
   }
   assert.equal(compactions[0]?.request, 2, "the first compaction was triggered by the second request");
   assert.equal(compactions[1]?.request, 3);
-  assert.match(compactions[0]?.notes ?? "", /older tool output omitted|dropped/);
-  assert.match(compactions[1]?.notes ?? "", /older tool output omitted/);
+  assert.match(compactions[0]?.notes ?? "", /^the newest tool output clipped$/);
+  assert.match(compactions[1]?.notes ?? "", /^the newest tool output clipped$/, "what fits is not forgotten");
   assert.ok(
     (compactions[1]?.tokensBefore ?? 0) > (compactions[0]?.tokensBefore ?? 0),
     "the conversation had grown again before the second compaction",
@@ -163,10 +163,10 @@ test("a Session crossing the context threshold compacts, continues, and records 
   // The last turn's result is kept but clipped (the trace keeps 200 characters).
   assert.match(secondResult.text ?? "", /^1\n2\n3\n/);
   assert.match(secondResult.toolName ?? "", /bash/);
-  // The second compaction replaced that result's body with the omitted note.
+  // The second compaction kept the clipped result: the request fits with it.
   const thirdResult = third!.messages.find((message) => message.role === "toolResult");
   assert.ok(thirdResult !== undefined, "the tool result is still paired with its call");
-  assert.match(thirdResult.text ?? "", /tool output omitted during context compaction/);
+  assert.equal(thirdResult.text, secondResult.text, "the prefix the Provider has cached is unchanged");
   assert.ok(
     third!.messages.length < 12,
     `the compacted request carried ${third!.messages.length} messages, not the whole transcript`,
@@ -237,7 +237,7 @@ test("a Slot's compaction binding is validated at launch, and the strategies are
       {
         name: "truncation",
         description:
-          "v1's heuristics: strip older tool output, clip the last turn's results, truncate tool-call arguments, drop the oldest messages and keep the bootstrap",
+          "forget the oldest detail first, only as much as needed: outline old tool output and arguments, then clip the newest output, then drop the oldest messages; calls no model",
         requiresModel: false,
         options: [],
       },

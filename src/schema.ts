@@ -292,14 +292,13 @@ export const MAX_TOKEN_BUDGET = 1_000_000_000_000;
 /**
  * The tree limits a Session is launched with when its launch names none
  * (ticket 22): depth 6, 16 concurrent active Agents, no cap on the total
- * spawned, and no cap on review rejections (v1's `--max-subagent-rejections`
- * default was unlimited too).
+ * spawned, and 5 review rejections of one item before the Operator is asked.
  */
 export const DEFAULT_SESSION_LIMITS: Readonly<SessionLimits> = {
   maxDepth: 6,
   maxConcurrentActiveAgents: 16,
   maxTotalSpawned: null,
-  maxReviewRejections: null,
+  maxReviewRejections: 5,
 };
 
 /**
@@ -367,14 +366,15 @@ export const BLOCKING_PAUSE_REASONS: readonly PauseReason[] = [
  *   Default 16.
  * - `maxTotalSpawned` — Subagent records the Session has created at every
  *   level, plus the Subagents of the proposal. Default unlimited.
- * - `maxReviewRejections` — review rejections of one Workflow run (the
- *   Session's own run, or one Subagent's): the accepted calls of a reviewer's
- *   rejection control tools (`request_result_changes`, `request_plan_changes`,
- *   `request_task_changes`, `reject_amendment`). The run that reaches the
+ * - `maxReviewRejections` — review rejections of one reviewed item (the
+ *   result, the Plan, one of its tasks, an amendment, a skill, an issue set)
+ *   since it was last accepted: the accepted calls of a reviewer's rejection
+ *   control tools (`request_result_changes`, `request_plan_changes`,
+ *   `request_task_changes`, `request_issue_changes`, `reject_amendment`,
+ *   `reject_skill_install`). The run that reaches the
  *   limit stops asking the worker: the Session is **blocked** for its own run
  *   (v1: "main goes to the human") and the Subagent fails with the reason for
- *   a child run (v1: "a child orchestrator's session ends"). Default unlimited
- *   (v1's `--max-subagent-rejections` default was 0, unlimited).
+ *   a child run (v1: "a child orchestrator's session ends"). Default 5.
  */
 export const SessionLimits = Type.Object(
   {
@@ -396,8 +396,8 @@ export const SessionLimits = Type.Object(
       [Type.Integer({ minimum: MIN_MAX_REVIEW_REJECTIONS, maximum: MAX_MAX_REVIEW_REJECTIONS }), Type.Null()],
       {
         description:
-          "how often the reviewers of one Workflow run may reject the work (request changes) before the run " +
-          "stops asking the worker; null = unlimited (the default)",
+          "how often a reviewer may reject the same item (the result, the Plan, one task) before the run stops " +
+          "asking the worker; null = unlimited (default 5)",
       },
     ),
   },
@@ -425,7 +425,7 @@ export const SessionLimitsRequest = Type.Object(
     ),
     maxReviewRejections: Type.Optional(
       Type.Union([Type.Integer({ minimum: MIN_MAX_REVIEW_REJECTIONS, maximum: MAX_MAX_REVIEW_REJECTIONS }), Type.Null()], {
-        description: "how often the reviewers of one run may reject the work (default unlimited; `null` = unlimited)",
+        description: "how often a reviewer may reject the same item (default 5; `null` = unlimited)",
       }),
     ),
   },
@@ -2397,6 +2397,23 @@ export const CachePath = Type.String({
   $id: "CachePath",
 });
 
+/** What one Container of an Environment may use. For each: null is the Factory's default for its host, 0 is no limit. */
+export const ContainerLimits = Type.Object(
+  {
+    memoryMb: Type.Union([Type.Literal(0), Type.Integer({ minimum: 64, maximum: 16_777_216 }), Type.Null()], {
+      description: "memory in MiB",
+    }),
+    cpus: Type.Union([Type.Literal(0), Type.Number({ minimum: 0.1, maximum: 4096 }), Type.Null()], {
+      description: "CPUs; fractions are allowed",
+    }),
+    pids: Type.Union([Type.Literal(0), Type.Integer({ minimum: 32, maximum: 4_194_304 }), Type.Null()], {
+      description: "processes and threads",
+    }),
+  },
+  { $id: "ContainerLimits", additionalProperties: false },
+);
+export type ContainerLimits = Static<typeof ContainerLimits>;
+
 /**
  * An **Environment**: a Dockerfile the Factory builds, plus an agent-facing
  * description that is injected into system prompts, its **Cache paths** and
@@ -2420,6 +2437,7 @@ export const Environment = Type.Object(
     nestedPodman: Type.Boolean({
       description: "true when Containers get the non-privileged setup that makes nested rootless Podman work",
     }),
+    limits: ContainerLimits,
     builtIn: Type.Boolean({ description: "true for the built-in default Environment, which cannot be deleted" }),
     image: Type.Union([Type.String(), Type.Null()], {
       description: "the image reference of the last successful build, tagged by the Dockerfile's content hash",
@@ -2444,7 +2462,13 @@ export type Environment = Static<typeof Environment>;
 
 /** `GET /api/environments`. */
 export const EnvironmentListResponse = Type.Object(
-  { environments: Type.Array(Environment) },
+  {
+    environments: Type.Array(Environment),
+    defaultLimits: Type.Object(
+      { memoryMb: Type.Integer(), cpus: Type.Number(), pids: Type.Integer() },
+      { additionalProperties: false, description: "what a limit left at null stands for on this host" },
+    ),
+  },
   { $id: "EnvironmentListResponse", additionalProperties: false },
 );
 export type EnvironmentListResponse = Static<typeof EnvironmentListResponse>;
@@ -2458,6 +2482,7 @@ export const CreateEnvironmentRequest = Type.Object(
     description: Type.Optional(Type.String({ maxLength: 20000 })),
     cachePaths: Type.Optional(Type.Array(CachePath, { maxItems: 20 })),
     nestedPodman: Type.Optional(Type.Boolean()),
+    limits: Type.Optional(Type.Partial(ContainerLimits, { $id: undefined, additionalProperties: false })),
   },
   { $id: "CreateEnvironmentRequest", additionalProperties: false },
 );
@@ -2471,6 +2496,7 @@ export const UpdateEnvironmentRequest = Type.Object(
     description: Type.Optional(Type.String({ maxLength: 20000 })),
     cachePaths: Type.Optional(Type.Array(CachePath, { maxItems: 20 })),
     nestedPodman: Type.Optional(Type.Boolean()),
+    limits: Type.Optional(Type.Partial(ContainerLimits, { $id: undefined, additionalProperties: false })),
   },
   { $id: "UpdateEnvironmentRequest", additionalProperties: false },
 );
@@ -4135,7 +4161,7 @@ export type PurgeResponse = Static<typeof PurgeResponse>;
 /** One check of the Podman check: what was found, and what to do about it when it failed. */
 export const SetupCheck = Type.Object(
   {
-    name: Type.String({ description: "the check: podman, rootless, subuid, fuse or storage" }),
+    name: Type.String({ description: "the check: podman, rootless, subuid, fuse, storage or limits (on macOS: platform)" }),
     ok: Type.Boolean(),
     detail: Type.String({ description: "what was found, in one line" }),
     remediation: Type.String({

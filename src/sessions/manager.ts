@@ -63,6 +63,7 @@ import { renderHandoffState } from "./handoff-state.ts";
 import { replayedEntries } from "./handoff-replay.ts";
 import { contextBudgetFor } from "../compaction/tokens.ts";
 import { ManagedContainer } from "../container/managed.ts";
+import { resolveLimits } from "../container/limits.ts";
 import { NESTED_PODMAN_CONFIG, PodmanRuntime, containerName } from "../container/podman.ts";
 import type { CacheMount, Container, ContainerRuntime, EnvironmentImage } from "../container/types.ts";
 import { prepareHarnessHelpers, nestedPodmanConfigFile, type HarnessHelpers } from "../environments/harness-helpers.ts";
@@ -276,6 +277,7 @@ import {
   nudgeMessage,
   runWorkflow,
   type PhaseRequest,
+  type ReviewRejectionBlock,
   type WorkflowEngineHost,
 } from "../workflows/engine.ts";
 import { WorkflowRegistry, type RegisteredWorkflow } from "../workflows/registry.ts";
@@ -5498,12 +5500,12 @@ export class Factory {
   #blockForReviewLimit(
     running: RunningSession,
     scope: RunScope,
-    detail: { rejections: number; limit: number; tool: string },
+    detail: ReviewRejectionBlock,
   ): void {
     const sessionId = running.id;
     const row = this.#store.getSession(sessionId);
     if (row === null) return;
-    const phrase = reviewRejectionLimitMessage(detail.limit, detail.rejections, detail.tool);
+    const phrase = reviewRejectionLimitMessage(detail.limit, detail.rejections, detail.tool, detail.item);
     if (scope.replayedHandoff) {
       this.#log(`session ${sessionId}: ${phrase} (a rejection the transcript already held: no new block)`);
       return;
@@ -5514,16 +5516,16 @@ export class Factory {
     running.gate.pause();
     this.#notify({
       kind: "session_blocked",
-      dedupeKey: `session_blocked:${sessionId}:review_limit:${detail.rejections}:${detail.limit}`,
+      dedupeKey: `session_blocked:${sessionId}:review_limit:${detail.total}:${detail.limit}`,
       sessionId,
       reason: "review_limit",
       detail:
-        `its reviewer rejected the work ${detail.rejections} time(s) with ${detail.tool}, reaching this Session's ` +
+        `its reviewer rejected ${detail.item} ${detail.rejections} time(s) with ${detail.tool}, reaching this Session's ` +
         `maxReviewRejections limit of ${detail.limit}`,
       message:
-        `The Session is blocked: its reviewer rejected the work ${detail.rejections} time(s) with ` +
+        `The Session is blocked: its reviewer rejected ${detail.item} ${detail.rejections} time(s) with ` +
         `${detail.tool}, reaching this Session's maxReviewRejections limit of ${detail.limit}. The Factory ` +
-        "paused it instead of looping again. Resume it to let the work go on (a further rejection blocks it " +
+        "paused it instead of looping again. Resume it to let the work go on (a further rejection of it blocks the Session " +
         "again), or abort it.",
     });
   }
@@ -6526,6 +6528,7 @@ export class Factory {
         skills: { host: sessionSkillsDir(this.#home, sessionId) },
         ...(helpers === null ? {} : { helpers: { host: helpers.dir } }),
         ...(environment.nestedPodman ? { nestedPodman: { config: this.#nestedPodmanConfig() } } : {}),
+        limits: resolveLimits(environment.limits),
       },
       // A Container starting or being stopped (the idle grace period, ticket
       // 12) changes the Agent's `container` state: publish the Session.

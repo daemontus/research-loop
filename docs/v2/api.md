@@ -24,7 +24,7 @@ starts again, and pause, resume and abort are part of the API. Read
 [Durable conversations and restarts](#durable-conversations-and-restarts)
 before working on anything that touches them.
 
-The store's schema version is **`SCHEMA_VERSION` 26** (`src/daemon/store.ts`):
+The store's schema version is **`SCHEMA_VERSION` 27** (`src/daemon/store.ts`):
 migrations run forward automatically when a daemon opens a data directory, and
 the later sections of this page name the migration each ticket added.
 
@@ -434,6 +434,7 @@ know about it. The shapes below are the typebox schemas in `src/schema.ts`.
 | `dockerfile` | string | the Dockerfile's text; the file under the data directory is the source of truth |
 | `cachePaths` | string[] | **Cache paths**: paths inside `/sandbox` whose writes go to a per-Agent cache Overlay and never enter the Sandbox. After an Agent's work is integrated, later Agents of the Session with the same image start from its content |
 | `nestedPodman` | boolean | `true` gives Containers the non-privileged setup that makes nested rootless Podman work (off by default) |
+| `limits` | object | what one Container may use: `memoryMb`, `cpus`, `pids`. For each, `null` is the default for this host and `0` is no limit (see below) |
 | `builtIn` | boolean | `true` for the built-in `default` Environment, which cannot be deleted |
 | `image` | string or null | the image reference of the last successful build |
 | `imageId` | string or null | the Podman image id (digest) that build produced |
@@ -459,6 +460,21 @@ context, and the Dockerfile is read on every request — a change on disk is see
 at once). The record — name, description, Cache paths, nested-Podman flag and
 build state — is a row of the `environments` table (store schema version 5).
 
+**Container limits.** Each Container of the Environment gets `limits.memoryMb`
+(MiB, at least 64), `limits.cpus` (fractions allowed) and `limits.pids`
+(processes and threads, at least 32). A limit left at `null` is the default for
+the Factory's host: half its memory, all its CPUs but one, and 4096 processes;
+`GET /api/environments` shows these numbers as `defaultLimits`. The limits hold
+per Container, not for a Session or the whole Factory. On `PUT`, a limit that is
+absent keeps its value. A change takes effect when an Agent is next opened (a
+new Session, or a restart of the Factory).
+
+Rootless Podman can apply a limit only with cgroup v2, the systemd cgroup manager
+and the `memory`, `cpu` and `pids` controllers delegated to the user. Where one is
+missing, Containers start **without that limit**, the daemon log says so once
+(`WARNING: Containers run WITHOUT a limit on …`, with what to do), and the
+`limits` line of the Podman check shows the same warning. That line never fails.
+
 **Cache path syntax.** A Cache path is a path inside the Sandbox view:
 `/sandbox/target`, or the same path relative to it (`target`). Either spelling
 is stored as `/sandbox/<path>`. A path may not be `/sandbox` itself, may not
@@ -477,7 +493,7 @@ all.
 
 | Method and path | Body | Answer |
 | --- | --- | --- |
-| `GET /api/environments` | | `200` `{ "environments": [Environment, ...] }`, ordered by id |
+| `GET /api/environments` | | `200` `{ "environments": [Environment, ...], "defaultLimits": { "memoryMb", "cpus", "pids" } }`, ordered by id |
 | `POST /api/environments` | `CreateEnvironmentRequest` | `201` `Environment`, `Location: /api/environments/{id}` |
 | `GET /api/environments/{id}` | | `200` `Environment` |
 | `PUT /api/environments/{id}` (or `PATCH`) | `UpdateEnvironmentRequest` | `200` `Environment`; absent fields keep their value |
@@ -494,9 +510,10 @@ all.
 | `description` | string, optional | defaults to `""` |
 | `cachePaths` | string[], optional | defaults to `[]` |
 | `nestedPodman` | boolean, optional | defaults to `false` |
+| `limits` | object, optional | any of `memoryMb`, `cpus`, `pids`; an absent one is `null`, the default for this host |
 
 `PUT /api/environments/{id}` (`UpdateEnvironmentRequest`) takes any subset of
-`name`, `dockerfile`, `description`, `cachePaths`, `nestedPodman`. Changing the
+`name`, `dockerfile`, `description`, `cachePaths`, `nestedPodman`, `limits`. Changing the
 Dockerfile changes `dockerfileHash` (and with it the tag a build will produce);
 changing the description, the Cache paths or the flag does not need a rebuild —
 they take effect at the next launch (and, for Cache paths and the description,
@@ -2530,7 +2547,7 @@ No response carries a Secret's value.
   `session_failed:<sessionId>`,
   `session_blocked:<sessionId>:<reason>:<crossing>` (the crossings are
   `disk_guard:<crossing>` (ticket 14), `token_budget:<budget>:<used>` and
-  `review_limit:<rejections>:<limit>` (ticket 22)),
+  `review_limit:<total>:<limit>` (ticket 22)),
   `disk_guard:<crossing's activatedAt>`, `crash:<the previous run's startedAt>`
   and, for a pull request ready for review, `pr_ready:<sessionId>:<pull request
   number>` (ticket 31), and `github_access:<identity>:<repository or
@@ -2757,7 +2774,8 @@ through the setup flow.
       { "name": "rootless", "ok": true, "detail": "the Factory runs as uid 1005, not root", "remediation": "" },
       { "name": "subuid", "ok": true, "detail": "/etc/subuid and /etc/subgid give worker a subordinate id range", "remediation": "" },
       { "name": "fuse", "ok": true, "detail": "/dev/fuse is present and fuse-overlayfs is at /usr/bin/fuse-overlayfs", "remediation": "" },
-      { "name": "storage", "ok": true, "detail": "Podman's rootless storage at /home/op/.local/share/containers/storage is writable", "remediation": "" }
+      { "name": "storage", "ok": true, "detail": "Podman's rootless storage at /home/op/.local/share/containers/storage is writable", "remediation": "" },
+      { "name": "limits", "ok": true, "detail": "the memory, cpu and pids limits of an Environment can be applied", "remediation": "" }
     ]
   },
   "steps": [
@@ -2811,11 +2829,13 @@ check passed**. Every check with `ok: false` carries a non-empty remediation.
 
 | name | passes when | remediation covers |
 | --- | --- | --- |
-| `podman` | `<binary> --version` answers | installing Podman on Debian/Ubuntu, Fedora and macOS (`podman machine init`/`start`) |
+| `platform` | never listed on Linux; on any other system it fails, and `subuid`, `fuse` and `limits` are left out | running the daemon on a Linux host or in a Linux virtual machine |
+| `podman` | `<binary> --version` answers | installing Podman on Debian/Ubuntu and Fedora |
 | `rootless` | the Factory's uid is not 0 | run the Factory as your own user, never with sudo |
-| `subuid` | `/etc/subuid` and `/etc/subgid` have a range for the user (Linux; on macOS the Podman machine maps ids) | `usermod --add-subuids/--add-subgids`, then `podman system migrate` |
-| `fuse` | `/dev/fuse` exists and `fuse-overlayfs` is on `PATH` (Linux) | installing `fuse-overlayfs`, `--device /dev/fuse` in a container |
+| `subuid` | `/etc/subuid` and `/etc/subgid` have a range for the user | `usermod --add-subuids/--add-subgids`, then `podman system migrate` |
+| `fuse` | `/dev/fuse` exists and `fuse-overlayfs` is on `PATH` | installing `fuse-overlayfs`, `--device /dev/fuse` in a container |
 | `storage` | Podman's rootless storage directory (`$XDG_DATA_HOME/containers/storage`, else `~/.local/share/containers/storage`) is writable | fixing the permissions, or `podman system reset --force` |
+| `limits` | always; when systemd does not delegate the `memory`, `cpu` and `pids` controllers to the user, `detail` is a warning that says so and what to do | nothing |
 
 The check is deliberately cheap: it does not run `podman info` (which takes the
 better part of a second on a loaded machine and this route is read on every
@@ -3037,7 +3057,7 @@ the one-shot. A launch starts in `worker_planning`.
 | Tool | Role | Arguments |
 | --- | --- | --- |
 | `begin_plan` | worker | `{ title, summary }` — starts (or restarts) the Plan: version 1, `draft`, no tasks |
-| `add_plan_tasks` | worker | `{ tasks: [{ id, title, description, acceptanceCriteria: [string] }] }` — appends tasks, in order |
+| `add_plan_tasks` | worker | `{ tasks: [{ id, title, description, acceptanceCriteria: [string] }] }` — appends tasks, in order; one with the id of a task the Plan has replaces it |
 | `submit_plan` | worker | `{ note? }` — hands the Plan to the reviewer (`in_review`) |
 | `approve_plan` | reviewer | `{ feedback }` — the Plan becomes `approved`, its first task `in_progress` |
 | `request_plan_changes` | reviewer | `{ feedback, required: [string] }` — the Plan becomes `changes_requested` and goes back to the worker |
@@ -3526,7 +3546,7 @@ not a limit value (v1 wrote `0` for unlimited; here the unlimited marker is
 | `maxDepth` | how deep Subagents may nest | 6 | 1–32, or `null` |
 | `maxConcurrentActiveAgents` | Agents of the Session working or queued at once | 16 | 1–1000, or `null` |
 | `maxTotalSpawned` | Subagent records the Session creates, at every level | `null` (unlimited) | 1–100000, or `null` |
-| `maxReviewRejections` | review rejections of one Workflow run | `null` (unlimited) | 1–1000, or `null` |
+| `maxReviewRejections` | review rejections of one reviewed item since it was last accepted | 5 | 1–1000, or `null` |
 
 `Session.limits` is the **effective** set (the defaults with the launch's
 values applied); `Session.tokenBudget` is the budget in tokens or `null`.
@@ -3614,9 +3634,12 @@ researcher simply tried again.
 
 Ticket 22 ports that:
 
-- The limit is `Session.limits.maxReviewRejections`, default **unlimited** (v1's
-  default was unlimited too). The engine counts a run's accepted review
-  rejections (`ControlToolSpec.reviewRejection` marks the tools).
+- The limit is `Session.limits.maxReviewRejections`, default **5**. The engine
+  counts the accepted review rejections (`ControlToolSpec.reviewRejection` marks
+  the tools, `reject_amendment` and `reject_skill_install` included) of each
+  **reviewed item**: the result, the Plan, one task of it, the amendments
+  proposed during one task, a skill, an issue set. Accepting the item starts its
+  count again.
 - **The Session's own run** — at the cap the run does **not** loop silently: the
   rejection still stands (the worker has the reviewer's required changes) and
   the Session is **blocked** for the Operator: paused with
@@ -3626,22 +3649,17 @@ Ticket 22 ports that:
   gate, so no further model request is made. Resuming the Session
   (`POST /api/sessions/{id}/resume`) lets the work go on; the reviewer's next
   rejection blocks it again (the count is not reset), and each crossing is its
-  own notification (`session_blocked:<id>:review_limit:<rejections>:<limit>`).
+  own notification (`session_blocked:<id>:review_limit:<total>:<limit>`, where
+  `<total>` counts every rejection of the run).
 - **A Subagent's run** — the run **fails** with the reason, the Subagent's record
   says `failed` with that error, and its parent orchestrator is told in the
-  Subagent's outcome (`Why it did not complete: the reviewer called
+  Subagent's outcome (`Why it did not complete: the reviewer rejected the work: it called
   request_result_changes 1 time(s), reaching this Session's maxReviewRejections
   limit of 1: the run stops asking the worker for changes`). The Session itself
   is not blocked. (v1 ended the child's session; a v2 Workflow cannot end in
   `aborted` by itself, so `failed` is the v2 equivalent.)
-- **The Workflows' own per-loop guards defer to it.** Each built-in Workflow has
-  a `MAX_*_ROUNDS` guard of 25 per review loop (one-shot's review loop, the
-  planned one-shot's plan loop and per-task loop, multi-task's overall loop).
-  Those guards now apply **only when the Session sets no
-  `maxReviewRejections`**: a Session that sets a limit is capped by the engine
-  instead, so `maxReviewRejections: 30` is not cut short at 25. Reconciled, not
-  left as two limits (see `docs/v2/workflows.md` → "Tree limits and the token
-  budget").
+- **It is the only cap on a review loop**: the Workflows have no guard of their
+  own, so `maxReviewRejections: null` really is unlimited.
 - A replayed rejection is not a new one: after a crash the engine counts the
   same rejections from the transcripts, and the Factory does not block a Session
   again for a rejection the transcript already held (so a Session the Operator
@@ -5757,8 +5775,8 @@ draft raises nothing: `watch`'s accepted text says so.
   `src/sessions/environment-prompt.ts` (the `## Waiting` section),
   `src/daemon/server.ts`, `src/notifications/{content,service}.ts` (`prLinks`),
   the bundled `github` skill (`watching.md`, `SKILL.md`).
-- **Store**: migration 23 made the `bindings` table; 29 adds the poller's cursors
-  and 31 `bindings.released_at` with the index that ignores case.
+- **Store**: migration 23 made the `bindings` table; 30 adds the poller's cursors
+  and 32 `bindings.released_at` with the index that ignores case.
 - **New schema shapes**: `Binding`, `BindingKind`, `BindingState`,
   `BindingListResponse`, `CreateBindingRequest`, `GitHubStatusResponse`,
   `GitHubIdentityStatus`, `GitHubRepositoryStatus`, `GitHubRateBudget`,
@@ -5854,7 +5872,7 @@ the bundled one back.)
 | Tool | Role | Arguments |
 | --- | --- | --- |
 | `begin_issue_set` | planner | `{ epic, title, summary }` — starts (or restarts) the set: a new version, `draft`, no issues. `epic` is a lowercase slug (`m3-github`) the epic's label is built from |
-| `add_issues` | planner | `{ issues: [{ id, title, description, acceptanceCriteria: [string], labels?, dependsOn? }] }` — appends issues, in order |
+| `add_issues` | planner | `{ issues: [{ id, title, description, acceptanceCriteria: [string], labels?, dependsOn? }] }` — appends issues, in order; one with the id of an issue the set has replaces it |
 | `submit_issue_set` | planner | `{ note? }` — hands the set to the reviewer (`in_review`) |
 | `approve_issue_set` | reviewer | `{ version, feedback }` — approves **that version** of the set; the planner then creates the issues |
 | `request_issue_changes` | reviewer | `{ feedback, required: [string] }` — sends the set back (`changes_requested`); a review rejection (ticket 22) |
@@ -5995,8 +6013,8 @@ own data only.
   with a fake host: the chunks, the changes round, the approval of version 2,
   the creation, the Final approval and the auto-approved path; a **changes
   round creates nothing** (only `saveIssueSet` is ever called, and
-  `planner_creating` is never entered); every refusal above; the round guard
-  and its deference to `maxReviewRejections`; `dependencyOrder`; the epic label
+  `planner_creating` is never entered); every refusal above; the fifth
+  rejection blocking the Session; `dependencyOrder`; the epic label
   scheme, the issue body and the creation commands, pinned; a recovery replay.
 - `test/planner-factory.test.ts` — a real Factory with a fake Container
   runtime: `400 identity_required` for a planner Session with no identity; a
@@ -6155,8 +6173,8 @@ Workflow and it can also be launched on its own for a single issue.
 2. **`issue_reviewing`** — the worker's Overlay is frozen into a Checkpoint
    (key `issue-submit:<n>`) and the reviewer inspects a fresh Review view of it
    beside its Notes: `accept_result` or `request_result_changes` (a review
-   rejection, counted by ticket 22's `maxReviewRejections`; at most
-   `MAX_ISSUE_ROUNDS` = 25 rounds when the Session sets no limit).
+   rejection, counted by ticket 22's `maxReviewRejections`; 5 by
+   default).
 3. **`issue_pull_request`** — the worker pushes its branch, opens **exactly
    one** pull request with `gh pr create --base <base> --head issue/<n>`, binds
    itself to it with `watch { "github": "pr", "ref": <url> }`, waits, answers
@@ -6461,7 +6479,7 @@ of it. The handle is the **Project's** identity login, not the Session's own.
 ### Schema, store, Dashboard and tests (ticket 34)
 
 - Migration 26 adds `projects.reply_to_mentions` (default 0) and
-  `human_messages.origin` (default `operator`); migration 30 the `mentions`
+  `human_messages.origin` (default `operator`); migration 31 the `mentions`
   table, which takes over the rows of 26's `mention_commands`.
 - `Project.replyToMentions` (required, boolean) and `HumanMessage.origin`
   (required, `operator` | `github`) are new fields of the API shapes;

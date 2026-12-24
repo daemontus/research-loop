@@ -107,27 +107,46 @@ test("a silent failure that clears on the retry succeeds, and a clean success is
 });
 
 test("read_file and list_dir retry a silent failure of their read execs", async () => {
-  // probe answers "file, 6 bytes", the first cat is silent, the second answers.
+  // The first exec says what the path is and then fails without a word.
   const readScript = scriptedContainer([
-    () => result({ stdout: Buffer.from("f 6\n") }),
-    () => result({ exitCode: 1 }),
-    () => result({ stdout: Buffer.from("hello\n") }),
+    () => result({ exitCode: 1, stdout: Buffer.from("f 6\n") }),
+    () => result({ stdout: Buffer.from("f 6\nhello\n") }),
   ]);
   const read = toolNamed(readScript.container, "read_file");
   const readBody = await read.execute("call-1", { path: "a.txt" });
   assert.match(textOf(readBody), /1\thello/);
-  assert.equal(readScript.calls.length, 3, "probe, the silent cat, the retried cat");
+  assert.equal(readScript.calls.length, 2, "one exec, and its retry");
 
-  // probe answers "directory", the first ls is silent, the second lists.
   const listScript = scriptedContainer([
-    () => result({ stdout: Buffer.from("d 0\n") }),
     () => result({ exitCode: 1 }),
-    () => result({ stdout: Buffer.from("a.txt\nb.txt\n") }),
+    () => result({ stdout: Buffer.from("d 0\na.txt\nb.txt\n") }),
   ]);
   const list = toolNamed(listScript.container, "list_dir");
   const listBody = await list.execute("call-1", { path: "." });
   assert.equal(textOf(listBody), "a.txt\nb.txt");
-  assert.equal(listScript.calls.length, 3);
+  assert.equal(listScript.calls.length, 2);
+});
+
+test("grep without a match is not a silent failure, and an edit takes two execs", async () => {
+  const none = scriptedContainer([() => result({ exitCode: 1, stdout: Buffer.from("d 0\n") })]);
+  await toolNamed(none.container, "grep").execute("call-1", { pattern: "nothing" });
+  assert.equal(none.calls.length, 1);
+
+  const edit = scriptedContainer([() => result({ stdout: Buffer.from("f 6\nhello\n") }), () => result()]);
+  await toolNamed(edit.container, "edit_file").execute("call-1", { path: "a.txt", oldString: "hello", newString: "bye" });
+  assert.equal(edit.calls.length, 2);
+  assert.equal(edit.calls[1]?.options.stdin, "bye\n");
+});
+
+test("edit_file refuses a file that is not UTF-8 instead of damaging it", async () => {
+  const latin1 = Buffer.concat([Buffer.from("f 5\n"), Buffer.from("caf\xe9\n", "latin1")]);
+  const { container, calls } = scriptedContainer([() => result({ stdout: latin1 })]);
+  const edit = toolNamed(container, "edit_file");
+  await assert.rejects(
+    () => edit.execute("call-1", { path: "a.txt", oldString: "caf", newString: "x" }),
+    /not valid UTF-8/,
+  );
+  assert.equal(calls.length, 1, "nothing was written");
 });
 
 test("probe's own exit code 2 (not there) is not a silent failure and is not retried", async () => {

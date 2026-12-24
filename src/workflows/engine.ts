@@ -168,11 +168,23 @@ export interface WorkflowEngineHost<D> {
    * A Subagent's run never calls this: the engine ends it at the limit and the
    * Subagent's record says `failed` with the reason.
    */
-  blockForReviewRejectionLimit: (detail: { rejections: number; limit: number; tool: string }) => void;
+  blockForReviewRejectionLimit: (detail: ReviewRejectionBlock) => void;
   /** The Factory's effects. */
   effects: WorkflowHost;
   /** A log line for the daemon log, without the Session prefix. */
   log: (line: string) => void;
+}
+
+/** Which reviewed item reached the Session's review-rejection limit, and how. */
+export interface ReviewRejectionBlock {
+  /** What was rejected, as the state's `reviewItem` names it. */
+  item: string;
+  /** How often this item was rejected since it was last accepted. */
+  rejections: number;
+  /** Every rejection of the run so far: it never goes back, so it tells one block from the next. */
+  total: number;
+  limit: number;
+  tool: string;
 }
 
 /** What a run ended in. */
@@ -197,11 +209,11 @@ export async function runWorkflow<D>(
 ): Promise<WorkflowRunResult<D>> {
   const visits = new Map<string, number>();
   let stateId = workflow.initialState;
-  // How many times this run's reviewers have rejected the work (ticket 22):
-  // the accepted calls of the Workflow's review-rejection control tools. A
-  // recovery replays the same handoffs from the transcripts, so the count
-  // rebuilds itself exactly.
-  let rejections = 0;
+  // How often this run's reviewers have rejected each item since it was last
+  // accepted. A recovery replays the same handoffs from the transcripts, so the
+  // counts rebuild themselves exactly.
+  const rejected = new Map<string, number>();
+  let total = 0;
   for (;;) {
     const state = workflow.states[stateId];
     if (state === undefined) {
@@ -227,6 +239,7 @@ export async function runWorkflow<D>(
     const visit = (visits.get(stateId) ?? 0) + 1;
     visits.set(stateId, visit);
     const opening: OpeningMessage = state.opening({ data, prompt: host.prompt, visit, host: host.effects });
+    const item = state.reviewItem?.(data) ?? "the work";
     const handoff = await host.runPhase({
       state: stateId,
       slot: state.slot,
@@ -237,7 +250,14 @@ export async function runWorkflow<D>(
       view: state.view === undefined ? null : state.view(data),
     });
     const rejection = isReviewRejection(workflow, handoff.tool);
-    if (rejection) rejections += 1;
+    const itemKey = `${stateId}\u0000${item}`;
+    const rejections = (rejected.get(itemKey) ?? 0) + 1;
+    if (rejection) {
+      rejected.set(itemKey, rejections);
+      total += 1;
+    } else {
+      rejected.delete(itemKey);
+    }
     const limit = host.effects.limits.maxReviewRejections;
     if (rejection && limit !== null && rejections >= limit && host.subagentId !== null) {
       // v1's rejection cap, for a child run: a child orchestrator's session
@@ -245,7 +265,7 @@ export async function runWorkflow<D>(
       // reason (the engine stops asking the worker), and its parent
       // orchestrator is told in the Subagent's outcome. The transition does
       // not run: nothing of this rejection is carried on.
-      const message = reviewRejectionLimitMessage(limit, rejections, handoff.tool);
+      const message = reviewRejectionLimitMessage(limit, rejections, handoff.tool, item);
       host.log(message);
       return { state: "failed", data, outcome: "failed", message, log: message };
     }
@@ -268,7 +288,7 @@ export async function runWorkflow<D>(
       // has the reviewer's required changes) and the Factory blocks the
       // Session: the next phase parks at the pause gate until the Operator
       // resumes it, and a further rejection blocks it again.
-      host.blockForReviewRejectionLimit({ rejections, limit, tool: handoff.tool });
+      host.blockForReviewRejectionLimit({ item, rejections, total, limit, tool: handoff.tool });
     }
   }
 }

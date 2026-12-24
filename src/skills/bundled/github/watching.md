@@ -18,6 +18,10 @@ request and one issue), and at most one Agent is bound to a pull request or
 issue, so a resource that already has an Agent is refused: report that instead
 of working on it.
 
+Its answer says what is there now: CI with what failed, the reviews and the
+latest comments. You are woken only for what comes after that, so act on it
+before you wait.
+
 ## Wait for what happens there
 
 ```
@@ -29,10 +33,11 @@ slot while it lasts, and your Container may be stopped (your files stay). The
 wake message tells you what happened:
 
 - `github_comment` — a new comment on the pull request or issue, or an inline
-  review comment;
+  review comment with its file, line and id;
 - `github_review` — a review was submitted (`APPROVED`, `CHANGES_REQUESTED`,
-  `COMMENTED`);
-- `github_ci` — the check runs of the head commit finished;
+  `COMMENTED`), with all of its inline comments;
+- `github_ci` — CI of the head commit failed, with the names and URLs of what
+  failed and perhaps before the rest finished, or all of it passed;
 - `github_state` — the pull request was **merged**, or the pull request or
   issue was **closed**.
 

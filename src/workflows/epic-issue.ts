@@ -44,13 +44,10 @@ import {
   finishIssueTool,
   type DeliveryData,
 } from "./deliver.ts";
-import { stringListParam, stringParam, type OpeningMessage, type WorkflowDefinition } from "./index.ts";
+import { changesRequestedText, requiredChanges, stringListParam, stringParam, type OpeningMessage, type WorkflowDefinition } from "./index.ts";
 
 /** The epic-issue Workflow's name. */
 export const EPIC_ISSUE_WORKFLOW = "epic-issue";
-
-/** How many times the reviewer may send one issue's work back before the Subagent fails. */
-export const MAX_ISSUE_ROUNDS = 25;
 
 /** Control tool names of the epic-issue Workflow. */
 export const ISSUE_SUBMIT_RESULT = "submit_result";
@@ -89,12 +86,10 @@ export const EPIC_ISSUE_CONTROL_TOOLS: readonly ControlToolSpec[] = [
       "Send the work on this issue back to the worker with the changes it must make. Use it when the work does " +
       "not yet do what the issue asks. The worker gets another round.",
     roles: ["reviewer"],
-    // A review rejection (ticket 22): the engine counts these for the Session's
-    // `maxReviewRejections` limit.
     reviewRejection: true,
     parameters: Type.Object({
       feedback: Type.String({ description: "What is wrong, and why." }),
-      required: Type.Array(Type.String(), { description: "The concrete changes the worker must make." }),
+      required: requiredChanges("The concrete changes the worker must make."),
     }),
     accepted: "Changes requested. The worker gets your required changes and another round.",
   },
@@ -128,21 +123,10 @@ export function issueTaskMessage(prompt: string, issue: SessionIssue | null = nu
 
 /** The message that sends the worker back with the reviewer's required changes. */
 export function issueChangesRequestedMessage(handoff: Handoff): string {
-  const feedback = typeof handoff.params.feedback === "string" ? handoff.params.feedback : "";
-  const required = stringListParam(handoff.params.required);
-  const list = required.map((item) => `- ${item}`).join("\n");
-  return [
-    "The reviewer requested changes to your work on this issue.",
-    "",
-    "## Feedback",
-    feedback,
-    "",
-    "## Required changes",
-    list === "" ? "- (none listed)" : list,
-    "",
+  return changesRequestedText("The reviewer requested changes to your work on this issue.", handoff, [
     "Fix what is required in /sandbox (on the same branch), commit it, then call " +
       `${ISSUE_SUBMIT_RESULT} again with your updated report.`,
-  ].join("\n");
+  ]);
 }
 
 /** The message that gives the reviewer the issue and the worker's submission. */
@@ -255,12 +239,6 @@ export const EPIC_ISSUE_DEFINITION: WorkflowDefinition<EpicIssueData> = {
           await host.deleteNotes("reviewer");
           host.log(`the reviewer accepted the issue's work: ${data.verdict}`);
           return DELIVER_STATE;
-        }
-        // The Workflow's own guard on one review loop, for a Session with no
-        // review-rejection limit of its own (ticket 22): a Session that set
-        // `maxReviewRejections` is capped by the engine instead.
-        if (host.limits.maxReviewRejections === null && data.submits >= MAX_ISSUE_ROUNDS) {
-          throw new Error(`the reviewer asked for changes ${MAX_ISSUE_ROUNDS} times; the issue is giving up`);
         }
         data.changes = handoff;
         data.opening = "changes-requested";

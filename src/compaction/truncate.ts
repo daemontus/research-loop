@@ -197,6 +197,8 @@ export interface TruncationOutcome {
   dropped: number;
   /** True when any older interaction was reduced to its outline. */
   stripped: boolean;
+  /** True when a turn's own output was too long even as the newest one. */
+  clipped: boolean;
 }
 
 /** An old interaction without its bulk: what was done, not what came back. */
@@ -217,7 +219,7 @@ interface TruncationUnit {
  */
 export function truncateMessages(messages: readonly Message[], maxTokens: number): TruncationOutcome {
   const historyStart = historyStartOf(messages);
-  if (historyStart === -1) return { messages: [...messages], dropped: 0, stripped: false };
+  if (historyStart === -1) return { messages: [...messages], dropped: 0, stripped: false, clipped: false };
   const bootstrap = messages.slice(0, historyStart);
   const units: TruncationUnit[] = interactionUnits(messages.slice(historyStart)).map((unit) => ({
     messages: unit,
@@ -230,6 +232,7 @@ export function truncateMessages(messages: readonly Message[], maxTokens: number
   let outlined = 0;
   let dropped = 0;
   let stripped = false;
+  let clipped = false;
   let note: Message | null = null;
   let size = estimateMessagesTokens(bootstrap);
 
@@ -255,7 +258,7 @@ export function truncateMessages(messages: readonly Message[], maxTokens: number
       outlined += 1;
     }
     if (size <= maxTokens) return;
-    change(units[newest] as TruncationUnit, (message) => clipToolResultContent(message));
+    if (change(units[newest] as TruncationUnit, (message) => clipToolResultContent(message))) clipped = true;
     if (size <= maxTokens) return;
     while (size > target && dropped < newest) {
       size -= (units[dropped] as TruncationUnit).tokens;
@@ -282,6 +285,7 @@ export function truncateMessages(messages: readonly Message[], maxTokens: number
     messages: repairPairing(result),
     dropped: units.slice(0, dropped).reduce((sum, unit) => sum + unit.messages.length, 0),
     stripped,
+    clipped,
   };
 }
 
@@ -296,6 +300,7 @@ export function truncationNotes(outcome: TruncationOutcome): string {
   const parts: string[] = [];
   if (outcome.dropped > 0) parts.push(`dropped ${outcome.dropped} older message${outcome.dropped === 1 ? "" : "s"}`);
   if (outcome.stripped) parts.push("older tool output omitted");
+  if (outcome.clipped) parts.push("the newest tool output clipped");
   return parts.length === 0
     ? "kept the bootstrap and the last turn: nothing else could be dropped"
     : parts.join("; ");

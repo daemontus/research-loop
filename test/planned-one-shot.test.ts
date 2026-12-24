@@ -31,6 +31,7 @@ import {
   validateWorkflowDefinition,
   WorkflowDefinitionError,
   type PhaseRequest,
+  type ReviewRejectionBlock,
   type WorkflowEngineHost,
 } from "../src/workflows/engine.ts";
 import {
@@ -40,8 +41,6 @@ import {
   APPROVE_TASK,
   BEGIN_PLAN,
   COMPLETE_TASK,
-  MAX_PLAN_ROUNDS,
-  MAX_TASK_ROUNDS,
   PLANNED_ONE_SHOT_CONTROL_TOOLS,
   PLANNED_ONE_SHOT_DEFINITION,
   PLANNED_ONE_SHOT_WORKFLOW,
@@ -84,6 +83,7 @@ interface Recorded {
   effects: Array<{ effect: string; args: unknown[] }>;
   finalApprovals: Array<{ state: string; result: unknown }>;
   plans: Array<Plan | null>;
+  blocks: ReviewRejectionBlock[];
 }
 
 /** A fake host: scripted handoffs per (state, slot, round), and every effect recorded. */
@@ -98,12 +98,15 @@ function fakeHost(options: {
   const effects: Array<{ effect: string; args: unknown[] }> = [];
   const finalApprovals: Array<{ state: string; result: unknown }> = [];
   const plans: Array<Plan | null> = [];
+  const blocks: ReviewRejectionBlock[] = [];
   let checkpoints = 0;
   const host: WorkflowEngineHost<unknown> = {
     prompt: options.prompt ?? "the prompt",
     autoApproveFinal: options.autoApproveFinal === true,
     subagentId: null,
-    blockForReviewRejectionLimit: () => {},
+    blockForReviewRejectionLimit: (detail) => {
+      blocks.push(detail);
+    },
     data: () => null,
     runPhase: async (request) => {
       phases.push(request);
@@ -172,7 +175,7 @@ function fakeHost(options: {
       epic: { graph: () => null, validateStart: () => null, bindingOf: () => null },
     },
   };
-  return { host, phases, statuses, logs, effects, finalApprovals, plans };
+  return { host, phases, statuses, logs, effects, finalApprovals, plans, blocks };
 }
 
 function handoff(tool: string, params: Record<string, unknown>): Handoff {
@@ -332,8 +335,8 @@ test("the planned one-shot Workflow: a Plan in three chunks, approval, two tasks
   ]);
   assert.deepEqual(recorded.logs, [
     "the worker began a Plan: Ship the notes",
-    "the worker added 1 task(s) to the Plan (now 1: t1)",
-    "the worker added 1 task(s) to the Plan (now 2: t1, t2)",
+    "the worker added or replaced 1 task(s) of the Plan (now 1: t1)",
+    "the worker added or replaced 1 task(s) of the Plan (now 2: t1, t2)",
     "the worker submitted the Plan (2 tasks)",
     "the reviewer approved the Plan (2 tasks: t1, t2; the worker starts on t1)",
     "the worker completed task t1; froze Checkpoint L0001",
@@ -503,49 +506,73 @@ test("the reviewer's request for changes on a task gives the worker another roun
   );
 });
 
-test("too many rounds on one task or on the Plan fail the Session instead of looping forever", async () => {
-  // A reviewer that asks for changes on task t1 more than MAX_TASK_ROUNDS times.
-  const taskHandoffs: Record<string, Handoff> = {
-    "worker_planning:worker:1": handoff(BEGIN_PLAN, { title: "Ship", summary: "One task." }),
-    "worker_planning:worker:2": handoff(ADD_PLAN_TASKS, { tasks: [T1] }),
-    "worker_planning:worker:3": handoff(SUBMIT_PLAN, {}),
-    "reviewer_plan_review:reviewer:1": handoff(APPROVE_PLAN, { feedback: "fine" }),
+test("review rejections are counted per reviewed item, and start again when it is approved", async () => {
+  const handoffs: Record<string, Handoff> = {
+    "worker_planning:worker:1": handoff(BEGIN_PLAN, { title: "Ship", summary: "Two tasks." }),
+    "worker_planning:worker:2": handoff(ADD_PLAN_TASKS, { tasks: [T1, T2] }),
   };
-  for (let round = 1; round <= MAX_TASK_ROUNDS + 1; round += 1) {
-    taskHandoffs[`worker_task:worker:${round}`] = handoff(COMPLETE_TASK, {
-      taskId: "t1",
-      summary: "s",
-      report: "r",
+  const required = ["again"];
+  let planning = 3;
+  const planReview = (round: number, verdict: Handoff): void => {
+    handoffs[`worker_planning:worker:${planning}`] = handoff(SUBMIT_PLAN, {});
+    planning += 1;
+    handoffs[`reviewer_plan_review:reviewer:${round}`] = verdict;
+  };
+  for (let round = 1; round <= 4; round += 1) planReview(round, handoff(REQUEST_PLAN_CHANGES, { feedback: "no", required }));
+  planReview(5, handoff(APPROVE_PLAN, { feedback: "fine" }));
+  let work = 0;
+  let review = 0;
+  const complete = (taskId: string, approved: boolean): void => {
+    work += 1;
+    review += 1;
+    handoffs[`worker_task:worker:${work}`] = handoff(COMPLETE_TASK, { taskId, summary: "s", report: "r" });
+    handoffs[`reviewer_task_review:reviewer:${review}`] = approved
+      ? handoff(APPROVE_TASK, { taskId, feedback: "ok" })
+      : handoff(REQUEST_TASK_CHANGES, { taskId, feedback: "no", required });
+  };
+  for (let round = 1; round <= 4; round += 1) complete("t1", false);
+  complete("t1", true);
+  // Five amendments, all turned down, each worded differently.
+  for (let round = 1; round <= 5; round += 1) {
+    work += 1;
+    handoffs[`worker_task:worker:${work}`] = handoff(PROPOSE_PLAN_AMENDMENT, {
+      reason: `reason ${round}`,
+      operations: [{ op: "modify", taskId: "t2", title: `Title ${round}` }],
     });
-    taskHandoffs[`reviewer_task_review:reviewer:${round}`] = handoff(REQUEST_TASK_CHANGES, {
-      taskId: "t1",
-      feedback: "again",
-      required: ["do it again"],
-    });
+    handoffs[`reviewer_amendment_review:reviewer:${round}`] = handoff(REJECT_AMENDMENT, { reason: "no" });
   }
-  await assert.rejects(
-    runWorkflow(PLANNED_ONE_SHOT_DEFINITION as WorkflowDefinition<unknown>, fakeHost({ handoffs: taskHandoffs }).host),
-    new RegExp(`the reviewer asked for changes to task t1 ${MAX_TASK_ROUNDS} times`),
-  );
+  for (let round = 1; round <= 6; round += 1) complete("t2", false);
+  complete("t2", true);
 
-  // A reviewer that sends the Plan back more than MAX_PLAN_ROUNDS times.
-  const planHandoffs: Record<string, Handoff> = {
-    "worker_planning:worker:1": handoff(BEGIN_PLAN, { title: "Ship", summary: "One task." }),
-    "worker_planning:worker:2": handoff(ADD_PLAN_TASKS, { tasks: [T1] }),
+  const recorded = fakeHost({ handoffs, autoApproveFinal: true });
+  const result = await runWorkflow(PLANNED_ONE_SHOT_DEFINITION as WorkflowDefinition<unknown>, recorded.host);
+  assert.equal(result.outcome, "completed", "the Session's own run goes on once the Operator resumes it");
+  // 4 on the Plan and 4 on t1 block nothing; the default limit is 5 per item.
+  assert.deepEqual(recorded.blocks, [
+    { item: "the Plan amendment during task t2", rejections: 5, total: 13, limit: 5, tool: REJECT_AMENDMENT },
+    { item: "task t2", rejections: 5, total: 18, limit: 5, tool: REQUEST_TASK_CHANGES },
+    { item: "task t2", rejections: 6, total: 19, limit: 5, tool: REQUEST_TASK_CHANGES },
+  ]);
+});
+
+test("a task of a Plan sent back is replaced where it stands, without starting the Plan over", async () => {
+  const handoffs: Record<string, Handoff> = {
+    "worker_planning:worker:1": handoff(BEGIN_PLAN, { title: "Ship", summary: "Two tasks." }),
+    "worker_planning:worker:2": handoff(ADD_PLAN_TASKS, { tasks: [T1, T2] }),
+    "worker_planning:worker:3": handoff(SUBMIT_PLAN, {}),
+    "reviewer_plan_review:reviewer:1": handoff(REQUEST_PLAN_CHANGES, { feedback: "vague", required: ["say more in t1"] }),
+    "worker_planning:worker:4": handoff(ADD_PLAN_TASKS, {
+      tasks: [{ ...T1, title: "Say more" }, { ...T2, id: "t3" }],
+    }),
   };
-  let visit = 3;
-  for (let round = 1; round <= MAX_PLAN_ROUNDS + 1; round += 1) {
-    planHandoffs[`worker_planning:worker:${visit}`] = handoff(SUBMIT_PLAN, {});
-    visit += 1;
-    planHandoffs[`reviewer_plan_review:reviewer:${round}`] = handoff(REQUEST_PLAN_CHANGES, {
-      feedback: "again",
-      required: ["say more"],
-    });
-  }
-  await assert.rejects(
-    runWorkflow(PLANNED_ONE_SHOT_DEFINITION as WorkflowDefinition<unknown>, fakeHost({ handoffs: planHandoffs }).host),
-    new RegExp(`the reviewer asked for Plan changes ${MAX_PLAN_ROUNDS} times`),
-  );
+  const recorded = fakeHost({ handoffs });
+  await assert.rejects(runWorkflow(PLANNED_ONE_SHOT_DEFINITION as WorkflowDefinition<unknown>, recorded.host), /no handoff/);
+  const plan = recorded.plans.at(-1);
+  assert.deepEqual(plan?.tasks.map((task) => `${task.id} ${task.title} ${task.status}`), [
+    "t1 Say more pending",
+    `t2 ${T2.title} pending`,
+    `t3 ${T2.title} pending`,
+  ]);
 });
 
 test("a recovery replay asks for the same phases and rebuilds the same Plan", async () => {
@@ -661,14 +688,13 @@ test("a chunk of tasks is checked: ids, fields, duplicates and the task limit", 
   const draft = dataWith(planOf([{ id: "t1", status: "pending" }]));
   // No tasks at all.
   assert.equal(check("worker_planning", ADD_PLAN_TASKS, { tasks: [] }, draft), "add_plan_tasks needs at least one task.");
-  // A duplicate id, against the Plan and inside the chunk.
-  assert.equal(
-    check("worker_planning", ADD_PLAN_TASKS, { tasks: [{ ...T2, id: "t1" }] }, draft),
-    'the Plan already has a task with the id "t1" (or this chunk names it twice): task ids must be unique in a Plan.',
-  );
+  // The id of a task of the Plan replaces it, which never outgrows the Plan;
+  // the same id twice in one chunk is refused.
+  const full = dataWith(planOf(Array.from({ length: 20 }, (_, index) => ({ id: `x${index}`, status: "pending" as const }))));
+  assert.equal(check("worker_planning", ADD_PLAN_TASKS, { tasks: [{ ...T2, id: "x3" }] }, full), null);
   assert.equal(
     check("worker_planning", ADD_PLAN_TASKS, { tasks: [T2, { ...T2, title: "again" }] }, draft),
-    'the Plan already has a task with the id "t2" (or this chunk names it twice): task ids must be unique in a Plan.',
+    'add_plan_tasks names the task id "t2" twice: task ids must be unique in a Plan.',
   );
   // Malformed tasks.
   assert.match(
