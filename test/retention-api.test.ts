@@ -28,6 +28,7 @@ import {
   GitHazardReport as GitHazardReportSchema,
   PurgeResponse as PurgeResponseSchema,
   Session as SessionSchema,
+  SessionStorage as SessionStorageSchema,
   StorageReport as StorageReportSchema,
   Tombstone as TombstoneSchema,
   TombstoneListResponse as TombstoneListResponseSchema,
@@ -88,6 +89,18 @@ test("the storage, hazard scan, archive, delete and purge routes answer with the
     assert.ok(entry.layers.every((layer) => layer.bytes >= 0 && Number.isInteger(layer.entries)));
   }
   assert.equal((await sendMethod(api("/api/storage"), daemon.token, "POST")).status, 405);
+
+  // -- GET /api/sessions/{id}/storage --------------------------------------
+  const one = await getJson(api(`/api/sessions/${toArchive.id}/storage`), daemon.token);
+  assert.equal(one.status, 200, JSON.stringify(one.body));
+  assert.ok(Value.Check(SessionStorageSchema, one.body), "one Session's row matches the shared schema");
+  assert.deepEqual(
+    one.body,
+    storage.sessions.find((row) => row.sessionId === toArchive.id),
+    "it is the row of the whole report, from the same measurement",
+  );
+  assert.equal((await getJson(api("/api/sessions/ses_nope/storage"), daemon.token)).status, 404);
+  assert.equal((await sendMethod(api(`/api/sessions/${toArchive.id}/storage`), daemon.token, "POST")).status, 405);
   assert.equal((await getJson(api("/api/storage/extra"), daemon.token)).status, 404);
 
   // -- GET /api/sessions/{id}/hazards --------------------------------------

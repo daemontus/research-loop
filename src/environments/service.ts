@@ -35,6 +35,7 @@ import {
   writeEnvironmentDockerfile,
 } from "./default-environment.ts";
 import type {
+  ContainerLimits,
   CreateEnvironmentRequest,
   Environment,
   UpdateEnvironmentRequest,
@@ -111,6 +112,17 @@ export function normalizeCachePaths(input: readonly string[]): string[] {
 /** The Cache path without its `/sandbox/` prefix: what the Sandbox store calls a path. */
 export function sandboxRelativeCachePath(cachePath: string): string {
   return cachePath.startsWith(SANDBOX_PREFIX) ? cachePath.slice(SANDBOX_PREFIX.length) : cachePath;
+}
+
+/** The recorded limits as the API shows them: one that is not set is null. */
+function limitsOf(recorded: string): ContainerLimits {
+  let set: Partial<ContainerLimits> = {};
+  try {
+    set = JSON.parse(recorded) as Partial<ContainerLimits>;
+  } catch {
+    // Unreadable: the defaults.
+  }
+  return { memoryMb: set.memoryMb ?? null, cpus: set.cpus ?? null, pids: set.pids ?? null };
 }
 
 /** A name to an id slug: lower-case letters, digits and dashes. */
@@ -228,6 +240,7 @@ export class EnvironmentService {
       description: request.description ?? "",
       cachePaths: JSON.stringify(cachePaths),
       nestedPodman: request.nestedPodman === true,
+      limits: JSON.stringify(request.limits ?? {}),
     });
     this.#writeDockerfile(id, dockerfile);
     this.#log(`environments: created ${id} (Dockerfile ${environmentHash(dockerfile)})`);
@@ -238,7 +251,8 @@ export class EnvironmentService {
   update(id: string, request: UpdateEnvironmentRequest): Environment {
     const row = this.#require(id);
     if (request.name === undefined && request.dockerfile === undefined && request.description === undefined &&
-        request.cachePaths === undefined && request.nestedPodman === undefined) {
+        request.cachePaths === undefined && request.nestedPodman === undefined &&
+        request.limits === undefined) {
       return this.#toEnvironment(row);
     }
     const cachePaths = request.cachePaths === undefined ? undefined : normalizeCachePaths(request.cachePaths);
@@ -254,6 +268,9 @@ export class EnvironmentService {
       ...(request.description === undefined ? {} : { description: request.description }),
       ...(cachePaths === undefined ? {} : { cachePaths: JSON.stringify(cachePaths) }),
       ...(request.nestedPodman === undefined ? {} : { nestedPodman: request.nestedPodman }),
+      ...(request.limits === undefined
+        ? {}
+        : { limits: JSON.stringify({ ...limitsOf(row.limits), ...request.limits }) }),
     });
     if (updated === null) throw new FactoryError(404, "not_found", `no Environment ${id}`);
     if (dockerfileChanged) {
@@ -498,6 +515,7 @@ export class EnvironmentService {
       dockerfile,
       cachePaths,
       nestedPodman: row.nestedPodman,
+      limits: limitsOf(row.limits),
       builtIn: row.builtIn,
       image: row.image,
       imageId: row.imageId,

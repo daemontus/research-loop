@@ -28,8 +28,8 @@ export function humanMessageText(text: string, origin: HumanMessageOrigin = "ope
       text,
       "",
       "This message came from an allowlisted user of the Project, as a GitHub `@mention` on the issue or pull " +
-        "request this Session is bound to. Its arrival does not change the Session's state: deal with the message " +
-        "in this turn, then end your turn as you normally would.",
+        "request this Session is bound to. Its arrival does not change the Session's state: deal with the message, " +
+        "then carry on where you left off. If you had already handed your work over, just end your turn.",
     ].join("\n");
   }
   return [
@@ -37,8 +37,8 @@ export function humanMessageText(text: string, origin: HumanMessageOrigin = "ope
     "",
     text,
     "",
-    "The Operator sent you this message while the Session was waiting. Its arrival does not change the " +
-      "Session's state: deal with the message in this turn, then end your turn as you normally would.",
+    "The arrival of this message does not change the Session's state: deal with the message, then carry on where " +
+      "you left off. If you had already handed your work over, just end your turn.",
   ].join("\n");
 }
 

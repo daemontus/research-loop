@@ -254,6 +254,8 @@ function writeQuickScript(h: Harness, name: string): string {
             },
           ],
         },
+        // The delivery: it stays with its (imagined) pull request.
+        ...[1, 2, 3].map(() => ({ toolCalls: [{ name: "wait", arguments: { for: ["human_message"] } }] })),
       ],
       reviewer: [{ toolCalls: [{ name: "accept_result", arguments: { feedback: "accepted", verification: [] } }] }],
     },
@@ -294,7 +296,20 @@ function emit(h: Harness, fields: Parameters<typeof mentionEvent>[0]): MentionGi
 
 test("a mention command starts a Session with the Project's defaults, bound to its issue, and it runs", async (t) => {
   const h = await harness(t);
-  h.setScript(writeQuickScript(h, "faux-mention-start.json"));
+  h.setScript(
+    writeScript(h.dir, "faux-mention-start.json", {
+      agents: {
+        worker: [
+          { text: "Reporting the result.", toolCalls: [{ name: "submit_result", arguments: { summary: "done", report: "Did it." } }] },
+          { text: "Opened it.", toolCalls: [{ name: "watch", arguments: { github: "pr", ref: PR_URL } }] },
+          { text: "Too early.", toolCalls: [{ name: "finish_issue", arguments: { summary: "s", report: "r" } }] },
+          { text: "Waiting for the human.", toolCalls: [{ name: "wait", arguments: { for: ["github_state"] } }] },
+          { text: "Merged.", toolCalls: [{ name: "finish_issue", arguments: { summary: "merged", report: "Pull request 1 was merged." } }] },
+        ],
+        reviewer: [{ toolCalls: [{ name: "accept_result", arguments: { feedback: "accepted", verification: [] } }] }],
+      },
+    }),
+  );
   emit(h, {
     commentId: 500,
     owner: "example",
@@ -315,7 +330,19 @@ test("a mention command starts a Session with the Project's defaults, bound to i
   assert.equal(session.project, "widget", "the Project's defaults were applied: the Project is recorded");
   assert.equal(session.identity, "bot", "the Project's Git identity is the Session's identity");
   assert.equal(session.workflow, "one-shot", "the Workflow the command named");
-  assert.equal(session.prompt, "Add the missing test", "the instructions are the prompt, exactly");
+  // The prompt is the issue as GitHub has it and, apart from it, what the
+  // commander asked for. Its author is on the Allowlist, so it is not fenced.
+  assert.match(session.prompt, /^Work on GitHub issue #12 of example\/project: Add the missing test\n/);
+  assert.match(session.prompt, /\nThe widget test is missing\.\n\n## Instructions from @octocat\n/);
+  assert.ok(session.prompt.endsWith("\nAdd the missing test"), "the instructions come last, exactly as written");
+  assert.deepEqual(session.issue, {
+    owner: "example",
+    repo: "project",
+    number: 12,
+    url: ISSUE_URL,
+    baseBranch: "main",
+    branch: `issue/12-${session.id.slice(4, 10)}`,
+  });
   assert.equal(session.model, "faux/m1", "the Project's model");
   assert.equal(session.environment, "default", "the Project's Environment");
   assert.deepEqual(session.recipients, ["owner@example.com"], "the Project's recipients");
@@ -329,13 +356,13 @@ test("a mention command starts a Session with the Project's defaults, bound to i
   assert.equal(binding.url, ISSUE_URL);
   assert.equal(binding.title, "Add the missing test");
   assert.equal(binding.state, "open");
-  assert.equal(h.factory.bindings(session.id).length, 1, "one Binding, and the API reports it");
+  assert.equal(h.factory.bindings(session.id).filter((entry) => entry.kind === "issue").length, 1, "the API reports it");
 
-  // The Binding read the issue through the one GitHub API client, with the
-  // identity's token, from the loopback fake and nowhere else.
+  // The launch and then the Binding read the issue through the one GitHub API
+  // client, with the identity's token, from the loopback fake and nowhere else.
   assert.deepEqual(
-    h.api.requests.map((request) => `${request.method} ${request.path}`),
-    ["GET /repos/example/project/issues/12"],
+    h.api.requests.slice(0, 2).map((request) => `${request.method} ${request.path}`),
+    ["GET /repos/example/project/issues/12", "GET /repos/example/project/issues/12"],
   );
   assert.equal(h.api.requests[0]?.authorization, `Bearer ${TOKEN}`);
   assert.equal(h.logs.some((line) => line.includes("api.github.com")), false, "no request went to GitHub");
@@ -352,13 +379,34 @@ test("a mention command starts a Session with the Project's defaults, bound to i
   assert.equal(record?.sessionId, session.id);
   assert.equal(record?.actor, "octocat");
 
-  // And the Session runs: with the faux script set before the mention, its
-  // worker submits, its reviewer accepts, and it waits for Final approval —
-  // which stays the Operator's to give.
+  // And the Session runs: its worker submits, its reviewer accepts, and the
+  // worker then stays with its pull request. It may not finish while that is
+  // open; once the human merged it the Session is over, with no Final approval
+  // asked on top of the merge.
+  const waiting = await waitFor(
+    "the worker to wait for its pull request",
+    async () => {
+      const current = h.factory.getSession(session.id);
+      return current.status === "issue_pull_request" && current.agents.some((agent) => agent.status === "waiting")
+        ? current
+        : null;
+    },
+    { timeoutMs: 30_000, intervalMs: 20 },
+  );
+  const opening = h.transcript(session.id).find((entry) => entry.purpose === "issue-pull-request");
+  assert.match(textOf(opening as TranscriptEntry), new RegExp(`git push -u origin ${waiting.issue?.branch}`));
+  assert.ok(
+    h.transcript(session.id).some((entry) => /is still open\. The human merges/.test(textOf(entry))),
+    "finish_issue is refused while the pull request is open",
+  );
+  const pr = h.factory.bindings(session.id).find((entry) => entry.kind === "pr");
+  assert.ok(pr !== undefined);
+  h.events.emit(
+    githubEvent({ kind: "merged", id: "merged", bindingId: pr.id, sessionId: session.id, agent: "worker", url: PR_URL }),
+  );
   await waitFor(
-    "the Session the mention started to run and wait for Final approval",
-    async () =>
-      h.factory.getSession(session.id).status === "awaiting_final_approval" ? true : null,
+    "the Session to complete on the merge",
+    async () => (h.factory.getSession(session.id).status === "completed" ? true : null),
     { timeoutMs: 30_000, intervalMs: 20 },
   );
   const entries = h.transcript(session.id);
@@ -814,8 +862,8 @@ test("a mention on an unbound pull request is not a command, and starts nothing"
 test("an untrusted mention on a bound resource keeps ticket 31's untrusted comment rule, and its comment event is not delivered twice", async (t) => {
   const h = await harness(t);
   const sessionId = await h.launch([
-    { text: "Waiting for something on the pull request.", toolCalls: [{ name: "wait", arguments: { for: ["github_comment"] } }] },
-    { text: "Waiting again.", toolCalls: [{ name: "wait", arguments: { for: ["github_comment"] } }] },
+    { text: "Waiting for something on the pull request.", toolCalls: [{ name: "wait", arguments: { for: ["github_comment", "human_message"] } }] },
+    { text: "Waiting again.", toolCalls: [{ name: "wait", arguments: { for: ["github_comment", "human_message"] } }] },
     {
       text: "Reporting what arrived.",
       toolCalls: [{ name: "submit_result", arguments: { summary: "done", report: "Saw the comment.", artifacts: [] } }],
@@ -993,10 +1041,9 @@ test("a refused launch leaves no Session, no Binding and no Sandbox, and the ref
 test("a Session that was launched but cannot be bound to its issue is aborted rather than left unattached", async (t) => {
   const h = await harness(t, { replyToMentions: true });
   h.setScript(writeQuickScript(h, "faux-mention-bind-fail.json"));
-  // GitHub answers 500 for the issue the Binding would read: the launch runs
-  // (the prompt is not an issue URL, so nothing asks GitHub before it) and the
-  // Binding is what fails.
-  h.api.errors.set("GET /repos/example/project/issues/12", 500);
+  // GitHub answers the launch, which reads the issue for the prompt, and then
+  // answers 500 when the Binding reads it.
+  h.api.errors.set("GET /repos/example/project/issues/12", { status: 500, after: 1 });
   emit(h, {
     commentId: 1500,
     owner: "example",

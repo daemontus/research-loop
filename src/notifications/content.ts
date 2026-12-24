@@ -469,14 +469,16 @@ export function blockedItem(session: {
   prompt: string;
   updatedAt: string;
   pauseReason: string | null;
+  pauseDetail?: string | null;
 }): InboxItem {
+  const detail = session.pauseDetail ? oneLine(session.pauseDetail, 300) : null;
   const title = oneLine(sessionTitle(session), 120);
   return {
     id: blockedItemId(session.id),
     kind: "session_blocked",
     sessionId: session.id,
     title: `${title} — blocked`,
-    text: `Blocked: ${pauseWhy(session.pauseReason)}. ${pauseAdvice(session.pauseReason)}`,
+    text: `Blocked: ${pauseWhy(session.pauseReason, detail)}. ${pauseAdvice(session.pauseReason)}`,
     createdAt: session.updatedAt,
     dismissible: false,
   };

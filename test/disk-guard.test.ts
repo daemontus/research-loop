@@ -241,7 +241,7 @@ test("crossing the threshold pauses every non-terminal Session, notifies the own
   assert.match(notice.message, /below the threshold/);
   assert.match(notice.message, /Nothing resumes on its own/);
   assert.equal(notice.title, "Free disk space is below the threshold");
-  const report = factory.storageReport();
+  const report = await factory.storageReport();
   assert.equal(report.guard.active, true);
   assert.equal(report.guard.thresholdBytes, 500);
   assert.notEqual(report.guard.activatedAt, null);

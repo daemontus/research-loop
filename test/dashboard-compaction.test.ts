@@ -125,7 +125,7 @@ test("the agent page shows the Agent's compactions, and the launch form binds a 
   assert.match((await row.getByTestId("compaction-strategy").textContent()) ?? "", /truncation/);
   assert.match((await row.getByTestId("compaction-cost").textContent()) ?? "", /no cost/);
   assert.match((await row.getByTestId("compaction-budget").textContent()) ?? "", new RegExp(`budget ${PROMPT_BUDGET.toLocaleString("en-US")}`));
-  assert.match((await row.getByTestId("compaction-notes").textContent()) ?? "", /older tool output omitted/);
+  assert.match((await row.getByTestId("compaction-notes").textContent()) ?? "", /newest tool output clipped/);
   assert.equal(await row.getAttribute("data-over-budget"), "false");
   await row.getByTestId("compaction-at").waitFor({ timeout: 60_000 });
 

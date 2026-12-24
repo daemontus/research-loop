@@ -4,7 +4,7 @@
  *
  * Every tool call executes inside the Agent's Container, in one `podman exec`
  * (`bash` runs a fresh login shell in a remembered working directory; the
- * file tools run `cat`/`ls`/`mkdir` there). Paths are confined to the
+ * file tools run `cat`/`ls`/`mkdir` there; `edit_file` takes two execs). Paths are confined to the
  * Container view: `/sandbox` (the worker's Overlay view or a reviewer's fresh
  * Review view) and the Agent's own `/scratch`; a reviewer's Container also
  * exposes its persistent Notes at `/notes`.
@@ -34,8 +34,8 @@ import type { AgentTool } from "@earendil-works/pi-agent-core";
 export const MAX_READ_BYTES = 8 * 1024 * 1024;
 /** Largest image `read_image` will load. */
 export const MAX_IMAGE_BYTES = 5 * 1024 * 1024;
-/** How long `bash` runs when the Agent does not say. */
-export const DEFAULT_BASH_TIMEOUT_MS = 120_000;
+/** How long `bash` runs when the Agent does not say: enough for an ordinary build. */
+export const DEFAULT_BASH_TIMEOUT_MS = 600_000;
 /** Largest image `read_image` accepts, by extension. */
 export const IMAGE_MIME: Record<string, string> = {
   ".png": "image/png",
@@ -44,14 +44,6 @@ export const IMAGE_MIME: Record<string, string> = {
   ".gif": "image/gif",
   ".webp": "image/webp",
 };
-
-/** The path probes the tools need from inside the Container. */
-interface Probe {
-  exists: boolean;
-  isDirectory: boolean;
-  isFile: boolean;
-  size: number;
-}
 
 /**
  * One exec of a Factory command that is **idempotent** — a `stat`, a read, or
@@ -64,9 +56,14 @@ interface Probe {
  * more, so the Agent gets the real result. Never use this for `bash`: an
  * Agent's command may have side effects and must run exactly once.
  */
-async function execFile(container: Container, argv: string[], options: ExecOptions = {}): Promise<ExecResult> {
+async function execFile(
+  container: Container,
+  argv: string[],
+  options: ExecOptions = {},
+  isSilent: (result: ExecResult) => boolean = isSilentFailure,
+): Promise<ExecResult> {
   const first = await container.exec(argv, options);
-  if (!isSilentFailure(first)) return first;
+  if (!isSilent(first)) return first;
   return await container.exec(argv, options);
 }
 
@@ -82,28 +79,73 @@ function isSilentFailure(result: ExecResult): boolean {
   );
 }
 
+/** What a path is inside the Container, and what the command run on it there gave. */
+interface Look {
+  exists: boolean;
+  isDirectory: boolean;
+  isFile: boolean;
+  size: number;
+  /** True when grep's command could not run because ripgrep does not. */
+  noRipgrep: boolean;
+  /** The command's result; its stdout is only what the command wrote. */
+  result: ExecResult;
+}
+
 /**
- * Ask the Container what a path is: exists, directory, file, size. This is a
- * `stat` inside the Container, so what an Agent sees is what its Container
- * sees (a read-only mount still reports its files).
+ * Say what `$1` is on the first line, then run the action on it, so that a file
+ * tool needs one exec. The image is only sure to have bash and coreutils. `$2`
+ * is the largest file to pass on; the rest are ripgrep's arguments.
  */
-async function probe(container: Container, containerPath: string, signal?: AbortSignal): Promise<Probe> {
-  const script = [
-    'if [ ! -e "$1" ]; then exit 2; fi',
-    'if [ -d "$1" ]; then kind=d; elif [ -f "$1" ]; then kind=f; else kind=o; fi',
-    'echo "$kind $(wc -c < "$1" 2>/dev/null || echo 0)"',
-  ].join("; ");
-  const result = await execFile(container, ["bash", "-c", script, "pat-a-mat", containerPath], {
-    ...(signal === undefined ? {} : { signal }),
+const LOOK_SCRIPT = [
+  '[ -e "$1" ] || exit 2',
+  'if [ -d "$1" ]; then kind=d; elif [ -f "$1" ]; then kind=f; else kind=o; fi',
+  'size=0; if [ $kind = f ]; then size=$({ wc -c < "$1"; } 2>/dev/null) || size=0; fi',
+].join("\n");
+
+const LOOK_ACTIONS = {
+  read: 'echo $kind $size; if [ $kind = f ] && [ $size -le "$2" ]; then exec cat -- "$1"; fi',
+  base64: 'echo $kind $size; if [ $kind = f ] && [ $size -le "$2" ]; then exec base64 -w0 -- "$1"; fi',
+  list: 'echo $kind $size; if [ $kind = d ]; then exec ls -1 -A -p -- "$1"; fi',
+  // An `rg` that is on the PATH but cannot start (a missing library) counts as none.
+  grep: 'rg --version >/dev/null 2>&1 || { echo $kind $size no-rg; exit 0; }; echo $kind $size; shift 2; exec rg "$@"',
+  none: "echo $kind $size",
+} as const;
+
+async function look(
+  container: Container,
+  containerPath: string,
+  action: keyof typeof LOOK_ACTIONS,
+  options: { maxBytes?: number; args?: readonly string[]; signal?: AbortSignal } = {},
+): Promise<Look> {
+  const maxBytes = options.maxBytes ?? 0;
+  const script = `${LOOK_SCRIPT}\n${LOOK_ACTIONS[action]}`;
+  const argv = ["bash", "-c", script, "pat-a-mat", containerPath, String(maxBytes), ...(options.args ?? [])];
+  const execOptions: ExecOptions = {
+    // base64 is a third larger than the file.
+    ...(maxBytes === 0 ? {} : { maxOutputBytes: maxBytes * 2 }),
+    ...(options.signal === undefined ? {} : { signal: options.signal }),
+  };
+  const result = await execFile(container, argv, execOptions, (first) => {
+    // ripgrep exits 1 without a word when nothing matches.
+    if (action === "grep") return isSilentFailure(first);
+    return isSilentFailure({ ...first, stdout: first.stdout.subarray(first.stdout.indexOf(10) + 1) });
   });
-  if (result.exitCode === 0) {
-    const [kind, size] = result.stdout.toString("utf8").trim().split(/\s+/);
-    const dir = kind === "d";
-    const file = kind === "f";
-    return { exists: true, isDirectory: dir, isFile: file, size: Number.parseInt(size ?? "0", 10) || 0 };
+  const newline = result.stdout.indexOf(10);
+  if (newline === -1) {
+    if (result.exitCode === 2) {
+      return { exists: false, isDirectory: false, isFile: false, size: 0, noRipgrep: false, result };
+    }
+    throw new Error(`could not inspect ${containerPath}: ${failureText(result)}`);
   }
-  if (result.exitCode === 2) return { exists: false, isDirectory: false, isFile: false, size: 0 };
-  throw new Error(`could not inspect ${containerPath}: ${failureText(result)}`);
+  const [kind, size, ripgrep] = result.stdout.subarray(0, newline).toString("utf8").trim().split(/\s+/);
+  return {
+    exists: true,
+    isDirectory: kind === "d",
+    isFile: kind === "f",
+    size: Number.parseInt(size ?? "0", 10) || 0,
+    noRipgrep: ripgrep === "no-rg",
+    result: { ...result, stdout: result.stdout.subarray(newline + 1) },
+  };
 }
 
 /** A short description of a failed exec, without podman's own warnings. */
@@ -134,19 +176,10 @@ async function writeInContainer(
   if (result.exitCode !== 0) throw new Error(failureText(result));
 }
 
-/** Read a file's bytes out of the Container. */
-async function readInContainer(
-  container: Container,
-  containerPath: string,
-  maxBytes: number,
-  signal?: AbortSignal,
-): Promise<Buffer> {
-  const result = await execFile(container, ["cat", "--", containerPath], {
-    maxOutputBytes: maxBytes,
-    ...(signal === undefined ? {} : { signal }),
-  });
-  if (result.exitCode !== 0) throw new Error(failureText(result));
-  return result.stdout;
+/** The bytes a `read` look got, or an error saying why it got none. */
+function contentOf(info: Look): Buffer {
+  if (info.result.exitCode !== 0) throw new Error(failureText(info.result));
+  return info.result.stdout;
 }
 
 /** 1-based line numbers at which each occurrence of `needle` starts. */
@@ -249,8 +282,7 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
   // in that directory; the last call of the turn, in call order, that names
   // `cwd` is what later turns remember.
   let cwd = "/sandbox";
-  let ripgrep: boolean | null = null;
-  let ripgrepCheck: Promise<boolean> | null = null;
+  let ripgrepLogged = false;
 
   const resolve = (input: string | undefined): AgentPath => resolveAgentPath(container.view, input);
 
@@ -261,32 +293,6 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
       `${input ?? resolved.container} is in ${SKILLS_DIR}, the Session's read-only skill view: it cannot be written, ` +
         "edited or deleted. Copy what you need into /sandbox or /scratch instead.",
     );
-  };
-
-  /**
-   * Does ripgrep run inside this Container? Checked once per Container by
-   * running it: an `rg` that is on the PATH but cannot start (a missing
-   * library, an image the binary does not fit) must fall back to the walker
-   * rather than fail every grep.
-   */
-  const hasRipgrep = async (signal?: AbortSignal): Promise<boolean> => {
-    if (ripgrep !== null) return ripgrep;
-    const pending = ripgrepCheck;
-    if (pending !== null) return await pending;
-    const check = (async (): Promise<boolean> => {
-      try {
-        const result = await container.exec(["bash", "-c", "rg --version >/dev/null 2>&1"], {
-          ...(signal === undefined ? {} : { signal }),
-        });
-        ripgrep = result.exitCode === 0;
-        log(`grep: ripgrep ${ripgrep ? "is available" : "cannot run"} in ${container.name}; using ${ripgrep ? "it" : "the daemon-side walker"}`);
-        return ripgrep;
-      } finally {
-        ripgrepCheck = null;
-      }
-    })();
-    ripgrepCheck = check;
-    return await check;
   };
 
   const tools: AgentTool[] = [];
@@ -364,7 +370,10 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
         if (result.aborted) return textResult(truncateMiddle(["command aborted", body].filter(Boolean).join("\n")));
         if (result.exitCode === 0 && !result.timedOut && !result.truncated) return textResult(body || "(no output)");
         const header = result.timedOut
-          ? `command timed out after ${timeoutMs}ms`
+          ? `command timed out after ${timeoutMs}ms and was stopped, with everything it started. For a longer command ` +
+            (startBackground === undefined
+              ? "pass a larger `timeoutMs`"
+              : "use `background: true` (no timeout; you get a message when it ends) or pass a larger `timeoutMs`")
           : result.truncated
             ? "command produced too much output and was stopped"
             : `command failed: ${failureText({ ...result, stderr: redact.text(result.stderr) })}`;
@@ -386,12 +395,12 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
       execute: async (params, context) => {
         const resolved = resolve(params.path);
         const display = params.path ?? resolved.container;
-        const info = await probe(container, resolved.container, context.signal);
-        if (!info.exists) throw new Error(`no such directory: ${display}`);
-        if (!info.isDirectory) throw new Error(`not a directory: ${display}`);
-        const result = await execFile(container, ["ls", "-1", "-A", "-p", "--", resolved.container], {
+        const info = await look(container, resolved.container, "list", {
           ...(context.signal === undefined ? {} : { signal: context.signal }),
         });
+        if (!info.exists) throw new Error(`no such directory: ${display}`);
+        if (!info.isDirectory) throw new Error(`not a directory: ${display}`);
+        const { result } = info;
         if (result.exitCode !== 0) throw new Error(`could not list ${display}: ${failureText(result)}`);
         const names = result.stdout
           .toString("utf8")
@@ -423,7 +432,10 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
       execute: async (params, context) => {
         const resolved = resolve(params.path);
         const display = params.path;
-        const info = await probe(container, resolved.container, context.signal);
+        const info = await look(container, resolved.container, "read", {
+          maxBytes: MAX_READ_BYTES,
+          ...(context.signal === undefined ? {} : { signal: context.signal }),
+        });
         if (!info.exists) throw new Error(`no such file: ${display}`);
         if (!info.isFile) throw new Error(`not a file: ${display}`);
         if (info.size > MAX_READ_BYTES) {
@@ -431,8 +443,8 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
             `[file too large to read (${info.size} bytes, max ${MAX_READ_BYTES}); use bash (head/tail/sed -n) to inspect it]`,
           );
         }
-        if (info.size === 0) return textResult("(empty file)");
-        const bytes = await readInContainer(container, resolved.container, MAX_READ_BYTES + 1024, context.signal);
+        const bytes = contentOf(info);
+        if (bytes.length === 0) return textResult("(empty file)");
         if (bytes.subarray(0, 8192).includes(0)) {
           return textResult(`[binary file (${bytes.length} bytes); use bash (file, xxd, strings, ...) to inspect it]`);
         }
@@ -479,8 +491,6 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
         const resolved = resolve(params.path);
         const display = params.path ?? resolved.container;
         if (params.pattern === "") throw new Error("pattern is required");
-        const info = await probe(container, resolved.container, context.signal);
-        if (!info.exists) throw new Error(`no such file or directory: ${display}`);
         const limit = matchLimit(params.maxResults);
         const request: GrepRequest = {
           pattern: params.pattern,
@@ -489,11 +499,21 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
           ...(params.fixedStrings === undefined ? {} : { fixedStrings: params.fixedStrings }),
           maxResults: params.maxResults,
         };
+        const info = await look(container, resolved.container, "grep", {
+          args: ripgrepArgs(request, resolved.container),
+          ...(context.signal === undefined ? {} : { signal: context.signal }),
+        });
+        if (!info.exists) throw new Error(`no such file or directory: ${display}`);
+        if (!ripgrepLogged) {
+          ripgrepLogged = true;
+          log(
+            `grep: ripgrep ${info.noRipgrep ? "cannot run" : "is available"} in ${container.name}; ` +
+              `using ${info.noRipgrep ? "the daemon-side walker" : "it"}`,
+          );
+        }
         let outcome;
-        if (await hasRipgrep(context.signal)) {
-          const result = await container.exec(["rg", ...ripgrepArgs(request, resolved.container)], {
-            ...(context.signal === undefined ? {} : { signal: context.signal }),
-          });
+        if (!info.noRipgrep) {
+          const { result } = info;
           if (result.exitCode === 2 && result.stdout.length === 0) {
             const detail = result.stderr.trim().split("\n")[0] ?? "invalid pattern or path";
             throw new Error(`grep failed: ${detail}`);
@@ -564,14 +584,20 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
         const resolved = resolve(params.path);
         refuseSkillsWrite(resolved, params.path);
         const display = params.path;
-        const info = await probe(container, resolved.container, context.signal);
+        const info = await look(container, resolved.container, "read", {
+          maxBytes: MAX_READ_BYTES,
+          ...(context.signal === undefined ? {} : { signal: context.signal }),
+        });
         if (!info.exists) throw new Error(`no such file: ${display}`);
         if (!info.isFile) throw new Error(`not a file: ${display}`);
         if (params.oldString === "") throw new Error("oldString must not be empty (use write_file to create a file)");
         if (info.size > MAX_READ_BYTES) throw new Error(`not a file: ${display} (too large to edit; use bash)`);
-        const content = (await readInContainer(container, resolved.container, MAX_READ_BYTES + 1024, context.signal)).toString(
-          "utf8",
-        );
+        const bytes = contentOf(info);
+        const content = bytes.toString("utf8");
+        // Written back as UTF-8, every other byte in the file would be damaged.
+        if (!Buffer.from(content, "utf8").equals(bytes)) {
+          throw new Error(`${display} is not valid UTF-8, so edit_file cannot change it safely; use bash`);
+        }
         const at = occurrenceLines(content, params.oldString);
         if (at.length === 0) {
           // The diagnostic quotes the file: it is redacted before it is quoted.
@@ -613,11 +639,14 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
         execute: async (params, context) => {
           const resolved = resolve(params.path);
           const display = params.path;
-          const info = await probe(container, resolved.container, context.signal);
-          if (!info.exists) throw new Error(`no such file: ${display}`);
-          if (!info.isFile) throw new Error(`not a file: ${display}`);
           const extension = path.posix.extname(resolved.container).toLowerCase();
           const mimeType = IMAGE_MIME[extension];
+          const info = await look(container, resolved.container, mimeType === undefined ? "none" : "base64", {
+            maxBytes: MAX_IMAGE_BYTES,
+            ...(context.signal === undefined ? {} : { signal: context.signal }),
+          });
+          if (!info.exists) throw new Error(`no such file: ${display}`);
+          if (!info.isFile) throw new Error(`not a file: ${display}`);
           if (mimeType === undefined) {
             throw new Error(
               `unsupported image type ${extension === "" ? "(none)" : extension}; use .png, .jpg, .jpeg, .gif, or .webp`,
@@ -626,10 +655,7 @@ export function makeGenericTools(options: GenericToolsOptions): AgentTool[] {
           if (info.size > MAX_IMAGE_BYTES) {
             throw new Error(`image too large (${info.size} bytes; max ${MAX_IMAGE_BYTES})`);
           }
-          const result = await execFile(container, ["base64", "-w0", "--", resolved.container], {
-            maxOutputBytes: MAX_IMAGE_BYTES * 2,
-            ...(context.signal === undefined ? {} : { signal: context.signal }),
-          });
+          const { result } = info;
           if (result.exitCode !== 0) throw new Error(`could not read ${display}: ${failureText(result)}`);
           const data = result.stdout.toString("utf8").replace(/\s+/g, "");
           return {

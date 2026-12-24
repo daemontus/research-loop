@@ -81,7 +81,7 @@ test("the launch form's advanced options set the limits and the budget, and the 
   assert.equal(await page.getByTestId("launch-max-depth").getAttribute("placeholder"), "6");
   assert.equal(await page.getByTestId("launch-max-active").getAttribute("placeholder"), "16");
   assert.equal(await page.getByTestId("launch-max-total").getAttribute("placeholder"), "unlimited");
-  assert.equal(await page.getByTestId("launch-max-review").getAttribute("placeholder"), "unlimited");
+  assert.equal(await page.getByTestId("launch-max-review").getAttribute("placeholder"), "5");
   assert.equal(await page.getByTestId("launch-token-budget").getAttribute("placeholder"), "no budget");
   for (const id of [
     "launch-max-depth-unlimited",
@@ -115,7 +115,7 @@ test("the launch form's advanced options set the limits and the budget, and the 
   assert.deepEqual(await limitOf("maxDepth"), { value: "2", text: "2" }, "the launch's maxDepth is on the Session page");
   assert.deepEqual(await limitOf("maxConcurrentActiveAgents"), { value: "16", text: "16" });
   assert.deepEqual(await limitOf("maxTotalSpawned"), { value: "unlimited", text: "unlimited" });
-  assert.deepEqual(await limitOf("maxReviewRejections"), { value: "unlimited", text: "unlimited" });
+  assert.deepEqual(await limitOf("maxReviewRejections"), { value: "5", text: "5" });
   assert.equal(await page.getByTestId("session-token-budget").getAttribute("data-budget"), "60");
   assert.match((await page.getByTestId("session-token-budget").textContent()) ?? "", /60 tokens/);
 

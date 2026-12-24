@@ -27,6 +27,7 @@ import {
   type Session,
 } from "../src/schema.ts";
 import { getJson, postJson, sendMethod, startDaemonProcess, waitFor, type DaemonHandle } from "./helpers/daemon.ts";
+import { waitForPause, waitForStatus } from "./helpers/session.ts";
 import { tinyPng } from "./helpers/png.ts";
 import { containersWithLabel, waitForNoContainers } from "./helpers/podman.ts";
 import {
@@ -108,15 +109,6 @@ function isErrorResult(entry: TranscriptEntry): boolean {
 function sessionOf(body: unknown): Session {
   assert.ok(Value.Check(SessionSchema, body), `a Session body: ${JSON.stringify(body)}`);
   return body as Session;
-}
-
-async function waitForStatus(daemon: DaemonHandle, sessionId: string, statuses: string[]): Promise<Session> {
-  return await waitFor(`Session ${sessionId} to be ${statuses.join(" or ")}`, async () => {
-    const { status, body } = await getJson(`${daemon.url}/api/sessions/${sessionId}`, daemon.token);
-    if (status !== 200) return null;
-    const session = sessionOf(body);
-    return statuses.includes(session.status) ? session : null;
-  });
 }
 
 test("a one-shot Session runs end to end: tools in Containers, corrections, a nudge, review rounds and Final approval", async (t) => {
@@ -351,13 +343,10 @@ test("a one-shot Session runs end to end: tools in Containers, corrections, a nu
   );
   assert.equal(imageBlocks[1]?.data, png, "the base64 image survives the round trip out of the Container");
 
-  // The illegal control tool: a correction, no state change.
+  // A control tool of the reviewer's: the worker does not have it, no state change.
   const misuse = toolResults(worker, "accept_result")[0] as TranscriptEntry;
   assert.equal(isErrorResult(misuse), true);
-  assert.match(textOf(misuse), /Correction: accept_result belongs to the reviewer Role; you are the worker\./);
-  assert.match(textOf(misuse), /Nothing changed/);
-  // Ticket 10 added the worker's skill proposal to the legal list.
-  assert.match(textOf(misuse), /Legal control tools for you now: submit_result, propose_skill_install\./);
+  assert.match(textOf(misuse), /accept_result not found/);
 
   // The ported JSON-argument recovery: `artifacts` arrived as a string and was repaired.
   const submissions = toolResults(worker, "submit_result");
@@ -378,7 +367,7 @@ test("a one-shot Session runs end to end: tools in Containers, corrections, a nu
   assert.match(textOf(reviewer[1] as TranscriptEntry), /- Artifacts: notes\.txt, docs\/plan\.md/, "the recovered artifacts reach the reviewer");
   const nudge = reviewer.filter((entry) => entry.purpose === "nudge")[0] as TranscriptEntry;
   assert.match(textOf(nudge), /You ended your turn without calling a control tool/);
-  assert.match(textOf(nudge), /Call exactly one control tool now: accept_result or request_result_changes/);
+  assert.match(textOf(nudge), /call accept_result or request_result_changes, as the only tool call in its turn/);
 
   // The reviewer works in a fresh Review view: its writes succeed inside that
   // view and are discarded with it; its Notes persist across rounds; its own
@@ -498,13 +487,13 @@ test("the autoApproveFinal launch flag completes a Session without waiting for F
   assert.equal((again.body as { error: { code: string } }).error.code, "invalid_state");
 });
 
-test("a Session fails with a clear error when its Agent never hands over, or the script runs out", async (t) => {
+test("a Session pauses and says why when its Agent never hands over, or its Provider fails", async (t) => {
   const dir = tempDir(t, "pat-a-mat-e2e-");
   const scriptFile = writeScript(dir, "faux-script.json", { agents: { worker: [], reviewer: [] } });
   const daemon = await startDaemonProcess({ env: { PAT_A_MAT_FAUX_SCRIPT: scriptFile } });
   t.after(() => daemon.stop());
 
-  // Four turns that never call a control tool: nudged three times, then failed.
+  // Four turns that never call a control tool: nudged three times, then the Operator is asked.
   writeScript(dir, "faux-script.json", {
     agents: {
       worker: ["one", "two", "three", "four", "five"],
@@ -516,35 +505,34 @@ test("a Session fails with a clear error when its Agent never hands over, or the
     model: "faux/m1",
   });
   assert.equal(stuck.status, 201);
-  const stuckSession = await waitForStatus(daemon, sessionOf(stuck.body).id, ["failed", "completed"]);
-  assert.equal(stuckSession.status, "failed");
-  assert.match(stuckSession.error ?? "", /worker ended 4 turns without calling a control tool/);
-  assert.match(stuckSession.error ?? "", /legal control tools: submit_result/);
+  const stuckSession = await waitForPause(daemon, sessionOf(stuck.body).id, "agent_stuck");
+  assert.match(stuckSession.pauseDetail ?? "", /worker ended 4 turns without calling a control tool/);
+  assert.match(stuckSession.pauseDetail ?? "", /legal control tools: submit_result/);
   const stuckTranscript = await transcriptOf(daemon, stuckSession.id, "worker");
   assert.equal(stuckTranscript.filter((entry) => entry.purpose === "nudge").length, 3, "three nudges were injected");
   assert.equal(stuckTranscript.filter((entry) => entry.role === "assistant").length, 4, "and four turns answered");
   const nudge = stuckTranscript.filter((entry) => entry.purpose === "nudge")[0] as TranscriptEntry;
   assert.match(textOf(nudge), /state: worker_working/);
 
-  // A failed Session cannot be approved.
+  // It cannot be approved, and an abort cleans it up like any other.
   const approveFailed = await postJson(`${daemon.url}/api/sessions/${stuckSession.id}/final-approval`, daemon.token, {});
   assert.equal(approveFailed.status, 409);
   assert.equal((approveFailed.body as { error: { code: string } }).error.code, "invalid_state");
-  await waitFor("the Containers of a failed Session to be removed", async () => {
+  assert.equal((await postJson(`${daemon.url}/api/sessions/${stuckSession.id}/abort`, daemon.token, {})).status, 200);
+  await waitFor("the Containers of the aborted Session to be removed", async () => {
     const left = await containersWithLabel(`pat-a-mat.session=${stuckSession.id}`);
     return left.length === 0 ? true : null;
   });
 
-  // A script that runs out of turns fails the Session with the faux provider's message.
+  // A script that runs out of turns is a failed model request: the Session keeps the faux Provider's message.
   writeScript(dir, "faux-script.json", { agents: { worker: ["only one turn"], reviewer: ["unused"] } });
   const exhausted = await postJson(`${daemon.url}/api/sessions`, daemon.token, {
     prompt: "Run out of turns.",
     model: "faux/m1",
   });
   assert.equal(exhausted.status, 201);
-  const exhaustedSession = await waitForStatus(daemon, sessionOf(exhausted.body).id, ["failed", "completed"]);
-  assert.equal(exhaustedSession.status, "failed");
-  assert.match(exhaustedSession.error ?? "", /No more faux responses queued/);
+  const exhaustedSession = await waitForPause(daemon, sessionOf(exhausted.body).id, "provider_unavailable");
+  assert.match(exhaustedSession.pauseDetail ?? "", /No more faux responses queued/);
 });
 
 test("the REST API rejects invalid requests, unknown ids and wrong methods", async (t) => {

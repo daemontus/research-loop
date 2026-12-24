@@ -76,6 +76,7 @@ export type {
 export {
   effectiveSlot,
   MAX_NUDGES,
+  MAX_PHASE_REQUESTS,
   nudgeMessage,
   runWorkflow,
   slotOverlayFor,
@@ -87,4 +88,5 @@ export {
   type WorkflowRunResult,
 } from "./engine.ts";
 export { stringListParam, stringParam } from "./params.ts";
+export { changesRequestedText, requiredChanges } from "./review-loop.ts";
 export type { ControlToolSpec, Handoff } from "../sessions/control-tools.ts";

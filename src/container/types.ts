@@ -3,7 +3,7 @@
  *
  * Podman is the primary implementation (`podman.ts`); a Docker backend can sit
  * behind the same interface later. One Container serves one Agent while it is
- * active: its own mounts, `sleep infinity` as the main process, and one exec
+ * active: its own mounts, an idle main process, and one exec
  * per tool call.
  *
  * Containers see a clean environment: the daemon never passes its own
@@ -12,6 +12,8 @@
  * Session's granted Secrets, and they go on the **exec** (`ExecOptions.env`),
  * never into the Container's own configuration (ticket 09).
  */
+
+import type { ResolvedLimits } from "./limits.ts";
 
 /** Where the Sandbox is mounted inside every Container. */
 export const SANDBOX_MOUNT = "/sandbox";
@@ -185,6 +187,8 @@ export interface ContainerSpec {
    * work inside the Container. Absent when the Environment has the flag off.
    */
   nestedPodman?: { config: string };
+  /** What the Container may use; without it, no limit is asked for. */
+  limits?: ResolvedLimits;
 }
 
 /**

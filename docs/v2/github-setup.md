@@ -48,12 +48,13 @@ With that, the five GitHub things pat-a-mat does today are:
 4. **Running an epic** — the `multi-task` Workflow launched with an `epic`
    reads that epic's open issues and their `blocked_by` edges at launch, runs
    one `epic-issue` Subagent per issue (each on its own branch `issue/<n>` cut
-   from `origin/main`, each opening **one** pull request), starts the
+   from the Project's base branch, each opening **one** pull request), starts the
    independent issues in parallel, and starts a dependent issue only after its
    blocker's pull request is **merged**.
 5. **`@mention` commands** — an allowlisted user writes `@pat-a-mat <workflow>
    "<instructions>"` on an issue of a Project with no Binding and a Session
-   starts, bound to that issue; a mention on an issue or pull request that
+   starts, bound to that issue. It does the work, has it reviewed, opens **one**
+   pull request and stays with it until you merge or close it; a mention on an issue or pull request that
    already has a bound Agent is passed to that Agent as a message (section 6.3).
 
 What pat-a-mat **never** does:
@@ -314,11 +315,12 @@ account that opened the pull request). **You give the formal approval and press
 Merge.** The moment you merge:
 
 - the watching Agent is woken, its Binding finishes (`merged`) and it hands its
-  result back to its Workflow (the Session's reviewer and your Final approval
-  still decide the Session's own outcome);
+  result back to its Workflow. For a Session started from an issue your merge
+  (or close) **is** the Final approval, and the Session is over; any other
+  Session's reviewer and your Final approval still decide its own outcome;
 - if the pull request belongs to an issue worker of an epic, that Subagent
   finishes, and the epic's orchestrator can now start the dependent issues —
-  their workers fetch and cut `issue/<n>` from the updated `origin/main`, so
+  their workers fetch and cut `issue/<n>` from the updated base branch, so
   there are no stacked pull requests to rebase.
 
 If you close a pull request without merging it, the binding finishes as
@@ -492,7 +494,7 @@ has **no Binding**:
 
 | What the comment is | What the Factory does |
 | --- | --- |
-| `@<bot> <workflow> "<instructions>"` on an unbound issue of a Project, from an allowlisted user, with a Workflow this build runs | starts a Session through the same launch the API uses (the Project's defaults, the named Workflow, the instructions as its prompt) and **binds the Session's first Agent to the issue** — `worker` for the `one-shot`, `planned-one-shot` and `epic-issue` Workflows, `orchestrator` for `multi-task`, `planner` for `planner` |
+| `@<bot> <workflow> "<instructions>"` on an unbound issue of a Project, from an allowlisted user, with a Workflow this build runs | starts a Session through the same launch the API uses (the Project's defaults, the named Workflow, the issue and the instructions as its prompt) and **binds the Session's first Agent to the issue** — `worker` for the `one-shot`, `planned-one-shot` and `epic-issue` Workflows, `orchestrator` for `multi-task`, `planner` for `planner` |
 | a mention on an issue or pull request that **has a Binding**, from an allowlisted user — in its conversation or in an **inline review comment** of the pull request | **passed to the bound Agent as a message** (a human message, so it wakes a waiting Agent and reaches a working one at its next turn boundary) — never a second Session, whatever the comment says |
 | a mention on a bound resource, from someone **not** on the Allowlist | ticket 31's untrusted-comment rule is unchanged: the wake marks it `UNTRUSTED`, fenced, and not a command (an inline review comment is worded as one) |
 | a mention from someone not on the Allowlist, on an **unbound** issue | never a command: nothing is started |
@@ -540,6 +542,12 @@ The accepted forms are `https://github.com/<owner>/<repo>/issues/<n>`,
 Project whose `repo.url` is a GitHub URL) `#<n>` — and the **whole** prompt
 must be the reference; a task that merely mentions an issue is used as given.
 
+A Session started this way, or by a mention, **opens a pull request on its own**
+into the Project's base branch once its reviewer accepted the work, and stays
+active until you merge or close it. If the issue's author is not on the
+Allowlist, the Agents get its text as untrusted data; add the authors you trust
+to the Allowlist.
+
 **The `planner` Workflow** turns a goal into GitHub issues (an epic label, the
 issues with acceptance criteria, and native `blocked_by` dependencies between
 them). Launch it in the Project with `"workflow": "planner"` and the goal as
@@ -581,12 +589,10 @@ the `multi-task` Workflow, and fill in `launch-epic`. By hand the sequence is
 two launches: a `planner` Session that creates the issues, then the
 `multi-task` Session with the epic.
 
-An epic Session's outcome does **not** wait for the merges: the orchestrator
-calls `submit_result` when it judges the epic done (every issue has a finished
-Subagent), its reviewer accepts the result, and you give Final approval as for
-any Session. Pull requests you have not merged yet stay open, and a Session
-that completes while an issue worker still waits stops waiting — its pull
-request and Binding stay open for you.
+An epic Session waits for you: its orchestrator can call `submit_result` only
+when no issue worker is running any more, that is, when you merged or closed
+every pull request it opened. Its reviewer then accepts the result, and you give
+Final approval as for any Session.
 
 ## 8. Verify it works without touching GitHub
 

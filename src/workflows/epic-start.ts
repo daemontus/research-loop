@@ -9,17 +9,17 @@
  * blockers are merged, and waits for the Subagents to finish — a Subagent
  * finishes only once the human merged (or closed) its pull request.
  *
- * The **branch** an issue worker works on is `issue/<number>`, cut from
- * `origin/main` inside its own Container as the worker's first step: that is
+ * The **branch** an issue worker works on is `issue/<number>`, cut from the
+ * repository's base branch inside its own Container as the worker's first step: that is
  * where the git credential helper lives, so the Factory never runs git against
  * Sandbox content on the host (ticket 14's hardening rule). Because a blocked
  * issue's Subagent is not started until its blocker's pull request was merged,
- * its `origin/main` already holds the blocker's work when it fetches.
+ * the base branch already holds the blocker's work when it fetches.
  */
 import { Type } from "typebox";
 
-import { MAX_ISSUE_BODY_CHARS } from "../github/api.ts";
-import type { Epic, EpicIssue } from "../schema.ts";
+import { composeIssuePrompt } from "../github/issue-prompt.ts";
+import type { Epic, EpicIssue, SessionIssue } from "../schema.ts";
 import type { ControlToolSpec } from "../sessions/control-tools.ts";
 import { EPIC_ISSUE_WORKFLOW, issueBranchName } from "./epic-issue.ts";
 import { canNeverStart, epicWaves } from "../epic/graph.ts";
@@ -92,7 +92,7 @@ export const startIssuesTool: ControlToolSpec = {
   label: "Start Issues",
   description:
     "Start this epic's issue workers: one Subagent per GitHub issue you name, each bound to its issue. An issue's " +
-    "Subagent works the issue on a branch of its own cut from `origin/main`, its reviewer accepts the work, then it " +
+    "Subagent works the issue on a branch of its own cut from the base branch, its reviewer accepts the work, then it " +
     "pushes the branch, opens exactly one pull request, binds itself to it and stays bound until the human merges " +
     "or closes it — **agents never merge a pull request**. Name several issues in one call (at most 8) and they " +
     "run in parallel. An issue may only start once the pull request of **every** issue that blocks it is merged: " +
@@ -101,6 +101,8 @@ export const startIssuesTool: ControlToolSpec = {
     "[\"child_finished\"] }` sleeps until one does); without it your turn waits for all of them. A control tool " +
     "must be the only tool call in its turn.",
   roles: ["orchestrator"],
+  needs: "epic",
+  startsSubagents: true,
   parameters: Type.Object({
     issues: Type.Array(Type.Integer({ minimum: 1 }), {
       description: "the GitHub issue numbers to start, e.g. [1, 3] — at most 8 in one call",
@@ -117,50 +119,40 @@ export const startIssuesTool: ControlToolSpec = {
   accepted: "The issue workers will start now; their outcomes come back to you when their pull requests are settled.",
 };
 
-/** Clip an issue's description the way the issue prompt does, with the note saying how much was cut. */
-function clippedBody(body: string): string {
-  const trimmed = body.trim();
-  if (trimmed === "") return "(the issue has no description)";
-  if (trimmed.length <= MAX_ISSUE_BODY_CHARS) return trimmed;
-  const rest = trimmed.length - MAX_ISSUE_BODY_CHARS;
-  return `${trimmed.slice(0, MAX_ISSUE_BODY_CHARS)}\n\n[the rest of the issue description was clipped: ${rest} characters]`;
+/** The branch the epic's pull requests go into (`main` for a Session launched before it was recorded). */
+function epicBaseBranch(epic: Epic): string {
+  return epic.baseBranch ?? "main";
+}
+
+/** The issue as its Subagent delivers it (`WorkflowHost.issue` of the child run). */
+export function epicIssueTarget(epic: Epic, issue: EpicIssue): SessionIssue {
+  return {
+    owner: epic.owner,
+    repo: epic.repo,
+    number: issue.number,
+    url: issue.url,
+    baseBranch: epicBaseBranch(epic),
+    branch: issueBranchName(issue.number),
+  };
 }
 
 /**
- * The brief one issue's Subagent is given: the issue itself (its number, title,
- * URL, author, labels and description), the branch it works on, and the road
- * from the branch to its pull request. It is the child Workflow run's prompt,
- * so the issue worker's `issue_working` opening quotes it.
+ * The brief one issue's Subagent is given: the issue itself, and that it is one
+ * of several workers. Its branch and its pull request are the delivery
+ * section's business (`deliver.ts`), which the worker's openings carry.
  */
 export function issueWorkerBrief(epic: Epic, issue: EpicIssue): string {
-  const branch = issueBranchName(issue.number);
-  const lines = [
+  return [
     `## Epic \`${epic.label}\` — issue #${issue.number} of ${epic.owner}/${epic.repo}`,
     "",
-    `Work on GitHub issue #${issue.number} of ${epic.owner}/${epic.repo}: ${issue.title}`,
-    issue.url,
-    `Opened by: ${issue.author === "" ? "(unknown)" : issue.author}`,
-    `Labels: ${issue.labels.length === 0 ? "(none)" : issue.labels.join(", ")}`,
+    composeIssuePrompt({ ...issue, owner: epic.owner, repo: epic.repo }, { trusted: issue.trusted === true }),
     "",
-    clippedBody(issue.body),
+    "## Your part of the epic",
     "",
-    "## Your branch and your pull request",
-    "",
-    `- Work on a branch named \`${branch}\`, cut from \`origin/main\`: run ` +
-      `\`git fetch origin && git checkout -B ${branch} origin/main\` in /sandbox before your first change. Your ` +
-      "clone's `origin/main` is the repository's main **as it is now**, so the work of the issues that were merged " +
-      "before yours is already in it.",
-    `- Commit your work on that branch and call \`submit_result\`. Your own reviewer accepts it or asks for changes.`,
-    `- Once it is accepted: push the branch (\`git push -u origin ${branch}\`), open exactly **one** pull request ` +
-      `into \`main\` with \`gh pr create --base main --head ${branch} --title "<title>" --body "<body>"\`, then bind ` +
-      `yourself to it with \`watch { "github": "pr", "ref": "<the pull request's URL>" }\`.`,
-    "- Nothing merges automatically: **agents never merge a pull request** — the human merges it. Stay bound to " +
-      'yours: wait with `wait { "for": ["github_state"] }`, and when you are woken that it was merged or closed, ' +
-      "call `finish_issue` with a summary and a report naming the pull request URL.",
     "- You are one of this epic's issue workers: change only what your issue asks for, and do not create issues, " +
       "labels or branches for other issues.",
-  ];
-  return lines.join("\n");
+    "- The work of the issues that were merged before yours is already in the base branch.",
+  ].join("\n");
 }
 
 /**
@@ -180,6 +172,7 @@ export function issueStartRequests(epic: Epic, request: IssueStartRequest, propo
       workflow: EPIC_ISSUE_WORKFLOW,
       brief: issueWorkerBrief(epic, issue),
       binding: { github: "issue", ref: issue.url },
+      issue: epicIssueTarget(epic, issue),
     };
   });
 }
@@ -235,14 +228,14 @@ export function epicOpeningSection(epic: Epic): string {
   lines.push(
     "How an epic run works:",
     "",
-    "- **One Subagent per issue** (`epic-issue`): it works the issue on a branch `issue/<number>` cut from " +
-      "`origin/main`, its own reviewer accepts the work, then it pushes the branch, opens exactly one pull " +
+    `- **One Subagent per issue** (\`epic-issue\`): it works the issue on a branch \`issue/<number>\` cut from ` +
+      `\`origin/${epicBaseBranch(epic)}\`, its own reviewer accepts the work, then it pushes the branch, opens exactly one pull ` +
       "request, binds itself to that pull request and stays bound until the human merges or closes it. It is over " +
       "only then.",
     `- Start the issues that can start now in ONE call, in the background: \`${START_ISSUES} { "issues": [<numbers>], ` +
       '"wait": false }\`, then `wait { "for": ["child_finished", "human_message"] }`. Their Subagents then run ' +
-      "in parallel and you use no tokens while waiting; naming `human_message` wakes you too, when the Operator " +
-      "sends you a message while you wait.",
+      "in parallel and you use no tokens while waiting. A message from the Operator ends the wait too, whatever " +
+      "`for` names.",
     "- An issue whose blocker is not merged yet **waits**: the `child_finished` wake you get when a blocker's " +
       "Subagent finishes is what tells you that its pull request was merged (or closed without being merged). Then " +
       `start the issues it unblocks with \`${START_ISSUES}\`. The Factory refuses an issue whose blockers are not ` +
@@ -273,7 +266,7 @@ export function issuesStartedMessage(epic: Epic, issues: readonly number[], ids:
     "",
     "Their outcomes reach you when their pull requests are settled: call the `wait` control tool with " +
       '`{ "for": ["child_finished", "human_message"] }` to sleep until one finishes (you use no tokens and no ' +
-      "Provider slot while you wait; `human_message` wakes you too, when the Operator sends you something), or " +
+      "Provider slot while you wait; a message from the Operator ends the wait too), or " +
       "keep working and an outcome is delivered at your next turn boundary. Then start the issues that the " +
       "finished one unblocks, and when every issue is over call the multi-task Workflow's result control tool.",
   ];

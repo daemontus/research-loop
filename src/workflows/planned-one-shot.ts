@@ -29,10 +29,11 @@
  * 6. **Completion.** When the last task is approved the reviewer's Notes go,
  *    every Checkpoint the worker's Overlay froze is integrated fast-forward,
  *    and the Session waits for the Operator's Final approval — or completes at
- *    once when the launch auto-approved it. There is no separate
- *    `submit_result` step: the last approved task is the accepted result
- *    (`complete_task`'s summary, report and artifacts), and the Plan itself is
- *    `Session.plan`.
+ *    once when the launch auto-approved it. A Session started from a GitHub
+ *    issue delivers the work as one pull request instead (`deliver.ts`). There
+ *    is no separate `submit_result` step: the last approved task is the accepted
+ *    result (`complete_task`'s summary, report and artifacts), and the Plan
+ *    itself is `Session.plan`.
  *
  * The Plan lives in the Workflow's `data` (rebuilt by replaying the
  * transitions) and is saved to the Session with `host.savePlan` whenever it
@@ -40,7 +41,7 @@
  */
 import { Type } from "typebox";
 
-import type { Plan, PlanTask } from "../schema.ts";
+import type { Plan, PlanTask, SessionIssue } from "../schema.ts";
 import type { ControlToolSpec, Handoff } from "../sessions/control-tools.ts";
 import { resultFromHandoff } from "../notifications/content.ts";
 import {
@@ -56,14 +57,20 @@ import {
   taskById,
   type PlanOperation,
 } from "./plan.ts";
-import type { OpeningMessage, WorkflowDefinition } from "./index.ts";
+import { changesRequestedText, requiredChanges, type OpeningMessage, type WorkflowDefinition } from "./index.ts";
+import { requiredList, withReplaced } from "./review-loop.ts";
+import {
+  afterAcceptance,
+  deliverState,
+  deliveryReviewNote,
+  deliverySection,
+  finishSessionIssueTool,
+  integrateDelivery,
+  type DeliveryData,
+} from "./deliver.ts";
 
 /** The planned one-shot Workflow's name. */
 export const PLANNED_ONE_SHOT_WORKFLOW = "planned-one-shot";
-/** How many times the reviewer may send the Plan back before the Session fails. */
-export const MAX_PLAN_ROUNDS = 25;
-/** How many rounds the reviewer may ask for on one task before the Session fails. */
-export const MAX_TASK_ROUNDS = 25;
 
 /** Control tool names of the planned one-shot Workflow. */
 export const BEGIN_PLAN = "begin_plan";
@@ -126,11 +133,11 @@ export const PLANNED_ONE_SHOT_CONTROL_TOOLS: readonly ControlToolSpec[] = [
     label: "Add Plan Tasks",
     description:
       "Append one or more tasks to the Plan, in the order they will be carried out. Call it as many times as you " +
-      `like while the Plan is being collected, then finish with ${SUBMIT_PLAN}. Task ids must be unique in the Plan ` +
-      "and a Plan holds at most 20 tasks that are not done.",
+      `like while the Plan is being collected, then finish with ${SUBMIT_PLAN}. A task with the id of one already in ` +
+      "the Plan replaces it where it stands. A Plan holds at most 20 tasks that are not done.",
     roles: ["worker"],
     parameters: Type.Object({
-      tasks: Type.Array(PlanTaskInputSchema, { description: "the tasks to append, in order" }),
+      tasks: Type.Array(PlanTaskInputSchema, { description: "the tasks to append or replace, in order" }),
     }),
     accepted: `The tasks were added to the Plan. Add more with ${ADD_PLAN_TASKS}, or finish with ${SUBMIT_PLAN}.`,
   },
@@ -167,11 +174,9 @@ export const PLANNED_ONE_SHOT_CONTROL_TOOLS: readonly ControlToolSpec[] = [
     roles: ["reviewer"],
     parameters: Type.Object({
       feedback: Type.String({ description: "what is wrong with the Plan, and why" }),
-      required: Type.Array(Type.String(), { description: "the concrete changes the worker must make" }),
+      required: requiredChanges("the concrete changes the worker must make"),
     }),
     accepted: "Plan changes requested. The worker revises the Plan and submits it again.",
-    // A review rejection (ticket 22): the engine counts these for the Session's
-    // `maxReviewRejections` limit.
     reviewRejection: true,
   },
   {
@@ -222,7 +227,7 @@ export const PLANNED_ONE_SHOT_CONTROL_TOOLS: readonly ControlToolSpec[] = [
     parameters: Type.Object({
       taskId: Type.String({ description: "the id of the task under review" }),
       feedback: Type.String({ description: "what is wrong, and why" }),
-      required: Type.Array(Type.String(), { description: "the concrete changes the worker must make" }),
+      required: requiredChanges("the concrete changes the worker must make"),
     }),
     accepted: "Changes requested. The worker gets your required changes and another round on this task.",
     reviewRejection: true,
@@ -266,21 +271,12 @@ export const PLANNED_ONE_SHOT_CONTROL_TOOLS: readonly ControlToolSpec[] = [
     accepted: "Amendment rejected. The Plan is unchanged; the worker carries on with it.",
     reviewRejection: true,
   },
+  finishSessionIssueTool,
 ];
 
 /** A trimmed string parameter, or `""`. */
 function textOf(value: unknown): string {
   return typeof value === "string" ? value.trim() : "";
-}
-
-/** The `required` list of a review handoff, as a Markdown list; `""` when empty. */
-function requiredList(value: unknown): string {
-  if (!Array.isArray(value)) return "";
-  const items = value
-    .map((item) => (typeof item === "string" ? item.trim() : ""))
-    .filter((item) => item !== "")
-    .map((item) => `- ${item}`);
-  return items.join("\n");
 }
 
 /** The artifacts list of a submission, as one line. */
@@ -304,7 +300,7 @@ export interface PlanAmendment {
 }
 
 /** What a transition carries from one state to the next: rebuilt by replaying the transitions. */
-export interface PlannedOneShotData {
+export interface PlannedOneShotData extends DeliveryData {
   /** The Plan as it stands; null until the worker's first `begin_plan`. */
   plan: Plan | null;
   planningOpening: PlanningOpening;
@@ -331,16 +327,15 @@ export interface PlannedOneShotData {
   reviewingTaskId: string | null;
   /** The last approved task's completion: the Session's accepted result. */
   acceptedCompletion: Handoff | null;
-  /** The reviewer's verdict on the last approved task (the Subagent's verdict, ticket 20). */
-  verdict: string | null;
 }
 
 /** The message that starts the Plan phase. */
-export function planTaskMessage(prompt: string): string {
+export function planTaskMessage(prompt: string, issue: SessionIssue | null = null): string {
   return [
     "## Task",
     prompt,
     "",
+    ...(issue === null ? [] : [deliverySection(issue), ""]),
     "Write a Plan for this task before doing any of it: an ordered list of tasks, each with an id, a title, a " +
       "description and its acceptance criteria.",
     "",
@@ -360,30 +355,20 @@ export function planCollectingMessage(plan: Plan): string {
     "",
     renderPlan(plan),
     "",
-    `Add more tasks with ${ADD_PLAN_TASKS}, or finish with ${SUBMIT_PLAN}. (${BEGIN_PLAN} starts the Plan over and ` +
-      "discards its tasks.)",
+    `Add more tasks with ${ADD_PLAN_TASKS}, or finish with ${SUBMIT_PLAN}. (A task with the id of one already here ` +
+      `replaces it; ${BEGIN_PLAN} starts the Plan over and discards its tasks.)`,
   ].join("\n");
 }
 
 /** The message that sends the Plan back with the reviewer's required changes. */
 export function planChangesRequestedMessage(plan: Plan | null, handoff: Handoff): string {
-  const feedback = textOf(handoff.params.feedback);
-  const required = requiredList(handoff.params.required);
-  return [
-    "The reviewer requested changes to your Plan.",
-    "",
-    "## Feedback",
-    feedback === "" ? "(no feedback given)" : feedback,
-    "",
-    "## Required changes",
-    required === "" ? "- (none listed)" : required,
-    "",
+  return changesRequestedText("The reviewer requested changes to your Plan.", handoff, [
     "## The Plan as it stands",
     plan === null ? "(no Plan yet)" : renderPlan(plan),
     "",
-    `Revise it: ${ADD_PLAN_TASKS} appends tasks, ${BEGIN_PLAN} starts the Plan over, and ${SUBMIT_PLAN} hands the ` +
+    `Revise it: ${ADD_PLAN_TASKS} appends tasks or replaces the one with the same id, ${BEGIN_PLAN} starts the Plan over, and ${SUBMIT_PLAN} hands the ` +
       "revised Plan to the reviewer again.",
-  ].join("\n");
+  ]);
 }
 
 /** The message that gives the reviewer the task and the Plan the worker submitted. */
@@ -443,22 +428,11 @@ export function workerTaskMessage(data: PlannedOneShotData, prompt: string): str
         finish,
       ].join("\n");
     case "task-changes": {
-      const handoff = data.taskChanges as Handoff;
-      const feedback = textOf(handoff.params.feedback);
-      const required = requiredList(handoff.params.required);
-      return [
-        `The reviewer requested changes to task ${task.id}.`,
-        "",
-        "## Feedback",
-        feedback === "" ? "(no feedback given)" : feedback,
-        "",
-        "## Required changes",
-        required === "" ? "- (none listed)" : required,
-        "",
+      return changesRequestedText(`The reviewer requested changes to task ${task.id}.`, data.taskChanges as Handoff, [
         taskBlock(task),
         "",
         `Fix what is required in /sandbox, then call ${COMPLETE_TASK} with the task's id "${task.id}" again.`,
-      ].join("\n");
+      ]);
     }
     case "amendment-approved":
       return [
@@ -493,6 +467,7 @@ export function reviewerTaskMessage(
   task: PlanTask,
   handoff: Handoff,
   round: number,
+  issue: SessionIssue | null = null,
 ): string {
   const summary = textOf(handoff.params.summary);
   const report = textOf(handoff.params.report);
@@ -516,6 +491,7 @@ export function reviewerTaskMessage(
     "",
     `- Artifacts: ${artifactsList(handoff.params.artifacts)}`,
     "",
+    ...(issue === null ? [] : [deliveryReviewNote(issue), ""]),
     `Inspect the result in /sandbox and call ${APPROVE_TASK} or ${REQUEST_TASK_CHANGES} with the task's id ` +
       `"${task.id}".`,
   ].join("\n");
@@ -568,7 +544,7 @@ function reviewerAmendmentMessage(plan: Plan, amendment: PlanAmendment, round: n
 }
 
 /** The worker's opening for `worker_planning`. */
-function planningMessage(data: PlannedOneShotData, prompt: string): OpeningMessage {
+function planningMessage(data: PlannedOneShotData, prompt: string, issue: SessionIssue | null): OpeningMessage {
   switch (data.planningOpening) {
     case "collecting":
       return { purpose: "plan", text: planCollectingMessage(data.plan as Plan) };
@@ -578,7 +554,7 @@ function planningMessage(data: PlannedOneShotData, prompt: string): OpeningMessa
         text: planChangesRequestedMessage(data.plan, data.planChanges as Handoff),
       };
     default:
-      return { purpose: "plan", text: planTaskMessage(prompt) };
+      return { purpose: "plan", text: planTaskMessage(prompt, issue) };
   }
 }
 
@@ -739,6 +715,7 @@ function completedLog(autoApproveFinal: boolean): string {
 export const PLANNED_ONE_SHOT_DEFINITION: WorkflowDefinition<PlannedOneShotData> = {
   name: PLANNED_ONE_SHOT_WORKFLOW,
   title: "Planned one-shot: the worker submits a Plan, the reviewer approves it, and the worker completes its tasks in order.",
+  deliversIssue: true,
   slots: [
     { id: "worker", role: "worker", name: "Worker", overlay: "persistent" },
     { id: "reviewer", role: "reviewer", name: "Reviewer", overlay: "scratch", notes: "reviewer" },
@@ -762,15 +739,19 @@ export const PLANNED_ONE_SHOT_DEFINITION: WorkflowDefinition<PlannedOneShotData>
     reviewingTaskId: null,
     acceptedCompletion: null,
     verdict: null,
+    finish: null,
   }),
-  result: (data) => (data.acceptedCompletion === null ? null : resultFromHandoff(data.acceptedCompletion.params)),
+  result: (data) => {
+    const accepted = data.finish ?? data.acceptedCompletion;
+    return accepted === null ? null : resultFromHandoff(accepted.params);
+  },
   verdict: (data) => data.verdict,
   states: {
     worker_planning: {
       kind: "agent",
       slot: "worker",
       legal: [BEGIN_PLAN, ADD_PLAN_TASKS, SUBMIT_PLAN],
-      opening: ({ data, prompt }) => planningMessage(data, prompt),
+      opening: ({ data, prompt, host }) => planningMessage(data, prompt, host.issue),
       validate: (tool, params, context) => validatePlanning(tool, params, context.data),
       transition: async ({ data, handoff, host }) => {
         if (handoff.tool === BEGIN_PLAN) {
@@ -784,12 +765,15 @@ export const PLANNED_ONE_SHOT_DEFINITION: WorkflowDefinition<PlannedOneShotData>
           const plan = data.plan as Plan;
           const checked = checkNewTasks(plan, handoff.params.tasks, ADD_PLAN_TASKS);
           if (checked.ok) {
-            plan.tasks = [...plan.tasks, ...checked.tasks.map((task) => ({ ...task, status: "pending" as const }))];
+            plan.tasks = withReplaced(
+              plan.tasks,
+              checked.tasks.map((task) => ({ ...task, status: "pending" as const })),
+            );
           }
           data.planningOpening = "collecting";
           await host.savePlan(plan);
           host.log(
-            `the worker added ${checked.ok ? checked.tasks.length : 0} task(s) to the Plan ` +
+            `the worker added or replaced ${checked.ok ? checked.tasks.length : 0} task(s) of the Plan ` +
               `(now ${plan.tasks.length}: ${plan.tasks.map((task) => task.id).join(", ")})`,
           );
           return "worker_planning";
@@ -806,6 +790,7 @@ export const PLANNED_ONE_SHOT_DEFINITION: WorkflowDefinition<PlannedOneShotData>
       kind: "agent",
       slot: "reviewer",
       legal: [APPROVE_PLAN, REQUEST_PLAN_CHANGES],
+      reviewItem: () => "the Plan",
       // The Plan is text: the reviewer reads it, not the Sandbox, in a
       // throw-away view discarded with the turn.
       view: () => ({ kind: "scratch", id: "planreview", label: "plan review" }),
@@ -828,12 +813,6 @@ export const PLANNED_ONE_SHOT_DEFINITION: WorkflowDefinition<PlannedOneShotData>
           return "worker_task";
         }
         data.planRounds += 1;
-        // The Workflow's own guard on one review loop, for a Session with no
-        // review-rejection limit of its own (ticket 22): a Session that set
-        // `maxReviewRejections` is capped by the engine instead.
-        if (host.limits.maxReviewRejections === null && data.planRounds > MAX_PLAN_ROUNDS) {
-          throw new Error(`the reviewer asked for Plan changes ${MAX_PLAN_ROUNDS} times; the Session is giving up`);
-        }
         plan.status = "changes_requested";
         await host.savePlan(plan);
         data.planChanges = handoff;
@@ -880,17 +859,18 @@ export const PLANNED_ONE_SHOT_DEFINITION: WorkflowDefinition<PlannedOneShotData>
       kind: "agent",
       slot: "reviewer",
       legal: [APPROVE_TASK, REQUEST_TASK_CHANGES],
+      reviewItem: (data) => `task ${data.reviewingTaskId}`,
       // Every review round is a fresh Review view on the Checkpoint the worker
       // just completed the task into, beside the reviewer's persistent Notes.
       view: (data) => ({ kind: "review", checkpoint: data.checkpointId as string, notes: "reviewer" }),
-      opening: ({ data, prompt }) => {
+      opening: ({ data, prompt, host }) => {
         const plan = data.plan as Plan;
         const task = taskById(plan, data.reviewingTaskId as string) as PlanTask;
         // The round is how many times the reviewer has sent *this task* back:
         // the state's visit counts every task of the Plan.
         return {
           purpose: "task-review",
-          text: reviewerTaskMessage(prompt, plan, task, data.completion as Handoff, data.taskRounds + 1),
+          text: reviewerTaskMessage(prompt, plan, task, data.completion as Handoff, data.taskRounds + 1, host.issue),
         };
       },
       validate: (tool, params, context) => validateTaskReview(tool, params, context.data),
@@ -909,18 +889,13 @@ export const PLANNED_ONE_SHOT_DEFINITION: WorkflowDefinition<PlannedOneShotData>
             // Every task is approved: the Notes go and every Checkpoint the
             // worker's Overlay froze is integrated fast-forward, in order.
             await host.deleteNotes("reviewer");
-            await host.integrate("worker");
-            return autoApproveFinal ? "completed" : "awaiting_final_approval";
+            if (host.issue === null) await host.integrate("worker");
+            return afterAcceptance(host, autoApproveFinal);
           }
           data.taskOpening = "next-task";
           return "worker_task";
         }
         data.taskRounds += 1;
-        if (host.limits.maxReviewRejections === null && data.taskRounds > MAX_TASK_ROUNDS) {
-          throw new Error(
-            `the reviewer asked for changes to task ${task.id} ${MAX_TASK_ROUNDS} times; the Session is giving up`,
-          );
-        }
         data.taskChanges = handoff;
         data.taskOpening = "task-changes";
         host.log(`the reviewer requested changes to task ${task.id} (round ${data.taskRounds})`);
@@ -931,6 +906,9 @@ export const PLANNED_ONE_SHOT_DEFINITION: WorkflowDefinition<PlannedOneShotData>
       kind: "agent",
       slot: "reviewer",
       legal: [APPROVE_AMENDMENT, REJECT_AMENDMENT],
+      // Every amendment proposed during one task counts as the same item: a
+      // reworded proposal is not a new one.
+      reviewItem: (data) => `the Plan amendment during task ${currentTaskOf(data.plan as Plan)?.id}`,
       // An amendment is a text decision: a throw-away view over the current
       // stack, discarded with the turn.
       view: () => ({ kind: "scratch", id: "amendmentreview", label: "amendment review" }),
@@ -955,8 +933,8 @@ export const PLANNED_ONE_SHOT_DEFINITION: WorkflowDefinition<PlannedOneShotData>
             // The amendment removed the last task the worker had left: the
             // Plan is done, and the Session is accepted as a whole.
             await host.deleteNotes("reviewer");
-            await host.integrate("worker");
-            return autoApproveFinal ? "completed" : "awaiting_final_approval";
+            if (host.issue === null) await host.integrate("worker");
+            return afterAcceptance(host, autoApproveFinal);
           }
           data.taskOpening = "amendment-approved";
           return "worker_task";
@@ -967,6 +945,7 @@ export const PLANNED_ONE_SHOT_DEFINITION: WorkflowDefinition<PlannedOneShotData>
         return "worker_task";
       },
     },
+    issue_pull_request: deliverState("worker", (host) => integrateDelivery(host, "worker")),
     awaiting_final_approval: {
       kind: "final-approval",
       log: "awaiting Final approval",

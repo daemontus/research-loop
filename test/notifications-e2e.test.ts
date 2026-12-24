@@ -39,7 +39,10 @@ import {
   waitFor,
   type DaemonHandle,
 } from "./helpers/daemon.ts";
-import { sessionOf, waitForStatus, writeScript } from "./helpers/session.ts";
+import { sessionOf, waitForPause,
+  waitForStatus,
+  writeScript,
+} from "./helpers/session.ts";
 
 /** The SMTP app password: a sentinel that must never leave the secrets file. */
 const SMTP_PASSWORD = "ses-smtp-app-password-SENTINEL-98765";
@@ -266,7 +269,7 @@ test("final approval and finish events email exactly the Session's recipients, w
   assert.deepEqual(defaultMail.to, [OWNER]);
   assert.match(defaultMail.text, /Summary: Default recipients/);
 
-  // -- a failed Session: its recipients hear about the failure ------------
+  // -- a Session its Provider fails: its recipients hear what it said ------------
   writeScript(dir, "faux-script.json", { agents: { worker: [], reviewer: [] } });
   const failing = await postJson(`${daemon.url}/api/sessions`, daemon.token, {
     prompt: "A Session that fails",
@@ -275,16 +278,14 @@ test("final approval and finish events email exactly the Session's recipients, w
   });
   assert.equal(failing.status, 201, JSON.stringify(failing.body));
   const failedSession = sessionOf(failing.body);
-  const failed = await waitForStatus(daemon, failedSession.id, ["failed", "completed", "awaiting_final_approval"]);
-  assert.equal(failed.status, "failed");
-  const failedMail = await waitForMail(mailFile, "the failed-Session email", (mail) =>
-    mail.subject.includes("Session failed"),
+  await waitForPause(daemon, failedSession.id, "provider_unavailable");
+  const failedMail = await waitForMail(mailFile, "the blocked-Session email", (mail) =>
+    mail.subject.includes("Session blocked"),
   );
   assert.deepEqual(failedMail.to, [CAROL]);
-  assert.match(failedMail.text, /Error\n-----/);
-  assert.match(failedMail.text, /No more faux responses queued|failed/i);
+  assert.match(failedMail.text, /No more faux responses queued/);
   const failedNotifications = await notificationsOf(daemon, failedSession.id);
-  assert.deepEqual(failedNotifications.map((entry) => entry.kind), ["session_failed"]);
+  assert.deepEqual(failedNotifications.map((entry) => entry.kind), ["session_blocked"]);
 
   // -- invalid recipients are refused before anything is created -----------
   const badRecipients = await postJson(`${daemon.url}/api/sessions`, daemon.token, {

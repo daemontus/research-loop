@@ -17,13 +17,21 @@ export function pauseLabel(reason: string | null): string {
       return "paused by the token budget";
     case "review_limit":
       return "paused by the review-rejection limit";
+    case "provider_unavailable":
+      return "paused: Provider unavailable";
+    case "agent_stuck":
+      return "paused: Agent stuck";
     default:
       return `paused (${reason.replace(/_/g, " ")})`;
   }
 }
 
-/** Why the Session is paused, as the rest of a sentence. */
-export function pauseWhy(reason: string | null | undefined): string {
+/** Why the Session is paused, as the rest of a sentence; `detail` is the Session's `pauseDetail`. */
+export function pauseWhy(reason: string | null | undefined, detail: string | null = null): string {
+  return detail === null || detail === "" ? pauseCause(reason) : `${pauseCause(reason)} (${detail})`;
+}
+
+function pauseCause(reason: string | null | undefined): string {
   switch (reason) {
     case "disk_guard":
       return "the Factory paused it because free disk space fell below the disk guard's threshold";
@@ -31,6 +39,10 @@ export function pauseWhy(reason: string | null | undefined): string {
       return "the Session reached its token budget";
     case "review_limit":
       return "its reviewer rejected the work as often as the Session's review-rejection limit allows";
+    case "provider_unavailable":
+      return "a Provider refused or failed its model requests";
+    case "agent_stuck":
+      return "one of its Agents stopped making progress";
     case "operator":
       return "the Operator paused it";
     default:
@@ -45,6 +57,10 @@ export function pauseAdvice(reason: string | null | undefined): string {
       return "Raise its token budget to let it carry on, or abort it.";
     case "review_limit":
       return "Resume it to let the work go on, or abort it.";
+    case "provider_unavailable":
+      return "Check the Provider's key, credit and model, then resume: the Agent repeats the failed request and no work is lost.";
+    case "agent_stuck":
+      return "Read its transcript, send it a message if it needs help, then resume it.";
     case "disk_guard":
       return "Free some disk space, then resume the Session.";
     default:

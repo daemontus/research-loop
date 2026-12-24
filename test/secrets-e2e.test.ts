@@ -243,7 +243,7 @@ test("a granted Secret is usable in the Agent's tools, redacted everywhere else,
   assert.equal(execEnv.includes(SENTINEL), false, "no host sentinel reaches the exec");
   assert.equal(execEnv.includes("OPENAI_API_KEY"), false, "no host variable reaches the exec");
 
-  // The Container's main process (sleep infinity) has no Secret at all.
+  // The Container's main process has no Secret at all.
   const mainProcessEnv = bashResults.find((text) => text.includes("--- main process env ---")) ?? "";
   assert.match(mainProcessEnv, /HOME=\/scratch/);
   assert.equal(mainProcessEnv.includes("OPENALEX_KEY"), false, "/proc/1/environ holds no grant");

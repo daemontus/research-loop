@@ -15,7 +15,7 @@ import {
   type TranscriptEntry,
   type TranscriptPage,
 } from "../../src/schema.ts";
-import { getJson, waitFor, type DaemonHandle } from "./daemon.ts";
+import { getJson, GiveUp, waitFor, type DaemonHandle } from "./daemon.ts";
 
 /** Write a faux script for one test and return its path. */
 export function writeScript(dir: string, name: string, script: unknown): string {
@@ -56,7 +56,33 @@ export async function waitForStatus(
       const { status, body } = await getJson(`${daemon.url}/api/sessions/${sessionId}`, daemon.token);
       if (status !== 200) return null;
       const session = sessionOf(body);
-      return statuses.includes(session.status) ? session : null;
+      if (statuses.includes(session.status)) return session;
+      // Paused by the Factory for a reason only the Operator can clear: it
+      // would wait until the timeout, so say at once what went wrong.
+      if (session.pauseReason === "provider_unavailable" || session.pauseReason === "agent_stuck") {
+        throw new GiveUp(`the Session ${sessionId} is paused (${session.pauseReason}): ${session.pauseDetail ?? ""}`);
+      }
+      return null;
+    },
+    { timeoutMs },
+  );
+}
+
+/** Poll until the Factory paused the Session for `reason`. */
+export async function waitForPause(
+  daemon: DaemonHandle,
+  sessionId: string,
+  reason: Session["pauseReason"],
+  timeoutMs = 240_000,
+): Promise<Session> {
+  return await waitFor(
+    `Session ${sessionId} to be paused (${reason})`,
+    async () => {
+      const { status, body } = await getJson(`${daemon.url}/api/sessions/${sessionId}`, daemon.token);
+      if (status !== 200) return null;
+      const session = sessionOf(body);
+      if (session.status === "failed") throw new GiveUp(`the Session failed: ${session.error ?? ""}`);
+      return session.pauseReason === reason ? session : null;
     },
     { timeoutMs },
   );

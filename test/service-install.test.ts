@@ -110,6 +110,7 @@ test("the default Linux path writes the unit under $XDG_CONFIG_HOME and enables 
   t.after(() => fs.rmSync(stub.root, { recursive: true, force: true }));
   const home = path.join(stub.root, "data");
   const xdg = path.join(stub.root, "xdg");
+  fs.writeFileSync(path.join(stub.bin, "loginctl"), "#!/bin/sh\necho Linger=no\n", { mode: 0o755 });
 
   const result = await runCli(["install-service", "--home", home, "--platform", "linux"], {
     env: { PATH: `${stub.bin}:${process.env.PATH ?? ""}`, XDG_CONFIG_HOME: xdg },
@@ -119,6 +120,7 @@ test("the default Linux path writes the unit under $XDG_CONFIG_HOME and enables 
   assert.ok(fs.existsSync(file), "the unit is at $XDG_CONFIG_HOME/systemd/user/pat-a-mat.service");
   assert.equal(result.stdout.includes(`wrote ${file}`), true, result.stdout);
   assert.match(result.stdout, /enabled and started pat-a-mat\.service/);
+  assert.match(result.stdout, /stops when you log out.*loginctl enable-linger/, "a user without lingering is told");
   assert.deepEqual(
     calls(stub.systemctlLog),
     ["--user daemon-reload", "--user enable --now pat-a-mat.service"],

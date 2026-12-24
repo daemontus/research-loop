@@ -19,7 +19,9 @@
  * doubles with every throttle (`baseMs * 2^level`, capped, +-jitter) and
  * halves again after a successful request, so a Provider that is throttling us
  * is approached more carefully and one that is happy earns its speed back. A
- * request is retried up to `throttle.maxRetries` times.
+ * request is retried up to `throttle.maxRetries` times, and a delay the Provider
+ * asked for (`retry-after`) is honoured. An account that has run out of credit
+ * is not throttled: waiting does not help, so the request fails at once.
  *
  * **Outages.** v1's outage retry policy is ported: a transient provider or
  * transport failure is retried with exponential backoff until one outage has
@@ -48,7 +50,14 @@ import type { StreamFn } from "@earendil-works/pi-agent-core";
 import type { OutageRetryPolicy, ProviderLimits, RequestBudget, ThrottlePolicy } from "../schema.ts";
 
 /** The limits one Provider starts with: no concurrency cap, no budget, v1's retry policies. */
-export const DEFAULT_THROTTLE: ThrottlePolicy = { baseMs: 1000, maxMs: 30_000, maxRetries: 4, jitter: 0.2 };
+export const DEFAULT_THROTTLE: ThrottlePolicy = {
+  baseMs: 1000,
+  maxMs: 5 * 60 * 1000,
+  // About six hours of waiting: long enough for a subscription's 5-hour usage
+  // window to pass, so an unattended Session carries on by itself.
+  maxRetries: 80,
+  jitter: 0.2,
+};
 export const DEFAULT_OUTAGE: OutageRetryPolicy = {
   baseMs: 5000,
   maxMs: 15 * 60 * 1000,
@@ -115,6 +124,15 @@ export function hasOwnBucket(limits: ProviderLimits, modelId: string): boolean {
 /** What a failed model request means for the Factory's retry policies. */
 export type FailureKind = "abort" | "throttle" | "outage" | "fatal";
 
+/** An account without credit: no amount of waiting helps, only the Operator does. */
+const NO_CREDIT_PATTERNS: RegExp[] = [
+  /insufficient_quota/i,
+  /insufficient (?:account )?(?:balance|credit|funds)/i,
+  /available balance/i,
+  /credit balance is too low/i,
+  /out of budget/i,
+];
+
 /**
  * The wordings a *Provider* uses when it throttles us — matched against the
  * error text of a failed request, never the Factory's own caps (those are
@@ -128,9 +146,6 @@ const THROTTLE_PATTERNS: RegExp[] = [
   /rate.?limit/i,
   /usage.?limit/i,
   /quota/i,
-  /insufficient_quota/i,
-  /available balance/i,
-  /out of budget/i,
   /billing/i,
   /allowance/i,
   /limit reached/i,
@@ -191,6 +206,7 @@ export function classifyFailure(message: Pick<AssistantMessage, "stopReason" | "
 /** The classification of a Provider's error text. */
 export function classifyErrorText(text: string): FailureKind {
   if (text.trim() === "") return "fatal";
+  for (const pattern of NO_CREDIT_PATTERNS) if (pattern.test(text)) return "fatal";
   for (const pattern of THROTTLE_PATTERNS) if (pattern.test(text)) return "throttle";
   for (const pattern of OUTAGE_PATTERNS) if (pattern.test(text)) return "outage";
   return "fatal";
@@ -204,6 +220,26 @@ export function retryAfterMs(text: string): number {
   if (!Number.isFinite(amount) || amount < 0) return 0;
   return match[2] === "ms" ? amount : amount * 1000;
 }
+
+/**
+ * How long the Provider asked us to wait in its response headers
+ * (`retry-after-ms`, or `retry-after` in seconds or as a date); 0 when it did not.
+ */
+export function retryAfterHeaderMs(headers: Record<string, string>, now = Date.now()): number {
+  const header = (name: string): string | undefined =>
+    Object.entries(headers).find(([key]) => key.toLowerCase() === name)?.[1];
+  const ms = Number(header("retry-after-ms") ?? Number.NaN);
+  if (Number.isFinite(ms) && ms >= 0) return ms;
+  const raw = header("retry-after");
+  if (raw === undefined || raw.trim() === "") return 0;
+  const seconds = Number(raw);
+  if (Number.isFinite(seconds)) return Math.max(0, seconds * 1000);
+  const at = Date.parse(raw);
+  return Number.isNaN(at) ? 0 : Math.max(0, at - now);
+}
+
+/** The longest a Provider's own `retry-after` is followed: anything longer is retried sooner. */
+const MAX_RETRY_AFTER_MS = 6 * 60 * 60 * 1000;
 
 /**
  * The delay before retry number `attempt` (0-based): `baseMs * 2^attempt`,
@@ -493,7 +529,7 @@ export class ProviderLimiter {
   /** Adaptive backoff level: doubled by a throttle, halved by a success. */
   #throttleLevel = 0;
   /** The outage being waited out, if one is in progress. */
-  #outage: { startedAt: number; attempts: number } | null = null;
+  #outage: { startedAt: number; attempts: number; lastAt: number } | null = null;
   #hooks: LimiterHooks;
 
   constructor(providerId: string, limits: ProviderLimits, hooks: LimiterHooks = DEFAULT_HOOKS) {
@@ -523,7 +559,11 @@ export class ProviderLimiter {
 
   /** The backoff level and outage state, for tests and diagnostics. */
   diagnostics(): { throttleLevel: number; outage: { startedAt: number; attempts: number } | null } {
-    return { throttleLevel: this.#throttleLevel, outage: this.#outage === null ? null : { ...this.#outage } };
+    return {
+      throttleLevel: this.#throttleLevel,
+      outage:
+        this.#outage === null ? null : { startedAt: this.#outage.startedAt, attempts: this.#outage.attempts },
+    };
   }
 
   setHooks(hooks: LimiterHooks): void {
@@ -667,7 +707,10 @@ export class ProviderLimiter {
   nextOutageDelay(policy: OutageRetryPolicy, hintMs = 0): number | null {
     if (!(policy.budgetMs > 0)) return null;
     const now = this.#now();
-    if (this.#outage === null) this.#outage = { startedAt: now, attempts: 0 };
+    // A failure long after the last one is a new outage, with a budget of its own.
+    if (this.#outage !== null && now - this.#outage.lastAt > policy.budgetMs) this.#outage = null;
+    if (this.#outage === null) this.#outage = { startedAt: now, attempts: 0, lastAt: now };
+    this.#outage.lastAt = now;
     const elapsed = now - this.#outage.startedAt;
     const left = policy.budgetMs - elapsed;
     if (left <= 0) return null;
@@ -677,6 +720,14 @@ export class ProviderLimiter {
     );
     this.#outage.attempts += 1;
     return delay;
+  }
+
+  /**
+   * The Factory gave up on an outage. What comes next (the Operator resumed the
+   * Session, say) starts with a full budget instead of failing at once.
+   */
+  endOutage(): void {
+    this.#outage = null;
   }
 
   /** How long this outage has lasted and how many retries it has had. */
@@ -818,8 +869,15 @@ export function limitedStream(options: LimitedStreamOptions): StreamFn {
         let failure: AssistantMessage | null = null;
         let terminal: "done" | "error" | null = null;
         let committed = false;
+        let askedToWaitMs = 0;
         try {
-          const inner = await underlying(model, context, streamOptions);
+          const inner = await underlying(model, context, {
+            ...streamOptions,
+            onResponse: async (response, respondingModel) => {
+              askedToWaitMs = Math.min(retryAfterHeaderMs(response.headers), MAX_RETRY_AFTER_MS);
+              await streamOptions?.onResponse?.(response, respondingModel);
+            },
+          });
           const held: AssistantMessageEvent[] = [];
           for await (const event of inner) {
             if (!committed) {
@@ -876,19 +934,20 @@ export function limitedStream(options: LimitedStreamOptions): StreamFn {
 
         let delay: number | null = null;
         if (kind === "throttle" && throttleRetries < effective.throttle.maxRetries) {
-          delay = limiter.nextThrottleDelay(effective.throttle, retryAfterMs(text));
+          delay = limiter.nextThrottleDelay(effective.throttle, Math.max(askedToWaitMs, retryAfterMs(text)));
           limiter.log(
             `provider ${name}: throttled (${text}); retry ${throttleRetries + 1} of ${effective.throttle.maxRetries} ` +
               `in ${delay} ms`,
           );
         } else if (kind === "outage") {
-          delay = limiter.nextOutageDelay(effective.outage, retryAfterMs(text));
+          delay = limiter.nextOutageDelay(effective.outage, Math.max(askedToWaitMs, retryAfterMs(text)));
           const status = limiter.outageStatus();
           if (delay === null) {
             limiter.log(
               `provider ${name}: giving up after ${status.attempts} retries over ${durationLabel(status.elapsedMs)} ` +
                 `(outage retry budget ${durationLabel(effective.outage.budgetMs)}): ${text}`,
             );
+            limiter.endOutage();
           } else {
             limiter.log(
               `provider ${name}: ${text}; retrying in ${delay} ms (${status.attempts} retries, ` +

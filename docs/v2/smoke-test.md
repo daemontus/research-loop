@@ -625,9 +625,13 @@ cat > "$SMOKE/faux-script.json" <<'JSON'
           {
             "name": "propose_subagent",
             "arguments": {
-              "workflow": "one-shot",
-              "brief": "Resolve the Integration Conflict on shared.txt. The Sandbox as it stands holds `one`. The Subagent's version is `two`. Write both lines into shared.txt.",
-              "tier": "integration"
+              "subagents": [
+                {
+                  "workflow": "one-shot",
+                  "brief": "Resolve the Integration Conflict on shared.txt. The Sandbox as it stands holds `one`. The Subagent's version is `two`. Write both lines into shared.txt.",
+                  "tier": "integration"
+                }
+              ]
             }
           }
         ],
@@ -845,7 +849,7 @@ so `sa-2` finishes first — and still integrates second, because Integration
 order is proposal order. `sa-1`'s Checkpoint applies; `sa-2`'s gets a
 **Conflict** on `shared.txt`, and the orchestrator is handed both versions in
 the Conflict report. Its next turn proposes the bundled integration worker
-(`propose_subagent { workflow: "one-shot", tier: "integration" }`), which reads
+(`propose_subagent { subagents: [{ workflow: "one-shot", tier: "integration" }] }`), which reads
 both sides, writes `one` and `two` into `shared.txt`, has its own reviewer
 accept, and integrates; the Session's reviewer then accepts the orchestrator's
 result.

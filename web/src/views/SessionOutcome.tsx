@@ -57,7 +57,7 @@ export function SessionOutcome({
   return (
     <section className="outcome outcome-blocked">
       <p className="warning" role="note" data-testid="session-blocked-reason" data-reason={session.pauseReason ?? ""}>
-        <strong>Blocked:</strong> {pauseWhy(session.pauseReason)}
+        <strong>Blocked:</strong> {pauseWhy(session.pauseReason, session.pauseDetail)}
         {overBudget
           ? ` — ${formatTokens(session.usage.tokens.total)} tokens used` +
             (session.tokenBudget === null ? "" : ` of ${formatTokens(session.tokenBudget)}`)

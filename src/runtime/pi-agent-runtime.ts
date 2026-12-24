@@ -21,10 +21,11 @@
  */
 import { Agent } from "@earendil-works/pi-agent-core";
 import type { AgentEvent } from "@earendil-works/pi-agent-core";
-import { normalizeContext } from "@earendil-works/pi-ai";
+import { isContextOverflow, normalizeContext } from "@earendil-works/pi-ai";
 import type { AssistantMessage, Message, ToolResultMessage, UserMessage } from "@earendil-works/pi-ai";
 
 import type { CompactionOutcome } from "../compaction/types.ts";
+import { classifyFailure } from "../providers/limits.ts";
 import type {
   AgentConversation,
   AgentRuntime,
@@ -35,8 +36,19 @@ import type {
   StreamDelta,
 } from "./types.ts";
 
-/** How many model requests one `send` may make before the loop is stopped. */
+/**
+ * How many model requests one `send` or `continue` makes before it returns with
+ * `request-cap`. This is not a limit on the Agent's work: the caller continues
+ * the conversation, after delivering whatever the Agent is owed.
+ */
 export const DEFAULT_MAX_REQUESTS_PER_RUN = 50;
+
+/**
+ * How often one run makes a model request again whose answer broke off half-way.
+ * A request that fails before it answered anything is retried by the Provider's
+ * limits; once content has gone out, only the conversation can start it over.
+ */
+export const MAX_BROKEN_ANSWER_RETRIES = 3;
 
 /** The last assistant message in a conversation. */
 function lastAssistant(messages: readonly Message[]): AssistantMessage | undefined {
@@ -45,6 +57,15 @@ function lastAssistant(messages: readonly Message[]): AssistantMessage | undefin
     if (message?.role === "assistant") return message;
   }
   return undefined;
+}
+
+/**
+ * An answer the model never finished (the request failed or was cut off). It is
+ * no turn of the conversation: the transcript keeps it, the model is not shown
+ * it, and the tool calls it may hold were never run.
+ */
+export function isFailedTurn(message: Message): boolean {
+  return message.role === "assistant" && (message.stopReason === "error" || message.stopReason === "aborted");
 }
 
 function errorText(message: Message | undefined): string {
@@ -86,21 +107,28 @@ class PiAgentConversation implements AgentConversation {
    * handoff point.
    */
   #handoff: { messages: Message[]; priorLength: number } | null = null;
+  /** True when the run in progress was ended by the request cap with work still to do. */
+  #capped = false;
+  /** True when the last request did not fit the model's context window: the next one is compacted harder. */
+  #overflowed = false;
+  #canCompact: boolean;
 
   constructor(options: OpenConversationOptions, maxRequestsPerRun: number) {
     this.slot = options.slot;
     this.#onMessage = options.onMessage;
     this.#onDelta = options.onDelta;
     this.#maxRequestsPerRun = maxRequestsPerRun;
+    this.#canCompact = options.compaction !== undefined;
 
     const agent = new Agent({
       initialState: {
         systemPrompt: options.systemPrompt,
         model: options.model.model,
-        thinkingLevel: "off",
+        thinkingLevel: options.reasoning ?? "off",
         tools: options.tools,
         ...(options.history === undefined || options.history.length === 0 ? {} : { messages: options.history }),
       },
+      ...(options.conversationId === undefined ? {} : { sessionId: options.conversationId }),
       // The tool calls of one assistant message run in parallel (ticket 23):
       // pi-agent-core 1.10.0's own mechanism (`Agent` option `toolExecution`).
       // Its parallel path prepares every call of the message in call order,
@@ -129,10 +157,13 @@ class PiAgentConversation implements AgentConversation {
         // the strategy returned is what goes out, even when it is still over
         // the budget.
         let messages = context.messages;
+        const overflowed = this.#overflowed;
+        this.#overflowed = false;
         if (options.compaction !== undefined) {
           try {
             const outcome = await options.compaction.compact(context.messages, {
               requestIndex: this.#conversationRequests,
+              ...(overflowed ? { overflowed } : {}),
             });
             if (outcome !== null && outcome !== undefined) {
               messages = outcome.messages;
@@ -160,11 +191,11 @@ class PiAgentConversation implements AgentConversation {
         const appended = current.length >= pending.priorLength ? current.slice(pending.priorLength) : [];
         return { context: { ...request.context, messages: [...pending.messages, ...appended] } };
       },
-      finishTurn: () => {
-        // A runaway loop must not spin forever; the Factory decides what a
-        // stopped run means (in one-shot it nudges, and fails after a few).
-        if (this.#requests >= this.#maxRequestsPerRun) return { action: "end" };
-        return undefined;
+      finishTurn: ({ message }) => {
+        if (this.#requests < this.#maxRequestsPerRun) return undefined;
+        // Only a turn that called tools has more to do; any other one ends anyway.
+        this.#capped = message.content.some((block) => block.type === "toolCall");
+        return { action: "end" };
       },
     });
     this.#agent = agent;
@@ -239,11 +270,7 @@ class PiAgentConversation implements AgentConversation {
       const humanMessageId = this.#pendingHumanMessageId;
       const jobId = this.#pendingJobId;
       const waitWakeId = this.#pendingWaitWakeId;
-      this.#pendingPurpose = null;
-      this.#pendingSource = null;
-      this.#pendingHumanMessageId = null;
-      this.#pendingJobId = null;
-      this.#pendingWaitWakeId = null;
+      this.#clearPending();
       this.#record({
         source,
         purpose,
@@ -264,11 +291,7 @@ class PiAgentConversation implements AgentConversation {
         // failure message is not a turn of the conversation and is not
         // recorded (nor replayed after a restart).
         this.#refused = false;
-        this.#pendingPurpose = null;
-        this.#pendingSource = null;
-        this.#pendingHumanMessageId = null;
-        this.#pendingJobId = null;
-        this.#pendingWaitWakeId = null;
+        this.#clearPending();
         // No entry follows a refused request: tell subscribers to drop the
         // partial text of any stream that started before the refusal.
         this.#delta({ phase: "reset" });
@@ -288,67 +311,97 @@ class PiAgentConversation implements AgentConversation {
       content: [{ type: "text", text }],
       timestamp: Date.now(),
     };
-    this.#requests = 0;
-    this.#refused = false;
-    this.#handoff = null;
+    this.#dropFailedTurns();
+    this.#clearPending();
     this.#pendingPurpose = options.purpose;
     this.#pendingSource = options.source ?? null;
     this.#pendingHumanMessageId = options.humanMessageId ?? null;
     this.#pendingJobId = options.jobId ?? null;
     this.#pendingWaitWakeId = options.waitWakeId ?? null;
-    try {
-      await this.#agent.prompt(message);
-    } catch (error) {
-      this.#pendingPurpose = null;
-      this.#pendingSource = null;
-      this.#pendingHumanMessageId = null;
-      this.#pendingJobId = null;
-      this.#pendingWaitWakeId = null;
-      return {
-        reason: "error",
-        turns: this.#requests,
-        error: error instanceof Error ? error.message : String(error),
-      };
-    }
-    this.#pendingPurpose = null;
-    this.#pendingSource = null;
-    this.#pendingHumanMessageId = null;
-    this.#pendingJobId = null;
-    this.#pendingWaitWakeId = null;
-    return this.#outcome();
+    return this.#run(() => this.#agent.prompt(message));
   }
 
   async continue(): Promise<RunOutcome> {
+    this.#dropFailedTurns();
+    this.#clearPending();
+    return this.#run(() => this.#agent.continue());
+  }
+
+  /**
+   * One run of the loop. Two failures are repaired here, because only the
+   * conversation can repair them: an answer that broke off half-way is asked
+   * for again, and a context the model's window could not hold is compacted
+   * harder, once. Every other failure is the caller's to decide about.
+   */
+  async #run(start: () => Promise<void>): Promise<RunOutcome> {
     this.#requests = 0;
     this.#refused = false;
     this.#handoff = null;
+    this.#overflowed = false;
+    let brokenAnswers = 0;
+    let shrunk = false;
+    let next = start;
+    for (;;) {
+      this.#capped = false;
+      try {
+        await next();
+      } catch (error) {
+        return {
+          reason: "error",
+          turns: this.#requests,
+          error: error instanceof Error ? error.message : String(error),
+          internal: true,
+        };
+      } finally {
+        this.#clearPending();
+      }
+      const last = lastAssistant(this.#agent.state.messages);
+      if (last?.stopReason === "aborted") {
+        return { reason: "aborted", turns: this.#requests, error: errorText(last) };
+      }
+      if (last?.stopReason !== "error") {
+        return { reason: this.#capped ? "request-cap" : "stopped", turns: this.#requests };
+      }
+      // The failed answer stays in the transcript and leaves the conversation:
+      // none of its tool calls ran, so the request can be made again.
+      this.#dropFailedTurns();
+      next = () => this.#agent.continue();
+      const contextOverflow = isContextOverflow(last);
+      if (contextOverflow && this.#canCompact && !shrunk) {
+        shrunk = true;
+        this.#overflowed = true;
+        continue;
+      }
+      const kind = classifyFailure(last);
+      const brokeOff = last.content.some((block) => block.type !== "text" || block.text !== "");
+      if (brokeOff && (kind === "outage" || kind === "throttle") && brokenAnswers < MAX_BROKEN_ANSWER_RETRIES) {
+        brokenAnswers += 1;
+        continue;
+      }
+      return {
+        reason: "error",
+        turns: this.#requests,
+        error: errorText(last),
+        ...(contextOverflow ? { contextOverflow } : {}),
+      };
+    }
+  }
+
+  /** Forget which message is being sent: it was recorded, or it never will be. */
+  #clearPending(): void {
     this.#pendingPurpose = null;
     this.#pendingSource = null;
     this.#pendingHumanMessageId = null;
     this.#pendingJobId = null;
     this.#pendingWaitWakeId = null;
-    try {
-      await this.#agent.continue();
-    } catch (error) {
-      return {
-        reason: "error",
-        turns: this.#requests,
-        error: error instanceof Error ? error.message : String(error),
-      };
-    }
-    return this.#outcome();
   }
 
-  /** How the run that just ended left the last assistant message. */
-  #outcome(): RunOutcome {
-    const last = lastAssistant(this.#agent.state.messages);
-    if (last?.stopReason === "error") {
-      return { reason: "error", turns: this.#requests, error: errorText(last) };
-    }
-    if (last?.stopReason === "aborted") {
-      return { reason: "aborted", turns: this.#requests, error: errorText(last) };
-    }
-    return { reason: "stopped", turns: this.#requests };
+  /** Take failed and cut-off answers off the end of the conversation. */
+  #dropFailedTurns(): void {
+    const messages = this.#agent.state.messages as Message[];
+    let end = messages.length;
+    while (end > 0 && isFailedTurn(messages[end - 1] as Message)) end -= 1;
+    if (end < messages.length) this.#agent.state.messages = messages.slice(0, end);
   }
 
   abort(): void {

@@ -120,6 +120,25 @@ test("a phase whose last turn ended without a control tool is nudged, and how ma
   assert.deepEqual(inspectPhase(twice, WORKER_TASK), { handoff: null, next: "nudge", nudges: 3 });
 });
 
+test("work between two nudges starts the count again; a refused tool call is not work", () => {
+  const opened = [system, factoryMessage("## Task do it", "task"), assistantText("thinking")];
+  const nudgedTwice = [...opened, factoryMessage("nudge", "nudge"), factoryMessage("nudge", "nudge")];
+  const worked = [
+    ...nudgedTwice,
+    assistantCall("call_1", "read_file", { path: "a.txt" }),
+    toolResult("call_1", "read_file", "1:hello"),
+    assistantText("done reading"),
+  ];
+  assert.equal(inspectPhase(worked, WORKER_TASK).nudges, 0);
+  const refused = [
+    ...nudgedTwice,
+    assistantCall("call_1", "submit_result", {}),
+    toolResult("call_1", "submit_result", "Correction: no", true),
+    assistantText("hm"),
+  ];
+  assert.equal(inspectPhase(refused, WORKER_TASK).nudges, 2);
+});
+
 test("a turn that ended in a tool result continues the conversation", () => {
   const entries = [
     system,

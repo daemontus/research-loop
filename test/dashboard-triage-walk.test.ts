@@ -24,11 +24,14 @@ import { chromium } from "playwright";
 
 import type { Compaction } from "../src/schema.ts";
 import { completeSetup, getJson, putJson, startDaemonProcess } from "./helpers/daemon.ts";
+import { THIRD_REQUEST_OVER, measureOpening, windowAbove } from "./helpers/opening-size.ts";
 import { waitForStatus, writeScript } from "./helpers/session.ts";
 
-const CONTEXT_WINDOW = 8000;
-const MAX_OUTPUT = 1000;
-const PROMPT_BUDGET = CONTEXT_WINDOW - MAX_OUTPUT;
+/** The window the third worker request does not fit, whatever length the prompts are. */
+const { contextWindow: CONTEXT_WINDOW, maxTokens: MAX_OUTPUT, promptBudget: PROMPT_BUDGET } = windowAbove(
+  await measureOpening(),
+  THIRD_REQUEST_OVER,
+);
 
 function scriptFile(dir: string): string {
   return writeScript(dir, "faux-script.json", {

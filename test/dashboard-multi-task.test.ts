@@ -29,8 +29,8 @@ test("the Dashboard shows a multi-task Session's Subagent tree, live, and opens 
     JSON.stringify({
       agents: {
         orchestrator: [
-          { toolCalls: [{ name: "propose_subagent", arguments: { workflow: "one-shot", brief: "write the notes" } }], delayMs: 400 },
-          { toolCalls: [{ name: "propose_subagent", arguments: { workflow: "multi-task", brief: "nested work" } }], delayMs: 1200 },
+          { toolCalls: [{ name: "propose_subagent", arguments: { subagents: [{ workflow: "one-shot", brief: "write the notes" }] } }], delayMs: 400 },
+          { toolCalls: [{ name: "propose_subagent", arguments: { subagents: [{ workflow: "multi-task", brief: "nested work" }] } }], delayMs: 1200 },
           {
             toolCalls: [
               {
@@ -47,7 +47,7 @@ test("the Dashboard shows a multi-task Session's Subagent tree, live, and opens 
           { toolCalls: [{ name: "accept_result", arguments: { feedback: "sa-1 verdict" } }], delayMs: 600 },
         ],
         "sa-2.orchestrator": [
-          { toolCalls: [{ name: "propose_subagent", arguments: { workflow: "one-shot", brief: "the grandchild" } }], delayMs: 600 },
+          { toolCalls: [{ name: "propose_subagent", arguments: { subagents: [{ workflow: "one-shot", brief: "the grandchild" }] } }], delayMs: 600 },
           {
             toolCalls: [
               { name: "submit_result", arguments: { summary: "nested done", report: "Nested report." } },

@@ -53,12 +53,12 @@ export function entryKind(st: fs.Stats): EntryKind {
 }
 
 /** Does a directory entry list carry a fuse-overlayfs opaque marker? */
-function hasFuseOpaqueMarker(names: readonly string[]): boolean {
+export function hasFuseOpaqueMarker(names: readonly string[]): boolean {
   return names.includes(".wh..wh..opq") || names.includes(".wh..opq");
 }
 
 /** The names `fuse-overlayfs` uses inside an opaque upper directory. */
-const FUSE_HELPERS: ReadonlySet<string> = new Set([".wh..wh..opq", ".wh..opq"]);
+export const FUSE_HELPERS: ReadonlySet<string> = new Set([".wh..wh..opq", ".wh..opq"]);
 
 /**
  * Cache paths: relative paths inside the Sandbox that never belong to a Layer.
@@ -148,9 +148,15 @@ function looksSyntheticDir(st: fs.Stats, lower: LowerLookup | null): boolean {
  *
  * A directory that `fuse-overlayfs` marked opaque but that does not exist in
  * the lower stack hides nothing: it is an ordinary added directory (`A`),
- * which is also how kernel overlayfs represents it.
+ * which is also how kernel overlayfs represents it. `carried` paths are not
+ * reported (see `ignored.ts`).
  */
-export function detectChanges(tree: string, lowers: readonly LowerLayer[], derived: DerivedPaths = []): Change[] {
+export function detectChanges(
+  tree: string,
+  lowers: readonly LowerLayer[],
+  derived: DerivedPaths = [],
+  carried: ReadonlySet<string> = new Set(),
+): Change[] {
   const changes: Change[] = [];
 
   const walk = (dirPath: string, prefix: string, underOpaque: boolean): void => {
@@ -159,7 +165,7 @@ export function detectChanges(tree: string, lowers: readonly LowerLayer[], deriv
       if (FUSE_HELPERS.has(name)) continue;
       const abs = path.join(dirPath, name);
       const rel = prefix === "" ? name : `${prefix}/${name}`;
-      if (derived.length > 0 && isDerivedPath(rel, derived)) continue;
+      if (carried.has(rel) || (derived.length > 0 && isDerivedPath(rel, derived))) continue;
       const st = fs.lstatSync(abs);
       if (isWhiteout(st)) {
         changes.push({ path: rel, kind: "D" });
@@ -210,6 +216,29 @@ export function isWithin(parent: string, candidate: string): boolean {
   return candidate.startsWith(prefix);
 }
 
+/**
+ * Copy one file with its mode and mtime, sharing its blocks where the file
+ * system can (the copy is still independent). Build tools compare mtimes: a
+ * copy that made every source look new would make each Checkpoint cost a full
+ * rebuild.
+ */
+export function copyFile(src: string, dst: string, st: fs.Stats): void {
+  fs.copyFileSync(src, dst, fs.constants.COPYFILE_FICLONE);
+  fs.utimesSync(dst, st.atime, st.mtime);
+  fs.chmodSync(dst, st.mode & 0o7777);
+}
+
+export function copySymlink(src: string, dst: string, st: fs.Stats): void {
+  fs.symlinkSync(fs.readlinkSync(src), dst);
+  fs.lutimesSync(dst, st.atime, st.mtime);
+}
+
+/** Give a copied directory its mode and mtime, once everything in it is written. */
+export function copyDirAttributes(dst: string, st: fs.Stats): void {
+  fs.utimesSync(dst, st.atime, st.mtime);
+  fs.chmodSync(dst, st.mode & 0o7777);
+}
+
 function runCopyTool(command: string, args: string[]): { ok: boolean; detail: string } {
   const result = spawnSync(command, args, { encoding: "utf8" });
   if (result.error !== undefined) return { ok: false, detail: result.error.message };
@@ -231,8 +260,7 @@ function createWhiteout(dst: string, mode: number, source: string): void {
       throw new SandboxError(
         "unsupported_entry",
         `could not create the whiteout node ${dst} for a deleted path (mknod: ${mknod.detail}; ` +
-          `cp: ${cp.detail}). An unprivileged mknod of character device 0/0 is required; ` +
-          "scripts/v2/check-macos-overlay.sh checks it in a macOS Podman VM.",
+          `cp: ${cp.detail}). An unprivileged mknod of character device 0/0 is required.`,
       );
     }
   }
@@ -323,6 +351,7 @@ export interface CopiedDelta {
  * opaque markers only. Fuse helper entries are dropped; an opaque directory
  * gets `user.overlay.opaque=y` only when the lower stack has that path (a new
  * directory hides nothing). Other extended attributes are not carried over.
+ * `carried` paths stay behind (see `ignored.ts`).
  */
 export function copyDeltaTree(
   src: string,
@@ -330,6 +359,7 @@ export function copyDeltaTree(
   lowers: readonly LowerLayer[],
   layerId: string,
   derived: DerivedPaths = [],
+  carried: ReadonlySet<string> = new Set(),
 ): CopiedDelta {
   fs.mkdirSync(dst, { recursive: true, mode: 0o700 });
   const xattrOps: XattrOp[] = [];
@@ -350,7 +380,7 @@ export function copyDeltaTree(
       const sabs = path.join(sdir, name);
       const dabs = path.join(ddir, name);
       const rel = prefix === "" ? name : `${prefix}/${name}`;
-      if (derived.length > 0 && isDerivedPath(rel, derived)) continue;
+      if (carried.has(rel) || (derived.length > 0 && isDerivedPath(rel, derived))) continue;
       const st = fs.lstatSync(sabs);
       if (st.isDirectory()) {
         const before = entries;
@@ -363,7 +393,7 @@ export function copyDeltaTree(
           entries = before;
           continue;
         }
-        fs.chmodSync(dabs, st.mode & 0o7777);
+        copyDirAttributes(dabs, st);
         continue;
       }
       entries += 1;
@@ -372,12 +402,11 @@ export function copyDeltaTree(
         continue;
       }
       if (st.isFile()) {
-        fs.copyFileSync(sabs, dabs);
-        fs.chmodSync(dabs, st.mode & 0o7777);
+        copyFile(sabs, dabs, st);
         continue;
       }
       if (st.isSymbolicLink()) {
-        fs.symlinkSync(fs.readlinkSync(sabs), dabs);
+        copySymlink(sabs, dabs, st);
         continue;
       }
       throw new SandboxError(
@@ -420,15 +449,18 @@ export function copyLayerPaths(srcTree: string, dstTree: string, paths: readonly
   fs.mkdirSync(dstTree, { recursive: true, mode: 0o700 });
   const xattrOps: XattrOp[] = [];
   const opaqueDirs: string[] = [];
+  const directories: Array<{ dir: string; st: fs.Stats }> = [];
   let entries = 0;
   const ensureParents = (rel: string): string => {
     const parts = rel.split("/");
-    let prefix = "";
+    let source = srcTree;
     let dir = dstTree;
     for (const part of parts.slice(0, -1)) {
-      prefix = prefix === "" ? part : `${prefix}/${part}`;
+      source = path.join(source, part);
       dir = path.join(dir, part);
-      if (!fs.existsSync(dir)) fs.mkdirSync(dir, { mode: 0o700 });
+      if (fs.existsSync(dir)) continue;
+      fs.mkdirSync(dir, { mode: 0o700 });
+      directories.push({ dir, st: fs.lstatSync(source) });
     }
     return path.join(dir, parts[parts.length - 1] as string);
   };
@@ -451,7 +483,7 @@ export function copyLayerPaths(srcTree: string, dstTree: string, paths: readonly
     if (st.isDirectory()) {
       if (!fs.existsSync(dabs)) fs.mkdirSync(dabs, { mode: 0o700 });
       if (fs.existsSync(dabs) && !fs.statSync(dabs).isDirectory()) fs.rmSync(dabs, { recursive: true, force: true });
-      fs.chmodSync(dabs, st.mode & 0o7777);
+      directories.push({ dir: dabs, st });
       if ((readXattr(sabs, "user.overlay.opaque") ?? "") !== "") {
         xattrOps.push({ path: dabs, name: "user.overlay.opaque", value: "y" });
         opaqueDirs.push(rel);
@@ -459,12 +491,11 @@ export function copyLayerPaths(srcTree: string, dstTree: string, paths: readonly
       continue;
     }
     if (st.isFile()) {
-      fs.copyFileSync(sabs, dabs);
-      fs.chmodSync(dabs, st.mode & 0o7777);
+      copyFile(sabs, dabs, st);
       continue;
     }
     if (st.isSymbolicLink()) {
-      fs.symlinkSync(fs.readlinkSync(sabs), dabs);
+      copySymlink(sabs, dabs, st);
       continue;
     }
     throw new SandboxError(
@@ -473,6 +504,8 @@ export function copyLayerPaths(srcTree: string, dstTree: string, paths: readonly
     );
   }
   applyXattrOps(xattrOps, layerId);
+  // The top Layer's directory entry is the one that counts, so a parent keeps its attributes too.
+  for (const { dir, st } of directories.reverse()) copyDirAttributes(dir, st);
   return { entries, opaqueDirs };
 }
 
@@ -523,17 +556,16 @@ export function copyMergedView(viewDir: string, dst: string, derived: DerivedPat
           entries = before;
           continue;
         }
-        fs.chmodSync(dabs, st.mode & 0o7777);
+        copyDirAttributes(dabs, st);
         continue;
       }
       entries += 1;
       if (st.isFile()) {
-        fs.copyFileSync(sabs, dabs);
-        fs.chmodSync(dabs, st.mode & 0o7777);
+        copyFile(sabs, dabs, st);
         continue;
       }
       if (st.isSymbolicLink()) {
-        fs.symlinkSync(fs.readlinkSync(sabs), dabs);
+        copySymlink(sabs, dabs, st);
         continue;
       }
       throw new SandboxError(

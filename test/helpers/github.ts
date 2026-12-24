@@ -542,9 +542,9 @@ export interface FakeGitHub {
    * Injected failures, keyed `<METHOD> <path>`: a request the fake answers
    * with that HTTP status instead of its canned answer. A test adds one to
    * exercise how the Factory copes with a GitHub failure on one call while the
-   * rest of the API keeps working.
+   * rest of the API keeps working. `after` lets that many requests through first.
    */
-  errors: Map<string, number>;
+  errors: Map<string, number | { status: number; after: number }>;
   /** The bearer token every request must carry; anything else is answered `401`. */
   token: string;
   close(): Promise<void>;
@@ -573,7 +573,7 @@ export async function startFakeGitHub(options: {
   const queries: string[] = [];
   const issues = new Map<string, FakeIssue>();
   const pulls = new Map<string, FakePull>();
-  const errors = new Map<string, number>();
+  const errors = new Map<string, number | { status: number; after: number }>();
   for (const issue of options.issues ?? []) {
     issues.set(`${issue.owner ?? "example"}/${issue.repo ?? "project"}#${issue.number}`, issue);
   }
@@ -612,7 +612,9 @@ export async function startFakeGitHub(options: {
       return;
     }
     // An injected failure for this one call (a test says the API answered 500).
-    const failure = errors.get(`${method} ${url.pathname}`);
+    const injected = errors.get(`${method} ${url.pathname}`);
+    const failure = typeof injected === "object" ? (injected.after > 0 ? undefined : injected.status) : injected;
+    if (typeof injected === "object") injected.after -= 1;
     if (failure !== undefined) {
       res.writeHead(failure, { "Content-Type": "application/json" });
       res.end(JSON.stringify({ message: "the fake GitHub API was asked to fail this call" }));

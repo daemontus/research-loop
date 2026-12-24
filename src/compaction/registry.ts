@@ -47,12 +47,12 @@ export const COMPACTION_STRATEGY_NAME = /^[a-z][a-z0-9-]{0,31}$/;
 /** An option name: lower-case first letter, then letters and digits (`thresholdPercent`), at most 32 characters. */
 export const COMPACTION_OPTION_NAME = /^[a-z][A-Za-z0-9]{0,31}$/;
 
-/** The built-in `truncation` strategy: v1's heuristics, the default of every Slot. */
+/** The built-in `truncation` strategy, the default of every Slot. */
 export function truncationEntry(): CompactionStrategyEntry {
   return {
     name: "truncation",
     description:
-      "v1's heuristics: strip older tool output, clip the last turn's results, truncate tool-call arguments, drop the oldest messages and keep the bootstrap",
+      "forget the oldest detail first, only as much as needed: outline old tool output and arguments, then clip the newest output, then drop the oldest messages; calls no model",
     requiresModel: false,
     run: truncationStrategy,
   };

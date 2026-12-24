@@ -14,8 +14,7 @@
  * - **`finish_issue` is refused while the pull request's Binding is open** (and
  *   when there is none), through `host.epic.bindingOf`: the call is a
  *   `Correction:` and no transition runs;
- * - the Workflow's own review-round guard applies only when the Session set no
- *   `maxReviewRejections` (ticket 22's rule);
+ * - the run fails at the Session's `maxReviewRejections`, 5 by default;
  * - `start_issues`'s parser, the issue brief, the epic's opening and the
  *   "workers started" message: the words an epic's Agents read, including the
  *   never-merge rule.
@@ -36,22 +35,20 @@ import {
   EPIC_ISSUE_CONTROL_TOOLS,
   EPIC_ISSUE_DEFINITION,
   EPIC_ISSUE_WORKFLOW,
-  ISSUE_FINISH,
-  issueBranchOfPrompt,
   issueChangesRequestedMessage,
-  issuePullRequestMessage,
   issueTaskMessage,
-  MAX_ISSUE_ROUNDS,
   issueBranchName,
 } from "../src/workflows/epic-issue.ts";
 import {
   epicOpeningSection,
+  epicIssueTarget,
   issueWorkerBrief,
   issuesStartedMessage,
   MAX_ISSUES_PER_START,
   parseIssueStarts,
   START_ISSUES,
 } from "../src/workflows/epic-start.ts";
+import { deliverySection, FINISH_ISSUE, pullRequestMessage } from "../src/workflows/deliver.ts";
 import { buildEpic } from "../src/epic/graph.ts";
 import type {
   EpicHost,
@@ -85,6 +82,9 @@ const EPIC: Epic = buildEpic(
   new Map([[2, [{ owner: "example", repo: "project", number: 1, title: "Store the commits", body: "", state: "open", author: "octocat", labels: [], url: "https://github.com/example/project/issues/1" }]]]),
 );
 
+/** The issue as its Subagent delivers it: a base branch that is not `main`, so a hard-coded one would show. */
+const TARGET = epicIssueTarget({ ...EPIC, baseBranch: "develop" }, EPIC.issues[0]!);
+
 function handoff(tool: string, params: Record<string, unknown>): Handoff {
   return { tool, params, at: "2026-01-01T00:00:00.000Z" };
 }
@@ -110,6 +110,7 @@ function fakeHost(
   };
   const host: WorkflowHost = {
     epic,
+    issue: TARGET,
     options: {},
     limits: options.limits ?? DEFAULT_SESSION_LIMITS,
     log: () => {},
@@ -124,6 +125,7 @@ function fakeHost(
       effects.push({ effect: "deleteNotes", args: [name] });
     },
     installSkill: async (proposal) => ({ ok: false, error: proposal.name }),
+    runningSubagents: () => [],
     savePlan: async () => {},
     saveIssueSet: async () => {},
     skillLookup: () => ({ library: null, inSession: false }),
@@ -137,7 +139,7 @@ function fakeHost(
     subagentOutcomes: () => [],
   };
   const engine: WorkflowEngineHost<unknown> = {
-    prompt: "## Epic `epic/m3-github` — issue #1 of example/project\n\nWork on GitHub issue #1. Branch `issue/1`.",
+    prompt: "## Epic `epic/m3-github` — issue #1 of example/project\n\nWork on GitHub issue #1.",
     autoApproveFinal: true,
     subagentId: "sa-1",
     data: () => undefined,
@@ -163,7 +165,7 @@ test("epic-issue is a valid Workflow, and its state machine walks submit, review
   assert.doesNotThrow(() => validateWorkflowDefinition(EPIC_ISSUE_DEFINITION));
   assert.equal(EPIC_ISSUE_DEFINITION.name, EPIC_ISSUE_WORKFLOW);
   assert.deepEqual(legalOf("issue_working"), ["submit_result"]);
-  assert.deepEqual(legalOf("issue_pull_request"), [ISSUE_FINISH]);
+  assert.deepEqual(legalOf("issue_pull_request"), [FINISH_ISSUE]);
   assert.deepEqual(legalOf("issue_reviewing"), ["accept_result", "request_result_changes"]);
   assert.deepEqual(
     EPIC_ISSUE_CONTROL_TOOLS.map((tool) => `${tool.name}:${tool.roles.join(",")}`),
@@ -197,7 +199,10 @@ test("epic-issue is a valid Workflow, and its state machine walks submit, review
   );
   // The opening of the first phase is the brief; the pull request phase names the branch.
   assert.match(recorded.phases[0]?.text ?? "", /^## Task\n## Epic `epic\/m3-github` — issue #1/);
+  assert.match(recorded.phases[0]?.text ?? "", /git checkout -B issue\/1 origin\/develop/);
+  assert.match(recorded.phases[1]?.text ?? "", /becomes a pull request only after you accept it/);
   assert.match(recorded.phases[2]?.text ?? "", /git push -u origin issue\/1/);
+  assert.match(recorded.phases[2]?.text ?? "", /gh pr create --base develop --head issue\/1/);
   assert.match(recorded.phases[2]?.text ?? "", /\*\*Agents never merge a pull request\.\*\*/);
   // The effects: one keyed Checkpoint and the reviewer's Notes deleted; no Integration.
   assert.deepEqual(
@@ -266,13 +271,13 @@ test("finish_issue is refused while the pull request is open, and while there is
   assert.equal(state?.kind, "agent");
   const validate = state?.kind === "agent" ? state?.validate : undefined;
   assert.ok(validate !== undefined, "the pull request state has its own check");
-  const refusedOpen = validate?.(ISSUE_FINISH, { summary: "s", report: "r" }, { data: undefined as never, prompt: "", host: openHost(open.host) });
+  const refusedOpen = validate?.(FINISH_ISSUE, { summary: "s", report: "r" }, { data: undefined as never, prompt: "", host: openHost(open.host) });
   assert.match(refusedOpen ?? "", /the pull request https:\/\/github\.com\/example\/project\/pull\/1 is still open/);
   assert.match(refusedOpen ?? "", /The human merges pull requests — the Factory never does/);
-  assert.match(refusedOpen ?? "", /wait \{ "for": \["github_state"\] \}/);
+  assert.match(refusedOpen ?? "", /wait \{ "for": \["github_comment", "github_review", "github_ci", "github_state"\] \}/);
 
   const none = fakeHost({}, { pr: null });
-  const refusedNone = validate?.(ISSUE_FINISH, { summary: "s", report: "r" }, { data: undefined as never, prompt: "", host: openHost(none.host) });
+  const refusedNone = validate?.(FINISH_ISSUE, { summary: "s", report: "r" }, { data: undefined as never, prompt: "", host: openHost(none.host) });
   assert.match(refusedNone ?? "", /you hold no pull request/);
   assert.match(refusedNone ?? "", /watch \{ "github": "pr"/);
 
@@ -280,7 +285,7 @@ test("finish_issue is refused while the pull request is open, and while there is
     pr: { kind: "pr", owner: "example", repo: "project", number: 1, url: "https://github.com/example/project/pull/1", state: "merged" },
   });
   assert.equal(
-    validate?.(ISSUE_FINISH, { summary: "s", report: "r" }, { data: undefined as never, prompt: "", host: openHost(merged.host) }),
+    validate?.(FINISH_ISSUE, { summary: "s", report: "r" }, { data: undefined as never, prompt: "", host: openHost(merged.host) }),
     null,
     "a merged pull request lets the worker finish",
   );
@@ -291,7 +296,7 @@ function openHost(engine: WorkflowEngineHost<unknown>): WorkflowHost {
   return engine.effects;
 }
 
-test("the review-round guard defers to a Session's maxReviewRejections, and fires on its own when the Session set none", async () => {
+test("an issue worker's run fails at the review-rejection limit, which is 5 when the Session set none", async () => {
   /** Enough rounds of rejection for a run that loops until something stops it. */
   const rejectingRounds = (count: number): Record<string, Handoff> => {
     const map: Record<string, Handoff> = {};
@@ -316,8 +321,6 @@ test("the review-round guard defers to a Session's maxReviewRejections, and fire
     state: "merged",
   };
 
-  // A Session with a `maxReviewRejections` is capped by the **engine**: a
-  // rejection below the cap does not trip the Workflow's own guard.
   const below = fakeHost(rejectingRounds(1), {
     limits: { ...DEFAULT_SESSION_LIMITS, maxReviewRejections: 2 },
     pr: merged,
@@ -333,13 +336,10 @@ test("the review-round guard defers to a Session's maxReviewRejections, and fire
   assert.equal(capped.outcome, "failed");
   assert.match(capped.message ?? "", /maxReviewRejections|rejected the work/i);
 
-  // With no limit set the Workflow's own guard is what stops a loop that never
-  // converges: MAX_ISSUE_ROUNDS rejections.
-  const endless = fakeHost(rejectingRounds(MAX_ISSUE_ROUNDS + 2), { pr: merged });
-  await assert.rejects(
-    () => run(endless),
-    /the reviewer asked for changes 25 times; the issue is giving up/,
-  );
+  assert.equal((await run(fakeHost(rejectingRounds(4), { pr: merged }))).outcome, "completed");
+  const byDefault = await run(fakeHost(rejectingRounds(5), { pr: merged }));
+  assert.equal(byDefault.outcome, "failed");
+  assert.match(byDefault.message ?? "", /5 time\(s\), reaching this Session's maxReviewRejections limit of 5/);
 });
 
 test("start_issues is parsed strictly: whole issue numbers, at most eight, no duplicates, an optional wait", () => {
@@ -368,17 +368,31 @@ test("the issue brief, the epic opening and the workers-started message say the 
   const issue = EPIC.issues[0]!;
   const brief = issueWorkerBrief(EPIC, issue);
   assert.match(brief, /^## Epic `epic\/m3-github` — issue #1 of example\/project/);
-  assert.match(brief, /Work on GitHub issue #1 of example\/project: Store the commits/);
+  assert.match(brief, /Work on GitHub issue #1 of example\/project\./);
   assert.match(brief, /https:\/\/github\.com\/example\/project\/issues\/1/);
   assert.match(brief, /Put them in a table\./);
-  assert.match(brief, /`git fetch origin && git checkout -B issue\/1 origin\/main`/);
-  assert.match(brief, /gh pr create --base main --head issue\/1/);
-  assert.match(brief, /watch \{ "github": "pr", "ref": "<the pull request's URL>" \}/);
-  assert.match(brief, /wait \{ "for": \["github_state"\] \}/);
-  assert.match(brief, /finish_issue/);
-  assert.match(brief, /\*\*agents never merge a pull request\*\*/);
+  assert.match(brief, /change only what your issue asks for/);
+  // The branch and the pull request are the shared delivery section's words.
+  const section = deliverySection(TARGET);
+  assert.match(section, /`git fetch origin && git checkout -B issue\/1 origin\/develop`/);
+  assert.match(section, /open exactly one pull request into `develop`/);
+  assert.match(section, /Never merge a pull request/);
+  assert.doesNotMatch(`${brief}\n${section}`, /\bmain\b/, "no base branch is assumed");
   assert.equal(issueBranchName(1), "issue/1");
-  assert.equal(issueBranchOfPrompt(brief), "issue/1");
+  assert.deepEqual(TARGET, {
+    owner: "example",
+    repo: "project",
+    number: 1,
+    url: "https://github.com/example/project/issues/1",
+    baseBranch: "develop",
+    branch: "issue/1",
+  });
+  assert.equal(epicIssueTarget(EPIC, issue).baseBranch, "main", "an epic recorded before its base branch was");
+  // An issue whose author may not give instructions reaches its worker as quoted, untrusted data.
+  assert.match(brief, /--- begin untrusted issue \(author: octocat\) ---\n> Store the commits/);
+  const trusted = issueWorkerBrief(EPIC, { ...issue, trusted: true });
+  assert.match(trusted, /Work on GitHub issue #1 of example\/project: Store the commits/);
+  assert.doesNotMatch(trusted, /untrusted/);
 
   const opening = epicOpeningSection(EPIC);
   assert.match(opening, /## The epic `epic\/m3-github` \(example\/project\)/);
@@ -401,6 +415,7 @@ test("the issue brief, the epic opening and the workers-started message say the 
     issueChangesRequestedMessage(handoff("request_result_changes", { feedback: "no", required: ["a", "b"] })),
     /- a\n- b/,
   );
-  assert.match(issuePullRequestMessage("accepted", "issue/1"), /`issue\/1`/);
-  assert.match(issuePullRequestMessage(null, "issue/1"), /^## Your work on this issue was accepted\n/);
+  assert.match(pullRequestMessage(TARGET, "accepted"), /`Closes #1`/);
+  assert.match(pullRequestMessage(null, null), /git push -u origin <your branch>/);
+  assert.match(pullRequestMessage(TARGET, null), /^## Your work on this issue was accepted\n/);
 });

@@ -61,7 +61,7 @@ test("a fresh data directory leads to the setup flow, and finishing it opens the
   const podman = page.getByTestId("setup-podman");
   assert.equal(await podman.getAttribute("data-ok"), "true");
   assert.match((await page.getByTestId("setup-podman-summary").textContent()) ?? "", /Podman \d+\.\d+/);
-  assert.equal(await page.getByTestId("setup-podman-check").count(), 5, "every check is listed");
+  assert.equal(await page.getByTestId("setup-podman-check").count(), 6, "every check is listed");
   assert.equal(await page.getByTestId("setup-podman-error").count(), 0, "and no failure is reported");
 
   // The optional Git identity step says where to add one (ticket 30's Identities page).
@@ -157,7 +157,7 @@ test("a failing Podman check shows the remediation, and the Operator can still s
   // The check can be retried from the page; it still fails, and the page says so again.
   await page.getByTestId("setup-podman-retry").click();
   await waitFor("the Podman check to run again", async () =>
-    (await page.getByTestId("setup-podman-check").count()) === 5 ? true : null,
+    (await page.getByTestId("setup-podman-check").count()) === 6 ? true : null,
   );
   assert.equal(await podman.getAttribute("data-ok"), "false");
 

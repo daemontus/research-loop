@@ -10,7 +10,8 @@
  * decision before the worker carries on. When the reviewer accepts, the
  * worker's Checkpoints are integrated fast-forward, the Notes are deleted and
  * the Session waits for the Operator's Final approval (unless the launch
- * auto-approved it) and completes.
+ * auto-approved it) and completes. A Session started from a GitHub issue
+ * delivers the accepted work as one pull request instead (`deliver.ts`).
  *
  * This is the worked example of `docs/v2/workflows.md`: the Slots, the
  * control tools, the states and their transitions, the effects (`checkpoint`,
@@ -20,10 +21,12 @@
  * launch.
  */
 import type { ControlToolSpec, Handoff } from "../sessions/control-tools.ts";
-import { SkillName } from "../schema.ts";
+import { SkillName, type SessionIssue } from "../schema.ts";
 import { Type } from "typebox";
 import { resultFromHandoff } from "../notifications/content.ts";
 import {
+  changesRequestedText,
+  requiredChanges,
   stringListParam,
   stringParam,
   type OpeningMessage,
@@ -31,11 +34,18 @@ import {
   type SkillProposalContext,
   type WorkflowDefinition,
 } from "./index.ts";
+import {
+  afterAcceptance,
+  deliverState,
+  deliveryReviewNote,
+  deliverySection,
+  finishSessionIssueTool,
+  integrateDelivery,
+  type DeliveryData,
+} from "./deliver.ts";
 
 /** The one-shot Workflow's name. */
 export const ONE_SHOT_WORKFLOW = "one-shot";
-/** How many times the reviewer may send the result back before the Session fails. */
-export const MAX_REVIEW_ROUNDS = 25;
 
 /** Control tool names of the one-shot Workflow. */
 export const SUBMIT_RESULT = "submit_result";
@@ -73,12 +83,10 @@ export const ONE_SHOT_CONTROL_TOOLS: readonly ControlToolSpec[] = [
       "Send the result back to the worker with the changes it must make. Use it when the result " +
       "does not yet do what the task asked. The worker gets another round.",
     roles: ["reviewer"],
-    // A review rejection (ticket 22): the engine counts these for the Session's
-    // `maxReviewRejections` limit. The multi-task Workflow shares this tool.
     reviewRejection: true,
     parameters: Type.Object({
       feedback: Type.String({ description: "What is wrong, and why." }),
-      required: Type.Array(Type.String(), { description: "The concrete changes the worker must make." }),
+      required: requiredChanges("The concrete changes the worker must make."),
     }),
     accepted: "Changes requested. The worker gets your required changes and another round.",
   },
@@ -86,8 +94,9 @@ export const ONE_SHOT_CONTROL_TOOLS: readonly ControlToolSpec[] = [
     name: ACCEPT_RESULT,
     label: "Accept Result",
     description:
-      "Accept the worker's result. Call it only when the result really does what the task asked. " +
-      "The Session then waits for the Operator's Final approval.",
+      "Accept the worker's result. Call it only when the result really does what the task asked. The Session then " +
+      "waits for the Operator's Final approval; when it was started from a GitHub issue, the worker opens the pull " +
+      "request instead.",
     roles: ["reviewer"],
     parameters: Type.Object({
       feedback: Type.String({ description: "Why the result is accepted." }),
@@ -95,7 +104,7 @@ export const ONE_SHOT_CONTROL_TOOLS: readonly ControlToolSpec[] = [
         Type.Array(Type.String(), { description: "What you checked to be sure." }),
       ),
     }),
-    accepted: "Result accepted. The Session now waits for the Operator's Final approval.",
+    accepted: "Result accepted. End your turn.",
   },
   {
     name: PROPOSE_SKILL_INSTALL,
@@ -138,38 +147,40 @@ export const ONE_SHOT_CONTROL_TOOLS: readonly ControlToolSpec[] = [
       "Reject the worker's pending skill proposal. Nothing is installed, the skill stays unavailable in this " +
       "Session, and the worker is told why on its next turn. A control tool must be the only tool call in its turn.",
     roles: ["reviewer"],
+    reviewRejection: true,
     parameters: Type.Object({
       reason: Type.String({ minLength: 1, description: "Why the skill is not wanted or cannot be installed." }),
     }),
     accepted: "Skill installation rejected. Nothing is installed; the worker is told why on its next turn.",
   },
+  finishSessionIssueTool,
 ];
 
 /** The message that starts the worker's first phase. */
-export function workerTaskMessage(prompt: string): string {
-  return `## Task\n${prompt}\n\nCarry out the task in /sandbox, then call ${SUBMIT_RESULT} with your summary, report and artifacts.`;
+export function workerTaskMessage(prompt: string, issue: SessionIssue | null = null): string {
+  return [
+    "## Task",
+    prompt,
+    "",
+    ...(issue === null ? [] : [deliverySection(issue), ""]),
+    `Carry out the task in /sandbox, then call ${SUBMIT_RESULT} with your summary, report and artifacts.`,
+  ].join("\n");
 }
 
 /** The message that sends the worker back with the reviewer's required changes. */
 export function changesRequestedMessage(handoff: Handoff): string {
-  const feedback = typeof handoff.params.feedback === "string" ? handoff.params.feedback : "";
-  const required = stringListParam(handoff.params.required);
-  const list = required.map((item) => `- ${item}`).join("\n");
-  return [
-    "The reviewer requested changes to your result.",
-    "",
-    "## Feedback",
-    feedback,
-    "",
-    "## Required changes",
-    list === "" ? "- (none listed)" : list,
-    "",
+  return changesRequestedText("The reviewer requested changes to your result.", handoff, [
     `Fix what is required in /sandbox, then call ${SUBMIT_RESULT} again with your updated report.`,
-  ].join("\n");
+  ]);
 }
 
 /** The message that gives the reviewer the task and the worker's submission. */
-export function reviewerTaskMessage(prompt: string, handoff: Handoff, round: number): string {
+export function reviewerTaskMessage(
+  prompt: string,
+  handoff: Handoff,
+  round: number,
+  issue: SessionIssue | null = null,
+): string {
   const summary = typeof handoff.params.summary === "string" ? handoff.params.summary : "";
   const report = typeof handoff.params.report === "string" ? handoff.params.report : "";
   const artifacts = stringListParam(handoff.params.artifacts);
@@ -184,6 +195,7 @@ export function reviewerTaskMessage(prompt: string, handoff: Handoff, round: num
     "",
     `- Artifacts: ${artifacts.length === 0 ? "(none given)" : artifacts.join(", ")}`,
     "",
+    ...(issue === null ? [] : [deliveryReviewNote(issue), ""]),
     `Inspect the result in /sandbox and call ${ACCEPT_RESULT} or ${REQUEST_RESULT_CHANGES}.`,
   ].join("\n");
 }
@@ -270,7 +282,7 @@ type SkillOutcome =
   | { ok: false; name: string; error: string; reason?: string };
 
 /** What a transition carries from one state to the next: rebuilt by replaying the transitions. */
-interface OneShotData {
+interface OneShotData extends DeliveryData {
   workerOpening: WorkerOpening;
   /** The latest submission's Checkpoint round (how many `submit_result` calls were accepted). */
   submits: number;
@@ -279,14 +291,12 @@ interface OneShotData {
   checkpointId: string | null;
   proposal: SkillProposal | null;
   skillOutcome: SkillOutcome | null;
-  /** The reviewer's verdict, once it accepted the result (the Subagent's verdict, ticket 20). */
-  verdict: string | null;
 }
 
-function workerOpeningMessage(data: OneShotData, prompt: string): OpeningMessage {
+function workerOpeningMessage(data: OneShotData, prompt: string, issue: SessionIssue | null): OpeningMessage {
   switch (data.workerOpening) {
     case "task":
-      return { purpose: "task", text: workerTaskMessage(prompt) };
+      return { purpose: "task", text: workerTaskMessage(prompt, issue) };
     case "changes-requested":
       return { purpose: "changes-requested", text: changesRequestedMessage(data.changes as Handoff) };
     case "skill-approved": {
@@ -322,6 +332,7 @@ function workerOpeningMessage(data: OneShotData, prompt: string): OpeningMessage
 export const ONE_SHOT_DEFINITION: WorkflowDefinition<OneShotData> = {
   name: ONE_SHOT_WORKFLOW,
   title: "One-shot: a worker carries out the task, and a reviewer accepts it or asks for changes.",
+  deliversIssue: true,
   slots: [
     { id: "worker", role: "worker", name: "Worker", overlay: "persistent" },
     { id: "reviewer", role: "reviewer", name: "Reviewer", overlay: "scratch", notes: "reviewer" },
@@ -338,15 +349,19 @@ export const ONE_SHOT_DEFINITION: WorkflowDefinition<OneShotData> = {
     proposal: null,
     skillOutcome: null,
     verdict: null,
+    finish: null,
   }),
-  result: (data) => (data.submission === null ? null : resultFromHandoff(data.submission.params)),
+  result: (data) => {
+    const accepted = data.finish ?? data.submission;
+    return accepted === null ? null : resultFromHandoff(accepted.params);
+  },
   verdict: (data) => data.verdict,
   states: {
     worker_working: {
       kind: "agent",
       slot: "worker",
       legal: [SUBMIT_RESULT, PROPOSE_SKILL_INSTALL],
-      opening: ({ data, prompt }) => workerOpeningMessage(data, prompt),
+      opening: ({ data, prompt, host }) => workerOpeningMessage(data, prompt, host.issue),
       validate: (tool, params, context) =>
         tool === PROPOSE_SKILL_INSTALL ? context.host.validateSkillProposal(params) : null,
       transition: async ({ data, handoff, host }) => {
@@ -372,6 +387,7 @@ export const ONE_SHOT_DEFINITION: WorkflowDefinition<OneShotData> = {
       kind: "agent",
       slot: "reviewer",
       legal: [APPROVE_SKILL_INSTALL, REJECT_SKILL_INSTALL],
+      reviewItem: (data) => `the skill ${(data.proposal as SkillProposal).name}`,
       // A skill review reads the proposal, not the Sandbox: a throw-away view
       // over the current stack, discarded with the turn.
       view: () => ({ kind: "scratch", id: "skillreview", label: "skill review" }),
@@ -410,9 +426,9 @@ export const ONE_SHOT_DEFINITION: WorkflowDefinition<OneShotData> = {
       // Every review round is a fresh Review view on the Checkpoint the
       // worker just submitted, beside the reviewer's persistent Notes.
       view: (data) => ({ kind: "review", checkpoint: data.checkpointId as string, notes: "reviewer" }),
-      opening: ({ data, prompt, visit }) => ({
+      opening: ({ data, prompt, visit, host }) => ({
         purpose: "review",
-        text: reviewerTaskMessage(prompt, data.submission as Handoff, visit),
+        text: reviewerTaskMessage(prompt, data.submission as Handoff, visit, host.issue),
       }),
       transition: async ({ data, handoff, host, autoApproveFinal }) => {
         if (handoff.tool === ACCEPT_RESULT) {
@@ -420,20 +436,15 @@ export const ONE_SHOT_DEFINITION: WorkflowDefinition<OneShotData> = {
           // worker's Overlay froze is integrated fast-forward, in order.
           data.verdict = stringParam(handoff.params.feedback, "accepted");
           await host.deleteNotes("reviewer");
-          await host.integrate("worker");
-          return autoApproveFinal ? "completed" : "awaiting_final_approval";
-        }
-        // The Workflow's own guard on one review loop, for a Session with no
-        // review-rejection limit of its own (ticket 22): a Session that set
-        // `maxReviewRejections` is capped by the engine instead.
-        if (host.limits.maxReviewRejections === null && data.submits >= MAX_REVIEW_ROUNDS) {
-          throw new Error(`the reviewer asked for changes ${MAX_REVIEW_ROUNDS} times; the Session is giving up`);
+          if (host.issue === null) await host.integrate("worker");
+          return afterAcceptance(host, autoApproveFinal);
         }
         data.changes = handoff;
         data.workerOpening = "changes-requested";
         return "worker_working";
       },
     },
+    issue_pull_request: deliverState("worker", (host) => integrateDelivery(host, "worker")),
     awaiting_final_approval: {
       kind: "final-approval",
       log: "awaiting Final approval",

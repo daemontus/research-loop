@@ -15,6 +15,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { WebSocketServer, type WebSocket } from "ws";
 
+import { defaultLimits } from "../container/limits.ts";
 import { errorMessage, FactoryError } from "../errors.ts";
 import type { EventSource } from "../github/event-source.ts";
 import { ARCHIVE_LIMITS } from "../sandbox/tar.ts";
@@ -291,7 +292,7 @@ async function handleEnvironments(
   // /api/environments
   if (parts.length === 2) {
     if (READ_METHODS.has(method)) {
-      sendJson(res, 200, { environments: environments.list() });
+      sendJson(res, 200, { environments: environments.list(), defaultLimits: defaultLimits() });
       return;
     }
     if (method === "POST") {
@@ -755,7 +756,7 @@ async function handleApi(
       return;
     }
     if (!READ_METHODS.has(method)) return methodNotAllowed(res, req, pathname);
-    sendJson(res, 200, factory.storageReport());
+    sendJson(res, 200, await factory.storageReport());
     return;
   }
 
@@ -1020,6 +1021,13 @@ async function handleApi(
         res.on("close", () => resolve());
         stream.pipe(res);
       });
+      return;
+    }
+
+    // /api/sessions/{id}/storage: what this one Session uses on disk.
+    if (parts.length === 4 && parts[3] === "storage") {
+      if (!READ_METHODS.has(method)) return methodNotAllowed(res, req, pathname);
+      sendJson(res, 200, await factory.sessionStorage(sessionId));
       return;
     }
 

@@ -125,7 +125,15 @@ export interface Checkpoint extends LayerInfo {
 
 /** What `integrate` did. There is no third outcome: no content is ever combined. */
 export type IntegrationResult =
-  | { status: "applied"; layer: LayerInfo }
+  | {
+      status: "applied";
+      layer: LayerInfo;
+      /**
+       * True when this call left the Sandbox exactly as the Checkpoint's Agent
+       * saw it: nothing was integrated since its base and nothing was left out.
+       */
+      asIs: boolean;
+    }
   | { status: "conflict"; checkpointId: string; paths: string[] };
 
 /** Options for `openOverlay`. `id` makes the Overlay resumable by name. */

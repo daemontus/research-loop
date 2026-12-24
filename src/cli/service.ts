@@ -69,6 +69,7 @@ export async function installServiceCommand(
     io.out(`wrote ${result.file}`);
     if (result.enabled) {
       io.out(`enabled and started ${result.platform === "linux" ? "pat-a-mat.service" : "dev.pat-a-mat.daemon"}`);
+      for (const line of result.note.split("\n").slice(1)) io.out(line);
     } else {
       for (const line of result.note.split("\n")) io.err(line);
     }

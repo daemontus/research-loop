@@ -24,7 +24,7 @@ starts again, and pause, resume and abort are part of the API. Read
 [Durable conversations and restarts](#durable-conversations-and-restarts)
 before working on anything that touches them.
 
-The store's schema version is **`SCHEMA_VERSION` 26** (`src/daemon/store.ts`):
+The store's schema version is **`SCHEMA_VERSION` 27** (`src/daemon/store.ts`):
 migrations run forward automatically when a daemon opens a data directory, and
 the later sections of this page name the migration each ticket added.
 
@@ -153,7 +153,7 @@ upload and no Container.
 
 The `Session` records the **resolved bindings** in Slot order
 (`Session.bindings`: `slot`, `role`, `definition`, `model`, `environment`,
-`image`, `skills`, `allowedTools`). `Session.environment` and `Session.image`
+`image`, `skills`, `allowedTools`, `reasoning`). `Session.environment` and `Session.image`
 are the first Slot's (the `environment` and `image` the Session always
 reported); each Agent's own `model` is its Slot's effective model.
 
@@ -269,7 +269,8 @@ the Agents use it.
   no host git config (`GIT_CONFIG_GLOBAL=/dev/null`), runs no hook of the
   cloned repository (`core.hooksPath=/dev/null`), copies objects instead of
   hard-linking them (`--no-local`), skips git-lfs (`GIT_LFS_SKIP_SMUDGE=1`) and
-  is stopped after 60 s. A URL that starts with `-` or names a git remote
+  is stopped after 20 minutes; the launch request answers when it is done, and
+  the daemon serves everything else meanwhile. A URL that starts with `-` or names a git remote
   helper (`ext::…`) is refused: a helper runs a command. A bad URL, a missing
   branch or a failed clone is `400 invalid_source`.
 - **`host-path`** — a copy of the host directory `path`, which must be inside
@@ -369,7 +370,8 @@ content byte for byte.
 | `autoApproveFinal` | boolean | |
 | `status` | `SessionStatus` | the current Workflow state — one-shot: `worker_working`, `reviewer_reviewing`, `reviewer_skill_review`; planned one-shot: `worker_planning`, `reviewer_plan_review`, `worker_task`, `reviewer_task_review`, `reviewer_amendment_review`; multi-task: `orchestrator_working` (and its reviewer's `reviewer_reviewing`); an epic's issue workers: `issue_working`, `issue_reviewing`, `issue_pull_request`; planner: `planner_planning`, `reviewer_issue_review`, `planner_creating`; then `awaiting_final_approval`, `completed`, `failed`, `aborted` (complete list in `SessionStatus`, `src/schema.ts`) |
 | `paused` | boolean | `true` while the Session is paused: no Agent of it starts a new model request |
-| `pauseReason` | `operator` \| `disk_guard` \| `token_budget` \| `review_limit` \| null | why it is paused (ticket 15; the last two are ticket 22's) |
+| `pauseReason` | `operator` \| `disk_guard` \| `token_budget` \| `review_limit` \| `provider_unavailable` \| `agent_stuck` \| null | why it is paused |
+| `pauseDetail` | string \| null | what exactly made the Factory pause it, e.g. the Provider's own error |
 | `recipients` | string[] | the email addresses its notifications go to (ticket 15) |
 | `archived`, `archivedAt` | boolean, date-time or null | the Session was archived and when (ticket 14) |
 | `finishedAt` | date-time or null | when it first reached a terminal status (ticket 14) |
@@ -387,6 +389,7 @@ content byte for byte.
 | `plan` | `Plan` or null | the Plan of a planned one-shot Session (ticket 19) |
 | `issueSet` | `IssueSet` or null | the issue set of a planner Session (ticket 32) |
 | `epic` | `Epic` or null | the epic graph an epic run read at launch (ticket 33) |
+| `issue` | `SessionIssue` or null | the GitHub issue the Session was started from and delivers as one pull request: `owner`, `repo`, `number`, `url`, `baseBranch`, `branch` ("A Session started from an issue") |
 | `tiers` | `Tier[]` | the Tiers defined at launch (ticket 20) |
 | `subagents` | `Subagent[]` | every Subagent of the tree (ticket 20; the record's fields are in "Multi-task, Subagents and Tiers") |
 | `agents` | `AgentSummary[]` | the Session's own Agents, in Slot order (a Subagent's Agents are on `Subagent.agents`) |
@@ -429,8 +432,9 @@ know about it. The shapes below are the typebox schemas in `src/schema.ts`.
 | `name` | string | display name |
 | `description` | string | the **agent-facing description**, injected into every Agent's system prompt |
 | `dockerfile` | string | the Dockerfile's text; the file under the data directory is the source of truth |
-| `cachePaths` | string[] | **Cache paths**: paths inside `/sandbox` whose writes go to a per-Agent cache Overlay and never enter the Sandbox |
+| `cachePaths` | string[] | **Cache paths**: paths inside `/sandbox` whose writes go to a per-Agent cache Overlay and never enter the Sandbox. After an Agent's work is integrated, later Agents of the Session with the same image start from its content |
 | `nestedPodman` | boolean | `true` gives Containers the non-privileged setup that makes nested rootless Podman work (off by default) |
+| `limits` | object | what one Container may use: `memoryMb`, `cpus`, `pids`. For each, `null` is the default for this host and `0` is no limit (see below) |
 | `builtIn` | boolean | `true` for the built-in `default` Environment, which cannot be deleted |
 | `image` | string or null | the image reference of the last successful build |
 | `imageId` | string or null | the Podman image id (digest) that build produced |
@@ -456,6 +460,21 @@ context, and the Dockerfile is read on every request — a change on disk is see
 at once). The record — name, description, Cache paths, nested-Podman flag and
 build state — is a row of the `environments` table (store schema version 5).
 
+**Container limits.** Each Container of the Environment gets `limits.memoryMb`
+(MiB, at least 64), `limits.cpus` (fractions allowed) and `limits.pids`
+(processes and threads, at least 32). A limit left at `null` is the default for
+the Factory's host: half its memory, all its CPUs but one, and 4096 processes;
+`GET /api/environments` shows these numbers as `defaultLimits`. The limits hold
+per Container, not for a Session or the whole Factory. On `PUT`, a limit that is
+absent keeps its value. A change takes effect when an Agent is next opened (a
+new Session, or a restart of the Factory).
+
+Rootless Podman can apply a limit only with cgroup v2, the systemd cgroup manager
+and the `memory`, `cpu` and `pids` controllers delegated to the user. Where one is
+missing, Containers start **without that limit**, the daemon log says so once
+(`WARNING: Containers run WITHOUT a limit on …`, with what to do), and the
+`limits` line of the Podman check shows the same warning. That line never fails.
+
 **Cache path syntax.** A Cache path is a path inside the Sandbox view:
 `/sandbox/target`, or the same path relative to it (`target`). Either spelling
 is stored as `/sandbox/<path>`. A path may not be `/sandbox` itself, may not
@@ -474,7 +493,7 @@ all.
 
 | Method and path | Body | Answer |
 | --- | --- | --- |
-| `GET /api/environments` | | `200` `{ "environments": [Environment, ...] }`, ordered by id |
+| `GET /api/environments` | | `200` `{ "environments": [Environment, ...], "defaultLimits": { "memoryMb", "cpus", "pids" } }`, ordered by id |
 | `POST /api/environments` | `CreateEnvironmentRequest` | `201` `Environment`, `Location: /api/environments/{id}` |
 | `GET /api/environments/{id}` | | `200` `Environment` |
 | `PUT /api/environments/{id}` (or `PATCH`) | `UpdateEnvironmentRequest` | `200` `Environment`; absent fields keep their value |
@@ -491,9 +510,10 @@ all.
 | `description` | string, optional | defaults to `""` |
 | `cachePaths` | string[], optional | defaults to `[]` |
 | `nestedPodman` | boolean, optional | defaults to `false` |
+| `limits` | object, optional | any of `memoryMb`, `cpus`, `pids`; an absent one is `null`, the default for this host |
 
 `PUT /api/environments/{id}` (`UpdateEnvironmentRequest`) takes any subset of
-`name`, `dockerfile`, `description`, `cachePaths`, `nestedPodman`. Changing the
+`name`, `dockerfile`, `description`, `cachePaths`, `nestedPodman`, `limits`. Changing the
 Dockerfile changes `dockerfileHash` (and with it the tag a build will produce);
 changing the description, the Cache paths or the flag does not need a rebuild —
 they take effect at the next launch (and, for Cache paths and the description,
@@ -1005,7 +1025,7 @@ Container:
 | `/scratch` | the Agent's own scratch space | survives |
 | `/notes` | the reviewer's persistent Notes | survives |
 | `/skills` | the Session's skills, read-only | survives |
-| Cache path views | each Agent's fuse-overlayfs view over the Session's cache, and its upper directory | survives: a Cache path's content is kept for as long as the Agent runs, and is discarded only when the Agent finishes |
+| Cache path views | each Agent's fuse-overlayfs view over the Session's cache, and its upper directory | survives: a Cache path's content is kept for as long as the Agent runs. When its work is integrated, later Agents of the Session start from it; otherwise it is discarded |
 | helpers, nested-Podman drop-in | read-only harness files | survive |
 
 The Container's own environment is rebuilt from the same clean spec (no host
@@ -1961,7 +1981,7 @@ resumed (including a finished Session's copy left by a crash).
   the Session's copy or the library.
 
 **The system prompt listing.** `systemPromptFor(rolePrompt, environment,
-skills)` (`src/sessions/environment-prompt.ts`) adds a `## Skills` section only
+skills, seat)` (`src/sessions/environment-prompt.ts`) adds a `## Skills` section only
 when the Session has skills:
 
 ```
@@ -1978,8 +1998,8 @@ runtime is announced by a Factory message instead of a new prompt (below).
 
 ### Runtime install: `propose_skill_install`
 
-The one-shot Workflow has three more control tools (all five are bound to both
-Agents and validated by Role and state, as in ticket 03):
+The one-shot Workflow has three more control tools (each is offered to its Role
+only and validated by state):
 
 | Control tool | Role | Parameters | Legal in |
 | --- | --- | --- | --- |
@@ -2045,6 +2065,7 @@ Agents and validated by Role and state, as in ticket 03):
 | Endpoint | Answers |
 | --- | --- |
 | `GET /api/storage` | `StorageReport`: free space, the guard's state, the Factory's totals and every Session with its Layers |
+| `GET /api/sessions/{id}/storage` | `SessionStorage`: what one Session and each of its Layers uses; `404` when there is no such Session |
 | `GET /api/sessions/{id}/hazards` | `GitHazardReport`: the git hazard scan of every repository in the Sandbox |
 | `POST /api/sessions/{id}/archive` | `Session` — Layers, caches and scratch removed; transcripts, Plans and stats kept |
 | `POST /api/sessions/{id}/delete` | `Tombstone` — additionally removes transcripts and Plans; usage records stay |
@@ -2068,6 +2089,7 @@ Agents and validated by Role and state, as in ticket 03):
     {
       "sessionId": "ses_1a2b3c4d5e6f",
       "archived": false,
+      "measuredAt": "2026-08-01T10:00:00.000Z",
       "totalBytes": 1234567,
       "totalDiskBytes": 1441792,
       "categories": [{ "name": "layers", "bytes": 1000000, "diskBytes": 1204224 }, "..."],
@@ -2080,8 +2102,13 @@ Agents and validated by Role and state, as in ticket 03):
 }
 ```
 
-Every number is **measured from the file system on each request** — nothing is
-cached and nothing is estimated:
+Every number is **measured from the file system**, on a worker thread, and
+nothing is estimated. Free space and the guard are read on each request. A
+Session's numbers are reused for 10 seconds while it is going and for 60 seconds
+once it is over (`measuredAt` says when they were taken; an archive, a purge or
+an export measures again at once), and the rest of the data directory for 60
+seconds. A page about one Session should ask `GET /api/sessions/{id}/storage`,
+which measures that Session only and answers one entry of `sessions`:
 
 - `filesystem` is the filesystem the data directory lives on, read with
   `fs.statfsSync` (`freeBytes` is `bavail × frsize`, the figure `df` prints;
@@ -2518,7 +2545,7 @@ No response carries a Secret's value.
   `session_failed:<sessionId>`,
   `session_blocked:<sessionId>:<reason>:<crossing>` (the crossings are
   `disk_guard:<crossing>` (ticket 14), `token_budget:<budget>:<used>` and
-  `review_limit:<rejections>:<limit>` (ticket 22)),
+  `review_limit:<total>:<limit>` (ticket 22)),
   `disk_guard:<crossing's activatedAt>`, `crash:<the previous run's startedAt>`
   and, for a pull request ready for review, `pr_ready:<sessionId>:<pull request
   number>` (ticket 31).
@@ -2633,7 +2660,7 @@ is **derived, never stored**:
   offers **Give Final approval** right there.
 - `blocked:<sessionId>` — a **blocked Session**: one the Factory paused
   (`Session.paused` with a `pauseReason` that is not `operator`: `disk_guard`,
-  `token_budget` or `review_limit`). A Session that is awaiting
+  `token_budget`, `review_limit`, `provider_unavailable` or `agent_stuck`). A Session that is awaiting
   Final approval gets its Final approval item and no blocked item. An Operator's
   own pause is not a block and is not in the inbox. GitHub has no inbox item of
   its own: a waiting or watch-bound Agent is not a blocked Session (a `pr_ready`
@@ -2744,7 +2771,8 @@ through the setup flow.
       { "name": "rootless", "ok": true, "detail": "the Factory runs as uid 1005, not root", "remediation": "" },
       { "name": "subuid", "ok": true, "detail": "/etc/subuid and /etc/subgid give worker a subordinate id range", "remediation": "" },
       { "name": "fuse", "ok": true, "detail": "/dev/fuse is present and fuse-overlayfs is at /usr/bin/fuse-overlayfs", "remediation": "" },
-      { "name": "storage", "ok": true, "detail": "Podman's rootless storage at /home/op/.local/share/containers/storage is writable", "remediation": "" }
+      { "name": "storage", "ok": true, "detail": "Podman's rootless storage at /home/op/.local/share/containers/storage is writable", "remediation": "" },
+      { "name": "limits", "ok": true, "detail": "the memory, cpu and pids limits of an Environment can be applied", "remediation": "" }
     ]
   },
   "steps": [
@@ -2798,11 +2826,13 @@ check passed**. Every check with `ok: false` carries a non-empty remediation.
 
 | name | passes when | remediation covers |
 | --- | --- | --- |
-| `podman` | `<binary> --version` answers | installing Podman on Debian/Ubuntu, Fedora and macOS (`podman machine init`/`start`) |
+| `platform` | never listed on Linux; on any other system it fails, and `subuid`, `fuse` and `limits` are left out | running the daemon on a Linux host or in a Linux virtual machine |
+| `podman` | `<binary> --version` answers | installing Podman on Debian/Ubuntu and Fedora |
 | `rootless` | the Factory's uid is not 0 | run the Factory as your own user, never with sudo |
-| `subuid` | `/etc/subuid` and `/etc/subgid` have a range for the user (Linux; on macOS the Podman machine maps ids) | `usermod --add-subuids/--add-subgids`, then `podman system migrate` |
-| `fuse` | `/dev/fuse` exists and `fuse-overlayfs` is on `PATH` (Linux) | installing `fuse-overlayfs`, `--device /dev/fuse` in a container |
+| `subuid` | `/etc/subuid` and `/etc/subgid` have a range for the user | `usermod --add-subuids/--add-subgids`, then `podman system migrate` |
+| `fuse` | `/dev/fuse` exists and `fuse-overlayfs` is on `PATH` | installing `fuse-overlayfs`, `--device /dev/fuse` in a container |
 | `storage` | Podman's rootless storage directory (`$XDG_DATA_HOME/containers/storage`, else `~/.local/share/containers/storage`) is writable | fixing the permissions, or `podman system reset --force` |
+| `limits` | always; when systemd does not delegate the `memory`, `cpu` and `pids` controllers to the user, `detail` is a warning that says so and what to do | nothing |
 
 The check is deliberately cheap: it does not run `podman info` (which takes the
 better part of a second on a loaded machine and this route is read on every
@@ -2850,8 +2880,8 @@ requiring one of the four Roles), its **Control tools**, and a **state
 machine** whose state ids are the Session statuses. `docs/v2/workflows.md` is
 the author's guide; `src/workflows/one-shot.ts` is the built-in Workflow.
 
-- **Control tools** are checked on every call. A legal call (the right Role,
-  the Slot's turn, a tool legal in the current state, alone in its turn, the
+- **Control tools** are checked on every call. An Agent has the tools of its own Role only.
+  A legal call (the Slot's turn, a tool legal in the current state, alone in its turn, the
   state's own validation passed) ends the Agent's turn and hands over. An
   illegal one changes nothing and returns an error tool result starting
   `Correction:` that names the legal control tools for that Agent now; a turn
@@ -2938,6 +2968,7 @@ allowedTools:
   - read_file
 model: faux/m1
 environment: rust
+reasoning: high
 ---
 
 You are the reviewer Agent ...
@@ -2957,12 +2988,21 @@ You are the reviewer Agent ...
   itself (`provider_not_configured`, `unsupported_model`, `unknown_skill`,
   `unknown_environment`, `environment_not_built`).
 
+- `reasoning` is how much the model reasons before it answers: `off`, `minimal`,
+  `low`, `medium`, `high`, `xhigh` or `max`. Without it the Role decides: `high`
+  for a planner or reviewer, `off` for a worker or orchestrator. A Slot binding's
+  `reasoning` overrides both. A model without that level gets the nearest it has.
+
 **Bundled definitions.** Five ship with pat-a-mat: `worker` (General Worker),
 `reviewer` (General Reviewer, carrying v1's advisor doctrine ported to Notes
 and review views), `orchestrator`, `planner` and `integration-worker`. They are
-written when their file is missing, on every start — an existing file (edited
-by the Operator, or a hand-made one) is never overwritten. A bundled definition
-can be edited and reset to the bundled text, and cannot be deleted
+written when their file is missing, on every start. A file that still is, byte
+for byte, what an earlier version seeded is brought up to date on start
+(`src/agents/superseded.ts` holds the hashes); a file the Operator edited in any
+way, its model included, is never overwritten — reset it to take the new text. The
+bodies hold the Role's doctrine only: the Workspace and Control tools sections are
+generated per Slot (`docs/v2/workflows.md` → "What the Agent is told"), so an
+edited copy of an older text says some things twice. A bundled definition can be edited and reset to the bundled text, and cannot be deleted
 (`409 bundled_definition`). A custom definition can be created, updated and
 deleted. Editing a definition file by hand is visible to the API at once.
 
@@ -2976,15 +3016,15 @@ is reported as a problem too.
 | Route | Answer |
 | --- | --- |
 | `GET /api/agent-definitions` | `200 { definitions: [AgentDefinition], problems: [AgentDefinitionProblem] }` — bundled ones first in bundled order, then custom by id |
-| `POST /api/agent-definitions` | body `{ id?, name, role, skills?, allowedTools?, model?, environment?, body }` → `201 AgentDefinition`; `id` is derived from `name` when absent; a taken id is `409 already_exists` |
+| `POST /api/agent-definitions` | body `{ id?, name, role, skills?, allowedTools?, model?, environment?, reasoning?, body }` → `201 AgentDefinition`; `id` is derived from `name` when absent; a taken id is `409 already_exists` |
 | `GET /api/agent-definitions/{id}` | `200 AgentDefinition`; `404 not_found`; `400 invalid_agent_definition` for a malformed file |
 | `PUT /api/agent-definitions/{id}` | full replacement of the editable fields (a bundled one included) → `200 AgentDefinition` |
 | `DELETE /api/agent-definitions/{id}` | `204`; a bundled one is `409 bundled_definition` |
 | `POST /api/agent-definitions/{id}/reset` | restores a bundled definition to the shipped text → `200 AgentDefinition`; a custom one is `400 not_bundled` |
 
 `AgentDefinition` is `{ id, name, role, skills, allowedTools, model,
-environment, body, bundled, createdAt, updatedAt }` (`model` and `environment`
-are `null` when the file sets none).
+environment, reasoning, body, bundled, createdAt, updatedAt }` (`model`,
+`environment` and `reasoning` are `null` when the file sets none).
 
 ## The planned one-shot Workflow (ticket 19)
 
@@ -3014,7 +3054,7 @@ the one-shot. A launch starts in `worker_planning`.
 | Tool | Role | Arguments |
 | --- | --- | --- |
 | `begin_plan` | worker | `{ title, summary }` — starts (or restarts) the Plan: version 1, `draft`, no tasks |
-| `add_plan_tasks` | worker | `{ tasks: [{ id, title, description, acceptanceCriteria: [string] }] }` — appends tasks, in order |
+| `add_plan_tasks` | worker | `{ tasks: [{ id, title, description, acceptanceCriteria: [string] }] }` — appends tasks, in order; one with the id of a task the Plan has replaces it |
 | `submit_plan` | worker | `{ note? }` — hands the Plan to the reviewer (`in_review`) |
 | `approve_plan` | reviewer | `{ feedback }` — the Plan becomes `approved`, its first task `in_progress` |
 | `request_plan_changes` | reviewer | `{ feedback, required: [string] }` — the Plan becomes `changes_requested` and goes back to the worker |
@@ -3025,7 +3065,7 @@ the one-shot. A launch starts in `worker_planning`.
 | `approve_amendment` | reviewer | `{ note? }` — applies the amendment, the Plan's version goes up by one |
 | `reject_amendment` | reviewer | `{ reason }` — the Plan is unchanged |
 
-A legal call ends the Agent's turn. Every illegal call — the wrong Role, the
+A legal call ends the Agent's turn. Every illegal call — the
 wrong state, not the Slot's turn, a control tool beside other tools, or the
 state's own check below — changes **nothing** and returns the same
 `Correction:` error tool result as the one-shot; a turn that ends without a
@@ -3137,7 +3177,7 @@ own record: `Subagent.plan`).
 
 | Tool | Role | Arguments |
 | --- | --- | --- |
-| `propose_subagent` | orchestrator | `{ workflow, brief, tier? }` for one Subagent, or `{ subagents: [{ workflow, brief, tier? }, …] }` for several at once (ticket 21, below) — a child Workflow (`one-shot`, `planned-one-shot`, `multi-task`, recursively), what it must do, and optionally a Tier's name |
+| `propose_subagent` | orchestrator | `{ subagents: [{ workflow, brief, tier? }, …] }`, one to 8 — for each, a child Workflow (`one-shot`, `planned-one-shot`, `multi-task`, recursively), what it must do, and optionally a Tier's name |
 | `submit_result` | orchestrator | `{ summary, report, artifacts?: [string] }` — hands the Session's overall result to the reviewer. `summary` and `report` must not be blank |
 | `accept_result` | reviewer | `{ feedback, verification?: [string] }` — accepts; the verdict is `feedback` |
 | `request_result_changes` | reviewer | `{ feedback, required: [string] }` — sends the orchestrator back (at most 25 rounds) |
@@ -3161,7 +3201,7 @@ Factory's tier resolution raises `unknown_tier` for it, which the proposal
 check turns into the `Correction:`), a child
 Slot whose definition cannot be resolved or has the wrong Role, an Environment
 without an image, an unknown skill, a malformed model, a blank `summary` or
-`report`, the wrong Role, a tool not legal in the state, or a control tool
+`report`, a tool not legal in the state, or a control tool
 called beside another tool.
 
 ### `Session.tiers` and the launch's `tiers`
@@ -3341,13 +3381,12 @@ is the decision.
 
 | Tool | Role | Arguments |
 | --- | --- | --- |
-| `propose_subagent` | orchestrator | one Subagent: `{ workflow, brief, tier? }`; several at once: `{ subagents: [{ workflow, brief, tier? }, …] }` (at most 8) — never both |
+| `propose_subagent` | orchestrator | `{ subagents: [{ workflow, brief, tier? }, …] }`, one to 8 |
 
 Nothing else changed in the tool's contract: a legal call is still the only
 tool call in its turn, a refusal is still a `Correction:` tool result that
 changes nothing, and the outcome still comes back in the orchestrator's next
-opening (purpose `subagent-result`). Refusals a batch adds: neither form, both
-forms, an empty list, more than `MAX_SUBAGENTS_PER_BATCH` (8), an item that is
+opening (purpose `subagent-result`). Refusals a batch adds: an empty list, more than `MAX_SUBAGENTS_PER_BATCH` (8), an item that is
 not an object, a blank `workflow` or `brief` in an item, a blank `tier`. A
 batch of one is a batch: its Subagent is `sa-<n>` as usual.
 
@@ -3425,8 +3464,8 @@ with `conflictPaths` as before, and the Factory writes a **Conflict report**:
 
 The multi-task Workflow supplies one **implicit Tier**, `integration`
 (`INTEGRATION_TIER`): `{ name: "integration", bindings: { worker: { definition:
-"integration-worker" } } }`. `propose_subagent { workflow: "one-shot", brief,
-tier: "integration" }` therefore binds the child's `worker` Slot to the bundled
+"integration-worker" } } }`. `propose_subagent { subagents: [{ workflow:
+"one-shot", brief, tier: "integration" }] }` therefore binds the child's `worker` Slot to the bundled
 `integration-worker` definition (ticket 18's; it allows every generic tool) and
 resolves every other Slot by the usual precedence — the `reviewer` Slot falls
 to the child Workflow's default binding, the bundled `reviewer`. A Tier the
@@ -3504,7 +3543,7 @@ not a limit value (v1 wrote `0` for unlimited; here the unlimited marker is
 | `maxDepth` | how deep Subagents may nest | 6 | 1–32, or `null` |
 | `maxConcurrentActiveAgents` | Agents of the Session working or queued at once | 16 | 1–1000, or `null` |
 | `maxTotalSpawned` | Subagent records the Session creates, at every level | `null` (unlimited) | 1–100000, or `null` |
-| `maxReviewRejections` | review rejections of one Workflow run | `null` (unlimited) | 1–1000, or `null` |
+| `maxReviewRejections` | review rejections of one reviewed item since it was last accepted | 5 | 1–1000, or `null` |
 
 `Session.limits` is the **effective** set (the defaults with the launch's
 values applied); `Session.tokenBudget` is the budget in tokens or `null`.
@@ -3592,9 +3631,12 @@ researcher simply tried again.
 
 Ticket 22 ports that:
 
-- The limit is `Session.limits.maxReviewRejections`, default **unlimited** (v1's
-  default was unlimited too). The engine counts a run's accepted review
-  rejections (`ControlToolSpec.reviewRejection` marks the tools).
+- The limit is `Session.limits.maxReviewRejections`, default **5**. The engine
+  counts the accepted review rejections (`ControlToolSpec.reviewRejection` marks
+  the tools, `reject_amendment` and `reject_skill_install` included) of each
+  **reviewed item**: the result, the Plan, one task of it, the amendments
+  proposed during one task, a skill, an issue set. Accepting the item starts its
+  count again.
 - **The Session's own run** — at the cap the run does **not** loop silently: the
   rejection still stands (the worker has the reviewer's required changes) and
   the Session is **blocked** for the Operator: paused with
@@ -3604,22 +3646,17 @@ Ticket 22 ports that:
   gate, so no further model request is made. Resuming the Session
   (`POST /api/sessions/{id}/resume`) lets the work go on; the reviewer's next
   rejection blocks it again (the count is not reset), and each crossing is its
-  own notification (`session_blocked:<id>:review_limit:<rejections>:<limit>`).
+  own notification (`session_blocked:<id>:review_limit:<total>:<limit>`, where
+  `<total>` counts every rejection of the run).
 - **A Subagent's run** — the run **fails** with the reason, the Subagent's record
   says `failed` with that error, and its parent orchestrator is told in the
-  Subagent's outcome (`Why it did not complete: the reviewer called
+  Subagent's outcome (`Why it did not complete: the reviewer rejected the work: it called
   request_result_changes 1 time(s), reaching this Session's maxReviewRejections
   limit of 1: the run stops asking the worker for changes`). The Session itself
   is not blocked. (v1 ended the child's session; a v2 Workflow cannot end in
   `aborted` by itself, so `failed` is the v2 equivalent.)
-- **The Workflows' own per-loop guards defer to it.** Each built-in Workflow has
-  a `MAX_*_ROUNDS` guard of 25 per review loop (one-shot's review loop, the
-  planned one-shot's plan loop and per-task loop, multi-task's overall loop).
-  Those guards now apply **only when the Session sets no
-  `maxReviewRejections`**: a Session that sets a limit is capped by the engine
-  instead, so `maxReviewRejections: 30` is not cut short at 25. Reconciled, not
-  left as two limits (see `docs/v2/workflows.md` → "Tree limits and the token
-  budget").
+- **It is the only cap on a review loop**: the Workflows have no guard of their
+  own, so `maxReviewRejections: null` really is unlimited.
 - A replayed rejection is not a new one: after a crash the engine counts the
   same rejections from the transcripts, and the Factory does not block a Session
   again for a rejection the transcript already held (so a Session the Operator
@@ -3627,7 +3664,7 @@ Ticket 22 ports that:
 
 v1's other caps, for the record: its `maxRejections` (default 6, *consecutive
 invalid handoffs* before the run aborted) is protocol correction, and in v2
-that is `MAX_NUDGES` (3 turns without a control tool) in
+that is `MAX_NUDGES` (3 nudges in a row without any work in between) in
 `src/workflows/engine.ts`; `--max-plan-changes` (approved Plan changes in the
 main session) and `--max-handoffs` are **not** ported, and neither is
 `--max-turns-per-phase`.
@@ -3804,8 +3841,8 @@ must be the only tool call of the assistant message that makes it:
 - The check is the binder's (`src/sessions/control-tools.ts`): every Control
   tool call asks `toolCallsInCurrentTurn()` — the number of tool calls in the
   assistant message being executed — so it holds for Control tools of every
-  Workflow and under parallel execution alike. The other refusals (wrong Role,
-  wrong state, not the Slot's turn, the Workflow's own argument validation)
+  Workflow and under parallel execution alike. The other refusals (wrong
+  state, not the Slot's turn, the Workflow's own argument validation)
   are unchanged and come before or after it as before.
 - A **lone** Control tool in its turn is accepted exactly as before (and the
   other outcomes of the turn — its Checkpoint, the next phase — are the
@@ -4362,8 +4399,11 @@ without it.
   proposal order. The multi-task Workflow refreshes `data.outcomes` from it when
   the orchestrator submits, so the **reviewer** sees the outcomes of Subagents
   the orchestrator never awaited.
-- A Session that completes or aborts with a background child still running
-  **stops it** (bounded wait, then the child's run is ended and its record keeps
+- The multi-task Workflow **refuses `submit_result`** while a background child of
+  the orchestrator is running (`host.runningSubagents()`): its work is not in the
+  Sandbox yet, and the end of the Session would stop it.
+- A Session that ends with a background child still running (it is aborted, or
+  its Workflow does not check) **stops it** (bounded wait, then the child's run is ended and its record keeps
   the state it was in). The child's Integrations are applied when its batch is
   over, in proposal order, as for `runSubagents`.
 - `parseSubagentProposals` refuses a `wait` that is not a boolean; `'wait`,
@@ -5264,7 +5304,7 @@ injected**: `PAT_A_MAT_GITHUB_API_URL` (or `FactoryOptions.githubApiUrl`), and
 the default is the real API (`https://api.github.com`). No test code path falls
 back to it: every test points the variable at a loopback fake server.
 
-The composed prompt (`src/github/api.ts` `composeIssuePrompt`):
+The composed prompt (`src/github/issue-prompt.ts` `composeIssuePrompt`):
 
 ```
 Work on GitHub issue #42 of example/project: Fix the widget
@@ -5277,6 +5317,48 @@ Labels: bug, help wanted
 
 (`Opened by: (unknown)` when the API gives no user, `Labels: (none)` when it has
 none, `(the issue has no description)` for an empty body.)
+
+That is the prompt when the issue's author is **trusted**: on the Project's
+Allowlist, or the Session's own bot account. For anyone else the title and the
+description are not instructions: the prompt names the author as not on the
+Allowlist and quotes both, each line behind `> `, between `--- begin untrusted
+issue (author: …) ---` and `--- end untrusted issue ---`, as the wake for an
+untrusted comment does. A launch without a Project has no Allowlist, so it
+trusts only the bot's own issues.
+
+A **mention** on an issue launches with the same prompt, followed by
+`## Instructions from @<login>` and the instructions of the command. They are
+trusted whoever wrote the issue: only an Allowlist user can give a command.
+
+### A Session started from an issue
+
+Such a Session **delivers the issue as one pull request** (`docs/adr/0015`). It
+records the issue as `Session.issue`:
+
+| field | meaning |
+| --- | --- |
+| `owner`, `repo`, `number`, `url` | the issue |
+| `baseBranch` | the branch the pull request goes into: the Project's base branch (or the clone source's `branch`), else the repository's default |
+| `branch` | the branch the work is done on, `issue/<n>-<six characters of the Session id>` |
+
+1. The worker works on that branch and commits; nothing is pushed.
+2. The Session's own reviewer accepts the work, or sends it back.
+3. The status becomes `issue_pull_request`: the worker pushes, opens one pull
+   request, binds itself to it with `watch`, waits, and answers reviews,
+   comments and failed CI on the same branch.
+4. When the human merged or closed it, the worker calls `finish_issue` and the
+   Session is `completed`. **The merge or close is the Final approval**: none is
+   asked for on top of it. `finish_issue` is refused while the pull request is
+   open. Work that changed no file is finished with `noPullRequest: "<why>"`,
+   and the Operator then gives Final approval.
+
+This holds for `one-shot`, `planned-one-shot` and `epic-issue`. A `multi-task`
+Session starts one `epic-issue` Subagent over its accepted work, which does the
+same; a delivery that fails goes back to the orchestrator. `issue` stays `null`,
+and the Session ends with Final approval as any other, for the `planner`, for an
+epic run, without a Git identity, and when the Sandbox is not a clone of the
+issue's repository. A clone that is on no branch, with no base branch named, is
+refused with `400 invalid_request`.
 
 Failures are errors **before anything is created** — there is no fallback to
 the raw prompt:
@@ -5492,7 +5574,7 @@ watch { "github": "pr" | "issue", "ref": "<reference>" }
 | a Workflow declares it | no — a Workflow never sees it |
 
 An **accepted** call returns one text: what it is watching, that it is bound to
-it (an Agent is bound to one pull request — or one issue — at a time, and at
+it (an Agent holds at most one pull request and one issue at a time, and at
 most one Agent to a pull request or issue), that polling in
 `bash` is not the way, and the `wait { "for": ["github_comment", …] }` call to
 make. A draft pull request says it is not ready for review yet; an already
@@ -5606,8 +5688,9 @@ A comment or review body is quoted up to 4 000 characters
 says whether to fix or to carry on; a `merged` / `closed` wake is the
 "Binding finished" message above. Every wake text passes the Secret redactor.
 
-The same rule is in the **Agent's instructions**: the `## Waiting` section of
-every system prompt names `watch` and the `github_*` kinds and says that a
+The same rule is in the **Agent's instructions**: in a Session with a Git
+identity (the only one that is offered `watch`), the `## Waiting` section of every
+system prompt names `watch` and the `github_*` kinds and says that a
 non-allowlisted comment may only be replied to or reported, and the bundled
 `github` skill has a whole recipe for it (`watching.md`, and a section in its
 `SKILL.md`).
@@ -5745,7 +5828,7 @@ the bundled one back.)
 | Tool | Role | Arguments |
 | --- | --- | --- |
 | `begin_issue_set` | planner | `{ epic, title, summary }` — starts (or restarts) the set: a new version, `draft`, no issues. `epic` is a lowercase slug (`m3-github`) the epic's label is built from |
-| `add_issues` | planner | `{ issues: [{ id, title, description, acceptanceCriteria: [string], labels?, dependsOn? }] }` — appends issues, in order |
+| `add_issues` | planner | `{ issues: [{ id, title, description, acceptanceCriteria: [string], labels?, dependsOn? }] }` — appends issues, in order; one with the id of an issue the set has replaces it |
 | `submit_issue_set` | planner | `{ note? }` — hands the set to the reviewer (`in_review`) |
 | `approve_issue_set` | reviewer | `{ version, feedback }` — approves **that version** of the set; the planner then creates the issues |
 | `request_issue_changes` | reviewer | `{ feedback, required: [string] }` — sends the set back (`changes_requested`); a review rejection (ticket 22) |
@@ -5886,8 +5969,8 @@ own data only.
   with a fake host: the chunks, the changes round, the approval of version 2,
   the creation, the Final approval and the auto-approved path; a **changes
   round creates nothing** (only `saveIssueSet` is ever called, and
-  `planner_creating` is never entered); every refusal above; the round guard
-  and its deference to `maxReviewRejections`; `dependencyOrder`; the epic label
+  `planner_creating` is never entered); every refusal above; the fifth
+  rejection blocking the Session; `dependencyOrder`; the epic label
   scheme, the issue body and the creation commands, pinned; a recovery replay.
 - `test/planner-factory.test.ts` — a real Factory with a fake Container
   runtime: `400 identity_required` for a planner Session with no identity; a
@@ -5954,7 +6037,8 @@ The result is `Session.epic`:
 | --- | --- |
 | `slug`, `label` | the epic's slug and its label, `epic/<slug>` |
 | `owner`, `repo` | the GitHub repository the issues live in |
-| `issues[]` | the epic's open issues, in GitHub's order: `number`, `title`, `url`, `author`, `labels`, `body`, `blockedBy[]`, `externalBlockers[]`, `inCycle` |
+| `issues[]` | the epic's open issues, in GitHub's order: `number`, `title`, `url`, `author`, `labels`, `body`, `trusted` (its author is on the Allowlist or is the bot), `blockedBy[]`, `externalBlockers[]`, `inCycle` |
+| `baseBranch` | the branch the issues' pull requests go into: the Project's base branch, else the repository's default |
 
 What the graph means is decided once, when it is built (`src/epic/graph.ts`):
 
@@ -5975,9 +6059,8 @@ again.
 ### The orchestrator's tool: `start_issues`
 
 The multi-task orchestrator's state (`orchestrator_working`) gains one control
-tool, legal beside `propose_subagent` and `submit_result` for **every**
-multi-task Session (a Workflow's tool list is static; outside an epic run it
-is refused as a `Correction:`):
+tool, legal beside `propose_subagent` and `submit_result`. Only a Session
+launched on an epic is offered it (`needs: "epic"`):
 
 ```
 start_issues { "issues": [1, 3], "wait": false }
@@ -6040,19 +6123,20 @@ Workflow and it can also be launched on its own for a single issue.
 | `completed`, `failed`, `aborted` | — | terminal | — |
 
 1. **`issue_working`** — the worker implements the issue in /sandbox on a
-   branch named `issue/<n>`, cut from `origin/main`
-   (`git fetch origin && git checkout -B issue/<n> origin/main`), commits on it
-   and calls `submit_result`.
+   branch named `issue/<n>`, cut from the epic's base branch
+   (`git fetch origin && git checkout -B issue/<n> origin/<base>`), commits on
+   it and calls `submit_result`.
 2. **`issue_reviewing`** — the worker's Overlay is frozen into a Checkpoint
    (key `issue-submit:<n>`) and the reviewer inspects a fresh Review view of it
    beside its Notes: `accept_result` or `request_result_changes` (a review
-   rejection, counted by ticket 22's `maxReviewRejections`; at most
-   `MAX_ISSUE_ROUNDS` = 25 rounds when the Session sets no limit).
+   rejection, counted by ticket 22's `maxReviewRejections`; 5 by
+   default).
 3. **`issue_pull_request`** — the worker pushes its branch, opens **exactly
-   one** pull request with `gh pr create --base main --head issue/<n>`, binds
-   itself to it with `watch { "github": "pr", "ref": <url> }`, waits for the
-   human with `wait { "for": ["github_state"] }`, and when it is woken that the
-   pull request was merged or closed calls `finish_issue`. The state **refuses**
+   one** pull request with `gh pr create --base <base> --head issue/<n>`, binds
+   itself to it with `watch { "github": "pr", "ref": <url> }`, waits, answers
+   its reviews and failed CI on the same branch, and when it is woken that the
+   pull request was merged or closed calls `finish_issue`. This phase is shared
+   with every Session started from an issue (`src/workflows/deliver.ts`). The state **refuses**
    `finish_issue` while the pull request's Binding is still `open`, and when no
    pull request Binding exists at all: nothing starts a dependent issue on an
    unmerged main.
@@ -6074,10 +6158,10 @@ Three things it deliberately does not do:
 step: that is where the git credential helper lives, and the Factory never runs
 git against Sandbox content on the host (ticket 14's hardening rule). Because
 a blocked issue's Subagent is not started until its blocker's pull request was
-merged, its `git fetch origin` sees the merged main when it starts. The issue's
-brief (`issueWorkerBrief`) names the command, the branch, the pull request and
-the never-merge rule, so a worker that reads only its brief knows the whole
-road; the bundle's `github` skill carries the same recipe
+merged, its `git fetch origin` sees the merged work when it starts. The issue
+worker's first message names the command, the branch, the base branch and the
+never-merge rule (`deliverySection`), and its brief (`issueWorkerBrief`) holds
+the issue; the bundle's `github` skill carries the same recipe
 (`running-an-epic.md`).
 
 ### Who waits, and how the merge is heard
@@ -6093,10 +6177,10 @@ ever emits events for a **Binding's own** resource. The chain is therefore:
    since it started A: A's outcome wakes it, and only now does it call
    `start_issues` for B, which the Factory accepts because A's pull request
    Binding says `merged`;
-4. B's worker fetches, cuts `issue/<n>` from the updated `origin/main`, and
+4. B's worker fetches, cuts `issue/<n>` from the updated base branch, and
    works.
 
-So the **blocker's** worker waits with `wait { "for": ["github_state"] }` for
+So the **blocker's** worker waits for
 its own pull request's `merged` event, and the **orchestrator** waits with
 `wait { "for": ["child_finished"] }` for that Subagent to finish. A waiting
 Agent uses no tokens, no Provider slot and (after the idle grace) no Container.
@@ -6236,7 +6320,7 @@ unclosed fence is **not a command** — nothing is started.
 
 | The comment | What the Factory does |
 | --- | --- |
-| a command on an issue of a Project with **no Binding**, from an allowlisted user | starts a Session through `Factory.launch` — the Project's defaults, the named Workflow, the instructions as the prompt, Final approval still the Operator's — and binds the Session's **first Slot** to the issue (`worker` for `one-shot`, `planned-one-shot` and `epic-issue`; `orchestrator` for `multi-task`; `planner` for `planner`) |
+| a command on an issue of a Project with **no Binding**, from an allowlisted user | starts a Session through `Factory.launch` — the Project's defaults, the named Workflow, the issue and the instructions as the prompt — and binds the Session's **first Slot** to the issue (`worker` for `one-shot`, `planned-one-shot` and `epic-issue`; `orchestrator` for `multi-task`; `planner` for `planner`) |
 | a mention on an issue or pull request that **has a Binding**, from an allowlisted user | passed to the bound Agent as a **human message** (`origin: "github"`): it wakes a waiting Agent, reaches a working one at its next turn boundary and wakes one parked at Final approval — never a second Session, whatever the comment says |
 | a mention on a bound resource, from someone **not** on the Allowlist | ticket 31's untrusted-comment rule, unchanged: the wake marks it `UNTRUSTED` and fences it |
 | a mention from someone not on the Allowlist (or under an **empty** Allowlist) on an unbound resource | never a command: nothing is started, passed on or replied to |

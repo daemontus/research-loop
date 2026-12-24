@@ -62,6 +62,8 @@ function makeRepo(dir: string, files: Record<string, string>, gitignore: string)
   }
   fs.writeFileSync(path.join(dir, ".gitignore"), gitignore);
   gitIn(dir, ["init", "-q", "-b", "main"]);
+  gitIn(dir, ["config", "user.email", "fixture@example.invalid"]);
+  gitIn(dir, ["config", "user.name", "pat-a-mat test"]);
   gitIn(dir, ["add", "-A"]);
   gitIn(dir, ["commit", "-qm", "seed"]);
   return dir;
@@ -375,13 +377,13 @@ test("two Subagents editing the same tracked file: the second gets a Conflict, t
           toolCalls: [
             {
               name: "propose_subagent",
-              arguments: {
+              arguments: { subagents: [{
                 workflow: "one-shot",
                 brief:
                   "Resolve the Integration Conflict on shared.txt. The Sandbox as it stands holds `one`. " +
                   "The Subagent's version is `two`. Write both lines into shared.txt.",
                 tier: "integration",
-              },
+              }] },
             },
           ],
         },
@@ -523,7 +525,7 @@ test("orchestratorWrites: the orchestrator writes in its own Overlay, no child s
         // The child must not see orch.txt: it is not in the Sandbox yet.
         {
           toolCalls: [
-            { name: "propose_subagent", arguments: { workflow: "one-shot", brief: "Write child.txt." } },
+            { name: "propose_subagent", arguments: { subagents: [{ workflow: "one-shot", brief: "Write child.txt." }] } },
           ],
         },
         // Its own write is still there after the child integrated its own work.
@@ -651,7 +653,7 @@ test("orchestratorWrites: a Conflict on the orchestrator's own Checkpoint fails 
         // The orchestrator writes shared.txt into its OWN Overlay.
         { toolCalls: [{ name: "write_file", arguments: { path: "shared.txt", content: "from the orchestrator\n" } }] },
         // A Subagent then changes the same path and integrates it.
-        { toolCalls: [{ name: "propose_subagent", arguments: { workflow: "one-shot", brief: "Write shared.txt yourself." } }] },
+        { toolCalls: [{ name: "propose_subagent", arguments: { subagents: [{ workflow: "one-shot", brief: "Write shared.txt yourself." }] } }] },
         {
           toolCalls: [
             {

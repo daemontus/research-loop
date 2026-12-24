@@ -44,10 +44,13 @@ import {
 } from "../src/sessions/limits.ts";
 import { Factory } from "../src/sessions/manager.ts";
 import { DEFAULT_SESSION_LIMITS, type Session, type SessionLimits } from "../src/schema.ts";
-import type { PhaseRequest, WorkflowEngineHost } from "../src/workflows/engine.ts";
+import type { PhaseRequest, ReviewRejectionBlock, WorkflowEngineHost } from "../src/workflows/engine.ts";
 import { runWorkflow } from "../src/workflows/engine.ts";
+import { EPIC_ISSUE_DEFINITION } from "../src/workflows/epic-issue.ts";
 import { MULTI_TASK_DEFINITION } from "../src/workflows/multi-task.ts";
 import { ONE_SHOT_DEFINITION } from "../src/workflows/one-shot.ts";
+import { PLANNED_ONE_SHOT_DEFINITION } from "../src/workflows/planned-one-shot.ts";
+import { PLANNER_DEFINITION } from "../src/workflows/planner.ts";
 import type { WorkflowDefinition } from "../src/workflows/types.ts";
 import { removeTestHome, waitFor } from "./helpers/daemon.ts";
 import { readTrace } from "./helpers/session.ts";
@@ -67,7 +70,7 @@ test("resolveSessionLimits: omitted fields take the daemon's defaults, null is u
     maxDepth: 6,
     maxConcurrentActiveAgents: 16,
     maxTotalSpawned: null,
-    maxReviewRejections: null,
+    maxReviewRejections: 5,
   });
 
   assert.deepEqual(resolveSessionLimits({}), { ok: true, limits: { ...DEFAULT_SESSION_LIMITS } });
@@ -238,11 +241,11 @@ function oneShotHost(options: {
 }): {
   host: WorkflowEngineHost<unknown>;
   phases: PhaseRequest[];
-  blocks: Array<{ rejections: number; limit: number; tool: string }>;
+  blocks: ReviewRejectionBlock[];
   effects: string[];
 } {
   const phases: PhaseRequest[] = [];
-  const blocks: Array<{ rejections: number; limit: number; tool: string }> = [];
+  const blocks: ReviewRejectionBlock[] = [];
   const effects: string[] = [];
   const limits: SessionLimits = { ...DEFAULT_SESSION_LIMITS, ...options.limits };
   const host: WorkflowEngineHost<unknown> = {
@@ -277,7 +280,9 @@ function oneShotHost(options: {
         effects.push(`deleteNotes ${name}`);
       },
       installSkill: async () => ({ ok: true, name: "s", description: "d" }),
+      runningSubagents: () => [],
       savePlan: async () => {},
+      issue: null,
       saveIssueSet: async () => {},
       epic: { graph: () => null, validateStart: () => null, bindingOf: () => null },
       skillLookup: () => ({ library: null, inSession: false }),
@@ -327,8 +332,8 @@ test("the engine counts a run's review rejections against maxReviewRejections: t
   const result = await runWorkflow(ONE_SHOT_DEFINITION as WorkflowDefinition<unknown>, capped.host);
   assert.equal(result.outcome, "completed", "the run goes on after the block: the Operator resumes it");
   assert.deepEqual(capped.blocks, [
-    { rejections: 2, limit: 2, tool: "request_result_changes" },
-    { rejections: 3, limit: 2, tool: "request_result_changes" },
+    { item: "the work", rejections: 2, total: 2, limit: 2, tool: "request_result_changes" },
+    { item: "the work", rejections: 3, total: 3, limit: 2, tool: "request_result_changes" },
   ]);
   // Every rejection past the limit blocks again (the Operator's resume does
   // not reset the count).
@@ -343,10 +348,10 @@ test("the engine counts a run's review rejections against maxReviewRejections: t
   const unlimited = oneShotHost({ handoffs: oneShotRejectHandoffs(3), limits: { maxReviewRejections: null } });
   await runWorkflow(ONE_SHOT_DEFINITION as WorkflowDefinition<unknown>, unlimited.host);
   assert.deepEqual(unlimited.blocks, []);
-  // The default (no limit named) is unlimited too.
-  const byDefault = oneShotHost({ handoffs: oneShotRejectHandoffs(3) });
+  // The default (no limit named) asks the Operator at the fifth.
+  const byDefault = oneShotHost({ handoffs: oneShotRejectHandoffs(5) });
   await runWorkflow(ONE_SHOT_DEFINITION as WorkflowDefinition<unknown>, byDefault.host);
-  assert.deepEqual(byDefault.blocks, []);
+  assert.deepEqual(byDefault.blocks.map((block) => block.rejections), [5]);
 });
 
 test("a Subagent's run fails at the review-rejection cap instead of blocking the Session, and nothing of that rejection is carried on", async () => {
@@ -374,34 +379,40 @@ test("a Subagent's run fails at the review-rejection cap instead of blocking the
   assert.equal(ok.outcome, "completed");
 });
 
-test("a Session that sets maxReviewRejections is capped by the engine, not by the Workflow's own 25-round guard", async () => {
-  // 26 rejections would trip the one-shot Workflow's own guard; with a Session
-  // limit of 30 the run is the engine's to cap, so it goes on.
-  const many = oneShotHost({ handoffs: oneShotRejectHandoffs(26), limits: { maxReviewRejections: 30 } });
-  const result = await runWorkflow(ONE_SHOT_DEFINITION as WorkflowDefinition<unknown>, many.host);
-  assert.equal(result.outcome, "completed");
-  assert.equal(many.blocks.length, 0, "26 rejections are under a limit of 30");
-  // Without a Session limit the Workflow's own guard still fires at 26.
-  const guarded = oneShotHost({ handoffs: oneShotRejectHandoffs(26) });
-  await assert.rejects(
-    () => runWorkflow(ONE_SHOT_DEFINITION as WorkflowDefinition<unknown>, guarded.host),
-    /the reviewer asked for changes 25 times; the Session is giving up/,
-  );
+test("the engine's limit is the only one: a Workflow has no round guard of its own", async () => {
+  for (const maxReviewRejections of [30, null]) {
+    const many = oneShotHost({ handoffs: oneShotRejectHandoffs(26), limits: { maxReviewRejections } });
+    const result = await runWorkflow(ONE_SHOT_DEFINITION as WorkflowDefinition<unknown>, many.host);
+    assert.equal(result.outcome, "completed");
+    assert.equal(many.blocks.length, 0);
+  }
 });
 
-test("a Session's review-rejection control tool is marked, and a non-rejection reviewer tool is not", () => {
-  const rejections = ONE_SHOT_DEFINITION.controlTools.filter((tool) => tool.reviewRejection === true);
-  assert.deepEqual(rejections.map((tool) => tool.name), ["request_result_changes"]);
-  assert.equal(
-    ONE_SHOT_DEFINITION.controlTools.some((tool) => tool.name === "reject_skill_install" && tool.reviewRejection === true),
-    false,
-    "rejecting a skill install is not a review rejection",
-  );
-  // The multi-task Workflow shares the one-shot reviewer's tools.
-  assert.deepEqual(
-    MULTI_TASK_DEFINITION.controlTools.filter((tool) => tool.reviewRejection === true).map((tool) => tool.name),
-    ["request_result_changes"],
-  );
+test("every tool that turns down reviewed work is marked, and asks for at least one change when it asks for changes", () => {
+  const rejecting = new Set<string>();
+  for (const workflow of [
+    ONE_SHOT_DEFINITION,
+    PLANNED_ONE_SHOT_DEFINITION,
+    PLANNER_DEFINITION,
+    EPIC_ISSUE_DEFINITION,
+    MULTI_TASK_DEFINITION,
+  ]) {
+    for (const tool of workflow.controlTools) {
+      assert.equal(tool.reviewRejection === true, /^(request_.*_changes|reject_.*)$/.test(tool.name), tool.name);
+      if (tool.reviewRejection !== true) continue;
+      rejecting.add(tool.name);
+      const required = (tool.parameters.properties as Record<string, { minItems?: number }>).required;
+      if (tool.name.startsWith("request_")) assert.equal(required?.minItems, 1, `${workflow.name}: ${tool.name}`);
+    }
+  }
+  assert.deepEqual([...rejecting].sort(), [
+    "reject_amendment",
+    "reject_skill_install",
+    "request_issue_changes",
+    "request_plan_changes",
+    "request_result_changes",
+    "request_task_changes",
+  ]);
 });
 
 // ---------------------------------------------------------------------------
@@ -580,7 +591,7 @@ test("a launch's limits and token budget are validated before anything exists, a
     maxDepth: null,
     maxConcurrentActiveAgents: 2,
     maxTotalSpawned: 4,
-    maxReviewRejections: null,
+    maxReviewRejections: 5,
   });
   assert.equal(chosen.tokenBudget, 5000);
 });
@@ -592,11 +603,11 @@ test("maxDepth: a Subagent's own Subagent is refused at depth 1 with an actionab
   const nestedScript = (withGrandchild: boolean): unknown =>
     scriptOf({
       orchestrator: [
-        { tool: "propose_subagent", args: { workflow: "multi-task", brief: "the child" } },
+        { tool: "propose_subagent", args: { subagents: [{ workflow: "multi-task", brief: "the child" }] } },
         { tool: "submit_result", args: { summary: "root done", report: "the child did it" } },
       ],
       "sa-1.orchestrator": [
-        { tool: "propose_subagent", args: { workflow: "one-shot", brief: "the grandchild" } },
+        { tool: "propose_subagent", args: { subagents: [{ workflow: "one-shot", brief: "the grandchild" }] } },
         { tool: "submit_result", args: { summary: "child done", report: "the grandchild did it" } },
       ],
       "sa-1.reviewer": [{ tool: "accept_result", args: { feedback: "child accepted" } }],
@@ -660,8 +671,8 @@ test("maxDepth: a Subagent's own Subagent is refused at depth 1 with an actionab
 test("maxTotalSpawned: a proposal past the total is refused and nothing is created; unlimited (the default) allows it", async (t) => {
   const twoChildren = scriptOf({
     orchestrator: [
-      { tool: "propose_subagent", args: { workflow: "one-shot", brief: "first" } },
-      { tool: "propose_subagent", args: { workflow: "one-shot", brief: "second" } },
+      { tool: "propose_subagent", args: { subagents: [{ workflow: "one-shot", brief: "first" }] } },
+      { tool: "propose_subagent", args: { subagents: [{ workflow: "one-shot", brief: "second" }] } },
       { tool: "submit_result", args: { summary: "done", report: "one child did it" } },
     ],
     "sa-1.worker": [{ tool: "submit_result", args: { summary: "a done", report: "a" } }],
@@ -697,8 +708,8 @@ test("maxTotalSpawned: a proposal past the total is refused and nothing is creat
     "pat-a-mat-limits-total-open-",
     scriptOf({
       orchestrator: [
-        { tool: "propose_subagent", args: { workflow: "one-shot", brief: "first" } },
-        { tool: "propose_subagent", args: { workflow: "one-shot", brief: "second" } },
+        { tool: "propose_subagent", args: { subagents: [{ workflow: "one-shot", brief: "first" }] } },
+        { tool: "propose_subagent", args: { subagents: [{ workflow: "one-shot", brief: "second" }] } },
         { tool: "submit_result", args: { summary: "done", report: "two children did it" } },
       ],
       "sa-1.worker": [{ tool: "submit_result", args: { summary: "a done", report: "a" } }],
@@ -743,7 +754,7 @@ test("maxConcurrentActiveAgents: a batch bigger than the limit is refused with a
         ...(twoChildren
           ? [{ tool: "submit_result" as const, args: { summary: "both", report: "both done" } }]
           : [
-              { tool: "propose_subagent" as const, args: { workflow: "one-shot", brief: "just one" } },
+              { tool: "propose_subagent" as const, args: { subagents: [{ workflow: "one-shot", brief: "just one" }] } },
               { tool: "submit_result" as const, args: { summary: "one", report: "one done" } },
             ]),
       ],
@@ -809,8 +820,8 @@ test("the limits are persisted on the Session and enforced again after a daemon 
     "pat-a-mat-limits-recovery-",
     scriptOf({
       orchestrator: [
-        { tool: "propose_subagent", args: { workflow: "one-shot", brief: "first" } },
-        { tool: "propose_subagent", args: { workflow: "one-shot", brief: "second" } },
+        { tool: "propose_subagent", args: { subagents: [{ workflow: "one-shot", brief: "first" }] } },
+        { tool: "propose_subagent", args: { subagents: [{ workflow: "one-shot", brief: "second" }] } },
         { tool: "submit_result", args: { summary: "done", report: "one child did it" } },
       ],
       "sa-1.worker": [{ tool: "submit_result", args: { summary: "a done", report: "a" } }],
@@ -1166,7 +1177,7 @@ test("a Subagent's run that reaches the review-rejection limit fails, and its pa
   const fix = fixture(t, "pat-a-mat-review-limit-child-", {
     agents: {
       orchestrator: [
-        { toolCalls: [{ name: "propose_subagent", arguments: { workflow: "one-shot", brief: "the child" } }] },
+        { toolCalls: [{ name: "propose_subagent", arguments: { subagents: [{ workflow: "one-shot", brief: "the child" }] } }] },
         { toolCalls: [{ name: "submit_result", arguments: { summary: "done", report: "the child failed" } }] },
       ],
       "sa-1.worker": [{ toolCalls: [{ name: "submit_result", arguments: { summary: "s", report: "r" } }] }],

@@ -8,10 +8,9 @@
  * reads the view for the host-side `grep` fallback), needs `CAP_SYS_ADMIN` in
  * every Container and a root entrypoint. A host FUSE mount keeps the view a
  * host directory the daemon can read, and `fuse-overlayfs` supports far more
- * than the kernel's 500-Layer limit. `scripts/v2/check-macos-overlay.sh` is
- * the human's check inside a macOS Podman VM; on a VM without `/dev/fuse` or
- * `fuse-overlayfs` the kernel-in-Container alternative is the tested fallback
- * (see `docs/v2/sandbox-store.md`).
+ * than the kernel's 500-Layer limit. There is no second mechanism: a host that
+ * cannot mount these views (macOS, or a Linux without fuse-overlayfs) cannot
+ * run Sessions.
  *
  * `fuse-overlayfs` daemonises: the command returns once the view is mounted
  * and the FUSE process exits again after its mount is unmounted. Mount points
@@ -90,9 +89,11 @@ export function fuseMechanism(): { ok: boolean; reason: string | null } {
     mechanism = {
       ok: false,
       reason:
-        `the host has no ${missing.join(" or ")}; Overlay views need fuse-overlayfs and fusermount3 ` +
-        "(on a macOS Podman VM without them, the kernel-in-Container fallback is the tested mechanism: " +
-        "see docs/v2/sandbox-store.md and scripts/v2/check-macos-overlay.sh)",
+        process.platform === "linux"
+          ? `the host has no ${missing.join(" or ")}; Overlay views need fuse-overlayfs and fusermount3 ` +
+            "(Debian and Ubuntu: `sudo apt-get install fuse-overlayfs fuse3`)"
+          : `Overlay views need Linux, and this is ${process.platform === "darwin" ? "macOS" : process.platform}: run the ` +
+            "Factory on a Linux host or inside a Linux virtual machine (a Podman machine alone is not enough)",
     };
     return mechanism;
   }
@@ -189,6 +190,24 @@ export function removeTree(dir: string): void {
       "io_error",
       `could not remove ${dir}: ${error instanceof Error ? error.message : String(error)}`,
     );
+  }
+}
+
+/**
+ * Rename an entry out of a directory that is about to be thrown away. A
+ * read-only directory can neither lose an entry nor change its parent, so both
+ * are made writable when the plain rename is refused.
+ */
+export function moveEntry(from: string, to: string): void {
+  try {
+    fs.renameSync(from, to);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EACCES") throw error;
+    fs.chmodSync(path.dirname(from), 0o700);
+    const stats = fs.lstatSync(from);
+    if (stats.isDirectory()) fs.chmodSync(from, 0o700);
+    fs.renameSync(from, to);
+    if (stats.isDirectory()) fs.chmodSync(to, stats.mode & 0o7777);
   }
 }
 

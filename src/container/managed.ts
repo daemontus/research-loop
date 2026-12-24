@@ -97,7 +97,7 @@ export class ManagedContainer implements Container {
 
   /**
    * True while a Container for this Agent is up (ticket 12): its main process
-   * `sleep infinity` runs and tool calls execute in it. False when there is
+   * runs and tool calls execute in it. False when there is
    * none — never started, stopped after the idle grace period, or removed.
    */
   get hasContainer(): boolean {

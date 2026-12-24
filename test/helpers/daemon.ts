@@ -311,6 +311,9 @@ export async function completeSetup(daemon: { url: string; token: string }): Pro
   }
 }
 
+/** Thrown by a `waitFor` probe that knows waiting longer cannot help. */
+export class GiveUp extends Error {}
+
 /**
  * Poll `probe` until it returns something other than null; fail loudly on
  * timeout. Every poll is one cheap call (an HTTP request, a file read, a
@@ -337,6 +340,7 @@ export async function waitFor<T>(
       if (value !== null) return value;
       lastError = null;
     } catch (error) {
+      if (error instanceof GiveUp) throw error;
       lastError = error;
     }
     if (Date.now() > deadline) {

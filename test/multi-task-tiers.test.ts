@@ -39,24 +39,24 @@ test("a Tier selection uses that Tier's bindings, and a child without a Tier inh
       orchestrator: [
         {
           toolCalls: [
-            { name: "propose_subagent", arguments: { workflow: "one-shot", brief: "The Tier child", tier: "cheap" } },
+            { name: "propose_subagent", arguments: { subagents: [{ workflow: "one-shot", brief: "The Tier child", tier: "cheap" }] } },
           ],
         },
         {
           toolCalls: [
-            { name: "propose_subagent", arguments: { workflow: "one-shot", brief: "The inheriting child" } },
+            { name: "propose_subagent", arguments: { subagents: [{ workflow: "one-shot", brief: "The inheriting child" }] } },
           ],
         },
         // Unknown Tier: a Correction and nothing else.
         {
           toolCalls: [
-            { name: "propose_subagent", arguments: { workflow: "one-shot", brief: "No such Tier", tier: "gold" } },
+            { name: "propose_subagent", arguments: { subagents: [{ workflow: "one-shot", brief: "No such Tier", tier: "gold" }] } },
           ],
         },
         // The Tier binds a definition of the wrong Role: a Correction too.
         {
           toolCalls: [
-            { name: "propose_subagent", arguments: { workflow: "one-shot", brief: "Wrong Role", tier: "wrongrole" } },
+            { name: "propose_subagent", arguments: { subagents: [{ workflow: "one-shot", brief: "Wrong Role", tier: "wrongrole" }] } },
           ],
         },
         {
@@ -180,7 +180,7 @@ test("a Tier selection uses that Tier's bindings, and a child without a Tier inh
     ["worker=worker[faux/m1]", "reviewer=strict-reviewer[faux/m1]"],
   );
   const inheritedWorker = await transcriptOf(daemon, session.id, "sa-2.worker");
-  assert.match(textOf(inheritedWorker[0] as TranscriptEntry), /You are the worker Agent of a one-shot Session/);
+  assert.match(textOf(inheritedWorker[0] as TranscriptEntry), /You are the worker Agent of a Session/);
   const inheritedReviewer = await transcriptOf(daemon, session.id, "sa-2.reviewer");
   assert.match(textOf(inheritedReviewer[0] as TranscriptEntry), new RegExp(STRICT_REVIEWER));
 

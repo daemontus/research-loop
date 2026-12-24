@@ -11,7 +11,7 @@
  *
  * The unit runs the daemon in the foreground (`Type=simple`): systemd is the
  * one that keeps it running, restarts it when it fails and stops it on logout
- * (`WantedBy=default.target`). `Restart=on-failure` with a 5 s delay means a
+ * unless the user lingers (`loginctl enable-linger`, `WantedBy=default.target`). `Restart=on-failure` with a 5 s delay means a
  * clean shutdown (`SIGTERM`, exit 0) is not restarted but a crash is.
  *
  * `Environment=PAT_A_MAT_HOME=<data dir>` pins the data directory the service
