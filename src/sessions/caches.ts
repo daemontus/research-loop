@@ -1,36 +1,42 @@
 /**
- * Cache paths (ticket 08): an Environment declares the paths inside the
- * Sandbox that hold build output, and the Factory mounts a **per-Agent cache
- * Overlay** over each one, over a **shared cache for the Session**.
+ * Cache paths: an Environment declares the paths inside the Sandbox that hold
+ * build output, and the Factory mounts a **per-Agent cache Overlay** over each
+ * one. What an Agent writes there is its own: no other Agent sees it, and
+ * nothing of it is ever part of the Sandbox (the directories live outside the
+ * Sandbox store, and the mount point is a derived path the store leaves out).
  *
- * For every Cache path `c<i>` the Session has one shared cache directory
- * (`<home>/sessions/<id>/caches/shared/c<i>`, the Overlay's lower layer) and
- * every Agent of the Session gets its own fuse-overlayfs view over it
- * (`.../caches/agents/<slot>/c<i>/{upper,work,view}`) mounted at the Cache path
- * inside its Container. So:
+ * ## Generations
  *
- * - what an Agent writes is visible to that Agent for as long as it runs (the
- *   upper directory persists across its tool calls and rounds);
- * - no other Agent sees it (each has its own upper), and the shared cache is
- *   never written through the view (a write copies up);
- * - nothing written there is ever part of the Sandbox: the cache directories
- *   live outside the Sandbox store, and the mount point's directory inside the
- *   Sandbox view is a derived path the store leaves out of its changes,
- *   Checkpoints, flatten and export;
- * - the Agent's cache is discarded when the Agent finishes (and on Session
- *   abort, failure and recovery), and the shared cache with the Session.
+ * When an Agent's work is accepted and integrated, its cache becomes a new
+ * **generation**: its upper directories are moved to `shared/gen-<n>/` and
+ * later Agents start on top of them. A generation is the exact list of lower
+ * directories one accepted Agent saw, so a cache is never mixed from two
+ * Agents, and a directory never changes once it is a lower one.
  *
- * The views are ordinary `fuse-overlayfs` mounts under the data directory, so
- * the Factory's orphan sweep (`src/sandbox/orphans.ts`) finds a crash's
- * leftovers the same way it finds an Overlay view's.
+ * Build tools trust mtimes: output newer than its sources counts as fresh. So
+ * a generation is only used where that holds. It carries the stack it was
+ * promoted with, and is used only for a view whose stack **starts with** that
+ * stack. The Layers above were then written later, or, when they were made
+ * beside it, were given fresh mtimes as they were integrated (`freshTimes`).
+ * For the same reason an Agent whose view moves on to another stack loses what
+ * it built itself (`showStack`).
+ *
+ * Generations are per image, because output of another toolchain is of no use.
+ *
+ * The layout under `<data dir>/sessions/<id>/caches/`: `shared/c<i>` (an empty
+ * lowest directory per Cache path), `shared/gen-<n>/c<i>`,
+ * `shared/generations.json`, and `agents/<slot>/c<i>/{upper,work,view}`. All of
+ * it goes with the Session; the Agents' directories also at every start.
  */
 import fs from "node:fs";
 import path from "node:path";
 
 import type { CacheMount } from "../container/types.ts";
 import { sandboxRelativeCachePath } from "../environments/service.ts";
+import { errorMessage } from "../errors.ts";
 import type { Environment } from "../schema.ts";
 import { mountView, removeTree, unmountView } from "../sandbox/fuse.ts";
+import { offload } from "../sandbox/offload.ts";
 
 /** The Cache paths of an Environment as the Sandbox store names them: relative to the Sandbox root. */
 export function derivedPathsOf(environment: Environment): string[] {
@@ -76,16 +82,45 @@ export interface SessionCachesOptions {
   log?: (line: string) => void;
 }
 
+/** A generation deeper than this is merged into one directory per Cache path. */
+export const MAX_GENERATION_DEPTH = 10;
+
+/** One promoted cache: what an accepted Agent saw at each of its Cache paths. */
+interface Generation {
+  id: number;
+  /** The Sandbox stack (bottom first) right after the Agent's work was integrated. */
+  stack: string[];
+  /** Per Cache path, the directories above `shared/c<i>`, bottom first, relative to the caches' root. */
+  layers: Record<string, string[]>;
+}
+
+/** What one Agent's views are mounted on. */
+interface OpenAgent {
+  image: string;
+  cachePaths: string[];
+  /** The stack its Sandbox view shows; null until it has one. */
+  stack: readonly string[] | null;
+  layers: Record<string, string[]>;
+}
+
+function startsWith(stack: readonly string[], prefix: readonly string[]): boolean {
+  return prefix.length <= stack.length && prefix.every((id, index) => stack[index] === id);
+}
+
 /** The Cache path Overlays of one Session. */
 export class SessionCaches {
   readonly root: string;
   readonly cachePaths: readonly string[];
   #log: (line: string) => void;
+  #agents = new Map<string, OpenAgent>();
+  /** The newest generation of each image. */
+  #generations: Record<string, Generation>;
 
   constructor(options: SessionCachesOptions) {
     this.root = sessionCachesRoot(options.home, options.sessionId);
     this.cachePaths = [...options.cachePaths];
     this.#log = options.log ?? (() => {});
+    this.#generations = this.#readGenerations();
   }
 
   /** True when the Session's Environment declares no Cache path. */
@@ -93,7 +128,7 @@ export class SessionCaches {
     return this.cachePaths.length === 0;
   }
 
-  /** The Session's shared cache directory for one Cache path (the Overlay's lower layer). */
+  /** The lowest directory of one Cache path: every Agent's view has it. */
   sharedDir(index: number): string {
     return path.join(this.root, "shared", `c${index}`);
   }
@@ -104,36 +139,184 @@ export class SessionCaches {
   }
 
   /**
-   * Mount one Agent's cache views and return the mounts for its Container. The
-   * Agent's own upper starts empty every time it is opened here: an Agent's
-   * cache never survives the Agent that wrote it.
+   * Mount one Agent's cache views and return the mounts for its Container. Its
+   * own upper starts empty; below it is the newest generation of its image
+   * that suits `stack`, the stack of the Agent's Sandbox view (null when it
+   * has no view yet: `showStack` follows).
    */
-  openAgent(slot: string, only: readonly string[] = this.cachePaths): AgentCaches {
-    const mounts: CacheMount[] = [];
-    const views: string[] = [];
-    for (let index = 0; index < this.cachePaths.length; index += 1) {
-      const cachePath = this.cachePaths[index] as string;
-      // A Slot's Agent only mounts the Cache paths of its own Environment: the
-      // Session's caches are the union of its Slots' Environments (ticket 18).
-      if (!only.includes(cachePath)) continue;
+  openAgent(
+    slot: string,
+    only: readonly string[] = this.cachePaths,
+    options: { image?: string; stack?: readonly string[] | null } = {},
+  ): AgentCaches {
+    const image = options.image ?? "";
+    const stack = options.stack ?? null;
+    // A Slot's Agent only mounts the Cache paths of its own Environment: the
+    // Session's caches are the union of its Slots' Environments.
+    const cachePaths = this.cachePaths.filter((cachePath) => only.includes(cachePath));
+    const agent: OpenAgent = { image, cachePaths, stack, layers: this.#layersFor(image, stack) };
+    this.#agents.set(slot, agent);
+    const mounts = this.#mount(slot, agent);
+    if (mounts.length > 0) {
+      this.#log(`cache: ${slot} mounted ${mounts.length} Cache path view(s) (${cachePaths.join(", ")})`);
+    }
+    return { slot, mounts, views: mounts.map((mount) => mount.host) };
+  }
+
+  /**
+   * An Agent's `/sandbox` now shows `stack`; its Container must not be running.
+   * Its own output is kept only where build tools can still trust it: the same
+   * stack, or, with `grows`, one that extends it with later work. Otherwise it
+   * starts again from the newest generation that suits the stack.
+   */
+  showStack(slot: string, stack: readonly string[], options: { grows?: boolean } = {}): void {
+    const agent = this.#agents.get(slot);
+    if (agent === undefined || agent.cachePaths.length === 0) return;
+    const before = agent.stack;
+    agent.stack = [...stack];
+    if (
+      before !== null &&
+      startsWith(stack, before) &&
+      (stack.length === before.length || options.grows === true)
+    ) {
+      return;
+    }
+    const layers = this.#layersFor(agent.image, stack);
+    const untouched = agent.cachePaths.every((cachePath) => this.#isUpperEmpty(slot, cachePath));
+    if (untouched && JSON.stringify(layers) === JSON.stringify(agent.layers)) return;
+    agent.layers = layers;
+    for (const cachePath of agent.cachePaths) {
+      const dir = this.agentDir(slot, this.cachePaths.indexOf(cachePath));
+      unmountView(path.join(dir, "view"));
+      removeTree(path.join(dir, "upper"));
+    }
+    this.#mount(slot, agent);
+  }
+
+  /**
+   * Make an Agent's cache the newest generation of its image: its work was
+   * integrated, and `stack` is the Sandbox's stack with it. The Agent's
+   * Container must be gone. It keeps an empty upper over what it just gave.
+   */
+  async promote(slot: string, stack: readonly string[]): Promise<void> {
+    const agent = this.#agents.get(slot);
+    if (agent === undefined || agent.cachePaths.length === 0) return;
+    if (agent.cachePaths.every((cachePath) => this.#isUpperEmpty(slot, cachePath))) return;
+    const id = 1 + Math.max(0, ...this.#existingGenerations());
+    const layers: Record<string, string[]> = {};
+    for (const cachePath of agent.cachePaths) {
+      const index = this.cachePaths.indexOf(cachePath);
+      const dir = this.agentDir(slot, index);
+      const below = agent.layers[cachePath] ?? [];
+      unmountView(path.join(dir, "view"));
+      if (this.#isUpperEmpty(slot, cachePath)) {
+        layers[cachePath] = below;
+        continue;
+      }
+      const relative = path.join("shared", `gen-${id}`, `c${index}`);
+      fs.mkdirSync(path.dirname(path.join(this.root, relative)), { recursive: true, mode: 0o700 });
+      fs.renameSync(path.join(dir, "upper"), path.join(this.root, relative));
+      layers[cachePath] = [...below, relative];
+    }
+    const generation: Generation = { id, stack: [...stack], layers };
+    this.#generations[agent.image] = generation;
+    this.#writeGenerations();
+    agent.layers = layers;
+    agent.stack = [...stack];
+    this.#mount(slot, agent);
+    this.#log(`cache: ${slot}'s Cache paths are now shared with later Agents (generation ${id})`);
+    if (Object.values(layers).some((dirs) => dirs.length > MAX_GENERATION_DEPTH)) await this.#merge(agent.image, generation);
+  }
+
+  /** Copy a deep generation into one directory per Cache path. The old directories may be mounted, so they stay. */
+  async #merge(image: string, generation: Generation): Promise<void> {
+    const layers: Record<string, string[]> = {};
+    try {
+      for (const [cachePath, dirs] of Object.entries(generation.layers)) {
+        const index = this.cachePaths.indexOf(cachePath);
+        const relative = path.join("shared", `gen-${generation.id}`, `merged-c${index}`);
+        await offload("mergeTrees", [
+          [this.sharedDir(index), ...dirs.map((dir) => path.join(this.root, dir))],
+          path.join(this.root, "shared", `gen-${generation.id}`, `tmp-c${index}`),
+          path.join(this.root, relative),
+        ]);
+        layers[cachePath] = [relative];
+      }
+    } catch (error) {
+      this.#log(`cache: generation ${generation.id} could not be merged and stays as it is: ${errorMessage(error)}`);
+      return;
+    }
+    if (this.#generations[image] !== generation) return;
+    this.#generations[image] = { ...generation, layers };
+    this.#writeGenerations();
+  }
+
+  #mount(slot: string, agent: OpenAgent): CacheMount[] {
+    return agent.cachePaths.map((cachePath) => {
+      const index = this.cachePaths.indexOf(cachePath);
       const shared = this.sharedDir(index);
       fs.mkdirSync(shared, { recursive: true, mode: 0o700 });
       const dir = this.agentDir(slot, index);
-      const upper = path.join(dir, "upper");
-      const work = path.join(dir, "work");
       const view = path.join(dir, "view");
-      mountView([shared], upper, work, view);
-      mounts.push({ container: cachePath, host: view, path: sandboxRelativeCachePath(cachePath) });
-      views.push(view);
+      const below = (agent.layers[cachePath] ?? []).map((relative) => path.join(this.root, relative));
+      mountView([shared, ...below], path.join(dir, "upper"), path.join(dir, "work"), view);
+      return { container: cachePath, host: view, path: sandboxRelativeCachePath(cachePath) };
+    });
+  }
+
+  #isUpperEmpty(slot: string, cachePath: string): boolean {
+    try {
+      return fs.readdirSync(path.join(this.agentDir(slot, this.cachePaths.indexOf(cachePath)), "upper")).length === 0;
+    } catch {
+      return true;
     }
-    if (mounts.length > 0) {
-      this.#log(`cache: ${slot} mounted ${mounts.length} Cache path view(s) (${this.cachePaths.join(", ")})`);
+  }
+
+  #layersFor(image: string, stack: readonly string[] | null): Record<string, string[]> {
+    const generation = this.#generations[image];
+    if (generation === undefined || stack === null || !startsWith(stack, generation.stack)) return {};
+    return generation.layers;
+  }
+
+  #generationsFile(): string {
+    return path.join(this.root, "shared", "generations.json");
+  }
+
+  #existingGenerations(): number[] {
+    try {
+      return fs
+        .readdirSync(path.join(this.root, "shared"))
+        .map((name) => Number(/^gen-(\d+)$/.exec(name)?.[1] ?? 0));
+    } catch {
+      return [];
     }
-    return { slot, mounts, views };
+  }
+
+  /** The generations a previous run left; a generation with a missing directory is not used. */
+  #readGenerations(): Record<string, Generation> {
+    try {
+      const read = JSON.parse(fs.readFileSync(this.#generationsFile(), "utf8")) as Record<string, Generation>;
+      return Object.fromEntries(
+        Object.entries(read).filter(([, generation]) =>
+          Object.values(generation.layers)
+            .flat()
+            .every((dir) => fs.existsSync(path.join(this.root, dir))),
+        ),
+      );
+    } catch {
+      return {};
+    }
+  }
+
+  #writeGenerations(): void {
+    const file = this.#generationsFile();
+    fs.writeFileSync(`${file}.tmp`, JSON.stringify(this.#generations), { mode: 0o600 });
+    fs.renameSync(`${file}.tmp`, file);
   }
 
   /** Unmount an Agent's cache views and delete its upper, work and view directories. */
   discardAgent(slot: string): void {
+    this.#agents.delete(slot);
     const root = path.join(this.root, "agents", slot);
     for (let index = 0; index < this.cachePaths.length; index += 1) {
       const view = path.join(this.agentDir(slot, index), "view");
@@ -152,6 +335,7 @@ export class SessionCaches {
 
   /** Forget every Agent's cache directory: nothing of a previous run survives. */
   discardAgents(): void {
+    this.#agents.clear();
     const agents = path.join(this.root, "agents");
     try {
       for (const slot of fs.readdirSync(agents)) {
@@ -173,6 +357,7 @@ export class SessionCaches {
   /** Remove every cache directory of the Session, the shared caches included. */
   removeAll(): void {
     this.discardAgents();
+    this.#generations = {};
     removeTree(this.root);
   }
 }

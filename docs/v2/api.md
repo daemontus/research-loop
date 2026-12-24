@@ -430,7 +430,7 @@ know about it. The shapes below are the typebox schemas in `src/schema.ts`.
 | `name` | string | display name |
 | `description` | string | the **agent-facing description**, injected into every Agent's system prompt |
 | `dockerfile` | string | the Dockerfile's text; the file under the data directory is the source of truth |
-| `cachePaths` | string[] | **Cache paths**: paths inside `/sandbox` whose writes go to a per-Agent cache Overlay and never enter the Sandbox |
+| `cachePaths` | string[] | **Cache paths**: paths inside `/sandbox` whose writes go to a per-Agent cache Overlay and never enter the Sandbox. After an Agent's work is integrated, later Agents of the Session with the same image start from its content |
 | `nestedPodman` | boolean | `true` gives Containers the non-privileged setup that makes nested rootless Podman work (off by default) |
 | `builtIn` | boolean | `true` for the built-in `default` Environment, which cannot be deleted |
 | `image` | string or null | the image reference of the last successful build |
@@ -997,7 +997,7 @@ Container:
 | `/scratch` | the Agent's own scratch space | survives |
 | `/notes` | the reviewer's persistent Notes | survives |
 | `/skills` | the Session's skills, read-only | survives |
-| Cache path views | each Agent's fuse-overlayfs view over the Session's cache, and its upper directory | survives: a Cache path's content is kept for as long as the Agent runs, and is discarded only when the Agent finishes |
+| Cache path views | each Agent's fuse-overlayfs view over the Session's cache, and its upper directory | survives: a Cache path's content is kept for as long as the Agent runs. When its work is integrated, later Agents of the Session start from it; otherwise it is discarded |
 | helpers, nested-Podman drop-in | read-only harness files | survive |
 
 The Container's own environment is rebuilt from the same clean spec (no host

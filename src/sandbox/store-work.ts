@@ -223,6 +223,21 @@ export const STORE_WORK = {
     return { entries, changes: detectChanges(tree, [], derived), manifest: manifestOf(tree) };
   },
 
+  /** Copy what a stack of directories (bottom first) shows into one plain tree. */
+  mergeTrees(trees: readonly string[], tmpDir: string, tree: string): void {
+    const view = path.join(tmpDir, "view");
+    try {
+      mountView(trees, path.join(tmpDir, "upper"), path.join(tmpDir, "work"), view);
+      try {
+        copyMergedView(view, tree);
+      } finally {
+        unmountView(view);
+      }
+    } finally {
+      removeTree(tmpDir);
+    }
+  },
+
   remove(dirs: readonly string[]): void {
     for (const dir of dirs) removeTree(dir);
   },
