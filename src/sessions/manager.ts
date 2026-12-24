@@ -67,7 +67,7 @@ import { NESTED_PODMAN_CONFIG, PodmanRuntime, containerName } from "../container
 import type { CacheMount, Container, ContainerRuntime, EnvironmentImage } from "../container/types.ts";
 import { prepareHarnessHelpers, nestedPodmanConfigFile, type HarnessHelpers } from "../environments/harness-helpers.ts";
 import { EnvironmentService } from "../environments/service.ts";
-import { isDerivedPath, measureDir } from "../sandbox/format.ts";
+import { measureDir } from "../sandbox/format.ts";
 import { SessionCaches, derivedPathsOf, ensureCacheMountPoints } from "./caches.ts";
 import { systemPromptFor } from "./environment-prompt.ts";
 import type {
@@ -97,6 +97,7 @@ import { removeTree, unmountViewsUnder } from "../sandbox/fuse.ts";
 import { cleanupOrphanViews } from "../sandbox/orphans.ts";
 import {
   createSandbox,
+  createSandboxAsync,
   openSandbox,
   sandboxStoreRoot,
   storeFilePath,
@@ -157,6 +158,7 @@ import {
   type Subagent,
   type Tier,
   type TierSlotBinding,
+  type SessionStorage,
   type StorageReport,
   type Tombstone,
   type TranscriptEntry,
@@ -288,7 +290,6 @@ import { INTEGRATION_TIER, MULTI_TASK_WORKFLOW } from "../workflows/multi-task.t
 import { parseIssueStarts } from "../workflows/epic-start.ts";
 import { buildEpic, epicIssueOf, parseEpicLabel } from "../epic/graph.ts";
 import { conflictEntries, renderConflictReport } from "../sandbox/conflicts.ts";
-import { ignoreRulesOfLayers } from "../sandbox/gitignore.ts";
 import type {
   EpicHost,
   SkillProposal,
@@ -1397,6 +1398,7 @@ export class Factory {
   #log: (line: string) => void;
   #running = new Map<string, RunningSession>();
   #closed = false;
+  #shutdown = new AbortController();
   #settings: SettingsService;
   #uploads: UploadStore;
   #environments: EnvironmentService;
@@ -1514,7 +1516,12 @@ export class Factory {
       onBelow: () => this.#pauseAllForDiskGuard(),
       log: this.#log,
     });
-    this.#storage = new StorageService({ home: this.#home, store: this.#store, log: this.#log });
+    this.#storage = new StorageService({
+      home: this.#home,
+      store: this.#store,
+      isOver: isTerminalStatus,
+      log: this.#log,
+    });
     this.#uploads = new UploadStore(this.#home);
     this.#environments =
       options.environments ??
@@ -1981,8 +1988,15 @@ export class Factory {
     return this.#diskGuardCap === null ? chosen : Math.min(chosen, this.#diskGuardCap);
   }
 
+  /** `GET /api/sessions/{id}/storage`: what one Session uses on disk. */
+  async sessionStorage(sessionId: string): Promise<SessionStorage> {
+    const row = this.#store.getSession(sessionId);
+    if (row === null) throw notFound(`no Session ${sessionId}`);
+    return await this.#storage.sessionStorage(row);
+  }
+
   /** `GET /api/storage`: free space, the guard, the data directory and every Session with its Layers. */
-  storageReport(): StorageReport {
+  async storageReport(): Promise<StorageReport> {
     let freeBytes = this.#diskGuard.freeBytes ?? 0;
     let totalBytes = this.#diskGuard.totalBytes ?? 0;
     try {
@@ -1991,7 +2005,7 @@ export class Factory {
     } catch (error) {
       this.#log(`storage: free space could not be read: ${errorMessage(error)}`);
     }
-    return this.#storage.report({
+    return await this.#storage.report({
       freeBytes,
       totalBytes,
       guard: {
@@ -2339,6 +2353,7 @@ export class Factory {
    * with no store (one that never got to run) is fine; nothing here throws.
    */
   #dropSandbox(sessionId: string): void {
+    this.#storage.forget(sessionId);
     const root = sandboxStoreRoot(this.#home, sessionId);
     try {
       if (fs.existsSync(storeFilePath(root))) {
@@ -2368,6 +2383,7 @@ export class Factory {
 
   /** Remove a Session's whole directory and report the bytes it freed. */
   #removeSessionDir(sessionId: string): number {
+    this.#storage.forget(sessionId);
     const dir = path.join(this.#home, "sessions", sessionId);
     let bytes = 0;
     try {
@@ -4200,21 +4216,7 @@ export class Factory {
    * Sandbox and no leftover upload behind.
    */
   async launch(request: LaunchSessionRequest): Promise<Session> {
-    if (this.#closed) throw conflict("shutting_down", "the Factory is shutting down and cannot launch a Session");
-    // The disk guard (ticket 14): while free space is below the threshold the
-    // guard has paused every Session and a new launch is refused, so a Factory
-    // that is out of disk cannot be asked to fill it up again. Checked here —
-    // and re-read once, as launching is a cheap moment to look — so the answer
-    // is `409 disk_guard_active` rather than a Session that cannot run.
-    if (this.#diskGuard.armed) this.#diskGuard.check();
-    if (this.#diskGuard.active) {
-      throw conflict(
-        "disk_guard_active",
-        `free disk space is below the disk guard's threshold (${this.#settings.diskGuardFreeBytes()} bytes), so ` +
-          "the guard has paused every Session and refuses new launches. Free some space; the guard clears itself " +
-          "when free space recovers, and Sessions you want to continue are resumed by the Operator",
-      );
-    }
+    this.#requireLaunchPossible();
     // The Project this launch is in (ticket 30), when it names one: its
     // defaults fill every field the launch leaves out. A Project's records
     // were checked when it was written and are checked again here, so a Secret
@@ -4412,15 +4414,17 @@ export class Factory {
             token: resolvedIdentity.token,
           });
     try {
-      createSandbox(
+      await createSandboxAsync(
         {
           root: sandboxStoreRoot(this.#home, sessionId),
           source: this.#sandboxSourceOf(source),
           importRoots: this.#settings.importRoots(),
           ...(cloneCredentials === undefined ? {} : { credentials: cloneCredentials }),
         },
-        { log: this.#log, derivedPaths: derivedPathsForSlots(slots) },
+        { log: this.#log, derivedPaths: derivedPathsForSlots(slots), signal: this.#shutdown.signal },
       );
+      // A clone can take many minutes: look again before the Session exists.
+      this.#requireLaunchPossible();
       // The Session's `/skills` view: one copy of each chosen skill in
       // `<home>/sessions/<sessionId>/skills`, bound read-only into every
       // Agent's Container at `/skills` (ticket 10).
@@ -4490,6 +4494,25 @@ export class Factory {
     );
     this.#startRun(sessionId, new SessionGate(false), slots, grants);
     return this.getSession(sessionId);
+  }
+
+  /** Refuse a launch while the Factory shuts down or the disk is nearly full. */
+  #requireLaunchPossible(): void {
+    if (this.#closed) throw conflict("shutting_down", "the Factory is shutting down and cannot launch a Session");
+    // The disk guard (ticket 14): while free space is below the threshold the
+    // guard has paused every Session and a new launch is refused, so a Factory
+    // that is out of disk cannot be asked to fill it up again. Checked here —
+    // and re-read once, as launching is a cheap moment to look — so the answer
+    // is `409 disk_guard_active` rather than a Session that cannot run.
+    if (this.#diskGuard.armed) this.#diskGuard.check();
+    if (this.#diskGuard.active) {
+      throw conflict(
+        "disk_guard_active",
+        `free disk space is below the disk guard's threshold (${this.#settings.diskGuardFreeBytes()} bytes), so ` +
+          "the guard has paused every Session and refuses new launches. Free some space; the guard clears itself " +
+          "when free space recovers, and Sessions you want to continue are resumed by the Operator",
+      );
+    }
   }
 
   /**
@@ -4862,7 +4885,9 @@ export class Factory {
     const live = this.#running.get(sessionId)?.store ?? null;
     if (live !== null) {
       try {
-        return { ...exportSandbox(live), filename };
+        const exported = exportSandbox(live);
+        this.#storage.forget(sessionId);
+        return { ...exported, filename };
       } catch (error) {
         // A run that finished between the two lines closed its store; a fresh
         // handle on the same root exports the same Layers.
@@ -4874,7 +4899,9 @@ export class Factory {
     }
     const store = openSandbox({ root }, { log: this.#log });
     try {
-      return { ...exportSandbox(store), filename };
+      const exported = exportSandbox(store);
+      this.#storage.forget(sessionId);
+      return { ...exported, filename };
     } finally {
       store.close();
     }
@@ -5273,6 +5300,8 @@ export class Factory {
    */
   async close(): Promise<void> {
     this.#closed = true;
+    // A clone of a launch that is still under way.
+    this.#shutdown.abort();
     // No idle timer may fire while the Factory stops: every Container goes with
     // its run, and the next start recovers the Sessions from their transcripts.
     this.#idle.close();
@@ -5517,7 +5546,7 @@ export class Factory {
         }
       }
       running.notes.clear();
-      sandbox.flatten();
+      await sandbox.flattenAsync();
       sandbox.close();
       completed = true;
       for (const agent of rootScope.agents.values()) {
@@ -5614,6 +5643,7 @@ export class Factory {
       } catch (error) {
         this.#log(`session ${sessionId}: could not clean up its Cache path overlays: ${errorMessage(error)}`);
       }
+      this.#storage.forget(sessionId);
       // A wait, and a wake that is still owed, belongs to the Session's run: it
       // goes when the Session is over for good. A graceful shutdown keeps both,
       // so the restarted Factory puts the Agent back on the bus (ticket 25) —
@@ -5750,7 +5780,7 @@ export class Factory {
         if (sandbox.checkpointForKey(overlay, options.key) === null) {
           await agent.container.remove();
         }
-        const checkpoint = sandbox.checkpoint(overlay, { label: options.label, key: options.key });
+        const checkpoint = await sandbox.checkpointAsync(overlay, { label: options.label, key: options.key });
         if (scope.id !== null) {
           this.#updateSubagent(running, scope.id, (record) => {
             if (!record.checkpoints.includes(checkpoint.id)) {
@@ -5820,43 +5850,6 @@ export class Factory {
   }
 
   /**
-   * The predicate an Integration excludes paths with (ticket 21): the Session's
-   * Cache paths (`isDerivedPath`), and every file matched by a `.gitignore` of
-   * a repository in the Sandbox — a repository's build output — evaluated
-   * against the tree the Checkpoint would leave behind (the Sandbox stack with
-   * the Checkpoint on top) so a `.gitignore` the Checkpoint itself adds,
-   * changes or deletes counts too.
-   *
-   * The store leaves excluded paths out of the Conflict check **and** out of
-   * the Layer it integrates: they never reach the Sandbox's Layers or a
-   * flattened Sandbox, and a dropped deletion can never remove a file.
-   */
-  #integrationExclude(
-    running: RunningSession,
-    checkpointId: string,
-    changedPaths: number,
-  ): (path: string, isDirectory: boolean) => boolean {
-    const derived = running.derivedPaths;
-    const sandbox = running.store;
-    let matcher: ((path: string, isDirectory: boolean) => boolean) | null = null;
-    if (changedPaths > 0 && sandbox !== null) {
-      try {
-        // Top first, as `readStackPath` takes a stack: the Checkpoint on top of the Sandbox as it stands.
-        const lowers = sandbox.lowersOf([...sandbox.stack(), checkpointId].reverse());
-        const ignore = ignoreRulesOfLayers(lowers);
-        matcher = (path, isDirectory) => ignore.isIgnored(path, isDirectory);
-      } catch (error) {
-        this.#log(
-          `session ${running.id}: could not read the .gitignore rules of the Sandbox for Checkpoint ${checkpointId}: ` +
-            `${errorMessage(error)}; only Cache paths are excluded from this Integration`,
-        );
-      }
-    }
-    return (path: string, isDirectory: boolean): boolean =>
-      isDerivedPath(path, derived) || (matcher !== null && matcher(path, isDirectory));
-  }
-
-  /**
    * Integrate every Checkpoint of one Slot's persistent Overlay into the
    * Sandbox stack, fast-forward only, with the Integration's exclusions.
    *
@@ -5877,9 +5870,7 @@ export class Factory {
       );
     }
     for (const checkpointId of overlay.checkpoints) {
-      const checkpoint = sandbox.checkpointInfo(checkpointId);
-      const exclude = this.#integrationExclude(running, checkpointId, checkpoint.changes.length);
-      const result = sandbox.integrate(checkpoint, { exclude });
+      const result = await sandbox.integrateAsync(checkpointId);
       if (result.status === "conflict") {
         if (scope.id === null) {
           throw new Error(

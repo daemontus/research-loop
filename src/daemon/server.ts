@@ -747,7 +747,7 @@ async function handleApi(
       return;
     }
     if (!READ_METHODS.has(method)) return methodNotAllowed(res, req, pathname);
-    sendJson(res, 200, factory.storageReport());
+    sendJson(res, 200, await factory.storageReport());
     return;
   }
 
@@ -1005,6 +1005,13 @@ async function handleApi(
         res.on("close", () => resolve());
         stream.pipe(res);
       });
+      return;
+    }
+
+    // /api/sessions/{id}/storage: what this one Session uses on disk.
+    if (parts.length === 4 && parts[3] === "storage") {
+      if (!READ_METHODS.has(method)) return methodNotAllowed(res, req, pathname);
+      sendJson(res, 200, await factory.sessionStorage(sessionId));
       return;
     }
 

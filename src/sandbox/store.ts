@@ -35,19 +35,23 @@ import { spawnSync } from "node:child_process";
 
 import { errorMessage } from "../errors.ts";
 import {
-  copyDeltaTree,
-  copyLayerPaths,
-  copyMergedView,
-  detectChanges,
   manifestOf,
   measureDir,
-  pathsOverlap,
   type DerivedPaths,
   type LayerInfo,
   type LowerLayer,
 } from "./format.ts";
-import { emptyDir, isMounted, listMounts, mountView, removeTree, unmountView } from "./fuse.ts";
-import { applySandboxSource, type CloneCredentials } from "./sources.ts";
+import { emptyDir, isMounted, mountsUnder, mountView, moveEntry, removeTree, unmountView } from "./fuse.ts";
+import { offload } from "./offload.ts";
+import { applySandboxSource, cloneSource, type CloneCredentials } from "./sources.ts";
+import {
+  planIntegration,
+  STORE_WORK,
+  type ExcludePath,
+  type IntegrationPlan,
+  type Manifest,
+  type StoreWork,
+} from "./store-work.ts";
 import { writeTarFile } from "./tar.ts";
 import {
   SandboxError,
@@ -157,6 +161,15 @@ function asLayerInfo(record: LayerRecord): LayerInfo {
   };
 }
 
+function manifestFields(manifest: Manifest): Pick<LayerRecord, "manifestHash" | "bytes" | "diskBytes" | "entries"> {
+  return {
+    manifestHash: manifest.hash,
+    bytes: manifest.bytes,
+    diskBytes: manifest.diskBytes,
+    entries: manifest.entries,
+  };
+}
+
 function asCheckpoint(record: LayerRecord): Checkpoint {
   return { ...asLayerInfo(record), kind: "checkpoint", origin: record.origin ?? "" };
 }
@@ -260,6 +273,8 @@ export interface SandboxStoreOptions {
   importRoots?: readonly string[];
   /** Ticket 30's credential seam for a `clone` source (see `CreateSandboxOptions.credentials`). */
   credentials?: CloneCredentials;
+  /** Stops the clone of `createSandboxAsync`. */
+  signal?: AbortSignal;
   /**
    * The Environment's **Cache paths** (ticket 08), relative to the Sandbox
    * root, e.g. `target`. Nothing at or below one ever enters a Layer:
@@ -299,6 +314,36 @@ export function createSandbox(
   );
 }
 
+/** `createSandbox` without holding the event loop: what a launch uses. */
+export async function createSandboxAsync(
+  options: CreateSandboxOptions,
+  storeOptions: SandboxStoreOptions = {},
+): Promise<SandboxStore> {
+  return await SandboxStore.createAsync(options.root, options.source ?? { kind: "empty" }, {
+    ...storeOptions,
+    ...(options.importRoots === undefined ? {} : { importRoots: options.importRoots }),
+    ...(options.credentials === undefined ? {} : { credentials: options.credentials }),
+  });
+}
+
+/** One piece of heavy work a store operation asks its driver to run. */
+interface WorkRequest {
+  op: keyof StoreWork;
+  args: unknown[];
+}
+
+/**
+ * A store operation written once and driven two ways: in place, or with its
+ * heavy work on a worker thread. State changes only between two pieces of
+ * work, on the main thread; after each one the operation must check again
+ * whatever it relies on, because the store may have moved on meanwhile.
+ */
+type Operation<T> = Generator<WorkRequest, T, unknown>;
+
+function* work<Op extends keyof StoreWork>(op: Op, ...args: Parameters<StoreWork[Op]>): Operation<ReturnType<StoreWork[Op]>> {
+  return (yield { op, args }) as ReturnType<StoreWork[Op]>;
+}
+
 /** The Sandbox store behind its interface. */
 export class SandboxStore {
   readonly root: string;
@@ -308,6 +353,9 @@ export class SandboxStore {
   #openOverlays = new Map<string, OverlayHandle>();
   #views = new Map<string, ReviewView>();
   #closed = false;
+  /** The per-Sandbox mutex: settles when the last queued operation is over. */
+  #tail: Promise<unknown> = Promise.resolve();
+  #busy = false;
 
   private constructor(root: string, state: State, options: SandboxStoreOptions) {
     this.root = root;
@@ -323,6 +371,47 @@ export class SandboxStore {
    * source that cannot be used throws and leaves no store behind.
    */
   static create(root: string, source: SandboxSource, options: SandboxStoreOptions = {}): SandboxStore {
+    const { store, base, tree, undo } = SandboxStore.#begin(root, source, options);
+    try {
+      applySandboxSource(source, tree, options);
+      store.#finishBase(base, manifestOf(tree));
+    } catch (error) {
+      undo();
+      throw error;
+    }
+    return store;
+  }
+
+  /**
+   * `create` without holding the event loop: a clone runs as its own process
+   * and every other source is copied and hashed on a worker thread.
+   */
+  static async createAsync(root: string, source: SandboxSource, options: SandboxStoreOptions = {}): Promise<SandboxStore> {
+    const { store, base, tree, undo } = SandboxStore.#begin(root, source, options);
+    try {
+      let manifest: Manifest;
+      if (source.kind === "clone") {
+        await cloneSource(source, tree, options);
+        manifest = await offload("manifest", [tree]);
+      } else {
+        const filled = await offload("fillBase", [source, tree, options.importRoots ?? []]);
+        for (const line of filled.log) options.log?.(line);
+        manifest = filled.manifest;
+      }
+      store.#finishBase(base, manifest);
+    } catch (error) {
+      undo();
+      throw error;
+    }
+    return store;
+  }
+
+  /** Lay out a new store around an empty base Layer; `undo` leaves nothing behind. */
+  static #begin(
+    root: string,
+    source: SandboxSource,
+    options: SandboxStoreOptions,
+  ): { store: SandboxStore; base: LayerRecord; tree: string; undo: () => void } {
     const resolved = path.resolve(root);
     if (fs.existsSync(storeFilePath(resolved))) {
       throw new SandboxError("already_exists", `a Sandbox store already exists at ${resolved}`);
@@ -330,7 +419,6 @@ export class SandboxStore {
     const existedBefore = fs.existsSync(resolved);
     const baseId = "L0001";
     const layerDir = path.join(resolved, "layers", baseId);
-    const tree = layerTreePath(resolved, baseId);
     fs.mkdirSync(layerDir, { recursive: true, mode: 0o700 });
     const base: LayerRecord = {
       id: baseId,
@@ -357,26 +445,23 @@ export class SandboxStore {
       notes: {},
       archived: null,
     };
-    const store = new SandboxStore(resolved, state, options);
-    try {
-      applySandboxSource(source, tree, {
-        ...(options.importRoots === undefined ? {} : { importRoots: options.importRoots }),
-        ...(options.log === undefined ? {} : { log: options.log }),
-        ...(options.credentials === undefined ? {} : { credentials: options.credentials }),
-      });
-      const manifest = manifestOf(tree);
-      base.manifestHash = manifest.hash;
-      base.bytes = manifest.bytes;
-      base.diskBytes = manifest.diskBytes;
-      base.entries = manifest.entries;
-      store.#persist();
-    } catch (error) {
-      // A source that cannot be used leaves nothing behind.
-      removeTree(layerDir);
-      if (!existedBefore) removeTree(resolved);
-      throw error;
-    }
-    return store;
+    return {
+      store: new SandboxStore(resolved, state, options),
+      base,
+      tree: layerTreePath(resolved, baseId),
+      undo: () => {
+        removeTree(layerDir);
+        if (!existedBefore) removeTree(resolved);
+      },
+    };
+  }
+
+  #finishBase(base: LayerRecord, manifest: Manifest): void {
+    base.manifestHash = manifest.hash;
+    base.bytes = manifest.bytes;
+    base.diskBytes = manifest.diskBytes;
+    base.entries = manifest.entries;
+    this.#persist();
   }
 
   /** Open an existing Sandbox store; unreferenced leftovers of a crash are removed. */
@@ -449,6 +534,55 @@ export class SandboxStore {
     return record;
   }
 
+  /** Run an operation to its end in place, holding the event loop. */
+  #runNow<T>(operation: Operation<T>): T {
+    this.#assertOpen();
+    if (this.#busy) {
+      throw new SandboxError("invalid_argument", "another operation of this Sandbox is still running on a worker thread");
+    }
+    let step = operation.next();
+    while (step.done !== true) {
+      let value: unknown;
+      try {
+        value = (STORE_WORK[step.value.op] as (...args: unknown[]) => unknown)(...step.value.args);
+      } catch (error) {
+        step = operation.throw(error);
+        continue;
+      }
+      step = operation.next(value);
+    }
+    return step.value;
+  }
+
+  /** Run an operation with its heavy work on a worker thread, after the ones queued before it. */
+  #runQueued<T>(start: () => Operation<T>): Promise<T> {
+    const drive = async (): Promise<T> => {
+      this.#assertOpen();
+      this.#busy = true;
+      try {
+        const operation = start();
+        let step = operation.next();
+        while (step.done !== true) {
+          let value: unknown;
+          try {
+            value = await offload(step.value.op, step.value.args as never);
+            this.#assertOpen();
+          } catch (error) {
+            step = operation.throw(error);
+            continue;
+          }
+          step = operation.next(value);
+        }
+        return step.value;
+      } finally {
+        this.#busy = false;
+      }
+    };
+    const result = this.#tail.then(drive);
+    this.#tail = result.catch(() => undefined);
+    return result;
+  }
+
   #assertOpen(): void {
     if (this.#closed) throw new SandboxError("invalid_argument", "the Sandbox store was closed");
   }
@@ -504,6 +638,11 @@ export class SandboxStore {
       }
       return tree;
     });
+  }
+
+  /** A stack of Layer ids (bottom first) as path lookups take it: top first. */
+  #topFirst(stack: readonly string[]): LowerLayer[] {
+    return this.#lowersOf([...stack].reverse());
   }
 
   #lowersOf(ids: readonly string[]): LowerLayer[] {
@@ -565,7 +704,7 @@ export class SandboxStore {
       this.#persist();
     } else if (record.resetPending) {
       // A Checkpoint was recorded but the Overlay's reset did not finish.
-      this.#resetOverlay(record);
+      removeTree(this.#resetOverlay(record));
     } else if (isMounted(view)) {
       // A view that is already mounted is reused as it is (ticket 24): it was
       // kept across a restart because a background Job is still running in a
@@ -585,32 +724,32 @@ export class SandboxStore {
     return handle;
   }
 
-  #resetOverlay(record: OverlayRecord): void {
+  /**
+   * Give an Overlay an empty upper directory over its recorded stack. What the
+   * upper held is moved aside, not deleted: the caller removes the returned
+   * directory, which can take long.
+   */
+  #resetOverlay(record: OverlayRecord): string {
     const view = overlayViewPath(this.root, record.id);
     const upper = overlayUpperPath(this.root, record.id);
     const work = path.join(this.root, "overlays", record.id, "work");
+    const old = path.join(this.root, "tmp", `reset-${record.id}-${crypto.randomBytes(4).toString("hex")}`);
     unmountView(view);
-    emptyDir(upper);
+    fs.mkdirSync(old, { recursive: true, mode: 0o700 });
+    if (fs.existsSync(upper)) {
+      for (const name of fs.readdirSync(upper)) moveEntry(path.join(upper, name), path.join(old, name));
+    }
     emptyDir(work);
     mountView(this.#layerTrees(record.stack), upper, work, view);
     record.resetPending = false;
     this.#persist();
+    return old;
   }
 
   // -------------------------------------------------------------------------
   // Checkpoints
   // -------------------------------------------------------------------------
 
-  /**
-   * Freeze an Overlay's delta into a Checkpoint: an immutable delta Layer in
-   * canonical kernel format, with a manifest hash. The Overlay is then reset
-   * to an empty upper over its own Checkpoint, so the worker keeps its work
-   * and the next Checkpoint holds only what changed after this one.
-   *
-   * The caller must make sure no Container uses the Overlay's view (it is
-   * unmounted and remounted here). With `key`, calling again with the same
-   * key returns the same Checkpoint instead of freezing twice (recovery).
-   */
   /**
    * The Checkpoint an Overlay has already recorded for a key, or null when
    * there is none yet (ticket 24): a replayed key freezes nothing and leaves
@@ -626,71 +765,113 @@ export class SandboxStore {
     return existing === undefined ? null : asCheckpoint(this.#recordOf(existing));
   }
 
+  /**
+   * Freeze an Overlay's delta into a Checkpoint: an immutable delta Layer in
+   * canonical kernel format, with a manifest hash. The Overlay is then reset
+   * to an empty upper over its own Checkpoint, so the worker keeps its work
+   * and the next Checkpoint holds only what changed after this one.
+   *
+   * The caller must make sure no Container uses the Overlay's view (it is
+   * unmounted and remounted here). With `key`, calling again with the same
+   * key returns the same Checkpoint instead of freezing twice (recovery).
+   */
   checkpoint(overlay: Overlay | string, options: CheckpointOptions = {}): Checkpoint {
-    this.#assertOpen();
+    return this.#runNow(this.#checkpoint(overlay, options));
+  }
+
+  /** `checkpoint` with the copying and hashing on a worker thread. */
+  async checkpointAsync(overlay: Overlay | string, options: CheckpointOptions = {}): Promise<Checkpoint> {
+    return await this.#runQueued(() => this.#checkpoint(overlay, options));
+  }
+
+  *#checkpoint(overlay: Overlay | string, options: CheckpointOptions): Operation<Checkpoint> {
     const overlayId = typeof overlay === "string" ? overlay : overlay.id;
     const record = this.#state.overlays[overlayId];
     if (record === undefined) throw new SandboxError("not_found", `no such Overlay: ${overlayId}`);
     const key = options.key;
-    if (key !== undefined) {
-      const existing = record.keys[key];
-      if (existing !== undefined) {
-        this.#recordOf(existing);
-        return asCheckpoint(this.#recordOf(existing));
-      }
-    }
+    const existing = key === undefined ? undefined : record.keys[key];
+    if (existing !== undefined) return asCheckpoint(this.#recordOf(existing));
     if (!this.#openOverlays.has(overlayId)) {
       // Make sure the view belongs to this store process and the stack is mounted.
       this.openOverlay({ id: overlayId });
     }
 
-    const upper = overlayUpperPath(this.root, overlayId);
-    const lowers = this.#lowersOf(record.stack);
-    const changes = detectChanges(upper, lowers, this.#derived);
-
-    const layerId = `L${String(this.#state.nextLayer).padStart(4, "0")}`;
+    const layerId = this.#nextLayerId();
     const tmpDir = path.join(this.root, "tmp", `freeze-${layerId}-${crypto.randomBytes(4).toString("hex")}`);
     const tmpTree = path.join(tmpDir, "tree");
-    let copied: { entries: number; opaqueDirs: string[] };
+    let old: string | null = null;
+    let entries: number;
+    let changed: number;
     try {
-      copied = copyDeltaTree(upper, tmpTree, lowers, layerId, this.#derived);
-      const manifest = manifestOf(tmpTree);
-      const layerDir = path.join(this.root, "layers", layerId);
-      if (fs.existsSync(layerDir)) removeTree(layerDir);
-      fs.mkdirSync(layerDir, { recursive: true, mode: 0o700 });
-      fs.renameSync(tmpTree, layerTreePath(this.root, layerId));
-      const recordLayer: LayerRecord = {
+      const frozen = yield* work(
+        "freeze",
+        overlayUpperPath(this.root, overlayId),
+        tmpTree,
+        this.#topFirst(record.stack),
+        layerId,
+        this.#derived,
+      );
+      if (this.#state.overlays[overlayId] !== record) {
+        throw new SandboxError("not_found", `the Overlay ${overlayId} was discarded while it was being frozen`);
+      }
+      entries = frozen.copied.entries;
+      changed = frozen.changes.length;
+      this.#adoptLayer(tmpTree, {
         id: layerId,
         kind: "checkpoint",
         label: options.label ?? `checkpoint ${layerId}`,
         createdAt: now(),
         base: [...record.stack],
-        changes,
-        opaqueDirs: copied.opaqueDirs,
-        manifestHash: manifest.hash,
-        bytes: manifest.bytes,
-        diskBytes: manifest.diskBytes,
-        entries: manifest.entries,
+        changes: frozen.changes,
+        opaqueDirs: frozen.copied.opaqueDirs,
+        ...manifestFields(frozen.manifest),
         origin: overlayId,
-      };
-      this.#state.layers[layerId] = recordLayer;
-      this.#state.nextLayer += 1;
+      });
       record.stack = [...record.stack, layerId];
       record.checkpoints = [...record.checkpoints, layerId];
       if (key !== undefined) record.keys[key] = layerId;
       record.resetPending = true;
       this.#persist();
-    } finally {
+      // Reset the Overlay over its own Checkpoint: a fresh, empty upper directory.
+      old = this.#resetOverlay(record);
+    } catch (error) {
       removeTree(tmpDir);
+      throw error;
     }
-
-    // Reset the Overlay over its own Checkpoint: a fresh, empty upper directory.
-    this.#resetOverlay(record);
     this.#log(
       `sandbox ${this.root}: froze Overlay ${overlayId} into Checkpoint ${layerId} ` +
-        `(${copied.entries} entries, ${changes.length} changed paths); the Overlay was reset over it`,
+        `(${entries} entries, ${changed} changed paths); the Overlay was reset over it`,
     );
-    return asCheckpoint(this.#recordOf(layerId));
+    const checkpoint = asCheckpoint(this.#recordOf(layerId));
+    yield* this.#removeLeftovers([tmpDir, old]);
+    return checkpoint;
+  }
+
+  #nextLayerId(): string {
+    return `L${String(this.#state.nextLayer).padStart(4, "0")}`;
+  }
+
+  /** Move a finished tree into place as a Layer and record it; the caller persists. */
+  #adoptLayer(tree: string, record: LayerRecord): void {
+    const layerDir = path.join(this.root, "layers", record.id);
+    if (fs.existsSync(layerDir)) removeTree(layerDir);
+    fs.mkdirSync(layerDir, { recursive: true, mode: 0o700 });
+    fs.renameSync(tree, layerTreePath(this.root, record.id));
+    this.#state.layers[record.id] = record;
+    this.#state.nextLayer += 1;
+  }
+
+  /**
+   * Delete what a finished operation left behind. The operation is already
+   * recorded, so a failure here is logged and never fails it: the next start
+   * removes the leftovers.
+   */
+  *#removeLeftovers(dirs: readonly string[]): Operation<void> {
+    try {
+      yield* work("remove", dirs);
+    } catch (error) {
+      this.#log(`sandbox ${this.root}: could not remove leftovers: ${errorMessage(error)}`);
+    }
   }
 
   /**
@@ -711,131 +892,110 @@ export class SandboxStore {
    * Review view of it still shows what its Agent produced.
    */
   integrate(checkpoint: Checkpoint | string, options: IntegrateOptions = {}): IntegrationResult {
-    this.#assertOpen();
+    return this.#runNow(this.#integrate(checkpoint, options.exclude ?? (() => false)));
+  }
+
+  /**
+   * `integrate` with its work on a worker thread, leaving out what the Factory
+   * always leaves out: the store's Cache paths, and every file matched by a
+   * `.gitignore` of a repository in the tree the Checkpoint would leave behind
+   * (so a `.gitignore` the Checkpoint itself adds, changes or deletes counts).
+   */
+  async integrateAsync(checkpoint: Checkpoint | string): Promise<IntegrationResult> {
+    return await this.#runQueued(() => this.#integrate(checkpoint, "rules"));
+  }
+
+  *#integrate(checkpoint: Checkpoint | string, exclude: ExcludePath | "rules"): Operation<IntegrationResult> {
     const cpId = typeof checkpoint === "string" ? checkpoint : checkpoint.id;
     const record = this.#recordOf(cpId);
     if (record.kind !== "checkpoint") {
       throw new SandboxError("invalid_argument", `only a Checkpoint can be integrated (${cpId} is a ${record.kind} Layer)`);
     }
-    if (this.#state.stack.includes(cpId)) {
-      return { status: "applied", layer: asLayerInfo(record) };
-    }
-    const exclude = options.exclude ?? (() => false);
-    // Whether a changed path is a directory in the Layer that holds it: what a
-    // `.gitignore` rule ending in `/` needs to know. Read once per path.
-    const dirCache = new Map<string, boolean>();
-    const isDirIn = (layerId: string, rel: string): boolean => {
-      const key = `${layerId}\u0000${rel}`;
-      const cached = dirCache.get(key);
-      if (cached !== undefined) return cached;
-      let dir = false;
-      try {
-        dir = fs.lstatSync(path.join(layerTreePath(this.root, layerId), ...rel.split("/"))).isDirectory();
-      } catch {
-        dir = false;
-      }
-      dirCache.set(key, dir);
-      return dir;
+    const stack = [...this.#state.stack];
+    if (stack.includes(cpId)) return { status: "applied", layer: asLayerInfo(record) };
+    // A stack that no longer starts with the base was flattened or reordered since.
+    const isPrefix = record.base.length <= stack.length && record.base.every((id, index) => stack[index] === id);
+    const layerOf = (id: string) => ({ tree: layerTreePath(this.root, id), changes: this.#recordOf(id).changes });
+    const input = {
+      checkpoint: layerOf(cpId),
+      above: isPrefix ? stack.slice(record.base.length).map(layerOf) : null,
     };
-    const base = record.base;
-    const stack = this.#state.stack;
-    const isPrefix = base.length <= stack.length && base.every((id, index) => stack[index] === id);
-    if (!isPrefix) {
-      // The stack was replaced (flattened) or reordered since the Checkpoint's base.
-      const paths = record.changes
-        .filter((change) => !exclude(change.path, isDirIn(cpId, change.path)))
-        .map((change) => change.path)
-        .sort();
-      return { status: "conflict", checkpointId: cpId, paths };
-    }
-
-    const aboveChanges = stack
-      .slice(base.length)
-      .flatMap((id) => this.#recordOf(id).changes.map((change) => ({ layer: id, change })))
-      .filter(({ layer, change }) => !exclude(change.path, isDirIn(layer, change.path)));
-    const conflicts = new Set<string>();
-    for (const change of record.changes) {
-      if (exclude(change.path, isDirIn(cpId, change.path))) continue;
-      for (const other of aboveChanges) {
-        if (pathsOverlap(change.path, other.change.path)) {
-          conflicts.add(change.path);
-          conflicts.add(other.change.path);
-        }
+    let plan: IntegrationPlan;
+    if (exclude === "rules") {
+      const planned = yield* work("planIntegration", input, {
+        derived: this.#derived,
+        ignoreFrom: this.#topFirst([...stack, cpId]),
+      });
+      plan = planned.plan;
+      if (planned.ruleError !== null) {
+        this.#log(
+          `sandbox ${this.root}: could not read the .gitignore rules for Checkpoint ${cpId}: ${planned.ruleError}; ` +
+            "only Cache paths are excluded from this Integration",
+        );
       }
+    } else {
+      plan = planIntegration(input, exclude);
     }
-    if (conflicts.size > 0) {
-      return { status: "conflict", checkpointId: cpId, paths: [...conflicts].sort() };
-    }
+    if (plan.kind === "conflict") return { status: "conflict", checkpointId: cpId, paths: plan.paths };
 
     // Everything kept: the Checkpoint becomes the new top Layer as it is.
-    const keptChanges = record.changes.filter((change) => !exclude(change.path, isDirIn(cpId, change.path)));
-    if (keptChanges.length === record.changes.length) {
+    if (plan.kind === "whole") {
+      this.#assertStack(stack);
       this.#state.stack.push(cpId);
       this.#persist();
       this.#log(`sandbox ${this.root}: integrated Checkpoint ${cpId} as the new top Layer`);
       return { status: "applied", layer: asLayerInfo(record) };
     }
     // Some changes are excluded: the new top Layer holds only the kept ones.
-    const dropped = record.changes.length - keptChanges.length;
-    const keptPaths = new Set(keptChanges.map((change) => change.path));
-    const droppedPaths = record.changes
-      .filter((change) => !keptPaths.has(change.path))
-      .map((change) => change.path);
-    const finalChanges = keptChanges.filter((change) => {
-      if (!isDirIn(cpId, change.path)) return true;
-      // A directory that exists only to hold excluded files is dropped with them.
-      const holdsDropped = droppedPaths.some((path_) => path_.startsWith(`${change.path}/`));
-      const holdsKept = [...keptPaths].some((path_) => path_.startsWith(`${change.path}/`));
-      return !(holdsDropped && !holdsKept);
-    });
-    if (finalChanges.length === 0) {
+    const { kept, dropped } = plan;
+    if (kept.length === 0) {
       this.#log(
         `sandbox ${this.root}: integrated Checkpoint ${cpId}: all ${dropped} of its changed paths are excluded ` +
           "(Cache paths or files matched by .gitignore); nothing was added to the stack",
       );
       return { status: "applied", layer: asLayerInfo(record) };
     }
-    const newId = `L${String(this.#state.nextLayer).padStart(4, "0")}`;
+    const newId = this.#nextLayerId();
     const tmpDir = path.join(this.root, "tmp", `integrate-${newId}-${crypto.randomBytes(4).toString("hex")}`);
     const tmpTree = path.join(tmpDir, "tree");
-    let copied: { entries: number; opaqueDirs: string[] };
     try {
-      copied = copyLayerPaths(
+      const filtered = yield* work(
+        "filterLayer",
         layerTreePath(this.root, cpId),
         tmpTree,
-        finalChanges.map((change) => change.path),
+        kept.map((change) => change.path),
         newId,
       );
-      const manifest = manifestOf(tmpTree);
-      const layerDir = path.join(this.root, "layers", newId);
-      if (fs.existsSync(layerDir)) removeTree(layerDir);
-      fs.mkdirSync(layerDir, { recursive: true, mode: 0o700 });
-      fs.renameSync(tmpTree, layerTreePath(this.root, newId));
+      this.#assertStack(stack);
       const integrated: LayerRecord = {
         id: newId,
         kind: "checkpoint",
         label: `${record.label} (integrated without ${dropped} excluded path${dropped === 1 ? "" : "s"})`,
         createdAt: now(),
         base: [...record.base],
-        changes: finalChanges.map((change) => ({ ...change })),
-        opaqueDirs: copied.opaqueDirs,
-        manifestHash: manifest.hash,
-        bytes: manifest.bytes,
-        diskBytes: manifest.diskBytes,
-        entries: manifest.entries,
+        changes: kept.map((change) => ({ ...change })),
+        opaqueDirs: filtered.opaqueDirs,
+        ...manifestFields(filtered.manifest),
         ...(record.origin === undefined ? {} : { origin: record.origin }),
       };
-      this.#state.layers[newId] = integrated;
-      this.#state.nextLayer += 1;
+      this.#adoptLayer(tmpTree, integrated);
       this.#state.stack.push(newId);
       this.#persist();
       this.#log(
         `sandbox ${this.root}: integrated Checkpoint ${cpId} as ${newId} without ${dropped} excluded ` +
-          `path${dropped === 1 ? "" : "s"} (${finalChanges.length} kept)`,
+          `path${dropped === 1 ? "" : "s"} (${kept.length} kept)`,
       );
       return { status: "applied", layer: asLayerInfo(integrated) };
     } finally {
       removeTree(tmpDir);
+    }
+  }
+
+  /** The stack an operation decided on must still be the stack when it is applied. */
+  #assertStack(expected: readonly string[]): void {
+    const stack = this.#state.stack;
+    if (stack.length !== expected.length || stack.some((id, index) => id !== expected[index])) {
+      throw new SandboxError("io_error", "the Sandbox's Layers changed while an operation was running on them");
     }
   }
 
@@ -936,10 +1096,15 @@ export class SandboxStore {
    * no overlay metadata; the Layers it replaces are dropped.
    */
   flatten(): FlattenResult {
-    this.#assertOpen();
-    if (this.#state.stack.length === 0) {
-      throw new SandboxError("invalid_argument", "the Sandbox has no Layers to flatten (it was archived)");
-    }
+    return this.#runNow(this.#flatten());
+  }
+
+  /** `flatten` with the copying and hashing on a worker thread. */
+  async flattenAsync(): Promise<FlattenResult> {
+    return await this.#runQueued(() => this.#flatten());
+  }
+
+  #assertNoViews(): void {
     const openViews = [...this.#views.keys()];
     const openOverlays = [...this.#openOverlays.keys()];
     if (openViews.length > 0 || openOverlays.length > 0) {
@@ -949,11 +1114,15 @@ export class SandboxStore {
           `(open Overlays: [${openOverlays.join(", ")}], open views: [${openViews.join(", ")}])`,
       );
     }
-    const mounts = listMounts().filter((mount) => {
-      const resolved = path.resolve(this.root);
-      const point = mount.mountPoint;
-      return point === resolved || point.startsWith(`${resolved}${path.sep}`);
-    });
+  }
+
+  *#flatten(): Operation<FlattenResult> {
+    const stack = [...this.#state.stack];
+    if (stack.length === 0) {
+      throw new SandboxError("invalid_argument", "the Sandbox has no Layers to flatten (it was archived)");
+    }
+    this.#assertNoViews();
+    const mounts = mountsUnder(this.root);
     if (mounts.length > 0) {
       throw new SandboxError(
         "views_mounted",
@@ -962,70 +1131,59 @@ export class SandboxStore {
       );
     }
 
-    const trees = this.#layerTrees(this.#state.stack);
     const tmpDir = path.join(this.root, "tmp", `flatten-${crypto.randomBytes(4).toString("hex")}`);
     const tmpTree = path.join(tmpDir, "tree");
-    const view = path.join(tmpDir, "view");
-    let copied: { entries: number };
+    const newId = this.#nextLayerId();
+    let removedLayers: string[];
+    let record: LayerRecord;
     try {
-      mountView(trees, path.join(tmpDir, "upper"), path.join(tmpDir, "work"), view);
-      try {
-        copied = copyMergedView(view, tmpTree, this.#derived);
-      } finally {
-        unmountView(view);
-      }
-    } catch (error) {
-      removeTree(tmpDir);
-      throw error;
-    }
-
-    const newId = `L${String(this.#state.nextLayer).padStart(4, "0")}`;
-    try {
-      const manifest = manifestOf(tmpTree);
-      const changes = detectChanges(tmpTree, [], this.#derived);
-      const layerDir = path.join(this.root, "layers", newId);
-      if (fs.existsSync(layerDir)) removeTree(layerDir);
-      fs.mkdirSync(layerDir, { recursive: true, mode: 0o700 });
-      fs.renameSync(tmpTree, layerTreePath(this.root, newId));
-      const removedLayers = Object.keys(this.#state.layers).filter((id) => id !== newId);
-      const record: LayerRecord = {
+      const flat = yield* work("flatten", this.#layerTrees(stack), tmpDir, tmpTree, this.#derived);
+      // The Layers below are about to be deleted: nothing may have been opened on them meanwhile.
+      this.#assertStack(stack);
+      this.#assertNoViews();
+      removedLayers = Object.keys(this.#state.layers);
+      record = {
         id: newId,
         kind: "flattened",
         label: "flattened",
         createdAt: now(),
         base: [],
-        changes,
+        changes: flat.changes,
         opaqueDirs: [],
-        manifestHash: manifest.hash,
-        bytes: manifest.bytes,
-        diskBytes: manifest.diskBytes,
-        entries: manifest.entries,
+        ...manifestFields(flat.manifest),
       };
+      this.#adoptLayer(tmpTree, record);
       this.#state.layers = { [newId]: record };
       this.#state.stack = [newId];
       this.#state.overlays = {};
-      this.#state.nextLayer += 1;
       this.#persist();
-      // The replaced Layers are gone from the stack, so their directories go too.
-      for (const id of removedLayers) removeTree(path.join(this.root, "layers", id));
-      removeTree(path.join(this.root, "overlays"));
-      removeTree(path.join(this.root, "views"));
+      // Moved aside at once: a later Overlay or view uses the same directories.
+      for (const name of ["overlays", "views"]) {
+        const dir = path.join(this.root, name);
+        if (fs.existsSync(dir)) fs.renameSync(dir, path.join(tmpDir, name));
+      }
       this.#log(
         `sandbox ${this.root}: flattened ${removedLayers.length + 1} Layers into ${newId} ` +
-          `(${copied.entries} entries, ${manifest.bytes} bytes)`,
+          `(${flat.entries} entries, ${flat.manifest.bytes} bytes)`,
       );
-      return { layer: asLayerInfo(record), removedLayers };
-    } finally {
+    } catch (error) {
       removeTree(tmpDir);
+      throw error;
     }
+    // The replaced Layers are gone from the stack, so their directories go too.
+    yield* this.#removeLeftovers([
+      ...removedLayers.map((id) => path.join(this.root, "layers", id)),
+      tmpDir,
+    ]);
+    return { layer: asLayerInfo(record), removedLayers };
   }
 
   // -------------------------------------------------------------------------
   // Usage and integrity
   // -------------------------------------------------------------------------
 
-  /** Per-Layer and total sizes of the store, measured on disk right now. */
-  usage(): SandboxUsage {
+  /** The size of each Layer, measured on disk right now. */
+  layerUsage(): LayerUsage[] {
     const layers: LayerUsage[] = [];
     const layersDir = path.join(this.root, "layers");
     let layerDirs: string[] = [];
@@ -1046,6 +1204,12 @@ export class SandboxStore {
         entries: measured.entries,
       });
     }
+    return layers;
+  }
+
+  /** Per-Layer and total sizes of the store, measured on disk right now. */
+  usage(): SandboxUsage {
+    const layers = this.layerUsage();
     let stackBytes = 0;
     let stackDiskBytes = 0;
     let checkpointBytes = 0;

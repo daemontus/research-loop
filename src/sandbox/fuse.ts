@@ -192,6 +192,22 @@ export function removeTree(dir: string): void {
   }
 }
 
+/**
+ * Rename an entry to another directory of the same file system. A directory
+ * without write permission cannot change its parent, so it gets it for the move.
+ */
+export function moveEntry(from: string, to: string): void {
+  try {
+    fs.renameSync(from, to);
+  } catch (error) {
+    const stats = fs.lstatSync(from);
+    if ((error as NodeJS.ErrnoException).code !== "EACCES" || !stats.isDirectory()) throw error;
+    fs.chmodSync(from, 0o700);
+    fs.renameSync(from, to);
+    fs.chmodSync(to, stats.mode & 0o7777);
+  }
+}
+
 /** Empty a directory in place, keeping the directory itself. */
 export function emptyDir(dir: string): void {
   fs.mkdirSync(dir, { recursive: true, mode: 0o700 });

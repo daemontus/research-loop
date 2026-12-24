@@ -269,7 +269,8 @@ the Agents use it.
   no host git config (`GIT_CONFIG_GLOBAL=/dev/null`), runs no hook of the
   cloned repository (`core.hooksPath=/dev/null`), copies objects instead of
   hard-linking them (`--no-local`), skips git-lfs (`GIT_LFS_SKIP_SMUDGE=1`) and
-  is stopped after 60 s. A URL that starts with `-` or names a git remote
+  is stopped after 20 minutes; the launch request answers when it is done, and
+  the daemon serves everything else meanwhile. A URL that starts with `-` or names a git remote
   helper (`ext::…`) is refused: a helper runs a command. A bad URL, a missing
   branch or a failed clone is `400 invalid_source`.
 - **`host-path`** — a copy of the host directory `path`, which must be inside
@@ -2036,6 +2037,7 @@ Agents and validated by Role and state, as in ticket 03):
 | Endpoint | Answers |
 | --- | --- |
 | `GET /api/storage` | `StorageReport`: free space, the guard's state, the Factory's totals and every Session with its Layers |
+| `GET /api/sessions/{id}/storage` | `SessionStorage`: what one Session and each of its Layers uses; `404` when there is no such Session |
 | `GET /api/sessions/{id}/hazards` | `GitHazardReport`: the git hazard scan of every repository in the Sandbox |
 | `POST /api/sessions/{id}/archive` | `Session` — Layers, caches and scratch removed; transcripts, Plans and stats kept |
 | `POST /api/sessions/{id}/delete` | `Tombstone` — additionally removes transcripts and Plans; usage records stay |
@@ -2059,6 +2061,7 @@ Agents and validated by Role and state, as in ticket 03):
     {
       "sessionId": "ses_1a2b3c4d5e6f",
       "archived": false,
+      "measuredAt": "2026-08-01T10:00:00.000Z",
       "totalBytes": 1234567,
       "totalDiskBytes": 1441792,
       "categories": [{ "name": "layers", "bytes": 1000000, "diskBytes": 1204224 }, "..."],
@@ -2071,8 +2074,13 @@ Agents and validated by Role and state, as in ticket 03):
 }
 ```
 
-Every number is **measured from the file system on each request** — nothing is
-cached and nothing is estimated:
+Every number is **measured from the file system**, on a worker thread, and
+nothing is estimated. Free space and the guard are read on each request. A
+Session's numbers are reused for 10 seconds while it is going and for 60 seconds
+once it is over (`measuredAt` says when they were taken; an archive, a purge or
+an export measures again at once), and the rest of the data directory for 60
+seconds. A page about one Session should ask `GET /api/sessions/{id}/storage`,
+which measures that Session only and answers one entry of `sessions`:
 
 - `filesystem` is the filesystem the data directory lives on, read with
   `fs.statfsSync` (`freeBytes` is `bavail × frsize`, the figure `df` prints;
