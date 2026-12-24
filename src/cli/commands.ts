@@ -348,6 +348,7 @@ async function runShow(context: RunContext): Promise<void> {
     ["project", session.project],
     ["identity", session.identity],
     ["epic", session.epic?.label ?? null],
+    ["issue", session.issue?.url ?? null],
     ["environment", session.environment],
     ["cost", `${formatCost(session.usage)}, ${session.usage.tokens.total} tokens`],
     ["created", session.createdAt],
@@ -369,6 +370,7 @@ async function runShow(context: RunContext): Promise<void> {
   if (session.status === "failed") context.io.out(`error: ${session.error ?? "no error was recorded"}`);
   else if (session.paused && session.pauseReason !== null && session.pauseReason !== "operator") {
     context.io.out(`blocked: ${pauseWhy(session.pauseReason)}. ${pauseAdvice(session.pauseReason)}`);
+    if (session.pauseDetail !== null) context.io.out(`detail: ${session.pauseDetail}`);
   }
 }
 

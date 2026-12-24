@@ -563,13 +563,15 @@ src/version.ts           package name and version
 src/errors.ts            FactoryError and the error codes every layer shares
 src/daemon/              the Factory daemon: HTTP API, WebSocket events, token auth, SQLite store
                          (store.ts, migrations in order), static Dashboard, the running marker
-src/sessions/            the Session manager, the control-tool binder, the pause gate, the idle
-                         monitor, the human-message and wait/event-bus seams, the Cache path views,
+src/sessions/            the Session manager (manager.ts) and its parts: launch-plan.ts, agent-opener.ts,
+                         phase-runner.ts, agent-waits.ts, agent-jobs.ts, subagents.ts and retention.ts;
+                         the control-tool binder, the pause gate, the event bus, the Cache path views,
                          the handoff replay and the tree limits
 src/workflows/           the Workflows: the generic engine, the authoring API (index.ts), the registry,
                          one-shot, planned one-shot with the Plan model (plan.ts), multi-task with
-                         Subagents (multi-task.ts), planner with the issue-set model (issue-set.ts)
-                         and epic-issue (one issue of an epic)
+                         Subagents (multi-task.ts), planner with the issue-set model (issue-set.ts),
+                         epic-issue (one issue of an epic), the shared delivery of an issue as a pull
+                         request (deliver.ts) and the shared review loop (review-loop.ts)
 src/agents/              Agent definitions: the Markdown files, their parser and the bundled ones
 src/runtime/             the AgentRuntime seam and its pi-agent-core implementation
 src/models/              model strings, the faux Provider and its scripted turns
@@ -589,7 +591,7 @@ src/compaction/          the Compaction framework and its four strategies (trunc
                          triage-walk, handoff-restart)
 src/github/              the GitHub API client, the credential helper, the poller (snapshot, diff, cursors),
                          Bindings, `watch`'s texts, `@mention` parsing and handling
-src/projects/            Projects and their defaults
+src/projects/            Projects, their defaults and the readiness checks
 src/notifications/       notification records and text, recipients, the SMTP/JSONL mail transports
 src/usage/               token counts, the estimated cost and the usage rollups
 src/jobs/                Background Jobs: the runner script, the log caps and the watcher

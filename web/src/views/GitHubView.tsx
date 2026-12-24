@@ -14,7 +14,7 @@ import {
   type Session,
 } from "../api.ts";
 import { Problems } from "../forms/fields.tsx";
-import { dateTimeLabel, issueOf, statusLabel } from "../format.ts";
+import { dateTimeLabel, statusLabel } from "../format.ts";
 import { useAction, useResource } from "../hooks.ts";
 
 const STATE_LABEL: Record<GitHubIdentityStatus["state"], string> = {
@@ -48,7 +48,7 @@ export function GitHubView({ token }: { token: string }): JSX.Element {
   const mentions = useResource((signal) => fetchMentions(token, signal), [token]);
   const bindings = useResource((signal) => fetchBindings(token, signal), [token]);
   const sessions = useResource((signal) => fetchSessions(token, signal), [token]);
-  const issues = (sessions.data ?? []).filter((session) => issueOf(session) !== null);
+  const issues = (sessions.data ?? []).filter((session) => session.issue !== null);
   const reload = (): void => {
     status.reload();
     mentions.reload();
@@ -225,7 +225,7 @@ function MentionRow({ mention }: { mention: Mention }): JSX.Element {
 
 /** An issue a Session was started from: it stays here with that Session's status, bound to an Agent or not. */
 function IssueRow({ session }: { session: Session }): JSX.Element | null {
-  const issue = issueOf(session);
+  const issue = session.issue;
   if (issue === null) return null;
   return (
     <li data-testid="issue-session">
@@ -240,7 +240,7 @@ function IssueRow({ session }: { session: Session }): JSX.Element | null {
 
 function BindingRow({ binding }: { binding: Binding }): JSX.Element {
   // Optional here: a daemon older than the field does not send it.
-  const released = ((binding as { releasedAt?: string | null }).releasedAt ?? null) !== null;
+  const released = binding.releasedAt !== null;
   return (
     <li data-testid="binding" data-state={binding.state}>
       <a href={binding.url} target="_blank" rel="noreferrer">

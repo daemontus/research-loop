@@ -12,7 +12,7 @@ import { costLabel, formatTokens, requestsLabel, tokenBreakdown, tokensLabel } f
 import { useLiveRecord, useSideReads } from "../hooks.ts";
 import { Problems } from "../forms/fields.tsx";
 import { useEventView, type EventClient, type ResyncInfo } from "../events.ts";
-import { formatBytes, issueOf, isTerminalStatus, reviewSummary, skipsSessionPage, timeLabel } from "../format.ts";
+import { formatBytes, isTerminalStatus, reviewSummary, skipsSessionPage, timeLabel } from "../format.ts";
 import { BudgetForm } from "./BudgetForm.tsx";
 import { IssueSetView } from "./IssueSetView.tsx";
 import { PlanView } from "./PlanView.tsx";
@@ -156,7 +156,7 @@ export function SessionView({ token, sessionId, events, onOpenTranscript, onBack
     },
   );
 
-  const issue = session === null ? null : issueOf(session);
+  const issue = session === null ? null : session.issue;
 
   return (
     <div className="stack">

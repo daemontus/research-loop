@@ -24,9 +24,9 @@ starts again, and pause, resume and abort are part of the API. Read
 [Durable conversations and restarts](#durable-conversations-and-restarts)
 before working on anything that touches them.
 
-The store's schema version is **`SCHEMA_VERSION` 27** (`src/daemon/store.ts`):
-migrations run forward automatically when a daemon opens a data directory, and
-the later sections of this page name the migration each ticket added.
+The store's schema version is `SCHEMA_VERSION` in `src/daemon/store.ts`, where a
+comment says what each migration is for. Migrations run forward automatically
+when a daemon opens a data directory; an older daemon refuses a newer one.
 
 ## Auth
 
@@ -1654,7 +1654,7 @@ or the overview shows a cost that moves as requests complete.
 
 ### Where the record is written
 
-The hook is the Agent's `onMessage` in `src/sessions/manager.ts`: every
+The hook is the Agent's `onMessage` in `src/sessions/agent-opener.ts`: every
 assistant message an Agent's conversation records is one model request, and its
 pi-ai `usage` is the record. The row is keyed by the transcript entry that
 message became:
