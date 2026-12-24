@@ -6,7 +6,6 @@ import { costLabel, sumUsage, tokensLabel } from "../cost.ts";
 import { useEventView, type EventClient } from "../events.ts";
 import { activeAgentsLabel, formatBytes, progressLabel, statusLabel, timeLabel } from "../format.ts";
 import { Problems } from "../forms/fields.tsx";
-import { LaunchForm } from "../forms/LaunchForm.tsx";
 import { useResource } from "../hooks.ts";
 import { failureLine, isBlocked } from "./SessionOutcome.tsx";
 
@@ -126,11 +125,6 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
   return (
     <div className="stack">
       <section className="panel">
-        <h2>Launch a Session</h2>
-        <LaunchForm token={token} onLaunched={onOpen} />
-      </section>
-
-      <section className="panel">
         <h2>Sessions</h2>
         {storage === null ? null : (
           <p className="muted" data-testid="storage-summary">
@@ -175,7 +169,9 @@ export function SessionsView({ token, events, onOpen }: Props): JSX.Element {
         {sessions === null ? (
           <p className="status">Loading…</p>
         ) : sessions.length === 0 ? (
-          <p className="status">No Sessions yet. Launch one above.</p>
+          <p className="status" data-testid="sessions-empty">
+            No Sessions yet. <a href="#/launch">Launch one.</a>
+          </p>
         ) : (
           <ul className="session-list">
             {sessions.map((session) => (

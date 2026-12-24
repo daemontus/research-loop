@@ -1,4 +1,4 @@
-import { useState, type FormEvent, type JSX } from "react";
+import { useEffect, useRef, useState, type FormEvent, type JSX } from "react";
 
 import {
   errorText,
@@ -42,6 +42,8 @@ import { EMPTY_SOURCE, SourceFields, sourceReady, type SourceDraft } from "./Sou
 
 interface Props {
   token: string;
+  /** The Project to fill the form in from at first; empty for none. */
+  projectId: string;
   /** The Session was launched: show it. */
   onLaunched: (session: Session) => void;
 }
@@ -56,6 +58,9 @@ interface LaunchDraft {
   provider: string;
   environment: string;
   workflow: string;
+  /** The epic to run: only the multi-task Workflow runs one. */
+  epic: string;
+  autoApproveFinal: boolean;
   source: SourceDraft;
   slots: SlotDrafts;
   options: Record<string, boolean>;
@@ -74,6 +79,8 @@ const EMPTY: LaunchDraft = {
   provider: "",
   environment: "default",
   workflow: "",
+  epic: "",
+  autoApproveFinal: false,
   source: EMPTY_SOURCE,
   slots: {},
   options: {},
@@ -110,7 +117,7 @@ function inProject(draft: LaunchDraft, project: Project): LaunchDraft {
  * the whole truth: it launches with `exact`, so whatever is unticked or cleared
  * here is not added back from the Project.
  */
-export function LaunchForm({ token, onLaunched }: Props): JSX.Element {
+export function LaunchForm({ token, projectId, onLaunched }: Props): JSX.Element {
   const [draft, setDraft] = useState<LaunchDraft>(EMPTY);
   const [promptFile, setPromptFile] = useState<string | null>(null);
   const references = useReferences(token);
@@ -141,6 +148,15 @@ export function LaunchForm({ token, onLaunched }: Props): JSX.Element {
     launch.fail(null);
   };
 
+  // The Project of the page's address is filled in once the list is there.
+  const linked = projects.data?.find((entry) => entry.id === projectId);
+  const applied = useRef(false);
+  useEffect(() => {
+    if (linked === undefined || applied.current) return;
+    applied.current = true;
+    setDraft((current) => inProject(current, linked));
+  }, [linked]);
+
   const choosePromptFile = (file: File | null): void => {
     if (file === null) return;
     file.text().then(
@@ -153,6 +169,7 @@ export function LaunchForm({ token, onLaunched }: Props): JSX.Element {
     );
   };
 
+  const epic = workflow?.name === "multi-task" ? draft.epic.trim() : "";
   const slots: SlotDrafts = {};
   for (const slot of workflow?.slots ?? []) {
     const current = draft.slots[slot.id];
@@ -175,6 +192,8 @@ export function LaunchForm({ token, onLaunched }: Props): JSX.Element {
         ...(draft.project === "" ? {} : { project: draft.project, exact: true }),
         identity: draft.identity === "" ? null : draft.identity,
         ...(workflow === null ? {} : { workflow: workflow.name as WorkflowName }),
+        ...(epic === "" ? {} : { epic }),
+        ...(draft.autoApproveFinal ? { autoApproveFinal: true } : {}),
         bindings: bindingsOf(slots, workflow),
         options: optionsOf(draft.options, workflow),
         environment: draft.environment,
@@ -195,6 +214,10 @@ export function LaunchForm({ token, onLaunched }: Props): JSX.Element {
           ["The Providers", providers.error],
           ["The Projects", projects.error],
           ["The settings", settings.error],
+          [
+            "The Project of this address",
+            projectId !== "" && projects.data !== null && linked === undefined ? `there is no Project ${projectId}` : null,
+          ],
           ...references.problems,
         ]}
       />
@@ -265,6 +288,25 @@ export function LaunchForm({ token, onLaunched }: Props): JSX.Element {
             </option>
           ))}
         </select>
+        {workflow?.name !== "multi-task" ? null : (
+          <>
+            <label htmlFor="launch-epic">Epic (optional)</label>
+            <input
+              id="launch-epic"
+              data-testid="launch-epic"
+              name="epic"
+              autoComplete="off"
+              spellCheck={false}
+              placeholder="m3-github"
+              value={draft.epic}
+              onChange={(event) => change({ epic: event.target.value })}
+            />
+            <p className="muted">
+              Runs the open issues of the GitHub label <code>epic/…</code>: one Subagent and one pull request each. It
+              needs a Project with a GitHub repository, and a Git identity.
+            </p>
+          </>
+        )}
         <label htmlFor="launch-environment">Environment</label>
         <select
           id="launch-environment"
@@ -356,6 +398,15 @@ export function LaunchForm({ token, onLaunched }: Props): JSX.Element {
           value={draft.recipients}
           onChange={(event) => change({ recipients: event.target.value })}
         />
+        <label className="secret-grant">
+          <input
+            type="checkbox"
+            data-testid="launch-auto-approve"
+            checked={draft.autoApproveFinal}
+            onChange={(event) => change({ autoApproveFinal: event.target.checked })}
+          />{" "}
+          Skip the Final approval: the Session completes when its reviewer accepts the result
+        </label>
         <details className="advanced-options" data-testid="launch-advanced">
           <summary>Advanced options</summary>
           <LimitsFields

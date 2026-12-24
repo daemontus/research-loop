@@ -17,6 +17,8 @@ import {
   type ModelMetadataPatch,
   type Provider,
 } from "../api.ts";
+import { useSideReads } from "../hooks.ts";
+import { Problems } from "../forms/fields.tsx";
 
 interface Props {
   token: string;
@@ -588,6 +590,7 @@ export function ProvidersView({ token }: Props): JSX.Element {
   const [catalog, setCatalog] = useState<CatalogProviderSummary[]>([]);
   const [selected, setSelected] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const { problems: readProblems, read } = useSideReads();
   const [kind, setKind] = useState<"catalog" | "custom">("catalog");
   const [catalogId, setCatalogId] = useState("");
   const [customId, setCustomId] = useState("");
@@ -616,16 +619,17 @@ export function ProvidersView({ token }: Props): JSX.Element {
   useEffect(() => {
     const controller = new AbortController();
     refresh(controller.signal);
-    fetchCatalog(token, controller.signal)
-      .then((list) => {
+    read(
+      "The Provider catalog",
+      fetchCatalog(token, controller.signal),
+      (list) => {
         setCatalog(list);
         setCatalogId((current) => current || (list[0]?.id ?? ""));
-      })
-      .catch(() => {
-        // The catalog only feeds the add form's choice list.
-      });
+      },
+      controller.signal,
+    );
     return () => controller.abort();
-  }, [refresh, token]);
+  }, [read, refresh, token]);
 
   const replace = useCallback((next: Provider) => {
     setProviders((current) => (current ?? []).map((provider) => (provider.id === next.id ? next : provider)));
@@ -698,6 +702,7 @@ export function ProvidersView({ token }: Props): JSX.Element {
     <div className="stack">
       <section className="panel">
         <h2>Providers</h2>
+        <Problems of={readProblems} />
         {error !== null ? (
           <p className="error" role="alert" data-testid="provider-error">
             {error}

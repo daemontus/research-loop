@@ -102,6 +102,9 @@ export function ProjectsView({ token }: Props): JSX.Element {
                 </div>
                 <ReadinessNote token={token} project={project} />
                 <div className="secret-row">
+                  <a href={`#/launch/${encodeURIComponent(project.id)}`} data-testid="launch-in-project">
+                    Launch a Session in it
+                  </a>
                   <button
                     type="button"
                     data-testid="edit-project"

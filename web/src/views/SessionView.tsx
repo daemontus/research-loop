@@ -7,10 +7,10 @@ import {
   type Session,
   type SessionLimits,
   type SessionStorage,
-  type StorageReport,
 } from "../api.ts";
 import { costLabel, formatTokens, requestsLabel, tokenBreakdown, tokensLabel } from "../cost.ts";
-import { useLiveRecord } from "../hooks.ts";
+import { useLiveRecord, useSideReads } from "../hooks.ts";
+import { Problems } from "../forms/fields.tsx";
 import { useEventView, type EventClient, type ResyncInfo } from "../events.ts";
 import { formatBytes, isTerminalStatus, reviewSummary, skipsSessionPage, timeLabel } from "../format.ts";
 import { BudgetForm } from "./BudgetForm.tsx";
@@ -73,6 +73,7 @@ export function SessionView({ token, sessionId, events, onOpenTranscript, onBack
   const record = useLiveRecord<Session>();
   const { value: session, answer, clear } = record;
   const [error, setError] = useState<string | null>(null);
+  const { problems: readProblems, read } = useSideReads();
   /** What this Session and each of its Layers uses on disk (ticket 14), from `GET /api/storage`. */
   const [storage, setStorage] = useState<SessionStorage | null>(null);
   const storageTimer = useRef<number | null>(null);
@@ -89,20 +90,26 @@ export function SessionView({ token, sessionId, events, onOpenTranscript, onBack
     [answer, sessionId, token],
   );
 
+  const refreshStorage = useCallback(
+    (signal?: AbortSignal) => {
+      read(
+        "The disk usage",
+        fetchStorage(token, signal),
+        (report) => setStorage(report.sessions.find((entry) => entry.sessionId === sessionId) ?? null),
+        signal,
+      );
+    },
+    [read, sessionId, token],
+  );
+
   /** Fetch the Session's disk breakdown again, at most once per 200 ms. */
   const scheduleStorageRefresh = useCallback(() => {
     if (storageTimer.current !== null) return;
     storageTimer.current = window.setTimeout(() => {
       storageTimer.current = null;
-      fetchStorage(token)
-        .then((report: StorageReport) => {
-          setStorage(report.sessions.find((entry) => entry.sessionId === sessionId) ?? null);
-        })
-        .catch(() => {
-          // Disk numbers that cannot be read leave the last ones in place.
-        });
+      refreshStorage();
     }, 200);
-  }, [sessionId, token]);
+  }, [refreshStorage]);
 
   // The Session record comes from REST on open and after a resync; everything
   // else arrives as `session` events for the subscribed view. The disk
@@ -114,20 +121,13 @@ export function SessionView({ token, sessionId, events, onOpenTranscript, onBack
     setError(null);
     setStorage(null);
     refresh(controller.signal);
-    fetchStorage(token, controller.signal)
-      .then((report) => {
-        if (controller.signal.aborted) return;
-        setStorage(report.sessions.find((entry) => entry.sessionId === sessionId) ?? null);
-      })
-      .catch(() => {
-        // The page works without the disk breakdown.
-      });
+    refreshStorage(controller.signal);
     return () => {
       controller.abort();
       if (storageTimer.current !== null) window.clearTimeout(storageTimer.current);
       storageTimer.current = null;
     };
-  }, [clear, refresh, sessionId, token]);
+  }, [clear, refresh, refreshStorage]);
 
   useEventView(
     events,
@@ -162,6 +162,7 @@ export function SessionView({ token, sessionId, events, onOpenTranscript, onBack
         <button type="button" className="link" data-testid="back-to-overview" onClick={onBack}>
           ← Factory
         </button>
+        <Problems of={readProblems} />
         {error !== null ? (
           <p className="error" role="alert">
             {error}

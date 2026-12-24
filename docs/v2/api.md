@@ -12,7 +12,7 @@ Dashboard's three levels load lazily; ticket 13 added usage records, the
 estimated cost and `GET /api/usage`; ticket 14 added free space, per-Session
 and per-Layer disk use, the disk guard, the retention actions (archive, delete,
 purge), the git hazard scan, Tombstones and owner notices; ticket 16 wraps this
-API for the CLI (`pat-a-mat launch`, `ls`, `pause`, `resume`, `abort`,
+API for the CLI (`pat-a-mat launch`, `ls`, `show`, `pause`, `resume`, `abort`,
 `message`, `export` — its commands, connection and exit codes are in
 [`README.md`](../../README.md#the-command-line), and it uses no route that is
 not on this page).
@@ -2690,7 +2690,7 @@ that fails to start leaves none behind:
 ### The Dashboard
 
 - A **Needs you** badge in the header (`inbox-badge`, with `inbox-badge-count`)
-  shows the count and opens `#/inbox`; `nav-inbox` in the footer does too.
+  shows the count and opens `#/inbox`; `nav-inbox` in the header's navigation does too.
 - The **needs-you inbox page** (`#/inbox`, `InboxView`) lists the items with
   **Open the Session**, **Give Final approval** and **Dismiss**, and holds the
   **Enable browser notifications** control. It refetches `GET /api/inbox`
@@ -6178,14 +6178,10 @@ are still open. Two consequences, both intended:
 - **CLI** (`pat-a-mat launch --epic <slug>`): one `CliOption` in the table and
   one line in `runLaunch`. Codes to print: `invalid_request`,
   `identity_required`, `epic_not_found`, `github_api_error`. `--json` prints
-  `Session.epic` with no CLI change. **The option cannot be used until the CLI
-  can name a Project**: an epic needs a Project's GitHub repository and a Git
-  identity, and `pat-a-mat launch` has no `--project`/`--identity` flag yet
-  (see "Deliberately not here yet"), so the launch reaches the daemon and is
-  refused there.
-- **Dashboard**: nothing new in this ticket. The launch form has no epic field
-  (launch an epic through `POST /api/sessions` today; the CLI's `--epic` needs
-  a Project it cannot name yet) and the Session page
+  `Session.epic` with no CLI change. Name the Project with `--project`; the
+  Workflow is `multi-task` unless `--workflow` names another.
+- **Dashboard**: the launch form has an epic field (`launch-epic`) for the
+  `multi-task` Workflow, and the Session page
   shows the epic's Subagents in the task tree like any other Subagent
   (`epic issue` in the progress label for `issue_working` / `issue_reviewing` /
   `issue_pull_request`); a dedicated epic panel is listed under "Deliberately
@@ -6390,13 +6386,9 @@ Project's identity neither gets a mention twice nor misses one.
   Session's binding for its Slot id or Role) — there is no `compaction` field
   on a Tier binding, on an Agent definition, or a `PUT` to change it after the
   launch.
-- **An epic in the Dashboard**: the launch form has no `epic` field and the
-  Session page has no epic panel showing the issues and which of them are
-  merged yet (`Session.epic` and the Subagents' Bindings hold everything a
-  panel needs); `POST /api/sessions` is the launch surface today —
-  `pat-a-mat launch` declares `--epic` but has no `--project`/`--identity`
-  flag, and an epic needs a Project (its GitHub repository and identity), so
-  the CLI cannot launch one yet.
+- **An epic panel in the Dashboard**: the Session page does not show the issues
+  and which of them are merged yet (`Session.epic` and the Subagents' Bindings
+  hold everything a panel needs).
 - **A planner that starts its own epic**: a planner Session ends with its
   issues created; nothing chains it to the multi-task Session that runs them
   (`epic` is a launch field, so it is two launches).
@@ -6464,13 +6456,9 @@ Project's identity neither gets a mention twice nor misses one.
 - **More than one bundled skill**: the Factory seeds exactly one (`github`,
   ticket 30) and `BUNDLED_SKILLS` in `src/skills/service.ts` is the list a
   later change adds to.
-- **A final-approval toggle and timeouts in the Dashboard launch form**: the
-  form's collapsed **Advanced options** panel holds the tree limits and the
-  token budget (ticket 22), and each Slot's compaction strategy, model and
-  options sit in the Slot binding section (ticket 26); there is no
-  `autoApproveFinal` checkbox (the API's `autoApproveFinal` and the CLI's
-  `--auto-approve` set it), and no per-Session timeout field — a `wait` takes
-  its own `timeout` per call and the idle grace is a Factory Setting.
+- **Timeouts in the Dashboard launch form**: there is no per-Session timeout
+  field — a `wait` takes its own `timeout` per call and the idle grace is a
+  Factory Setting.
 - **An API route or a Dashboard page for handled mentions**: every mention is a
   row in the store (`mention_commands`: the comment's id, what came of it, the
   Session it started or was routed to and the reply posted) and a line in the

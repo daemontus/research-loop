@@ -118,7 +118,7 @@ async function unlock(page: Page, url: string, token: string): Promise<void> {
   await page.goto(url, { waitUntil: "domcontentloaded" });
   await page.getByLabel("API token").fill(token);
   await page.getByRole("button", { name: "Unlock" }).click();
-  await page.getByTestId("launch-prompt").waitFor({ timeout: 20_000 });
+  await page.getByTestId("nav-sessions").waitFor({ timeout: 20_000 });
   await page.locator('[data-testid="connection-status"][data-status="live"]').waitFor({ timeout: 20_000 });
 }
 

@@ -79,6 +79,7 @@ test("the launch form offers handoff-restart, and the agent page shows its compa
   await page.getByLabel("API token").fill(daemon.token);
   await page.getByRole("button", { name: "Unlock" }).click();
 
+  await page.getByTestId("nav-launch").click();
   const prompt = page.getByTestId("launch-prompt");
   await prompt.waitFor({ timeout: 60_000 });
   await prompt.fill("Read the numbers and report.");

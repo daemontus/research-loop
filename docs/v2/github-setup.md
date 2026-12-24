@@ -420,8 +420,8 @@ the Project; Sessions launched in it keep its id.
 ### 6.1 What a launch in a Project takes from it
 
 Name the Project at launch (`project` in `POST /api/sessions`, the **Project**
-selector `launch-project` in the Dashboard's launch form, or — since
-`pat-a-mat launch` has no `--project` flag yet — the API). Whatever the launch
+selector `launch-project` in the Dashboard's launch form, or `pat-a-mat launch
+--project <id>`). Whatever the launch
 itself names wins, and the Project fills what the launch leaves out:
 
 - `model`, `workflow`, `environment`: the launch's, else the Project's;
@@ -575,14 +575,11 @@ GitHub API at launch (before anything is created: a label with no open issue is
 orchestrator starts one `epic-issue` Subagent per issue, and an issue starts
 only when its blockers' pull requests are merged.
 
-Do **not** try to launch an epic with `pat-a-mat launch`: the command does
-declare an epic option (`--epic <slug>`), but an epic needs a Project (for its
-GitHub repository and identity) and the CLI has no `--project` or `--identity`
-flag yet, so that option cannot name the Project an epic requires and the
-daemon refuses the launch. Use `POST /api/sessions` (above) — the Dashboard's
-launch form has no epic field either (section 9). By hand the sequence is two
-launches through the API: a `planner` Session that creates the issues, then the
-`multi-task` Session with `epic`.
+From the shell the same launch is `pat-a-mat launch --project <id> --epic
+<slug> --prompt "…"`; in the Dashboard's launch form, choose the Project and
+the `multi-task` Workflow, and fill in `launch-epic`. By hand the sequence is
+two launches: a `planner` Session that creates the issues, then the
+`multi-task` Session with the epic.
 
 An epic Session's outcome does **not** wait for the merges: the orchestrator
 calls `submit_result` when it judges the epic done (every issue has a finished
@@ -679,14 +676,8 @@ their schemas.
   every 60 seconds; `EventSource` is the seam a webhook source or a GitHub App
   would implement. There is no webhook route, no App id and no installation
   flow.
-- **An epic field in the Dashboard**: the launch form has `launch-project` and
-  `launch-identity` but no epic field, and the Session page has no epic panel —
-  launch an epic with `POST /api/sessions`.
-- **`--project` and `--identity` flags on `pat-a-mat launch`**: the CLI takes
-  `--workflow`, `--environment`, `--skill`, `--secret`, `--recipient`,
-  `--epic` and the source flags; name the Project through the API or the
-  Dashboard. Until it has those flags, `--epic` cannot name the Project an epic
-  needs, so an epic cannot be launched from `pat-a-mat launch` today.
+- **An epic panel on the Session page**: an epic's Subagents are in the task
+  tree, but nothing shows the issue graph itself.
 - **A pull request that becomes ready after being watched as a draft**: a draft
   raises no `pr_ready` notification and nothing re-observes the draft flag on
   an existing Binding — `watch`'s answer tells the Agent to mark it ready

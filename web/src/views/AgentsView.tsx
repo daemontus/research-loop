@@ -16,6 +16,8 @@ import {
   type Environment,
   type Skill,
 } from "../api.ts";
+import { useSideReads } from "../hooks.ts";
+import { Problems } from "../forms/fields.tsx";
 import { timeLabel } from "../format.ts";
 
 const ROLES: readonly AgentRole[] = ["worker", "reviewer", "orchestrator", "planner"];
@@ -88,6 +90,7 @@ export function AgentsView({ token }: Props): JSX.Element {
   const [environments, setEnvironments] = useState<Environment[]>([]);
   const [draft, setDraft] = useState<Draft | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const { problems: readProblems, read } = useSideReads();
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
@@ -116,22 +119,10 @@ export function AgentsView({ token }: Props): JSX.Element {
 
   useEffect(() => {
     const controller = new AbortController();
-    fetchSkills(token, controller.signal)
-      .then((list) => {
-        if (!controller.signal.aborted) setSkills(list);
-      })
-      .catch(() => {
-        // Without the library the skills field still shows the current names.
-      });
-    fetchEnvironments(token, controller.signal)
-      .then((list) => {
-        if (!controller.signal.aborted) setEnvironments(list);
-      })
-      .catch(() => {
-        // Without the Environments the field stays a free-text choice.
-      });
+    read("The skills", fetchSkills(token, controller.signal), setSkills, controller.signal);
+    read("The Environments", fetchEnvironments(token, controller.signal), setEnvironments, controller.signal);
     return () => controller.abort();
-  }, [token]);
+  }, [read, token]);
 
   /** Every skill name the editor offers: the library, plus any name the draft already has. */
   const skillOptions = useMemo(() => {
@@ -262,6 +253,7 @@ export function AgentsView({ token }: Props): JSX.Element {
         <button type="button" data-testid="new-agent-definition" onClick={startNew} disabled={busy}>
           New definition
         </button>
+        <Problems of={readProblems} />
         {error === null ? null : (
           <p className="error" role="alert" data-testid="agent-error">
             {error}

@@ -14,6 +14,8 @@ import {
   type PodmanCheckReport,
   type SetupStatus,
 } from "../api.ts";
+import { useSideReads } from "../hooks.ts";
+import { Problems } from "../forms/fields.tsx";
 
 interface Props {
   token: string;
@@ -59,6 +61,7 @@ export function SetupView({ token, onDone }: Props): JSX.Element {
   const [busy, setBusy] = useState(false);
   const [building, setBuilding] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const { problems: readProblems, read } = useSideReads();
   const started = useRef(false);
 
   const load = useCallback(
@@ -73,24 +76,10 @@ export function SetupView({ token, onDone }: Props): JSX.Element {
           if (signal?.aborted === true) return;
           setError(errorText(cause));
         });
-      fetchCatalog(token, signal)
-        .then((list) => {
-          if (signal?.aborted === true) return;
-          setCatalog(list);
-        })
-        .catch(() => {
-          // A catalog that cannot be read leaves the Provider step for the Providers page.
-        });
-      fetchEnvironments(token, signal)
-        .then((list) => {
-          if (signal?.aborted === true) return;
-          setEnvironments(list);
-        })
-        .catch(() => {
-          // the Environment step stays empty and says so
-        });
+      read("The Provider catalog", fetchCatalog(token, signal), setCatalog, signal);
+      read("The Environments", fetchEnvironments(token, signal), setEnvironments, signal);
     },
-    [token],
+    [read, token],
   );
 
   useEffect(() => {
@@ -379,6 +368,7 @@ export function SetupView({ token, onDone }: Props): JSX.Element {
           Finishing marks the setup as done and opens the overview. Skipping does the same without doing the steps:
           the Providers, Environments and Settings pages stay where they are.
         </p>
+        <Problems of={readProblems} />
         {error !== null ? (
           <p className="error" role="alert" data-testid="setup-error">
             {error}

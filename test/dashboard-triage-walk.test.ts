@@ -97,6 +97,7 @@ test("the launch form takes triage-walk's windowSize, and the agent and Session 
   await page.getByLabel("API token").fill(daemon.token);
   await page.getByRole("button", { name: "Unlock" }).click();
 
+  await page.getByTestId("nav-launch").click();
   const prompt = page.getByTestId("launch-prompt");
   await prompt.waitFor({ timeout: 60_000 });
   await prompt.fill("Read the numbers and report.");
@@ -218,6 +219,7 @@ test("an empty windowSize resolves to the default 20, and the input refuses valu
   await page.goto(daemon.url, { waitUntil: "domcontentloaded" });
   await page.getByLabel("API token").fill(daemon.token);
   await page.getByRole("button", { name: "Unlock" }).click();
+  await page.getByTestId("nav-launch").click();
   const prompt = page.getByTestId("launch-prompt");
   await prompt.waitFor({ timeout: 60_000 });
   await prompt.fill("Do the task.");
@@ -247,6 +249,7 @@ test("an empty windowSize resolves to the default 20, and the input refuses valu
   // out-of-range value before any request is made; the daemon's own 400
   // invalid_compaction_option is tested over HTTP elsewhere.
   await page.goto(daemon.url, { waitUntil: "domcontentloaded" });
+  await page.getByTestId("nav-launch").click();
   await page.getByTestId("launch-prompt").waitFor({ timeout: 60_000 });
   await page.getByTestId("launch-slot-worker-compaction-strategy").selectOption("triage-walk");
   const windowInput = page.getByTestId("launch-slot-worker-compaction-option-windowSize");

@@ -17,6 +17,9 @@ import {
 import { EventClient, type ConnectionStatus } from "./events.ts";
 import { primaryAgentSlot, skipsSessionPage } from "./format.ts";
 import { showBrowserNotification } from "./browser-notifications.ts";
+import { useSideReads } from "./hooks.ts";
+import { Problems } from "./forms/fields.tsx";
+import { LaunchForm } from "./forms/LaunchForm.tsx";
 import { AgentsView } from "./views/AgentsView.tsx";
 import { InboxView } from "./views/InboxView.tsx";
 import { EnvironmentsView } from "./views/EnvironmentsView.tsx";
@@ -35,13 +38,14 @@ import { UsageView } from "./views/UsageView.tsx";
 /**
  * The route the page shows, kept in the URL fragment. The Dashboard has
  * three levels (ticket 11):
- *   #/                                level 1: the factory overview — launch + every Session
+ *   #/                                level 1: the factory overview — every Session
+ *   #/launch, #/launch/<project>      the launch form, empty or filled in from a Project
  *   #/sessions/<id>                   level 2: one Session's task tree, Plans, statuses, reviews
  *                                     (no transcripts). A one-shot Session skips it: the
  *                                     overview and the launcher open its Agent transcript directly.
  *   #/sessions/<id>/agents/<slot>     level 3: one Agent's transcript, windowed and paged by cursor
  *
- * The other pages stay reachable from the footer:
+ * The other pages are in the header's navigation:
  *   #/inbox (ticket 15: the needs-you inbox — Final approvals and blocked Sessions),
  *   #/usage (ticket 13: what the model requests used and cost),
  *   #/agents (ticket 18: the Agent definitions), #/providers, #/secrets, #/environments, #/skills, #/settings,
@@ -57,6 +61,7 @@ import { UsageView } from "./views/UsageView.tsx";
  */
 type Route =
   | { view: "sessions" }
+  | { view: "launch"; project: string }
   | { view: "setup" }
   | { view: "inbox" }
   | { view: "agents" }
@@ -73,6 +78,7 @@ type Route =
 
 function parseHash(hash: string): Route {
   const parts = hash.replace(/^#\/?/, "").split("/").filter((part) => part !== "");
+  if (parts[0] === "launch") return { view: "launch", project: decodeURIComponent(parts[1] ?? "") };
   if (parts[0] === "inbox") return { view: "inbox" };
   if (parts[0] === "agents") return { view: "agents" };
   if (parts[0] === "usage") return { view: "usage" };
@@ -95,6 +101,7 @@ function parseHash(hash: string): Route {
 }
 
 function routeHash(route: Route): string {
+  if (route.view === "launch") return route.project === "" ? "#/launch" : `#/launch/${encodeURIComponent(route.project)}`;
   if (route.view === "inbox") return "#/inbox";
   if (route.view === "agents") return "#/agents";
   if (route.view === "usage") return "#/usage";
@@ -113,6 +120,27 @@ function routeHash(route: Route): string {
   return "#/";
 }
 
+/** The header's navigation, in order: the work first, then what it runs on, then the Factory itself. */
+const NAV: ReadonlyArray<{ hash: string; id: string; label: string }> = [
+  { hash: "#/", id: "sessions", label: "Sessions" },
+  { hash: "#/launch", id: "launch", label: "Launch" },
+  { hash: "#/inbox", id: "inbox", label: "Needs you" },
+  { hash: "#/projects", id: "projects", label: "Projects" },
+  { hash: "#/identities", id: "identities", label: "Git identities" },
+  { hash: "#/agents", id: "agents", label: "Agents" },
+  { hash: "#/environments", id: "environments", label: "Environments" },
+  { hash: "#/skills", id: "skills", label: "Skills" },
+  { hash: "#/secrets", id: "secrets", label: "Secrets" },
+  { hash: "#/providers", id: "providers", label: "Providers" },
+  { hash: "#/usage", id: "usage", label: "Usage" },
+  { hash: "#/settings", id: "settings", label: "Settings" },
+];
+
+/** The navigation entry a route belongs to: a Session's pages are under Sessions. */
+function navIdOf(route: Route): string {
+  return route.view === "session" || route.view === "transcript" ? "sessions" : route.view;
+}
+
 /**
  * The Dashboard shell. The Operator unlocks it with the Factory's API token;
  * the page then shows the Session list, a launch form, and each Session's
@@ -123,6 +151,7 @@ export function App(): JSX.Element {
   const [draft, setDraft] = useState<string>("");
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const { problems: readProblems, read } = useSideReads();
   const [busy, setBusy] = useState(false);
   const [route, setRoute] = useState<Route>(() => parseHash(window.location.hash));
   const [events, setEvents] = useState<EventClient | null>(null);
@@ -188,6 +217,10 @@ export function App(): JSX.Element {
     };
   }, [token, health]);
 
+  const showUnread = useCallback((list: OwnerNotice[]) => {
+    setNotices(list.filter((notice) => notice.readAt === null));
+  }, []);
+
   // Unread owner notices come from REST when the page unlocks, then from the
   // page's one WebSocket: a `notice` event reaches the `inbox` view (ticket 14,
   // ticket 15), and a resync refetches the list.
@@ -198,30 +231,19 @@ export function App(): JSX.Element {
     }
     const controller = new AbortController();
     const load = (): void => {
-      fetchNotices(token, controller.signal)
-        .then((list) => {
-          if (controller.signal.aborted) return;
-          setNotices(list.filter((notice) => notice.readAt === null));
-        })
-        .catch(() => {
-          // A notice the Operator cannot load must not break the page.
-        });
+      read("The notices", fetchNotices(token, controller.signal), showUnread, controller.signal);
     };
     load();
     return () => controller.abort();
-  }, [token, health]);
+  }, [health, read, showUnread, token]);
 
   // The needs-you inbox's count, for the header badge (ticket 15): read once
   // when the page unlocks, then refetched (coalesced at 250 ms) whenever an
   // event says the inbox may have changed — a notification, an owner notice, a
   // Session's change or removal — and after a resync. There is no polling.
   const refreshInbox = useCallback(() => {
-    fetchInbox(token)
-      .then((inbox) => setInboxCount(inbox.count))
-      .catch(() => {
-        // A count that cannot be read leaves the last one; the page still works.
-      });
-  }, [token]);
+    read("What needs you", fetchInbox(token), (inbox) => setInboxCount(inbox.count));
+  }, [read, token]);
 
   const refreshInboxSoon = useCallback(() => {
     if (inboxTimer.current !== null) return;
@@ -255,16 +277,16 @@ export function App(): JSX.Element {
     if (setupCheckedFor.current === token) return;
     setupCheckedFor.current = token;
     const controller = new AbortController();
-    fetchSetup(token, controller.signal)
-      .then((status) => {
-        if (controller.signal.aborted) return;
+    read(
+      "The setup state",
+      fetchSetup(token, controller.signal),
+      (status) => {
         if (status.needed && window.location.hash.replace(/^#\/?/, "") === "") navigate({ view: "setup" });
-      })
-      .catch(() => {
-        // A setup state that cannot be read leaves the Operator on the overview.
-      });
+      },
+      controller.signal,
+    );
     return () => controller.abort();
-  }, [health, navigate, token]);
+  }, [health, navigate, read, token]);
 
   // The shell follows the Factory's own news on every page: the needs-you
   // badge, the owner-notice banner and the browser notifications are not tied
@@ -303,18 +325,14 @@ export function App(): JSX.Element {
       if (event.kind === "session" || event.kind === "session.removed") refreshInboxSoon();
     });
     const offResync = events.onResync(() => {
-      fetchNotices(token)
-        .then((list) => setNotices(list.filter((notice) => notice.readAt === null)))
-        .catch(() => {
-          // ignore: the banner simply keeps what it has
-        });
+      read("The notices", fetchNotices(token), showUnread);
       refreshInbox();
     });
     return () => {
       offEvent();
       offResync();
     };
-  }, [events, refreshInbox, refreshInboxSoon, token]);
+  }, [events, read, refreshInbox, refreshInboxSoon, showUnread, token]);
 
   /** Dismiss one notice: it is marked read in the daemon and leaves the banner. */
   const dismissNotice = useCallback(
@@ -322,11 +340,10 @@ export function App(): JSX.Element {
       setNotices((current) => current.filter((notice) => notice.id !== id));
       void markNoticeRead(token, id)
         .then(() => refreshInbox())
-        .catch(() => {
-          // The notice stays dismissed in this page view; a reload shows it again.
-        });
+        // It is still unread: read the list again, so it comes back with the reason if that fails too.
+        .catch(() => read("The notices", fetchNotices(token), showUnread));
     },
-    [refreshInbox, token],
+    [read, refreshInbox, showUnread, token],
   );
 
   /**
@@ -400,6 +417,21 @@ export function App(): JSX.Element {
             Needs you: <span data-testid="inbox-badge-count">{inboxCount}</span>
           </button>
         )}
+        {health === null ? null : (
+          <nav className="nav" aria-label="Pages">
+            {NAV.map((entry) => (
+              <a
+                key={entry.id}
+                href={entry.hash}
+                data-testid={`nav-${entry.id}`}
+                aria-current={navIdOf(route) === entry.id ? "page" : undefined}
+                onClick={() => setRemovedNotice(null)}
+              >
+                {entry.label}
+              </a>
+            ))}
+          </nav>
+        )}
       </header>
 
       {health === null || removedNotice === null ? null : (
@@ -431,6 +463,8 @@ export function App(): JSX.Element {
           ))}
         </section>
       )}
+
+      {health === null ? null : <Problems of={readProblems} />}
 
       <main className="main">
         {health === null ? (
@@ -473,6 +507,11 @@ export function App(): JSX.Element {
           <SetupView token={token} onDone={() => navigate({ view: "sessions" })} />
         ) : route.view === "sessions" ? (
           <SessionsView token={token} events={events} onOpen={openSession} />
+        ) : route.view === "launch" ? (
+          <section className="panel">
+            <h2>Launch a Session</h2>
+            <LaunchForm key={route.project} token={token} projectId={route.project} onLaunched={openSession} />
+          </section>
         ) : route.view === "agents" ? (
           <AgentsView token={token} />
         ) : route.view === "usage" ? (
@@ -517,96 +556,6 @@ export function App(): JSX.Element {
         <footer className="footer" />
       ) : (
         <footer className="footer">
-          <nav className="nav">
-            <button
-              type="button"
-              className="link"
-              data-testid="nav-sessions"
-              onClick={() => navigate({ view: "sessions" })}
-            >
-              Sessions
-            </button>
-            <button
-              type="button"
-              className="link"
-              data-testid="nav-inbox"
-              onClick={() => navigate({ view: "inbox" })}
-            >
-              Needs you{inboxCount === 0 ? "" : ` (${inboxCount})`}
-            </button>
-            <button
-              type="button"
-              className="link"
-              data-testid="nav-agents"
-              onClick={() => navigate({ view: "agents" })}
-            >
-              Agents
-            </button>
-            <button
-              type="button"
-              className="link"
-              data-testid="nav-usage"
-              onClick={() => navigate({ view: "usage" })}
-            >
-              Usage
-            </button>
-            <button
-              type="button"
-              className="link"
-              data-testid="nav-providers"
-              onClick={() => navigate({ view: "providers" })}
-            >
-              Providers
-            </button>
-            <button
-              type="button"
-              className="link"
-              data-testid="nav-secrets"
-              onClick={() => navigate({ view: "secrets" })}
-            >
-              Secrets
-            </button>
-            <button
-              type="button"
-              className="link"
-              data-testid="nav-environments"
-              onClick={() => navigate({ view: "environments" })}
-            >
-              Environments
-            </button>
-            <button
-              type="button"
-              className="link"
-              data-testid="nav-skills"
-              onClick={() => navigate({ view: "skills" })}
-            >
-              Skills
-            </button>
-            <button
-              type="button"
-              className="link"
-              data-testid="nav-projects"
-              onClick={() => navigate({ view: "projects" })}
-            >
-              Projects
-            </button>
-            <button
-              type="button"
-              className="link"
-              data-testid="nav-identities"
-              onClick={() => navigate({ view: "identities" })}
-            >
-              Git identities
-            </button>
-            <button
-              type="button"
-              className="link"
-              data-testid="nav-settings"
-              onClick={() => navigate({ view: "settings" })}
-            >
-              Settings
-            </button>
-          </nav>
           <span
             className={`conn conn-${connection}`}
             data-testid="connection-status"

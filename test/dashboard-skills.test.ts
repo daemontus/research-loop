@@ -52,10 +52,11 @@ test("the Dashboard adds, pins and removes a local skill, and launches a Session
   await page.goto(daemon.url, { waitUntil: "domcontentloaded" });
   await page.getByLabel("API token").fill(daemon.token);
   await page.getByRole("button", { name: "Unlock" }).click();
-  await page.getByTestId("launch-prompt").waitFor({ timeout: 60_000 });
+  await page.getByTestId("nav-sessions").waitFor({ timeout: 60_000 });
 
   // Since ticket 30 a fresh library is not empty: it holds the Factory's own
   // bundled `github` skill, so the launch form offers that one and no other.
+  await page.getByTestId("nav-launch").click();
   await page.getByTestId("launch-skills").waitFor({ timeout: 60_000 });
   assert.equal(await page.getByTestId("launch-skills-empty").count(), 0, "the launch form has a skill to offer");
   const offered = await page.getByTestId("launch-skills").locator("option").allTextContents();
@@ -121,6 +122,7 @@ test("the Dashboard adds, pins and removes a local skill, and launches a Session
   await page.locator('[data-testid="skill"][data-skill-name="demo-skill"]').waitFor({ timeout: 60_000 });
 
   await page.getByTestId("nav-sessions").click();
+  await page.getByTestId("nav-launch").click();
   const select = page.getByTestId("launch-skills");
   await select.waitFor({ timeout: 60_000 });
   await select.selectOption("demo-skill");

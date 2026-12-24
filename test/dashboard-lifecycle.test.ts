@@ -66,6 +66,7 @@ test("the Dashboard shows an Agent's Container state, sends a human message and 
 
   // Launch a Session from the form; a one-shot Session opens its worker's
   // transcript straight away.
+  await page.getByTestId("nav-launch").click();
   const prompt = page.getByTestId("launch-prompt");
   await prompt.waitFor({ timeout: 60_000 });
   await prompt.fill("Do the task.");

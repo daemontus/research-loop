@@ -37,12 +37,13 @@ async function unlock(page: Page, url: string, token: string): Promise<void> {
   await page.goto(url, { waitUntil: "domcontentloaded" });
   await page.getByLabel("API token").fill(token);
   await page.getByRole("button", { name: "Unlock" }).click();
-  await page.getByTestId("launch-prompt").waitFor({ timeout: 60_000 });
+  await page.getByTestId("nav-sessions").waitFor({ timeout: 60_000 });
   // The page's one WebSocket is authenticated and live.
   await page.locator('[data-testid="connection-status"][data-status="live"]').waitFor({ timeout: 60_000 });
 }
 
 async function launchFromForm(page: Page, prompt: string): Promise<string> {
+  await page.getByTestId("nav-launch").click();
   await page.getByTestId("launch-prompt").fill(prompt);
   await page.getByTestId("launch-model").fill("faux/m1");
   await page.getByRole("button", { name: "Launch" }).click();

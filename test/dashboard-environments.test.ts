@@ -51,9 +51,10 @@ test("the Dashboard creates, builds and edits an Environment and launches a Sess
   await page.goto(daemon.url, { waitUntil: "domcontentloaded" });
   await page.getByLabel("API token").fill(daemon.token);
   await page.getByRole("button", { name: "Unlock" }).click();
-  await page.getByTestId("launch-prompt").waitFor({ timeout: 60_000 });
+  await page.getByTestId("nav-sessions").waitFor({ timeout: 60_000 });
 
   // The launch form offers the built-in default Environment to begin with.
+  await page.getByTestId("nav-launch").click();
   const launchEnvironment = page.getByTestId("launch-environment");
   await waitFor("the Environment choice to be filled", async () =>
     (await launchEnvironment.locator("option").count()) >= 1 ? true : null,
@@ -71,7 +72,10 @@ test("the Dashboard creates, builds and edits an Environment and launches a Sess
   await page.getByTestId("new-environment").click();
   await page.getByTestId("environment-id").fill("browser");
   await page.getByTestId("environment-name").fill("Browser");
-  await page.getByTestId("environment-dockerfile").fill("FROM debian:stable-slim\nRUN echo browser > /etc/pat-a-mat-environment\n");
+  // Unique for this run: an image left by an earlier run of the test would be reused, not built.
+  await page
+    .getByTestId("environment-dockerfile")
+    .fill(`FROM debian:stable-slim\nRUN echo browser > /etc/pat-a-mat-environment\nLABEL test-run="${Date.now()}"\n`);
   await page.getByTestId("environment-description").fill(DESCRIPTION);
   await page.getByTestId("environment-cache-paths").fill("/sandbox/target\n");
   await page.getByTestId("save-environment").click();
@@ -117,6 +121,7 @@ test("the Dashboard creates, builds and edits an Environment and launches a Sess
 
   // Back to the launch form: the new Environment is offered and is chosen.
   await page.getByTestId("nav-sessions").click();
+  await page.getByTestId("nav-launch").click();
   const prompt = page.getByTestId("launch-prompt");
   await prompt.waitFor({ timeout: 60_000 });
   await waitFor("the new Environment in the launch form", async () =>

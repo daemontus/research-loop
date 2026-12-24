@@ -55,6 +55,36 @@ export function useResource<T>(load: (signal: AbortSignal) => Promise<T>, deps: 
   return { data, error, loading, reload, set: setData };
 }
 
+/**
+ * Reads that only fill in a part of the page: the page works without them, but
+ * says which one failed instead of looking as if there were nothing to show.
+ */
+export function useSideReads(): {
+  /** For `Problems`: the last failure of each read, until it works again. */
+  problems: Array<readonly [what: string, error: string | null]>;
+  read: <T>(what: string, request: Promise<T>, apply: (result: T) => void, signal?: AbortSignal) => void;
+} {
+  const [errors, setErrors] = useState<Record<string, string | null>>({});
+  const read = useCallback(
+    <T>(what: string, request: Promise<T>, apply: (result: T) => void, signal?: AbortSignal): void => {
+      const note = (error: string | null): void =>
+        setErrors((current) => ((current[what] ?? null) === error ? current : { ...current, [what]: error }));
+      request.then(
+        (result) => {
+          if (signal?.aborted === true) return;
+          apply(result);
+          note(null);
+        },
+        (cause: unknown) => {
+          if (signal?.aborted !== true) note(errorText(cause));
+        },
+      );
+    },
+    [],
+  );
+  return { problems: Object.entries(errors), read };
+}
+
 /** Something the Operator asked for: whether it is running, and why the last one failed. */
 export interface Action {
   busy: boolean;
