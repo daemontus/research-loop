@@ -58,6 +58,7 @@ const ENVIRONMENT: Environment = {
   dockerfile: "FROM debian:stable-slim\n",
   cachePaths: [],
   nestedPodman: false,
+  limits: { memoryMb: null, cpus: null, pids: null },
   builtIn: true,
   image: null,
   imageId: null,

@@ -63,6 +63,7 @@ import { renderHandoffState } from "./handoff-state.ts";
 import { replayedEntries } from "./handoff-replay.ts";
 import { contextBudgetFor } from "../compaction/tokens.ts";
 import { ManagedContainer } from "../container/managed.ts";
+import { resolveLimits } from "../container/limits.ts";
 import { NESTED_PODMAN_CONFIG, PodmanRuntime, containerName } from "../container/podman.ts";
 import type { CacheMount, Container, ContainerRuntime, EnvironmentImage } from "../container/types.ts";
 import { prepareHarnessHelpers, nestedPodmanConfigFile, type HarnessHelpers } from "../environments/harness-helpers.ts";
@@ -7114,6 +7115,7 @@ export class Factory {
         skills: { host: sessionSkillsDir(this.#home, sessionId) },
         ...(helpers === null ? {} : { helpers: { host: helpers.dir } }),
         ...(environment.nestedPodman ? { nestedPodman: { config: this.#nestedPodmanConfig() } } : {}),
+        limits: resolveLimits(environment.limits),
       },
       // A Container starting or being stopped (the idle grace period, ticket
       // 12) changes the Agent's `container` state: publish the Session.
