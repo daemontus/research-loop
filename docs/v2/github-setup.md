@@ -602,13 +602,16 @@ posted on GitHub. When it is on, a mention that is not a command gets **one
 polite comment** back, saying why nothing happened — for a user not on the
 Allowlist, for an unknown Workflow (naming the Workflows that exist and the
 syntax), for a command that cannot be read, for a mention on a pull request, and
-for a mention on a resource whose Binding is finished while its Session still
+for a mention on a pull request that was merged or closed while its Session still
 works. The reply is deduplicated by the **comment's own id**: a re-poll or a
 restart can never post a second one.
 
 **After a Session is over** (completed, failed, aborted or archived) its issue
 and its pull request are free again: a new mention on the issue starts a new
-Session, whether the issue was reopened or never closed.
+Session, whether the issue was reopened or never closed. A mention on an issue that
+was closed while its Session still works waits for that moment (`GET
+/api/mentions` says so), and so does one that reached the Agent too late to be read:
+write the command once.
 
 **What is durable.** A mention is stored, with its text, before anything is done
 about it: what the Factory did with it (`started`, `routed`, `replied`,

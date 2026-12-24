@@ -84,6 +84,7 @@ function setUp(options: { targets?: WatchTarget[]; mentions?: MentionSource[] } 
   const cursors = new MemoryCursors();
   const targets = options.targets ?? [target("pr", 7)];
   const problems: AccessProblem[] = [];
+  const reopened: string[] = [];
   const logs: string[] = [];
   const client = (): GitHubApiClient => new GitHubApiClient({ baseUrl: "http://127.0.0.1:9", fetch: world.fetch });
   const open = (sleep?: (ms: number) => Promise<void>): PollingEventSource =>
@@ -92,6 +93,10 @@ function setUp(options: { targets?: WatchTarget[]; mentions?: MentionSource[] } 
       cursors,
       targets: () => targets,
       mentions: () => options.mentions ?? [],
+      reopened: (entry) => {
+        entry.closed = false;
+        reopened.push(entry.bindingId);
+      },
       onProblem: (problem) => problems.push(problem),
       clock: () => world.now,
       ...(sleep === undefined ? {} : { sleep }),
@@ -103,6 +108,7 @@ function setUp(options: { targets?: WatchTarget[]; mentions?: MentionSource[] } 
     cursors,
     targets,
     problems,
+    reopened,
     logs,
     open,
     get source() {
@@ -404,6 +410,27 @@ test("a merged pull request is one merged event and a closed one a closed event;
   assert.match(events[0]?.id ?? "", /^merged:bnd_pr7:/);
   assert.equal(h.world.count(/pulls\/8/), 0, "an issue's reads never touch the pull request endpoints");
   assert.deepEqual(await h.cycle(), []);
+});
+
+test("an issue that was closed costs one request a cycle, and is told of again once it is open", async () => {
+  const issue = target("issue", 8);
+  const h = setUp({ targets: [issue] });
+  await h.watch(issue);
+  h.world.close(8);
+  assert.deepEqual(kinds(await h.cycle()), ["closed"]);
+  // What `BindingService.targets` says of it from now on.
+  issue.closed = true;
+  h.world.comment(8, "alice", "while it was closed");
+  const before = h.world.requests.length;
+  assert.deepEqual(await h.cycle(), []);
+  assert.equal(h.world.requests.length - before, 1);
+  assert.deepEqual(h.reopened, []);
+
+  Object.assign(h.world.issues.get(8) as object, { state: "open", closedAt: null, updatedAt: h.world.iso() });
+  assert.deepEqual((await h.cycle()).map((event) => event.body), ["while it was closed"]);
+  assert.deepEqual(h.reopened, [issue.bindingId]);
+  h.world.close(8);
+  assert.deepEqual(kinds(await h.cycle()), ["closed"], "it can end again");
 });
 
 test("a Binding from before cursors were stored starts from now, but an end it missed is told", async () => {

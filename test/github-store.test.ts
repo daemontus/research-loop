@@ -68,12 +68,12 @@ test("a Binding holds its resource whatever the case, until its Session is over"
     assert.equal(store.getBindingByResource("github.com", "example", "PROJECT", "pr", 7)?.id, "bnd_1");
     assert.throws(() => bind(store, "bnd_2", "ses_b", "example/project"), /UNIQUE/);
     store.setSessionStatus("ses_a", "awaiting_final_approval");
-    assert.equal(store.listOpenBindings().length, 1, "waiting for Final approval is not over");
+    assert.equal(store.listWatchedBindings().length, 1, "waiting for Final approval is not over");
 
     if (end === "archived") store.setSessionArchived("ses_a", true);
     else store.setSessionStatus("ses_a", end);
     assert.equal(store.getBindingByResource("github.com", "example", "project", "pr", 7), null, end);
-    assert.deepEqual(store.listOpenBindings(), [], end);
+    assert.deepEqual(store.listWatchedBindings(), [], end);
     const [released] = store.listBindings({ sessionId: "ses_a" });
     assert.notEqual(released?.releasedAt, null, "the row stays, for the pull request's link");
     bind(store, "bnd_2", "ses_b", "example/project");
@@ -107,6 +107,28 @@ test("a mention is claimed once, and its Session is stored in the same write", (
   store.updateMention("comment:9", { action: "started" });
   assert.deepEqual(store.listUnsettledMentions().map((row) => row.key), ["review_comment:9"]);
   assert.deepEqual(store.listMentions({ sessionId: "ses_c" }).map((row) => row.event?.body), ["@bot hi"]);
+});
+
+test("a mention whose message was never read is unsettled again when its Session is over; one that was read is not", (t) => {
+  const store = openStore(t);
+  const event = mentionEvent({ commentId: 1, owner: "example", repo: "project", number: 1, actor: "alice", body: "@bot hi" });
+  const message = { sessionId: "ses_a", slot: "worker", text: "hi", origin: "github" as const };
+  for (const key of ["comment:1", "comment:2", "comment:3"]) store.claimMention(key, event);
+  const unread = store.createHumanMessage(message);
+  const read = store.createHumanMessage(message);
+  store.markHumanMessageDelivered(read.id);
+  store.updateMention("comment:1", { action: "routed", sessionId: "ses_a", messageId: unread.id });
+  store.updateMention("comment:2", { action: "routed", sessionId: "ses_a", messageId: read.id });
+  store.updateMention("comment:3", { action: "routed", sessionId: "ses_a", detail: "an untrusted comment" });
+
+  store.setSessionStatus("ses_b", "completed");
+  store.setSessionStatus("ses_a", "awaiting_final_approval");
+  assert.deepEqual(store.listUnsettledMentions(), []);
+  store.setSessionStatus("ses_a", "completed");
+  assert.deepEqual(store.listUnsettledMentions().map((row) => [row.key, row.sessionId, row.messageId]), [["comment:1", null, null]]);
+  assert.match(store.getMention("comment:1")?.detail ?? "", /ses_a was over before its Agent read this/);
+  assert.equal(store.getMention("comment:2")?.action, "routed");
+  assert.equal(store.getMention("comment:3")?.action, "routed");
 });
 
 test("a transaction that fails leaves nothing, a nested one included", (t) => {
@@ -151,11 +173,42 @@ test("a version 26 database keeps its Bindings and mentions, and frees what a fi
   const store = new FactoryStore(file);
   t.after(() => store.close());
   assert.equal(store.schemaVersion(), SCHEMA_VERSION);
-  assert.deepEqual(store.listOpenBindings().map((row) => row.id), ["b_first"]);
+  assert.deepEqual(store.listWatchedBindings().map((row) => row.id), ["b_first"]);
   assert.equal(store.listBindings().length, 3);
   assert.equal(store.getMention("comment:1")?.action, "started");
   assert.equal(store.getMention("comment:2")?.action, "failed", "its text was never stored, so it cannot be taken up");
   assert.deepEqual(store.listUnsettledMentions(), []);
+});
+
+test("a closed issue is still looked at while its Session lives, and its Binding opens with it; a closed pull request is not", (t) => {
+  const store = openStore(t);
+  bind(store, "bnd_pr", "ses_a");
+  store.createBinding({
+    id: "bnd_issue", sessionId: "ses_a", agent: "worker", host: "github.com", owner: "example", repo: "project",
+    kind: "issue", number: 8, url: "https://github.com/example/project/issues/8", title: null,
+  });
+  store.updateBinding("bnd_pr", { state: "closed" });
+  store.updateBinding("bnd_issue", { state: "closed" });
+  const unused = {} as never;
+  const bindings = new BindingService({
+    store, github: unused, identities: unused, projects: unused, secrets: unused,
+    publish: () => {}, notify: () => {}, log: () => {},
+  });
+  let reconsidered = 0;
+  bindings.setMentionSink({ handleOf: () => null, receive: () => {}, absorb: () => false, reconsider: () => (reconsidered += 1) });
+  const [target, ...others] = bindings.targets();
+  assert.deepEqual([target?.bindingId, target?.closed, others.length], ["bnd_issue", true, 0]);
+  bindings.reopened(target as WatchTarget);
+  assert.equal(store.getBinding("bnd_issue")?.state, "open");
+  assert.equal(store.getBinding("bnd_issue")?.finishedAt, null);
+  assert.equal(bindings.targets()[0]?.closed, undefined);
+  assert.equal(reconsidered, 1, "a mention that waited for this is taken up");
+
+  store.updateBinding("bnd_issue", { state: "closed" });
+  store.setSessionStatus("ses_a", "completed");
+  assert.deepEqual(bindings.targets(), []);
+  bindings.reopened(target as WatchTarget);
+  assert.equal(store.getBinding("bnd_issue")?.state, "closed", "a Session that is over holds nothing");
 });
 
 test("a pull request watched as a draft is announced once, when it is ready for review", (t) => {

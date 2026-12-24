@@ -15,6 +15,11 @@
  * the mention it was started for (`launch` gets the mention's key), so a second
  * try finds it and carries on with the Binding. Two mentions on one issue are
  * handled one after the other, so the second one meets the first one's Binding.
+ *
+ * **A mention waits for a Session it cannot reach.** While a Session works on
+ * whose issue was closed, a mention there stays `received` until the Session is
+ * over or the issue is opened again; one that was passed to an Agent and not read
+ * before the Session ended becomes `received` again. `reconsider` takes both up.
  */
 import type { BindingRow, FactoryStore, MentionRow } from "../daemon/store.ts";
 import { FactoryError, errorMessage } from "../errors.ts";
@@ -154,6 +159,8 @@ export class MentionHandler implements MentionSink {
   #active = new Set<Promise<void>>();
   #closed = false;
   #held = false;
+  /** How often `reconsider` was called: one that comes while a mention is worked on is not lost on it. */
+  #reconsidered = 0;
 
   constructor(host: MentionHost, options: { retryDelaysMs?: readonly number[] } = {}) {
     this.#host = host;
@@ -174,6 +181,12 @@ export class MentionHandler implements MentionSink {
   resume(): void {
     this.#held = false;
     for (const resource of [...this.#queues.keys()]) queueMicrotask(() => this.#next(resource));
+    this.reconsider();
+  }
+
+  /** Take up every unsettled mention that is not being worked on: what one waited for may have happened. */
+  reconsider(): void {
+    this.#reconsidered += 1;
     for (const row of this.#store.listUnsettledMentions()) this.#enqueue(row);
   }
 
@@ -272,10 +285,13 @@ export class MentionHandler implements MentionSink {
       return;
     }
     this.#working.add(resource);
+    const reconsidered = this.#reconsidered;
     const work = this.#work(key).then((retryInMs) => {
       if (retryInMs === null) {
         this.#working.delete(resource);
         queue.shift();
+        const row = this.#reconsidered === reconsidered ? null : this.#store.getMention(key);
+        if (row?.action === "received") queue.push(key);
         this.#next(resource);
         return;
       }
@@ -292,7 +308,7 @@ export class MentionHandler implements MentionSink {
     void work.finally(() => this.#active.delete(work));
   }
 
-  /** One try at one mention: null when it is settled, else how long to wait before the next try. */
+  /** One try at one mention: null when it is settled or waits for `reconsider`, else how long to wait before the next try. */
   async #work(key: string): Promise<number | null> {
     const row = this.#store.getMention(key);
     if (row === null || row.action !== "received" || row.event === null) return null;
@@ -560,8 +576,9 @@ export class MentionHandler implements MentionSink {
   /**
    * Pass an allowlisted mention to the bound Agent as a **human message**, so it
    * reaches one that works at its next turn boundary and wakes one that waits or
-   * is parked at Final approval. A Binding whose resource is closed takes none:
-   * that is refused, never silently.
+   * is parked at Final approval. A Binding whose resource has ended takes none: on
+   * a closed issue the mention waits, on a pull request it is refused, never
+   * silently.
    */
   async #passToAgent(
     event: MentionGitHubEvent,
@@ -570,6 +587,14 @@ export class MentionHandler implements MentionSink {
     binding: BindingRow,
   ): Promise<void> {
     const { sessionId, agent } = binding;
+    if (binding.state === "closed" && binding.kind === "issue") {
+      const detail =
+        `${binding.url} was closed while the Session ${sessionId} still works: this waits until the Session is over ` +
+        "or the issue is open again";
+      this.#store.updateMention(mentionKeyOf(event), { detail, nextAttemptAt: null });
+      this.#host.log(`github mention ${event.id} on ${labelOf(event)}: ${detail}`);
+      return;
+    }
     if (binding.state !== "open") {
       return await this.#settle(
         event,
@@ -598,6 +623,7 @@ export class MentionHandler implements MentionSink {
         this.#store.updateMention(mentionKeyOf(event), {
           action: "routed",
           sessionId,
+          messageId: message,
           detail: `passed to the ${agent} of Session ${sessionId} as a human message (${message})`,
         });
       });

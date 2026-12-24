@@ -5684,8 +5684,11 @@ already existed, and the same error codes as the table above).
 
 1. the Binding's `state` becomes `merged` (a pull request merged) or `closed`
    (closed without a merge, or an issue closed) and `finishedAt` is set, **before**
-   the wake is recorded. The poller stops reading it (`listOpenBindings`) and the
-   Factory ignores any later event for that Binding;
+   the wake is recorded. The Factory ignores any later event for that
+   Binding. The poller stops reading a pull request; a closed **issue** it still
+   looks at, with one request a cycle, until the Session is over: when somebody
+   opens it again the Binding is `open` again, and what was written meanwhile is
+   told;
 2. the bound Agent is woken (or, if it is mid-turn, the message waits for its
    next turn boundary) with a message that says the Binding is finished:
    *"Your work on it is over: submit your result now with your Workflow's result
@@ -6394,11 +6397,17 @@ A mention on an issue an epic run owns finds that issue Binding and passes the
 message to its worker: the Binding's `agent` is the nested key (`sa-1.worker`),
 and `POST /api/sessions/{id}/agents/sa-1.worker/messages` accepts it.
 
-A Binding that is **finished** (merged or closed) while its Session still works
-takes no message: that is refused and logged — never silent — and, when the
-Project asks for replies, answered with one polite comment. When the **Session**
-is over its Bindings are released, so a new command on the issue starts a new
-Session.
+While a Session still works on whose **issue was closed**, a mention there
+**waits**: it stays `received`, its `detail` says for which Session, and it is
+handled once that Session is over (as on an issue with no Binding) or the issue is
+open again (passed to the Agent). On a **pull request** whose Binding is finished
+(merged or closed) nothing more can come of it: that is refused and logged — never
+silent — and, when the Project asks for replies, answered with one polite comment.
+
+When the **Session** is over its Bindings are released, so a new command on the
+issue starts a new Session. A mention that was passed to an Agent which took no
+turn after it — the Session was just finishing — is `received` again and handled
+as if it had been written then: a command starts a new Session.
 
 ### Replies: `Project.replyToMentions`
 
@@ -6415,7 +6424,7 @@ Project's identity token through the GitHub API client
 | an unknown Workflow | there is no Workflow called `…`, the syntax, and the Workflows that exist |
 | a command that cannot be read | why, the syntax, and the Workflows that exist |
 | a mention on a pull request with no Binding | a command starts a Session from an issue; a pull request belongs to the Agent that opened it |
-| a finished Binding | there is nobody left to pass a message to, and how to start new work |
+| a finished Binding of a pull request | there is nobody left to pass a message to, and how to start new work |
 | a launch that was refused, or a Session that was launched and could not be bound to its issue (it is aborted) | the reason it failed (Secret values redacted) |
 
 A mention on a repository that is **not a Project** is never replied to: there
@@ -6485,7 +6494,8 @@ of it. The handle is the **Project's** identity login, not the Session's own.
 
 - Migration 26 adds `projects.reply_to_mentions` (default 0) and
   `human_messages.origin` (default `operator`); migration 31 the `mentions`
-  table, which takes over the rows of 26's `mention_commands`.
+  table, which takes over the rows of 26's `mention_commands`; migration 33 adds
+  `mentions.message_id`, the human message a mention was passed on as.
 - `Project.replyToMentions` (required, boolean) and `HumanMessage.origin`
   (required, `operator` | `github`) are new fields of the API shapes;
   `CreateProjectRequest` and `UpdateProjectRequest` take `replyToMentions`

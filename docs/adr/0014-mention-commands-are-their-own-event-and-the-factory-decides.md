@@ -124,3 +124,9 @@ who decides whether it is a command, and what a comment can cause at most once.
   mention it is for, so another try finds it instead of starting a second one.
 - **A Session that is over holds no issue**: a new command there starts a new Session
   instead of being refused.
+- **A mention is settled when an Agent has read it**, not when it was put in its
+  queue. One that a finishing Session did not read, and one on an issue that was
+  closed under a working Session, are handled when that Session is over.
+- **Only the author's own words are a command.** A mention in a quote, in code or in
+  an HTML comment is none: "Quote reply" puts a stranger's text into a comment of an
+  allowlisted user.

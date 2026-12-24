@@ -802,6 +802,7 @@ export class Factory {
         targets: () => this.#bindings.targets(),
         mentions: () => this.#mentions.sources(),
         observe: (target, snapshot) => this.#bindings.observe(target, snapshot),
+        reopened: (target) => this.#bindings.reopened(target),
         onProblem: (problem) => this.#raiseGitHubAccessNotice(problem),
         ...(options.githubPollIntervalMs === undefined ? {} : { intervalMs: options.githubPollIntervalMs }),
         log: this.#log,
@@ -2212,7 +2213,7 @@ export class Factory {
   #failResume(row: SessionRow, reason: string): void {
     const safe = this.#secrets.redactAll(reason);
     this.#log(`session ${row.id}: cannot be resumed: ${safe}`);
-    this.#store.setSessionStatus(row.id, "failed", safe);
+    this.#endSession(row.id, "failed", safe);
     this.#skills.removeSessionSkills(row.id);
     // A Container the last daemon kept for a running Job (ticket 24) is not
     // kept for a Session that cannot resume: the Job's process goes with it.
@@ -2301,7 +2302,7 @@ export class Factory {
       await this.#discardRun(sessionId);
       this.#skills.removeSessionSkills(sessionId);
       this.#subagents.abortStoredSubagents(sessionId);
-      this.#store.setSessionStatus(sessionId, "aborted", null);
+      this.#endSession(sessionId, "aborted", null);
       return this.getSession(sessionId);
     }
     running.aborted = true;
@@ -2318,7 +2319,7 @@ export class Factory {
       // The run did not settle in time; the Session is over all the same.
       this.#log(`session ${sessionId}: its run did not stop in time; ending it anyway`);
       this.#subagents.abortStoredSubagents(sessionId);
-      this.#store.setSessionStatus(sessionId, "aborted", null);
+      this.#endSession(sessionId, "aborted", null);
     }
     return this.getSession(sessionId);
   }
@@ -2349,7 +2350,7 @@ export class Factory {
     if (running === undefined) {
       // No live run to wake (the daemon recovered it before it could wait).
       this.#store.setSessionPaused(sessionId, false);
-      this.#store.setSessionStatus(sessionId, "completed", null);
+      this.#endSession(sessionId, "completed", null);
       for (const agent of this.#store.listAgents(sessionId)) {
         this.#store.setAgentStatus(sessionId, agent.slot, "done");
       }
@@ -3080,8 +3081,15 @@ export class Factory {
   }
 
   #setStatus(running: RunningSession, status: string, error: string | null = null): void {
-    this.#store.setSessionStatus(running.id, status, error);
-    if (isTerminalStatus(status)) this.#store.setSessionPaused(running.id, false);
+    if (!isTerminalStatus(status)) return this.#store.setSessionStatus(running.id, status, error);
+    this.#endSession(running.id, status, error);
+    this.#store.setSessionPaused(running.id, false);
+  }
+
+  /** Record that a Session is over, and take up the mentions that waited for that. */
+  #endSession(sessionId: string, status: string, error: string | null): void {
+    this.#store.setSessionStatus(sessionId, status, error);
+    this.#mentions.reconsider();
   }
 
   #fail(running: RunningSession, message: string): void {

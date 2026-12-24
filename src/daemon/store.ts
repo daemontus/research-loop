@@ -58,7 +58,7 @@ import { normalizeSessionLimits } from "../sessions/limits.ts";
 import { utcDayOf } from "../usage/cost.ts";
 
 /** Schema version written by this build. */
-export const SCHEMA_VERSION = 32;
+export const SCHEMA_VERSION = 33;
 
 export const MIGRATIONS: readonly string[] = [
   // 1: the configuration records and the Factory's own metadata.
@@ -674,6 +674,11 @@ export const MIGRATIONS: readonly string[] = [
     ON bindings(host COLLATE NOCASE, owner COLLATE NOCASE, repo COLLATE NOCASE, kind, number)
     WHERE released_at IS NULL;
   `,
+  // 33: the human message a mention was passed on as, so that one its Agent
+  // never read is taken up again when the Session is over.
+  `
+  ALTER TABLE mentions ADD COLUMN message_id TEXT;
+  `,
 ];
 
 /** One Slot's resolved binding as stored on a Session (ticket 18). */
@@ -936,6 +941,8 @@ export interface MentionRow {
   action: MentionAction;
   /** The Session the mention started or was passed to, when there is one. */
   sessionId: string | null;
+  /** The human message it was passed on as, when it was. */
+  messageId: string | null;
   /** What happened, in a sentence for the log and the record. */
   detail: string | null;
   /** The comment the Factory posted in reply, when it posted one. */
@@ -959,6 +966,7 @@ interface RawMention {
   event: string | null;
   action: string;
   session_id: string | null;
+  message_id: string | null;
   detail: string | null;
   reply_comment_id: number | null;
   attempts: number;
@@ -979,6 +987,7 @@ function toMentionRow(row: RawMention): MentionRow {
     event: row.event === null ? null : (JSON.parse(row.event) as MentionGitHubEvent),
     action: row.action as MentionAction,
     sessionId: row.session_id ?? null,
+    messageId: row.message_id ?? null,
     detail: row.detail ?? null,
     replyCommentId: row.reply_comment_id === null ? null : Number(row.reply_comment_id),
     attempts: Number(row.attempts),
@@ -2649,10 +2658,12 @@ export class FactoryStore {
     return (rows ?? []).map(toBindingRow);
   }
 
-  /** The unreleased Bindings whose resource is still open: what the poller watches. */
-  listOpenBindings(): BindingRow[] {
+  /** The unreleased Bindings the poller looks at: open ones, and closed issues, which may be opened again. */
+  listWatchedBindings(): BindingRow[] {
     const rows = this.#db
-      .prepare(`${BINDING_COLUMNS} FROM bindings WHERE state = 'open' AND released_at IS NULL ORDER BY created_at, rowid`)
+      .prepare(`${BINDING_COLUMNS} FROM bindings
+         WHERE released_at IS NULL AND (state = 'open' OR (state = 'closed' AND kind = 'issue'))
+         ORDER BY created_at, rowid`)
       .all() as unknown as RawBinding[];
     return rows.map(toBindingRow);
   }
@@ -2757,7 +2768,7 @@ export class FactoryStore {
   updateMention(
     key: string,
     changes: Partial<
-      Pick<MentionRow, "action" | "sessionId" | "detail" | "replyCommentId" | "attempts" | "nextAttemptAt">
+      Pick<MentionRow, "action" | "sessionId" | "messageId" | "detail" | "replyCommentId" | "attempts" | "nextAttemptAt">
     >,
   ): void {
     const existing = this.getMention(key);
@@ -2765,12 +2776,13 @@ export class FactoryStore {
     const next = { ...existing, ...changes };
     this.#db
       .prepare(
-        `UPDATE mentions SET action = ?, session_id = ?, detail = ?, reply_comment_id = ?, attempts = ?,
+        `UPDATE mentions SET action = ?, session_id = ?, message_id = ?, detail = ?, reply_comment_id = ?, attempts = ?,
            next_attempt_at = ?, updated_at = ? WHERE key = ?`,
       )
       .run(
         next.action,
         next.sessionId,
+        next.messageId,
         next.detail,
         next.replyCommentId,
         next.attempts,
@@ -2879,8 +2891,8 @@ export class FactoryStore {
    *
    * The first time a Session reaches a terminal status its `finished_at` is
    * recorded (ticket 14): a finished Session never changes status again, so
-   * that is when it was over, and the Tombstone a delete keeps reports it. Its
-   * Bindings are released in the same write.
+   * that is when it was over, and the Tombstone a delete keeps reports it. What
+   * it held for GitHub is let go in the same write (`#releaseGitHub`).
    */
   setSessionStatus(id: string, status: string, error: string | null = null): void {
     const now = new Date().toISOString();
@@ -2892,17 +2904,28 @@ export class FactoryStore {
         this.#db
           .prepare("UPDATE sessions SET finished_at = COALESCE(finished_at, ?) WHERE id = ?")
           .run(now, id);
-        this.#releaseBindings(id, now);
+        this.#releaseGitHub(id, now);
       }
     });
     this.#changed(id);
   }
 
-  /** A Session that is over holds no pull request or issue any more. */
-  #releaseBindings(sessionId: string, now: string): void {
+  /**
+   * A Session that is over holds no pull request or issue any more, and a
+   * mention its Agent was sent and never read is unsettled again.
+   */
+  #releaseGitHub(sessionId: string, now: string): void {
     this.#db
       .prepare("UPDATE bindings SET released_at = ?, updated_at = ? WHERE session_id = ? AND released_at IS NULL")
       .run(now, now, sessionId);
+    this.#db
+      .prepare(
+        `UPDATE mentions SET action = 'received', session_id = NULL, message_id = NULL, attempts = 0,
+           next_attempt_at = NULL, detail = ?, updated_at = ?
+         WHERE action = 'routed' AND session_id = ? AND message_id IN
+           (SELECT id FROM human_messages WHERE session_id = ? AND delivered_at IS NULL)`,
+      )
+      .run(`the Session ${sessionId} was over before its Agent read this`, now, sessionId, sessionId);
   }
 
   /**
@@ -2917,7 +2940,7 @@ export class FactoryStore {
           "UPDATE sessions SET archived = 1, archived_at = COALESCE(archived_at, ?), updated_at = ? WHERE id = ?",
         )
         .run(now, now, id);
-      this.#releaseBindings(id, now);
+      this.#releaseGitHub(id, now);
     } else {
       this.#db
         .prepare("UPDATE sessions SET archived = 0, archived_at = NULL, updated_at = ? WHERE id = ?")
