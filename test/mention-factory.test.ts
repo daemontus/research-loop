@@ -814,8 +814,8 @@ test("a mention on an unbound pull request is not a command, and starts nothing"
 test("an untrusted mention on a bound resource keeps ticket 31's untrusted comment rule, and its comment event is not delivered twice", async (t) => {
   const h = await harness(t);
   const sessionId = await h.launch([
-    { text: "Waiting for something on the pull request.", toolCalls: [{ name: "wait", arguments: { for: ["github_comment"] } }] },
-    { text: "Waiting again.", toolCalls: [{ name: "wait", arguments: { for: ["github_comment"] } }] },
+    { text: "Waiting for something on the pull request.", toolCalls: [{ name: "wait", arguments: { for: ["github_comment", "human_message"] } }] },
+    { text: "Waiting again.", toolCalls: [{ name: "wait", arguments: { for: ["github_comment", "human_message"] } }] },
     {
       text: "Reporting what arrived.",
       toolCalls: [{ name: "submit_result", arguments: { summary: "done", report: "Saw the comment.", artifacts: [] } }],
