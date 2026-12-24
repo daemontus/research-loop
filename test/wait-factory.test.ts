@@ -390,7 +390,6 @@ test("the wait tool obeys the control-tool rules: alone in its turn, one per tur
   const waits: unknown[] = [];
   const tools = bindControlTools([waitControlTool()], {
     slot: "worker",
-    role: "worker" as AgentRole,
     state,
     toolCallsInCurrentTurn: () => callsInTurn,
     prepareSleep: (params) => {
@@ -475,7 +474,6 @@ test("the wait tool obeys the control-tool rules: alone in its turn, one per tur
   state.activeSlot = "orchestrator";
   const otherRole = bindControlTools([waitControlTool()], {
     slot: "orchestrator",
-    role: "orchestrator" as AgentRole,
     state,
     toolCallsInCurrentTurn: () => 1,
     prepareSleep: () => ({ accepted: "waiting" }),
@@ -826,7 +824,7 @@ test("a Session with a background Subagent: the orchestrator waits for child_fin
         orchestrator: [
           {
             toolCalls: [
-              { name: "propose_subagent", arguments: { workflow: "one-shot", brief: "the child's work", wait: false } },
+              { name: "propose_subagent", arguments: { subagents: [{ workflow: "one-shot", brief: "the child's work" }], wait: false } },
             ],
           },
           { toolCalls: [{ name: "wait", arguments: { for: ["child_finished"], timeout: 120_000 } }] },

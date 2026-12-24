@@ -692,7 +692,7 @@ test("a child Workflow's Slot inherits the Session's compaction binding, options
     orchestrator: [
       {
         toolCalls: [
-          { name: "propose_subagent", arguments: { workflow: "threshold-child", brief: "review the draft" } },
+          { name: "propose_subagent", arguments: { subagents: [{ workflow: "threshold-child", brief: "review the draft" }] } },
         ],
       },
       {

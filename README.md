@@ -433,11 +433,16 @@ stderr, and the exit code is 1.
 One command per suite:
 
 ```bash
-npm test                 # pat-a-mat (v2): builds the Dashboard, then node --test over test/*.test.ts
+npm run test:unit        # the fast loop: no Podman, no daemon, no browser (needs fuse-overlayfs)
+npm run test:e2e         # the rest: builds the Dashboard, then real daemons, Containers and Chromium
+npm test                 # both of the above in one run
 cd v1 && npm install && npm test    # frozen v1: 229 tests
 ```
 
-`npm test` at the root runs Node's own test runner over the TypeScript tests. The
+The scripts run Node's own test runner over the TypeScript tests (`scripts/v2/run-tests.ts`;
+add `--list` to see a group's files). A test file belongs to `test:e2e` when it starts a
+daemon, names Podman or drives a browser, and to `test:unit` otherwise; CI runs the two as
+separate jobs. The
 end-to-end tests start a real `pat-a-mat serve` on a free port with a temporary data
 directory, run real rootless Podman **Containers**, and use pi-ai's faux provider — no
 real LLM, no API keys. The run's global setup (`test/global-setup.ts`) builds the three

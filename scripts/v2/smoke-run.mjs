@@ -245,13 +245,13 @@ const MULTI_TASK_SCRIPT = {
         toolCalls: [
           {
             name: "propose_subagent",
-            arguments: {
+            arguments: { subagents: [{
               workflow: "one-shot",
               brief:
                 "Resolve the Integration Conflict on shared.txt. The Sandbox as it stands holds `one`. " +
                 "The Subagent's version is `two`. Write both lines into shared.txt.",
               tier: "integration",
-            },
+            }] },
           },
         ],
         delayMs: 600,

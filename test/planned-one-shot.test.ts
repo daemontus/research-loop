@@ -24,7 +24,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import type { Plan } from "../src/schema.ts";
-import { bindControlTools, newControlState, type Handoff } from "../src/sessions/control-tools.ts";
+import { bindControlTools, newControlState, offeredControlTools, type Handoff } from "../src/sessions/control-tools.ts";
 import {
   nudgeMessage,
   runWorkflow,
@@ -963,9 +963,8 @@ test("the control-tool binder refuses illegal moves in the planned one-shot stat
     planOf([{ id: "t1", status: "done" }, { id: "t2", status: "in_progress" }, { id: "t3", status: "pending" }], "approved"),
   );
   let callsInTurn = 1;
-  const tools = bindControlTools(PLANNED_ONE_SHOT_CONTROL_TOOLS, {
+  const tools = bindControlTools(offeredControlTools(PLANNED_ONE_SHOT_CONTROL_TOOLS, { role: "worker", has: { epic: false, "git-identity": false } }), {
     slot: "worker",
-    role: "worker",
     state,
     toolCallsInCurrentTurn: () => callsInTurn,
     onIllegal: (detail) => illegal.push(detail),
@@ -988,14 +987,18 @@ test("the control-tool binder refuses illegal moves in the planned one-shot stat
   const textOf = (result: { content: Array<{ type: string; text?: string }> }): string =>
     result.content.map((block) => block.text ?? "").join("");
 
-  // The worker's state is the Plan phase: the reviewer's tool is the wrong Role.
+  // The reviewer's tools are not offered to the worker at all.
+  assert.equal(byName.has(APPROVE_PLAN), false);
+  assert.equal(byName.has(REQUEST_TASK_CHANGES), false);
+
+  // The worker's state is the Plan phase: completing a task is not legal in it.
   state.status = "worker_planning";
   state.activeSlot = "worker";
   state.legal = [BEGIN_PLAN, ADD_PLAN_TASKS, SUBMIT_PLAN];
-  const wrongRole = await invoke(APPROVE_PLAN, { feedback: "yes" });
-  assert.equal(wrongRole.isError, true);
-  assert.match(textOf(wrongRole), /^Correction: approve_plan belongs to the reviewer Role; you are the worker\./);
-  assert.match(textOf(wrongRole), /Legal control tools for you now: begin_plan, add_plan_tasks, submit_plan\./);
+  const tooEarly = await invoke(COMPLETE_TASK, { task: "t1", report: "done" });
+  assert.equal(tooEarly.isError, true);
+  assert.match(textOf(tooEarly), /^Correction: complete_task is not a legal control tool in the state worker_planning\./);
+  assert.match(textOf(tooEarly), /Legal control tools for you now: begin_plan, add_plan_tasks, submit_plan\./);
 
   // add_plan_tasks after submit_plan: the Session is in the reviewer's state,
   // so it is not the worker's turn at all.

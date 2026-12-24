@@ -207,7 +207,9 @@ import { JobWatcher, type WatchedJob } from "../jobs/watcher.ts";
 import {
   bindControlTools,
   newControlState,
+  offeredControlTools,
   type ControlState,
+  type ControlToolSeat,
   type Handoff,
   type SleepPreparation,
 } from "./control-tools.ts";
@@ -7309,9 +7311,9 @@ export class Factory {
       return identityEnv === null ? base : { ...base, ...identityEnv };
     };
     const agentToolsContainer = containerWithSecretEnv(container, execEnv);
-    // The Agent definition's allowed tools filter the generic tools; the
-    // Workflow's control tools are always offered (an illegal one is refused
-    // with a correction when it is called).
+    // The Agent definition's allowed tools filter the generic tools, never the
+    // control tools: those are the Workflow's of this Agent's Role that this run
+    // can use, and an illegal one is refused with a correction when it is called.
     const allowed = new Set(binding.allowedTools);
     // The Job tools (ticket 24) and `bash`'s `background` option act on this
     // Agent's own Jobs. They are part of every Agent's tool set — an Agent
@@ -7331,6 +7333,12 @@ export class Factory {
         return this.#startedJobText(job);
       },
     }).filter((tool) => allowed.has(tool.name));
+    const toolSeat: ControlToolSeat = {
+      role,
+      has: { epic: effects.epic.graph() !== null, "git-identity": running.identityId !== null },
+    };
+    const workflowTools = offeredControlTools(workflow.controlTools, toolSeat);
+    const watchTools = offeredControlTools([watchControlTool()], toolSeat);
     const tools: AgentTool[] = [
       ...jobTools,
       ...genericTools,
@@ -7338,9 +7346,8 @@ export class Factory {
       // of every Role may wait in every state, and a wait never hands anything
       // over. It is bound through the same binder, so the alone-in-turn rule is
       // the control tools' own.
-      ...bindControlTools([...workflow.controlTools, waitControlTool(), watchControlTool()], {
+      ...bindControlTools([...workflowTools, waitControlTool(), ...watchTools], {
         slot,
-        role,
         state: control,
         toolCallsInCurrentTurn: () => conversationRef.current?.toolCallsInCurrentTurn() ?? 0,
         onIllegal: ({ tool, reason }) => this.#log(`session ${sessionId}: ${slot} called ${tool} illegally: ${reason}`),
@@ -7368,8 +7375,8 @@ export class Factory {
         prepareSubscribe: (params) => this.#bindWatch(running, slot, params),
       }),
     ];
-    // The system prompt: the definition's body plus the Environment and the
-    // Slot's skills. A recovered Agent keeps the prompt in its transcript.
+    // The system prompt: the definition's body, then what the Factory knows of
+    // the seat, the Environment and the Slot's skills. A recovered Agent keeps the prompt in its transcript.
     const replayedPrompt = systemPromptOf(entries[0]);
     let systemPrompt: string;
     if (replayedPrompt !== null) {
@@ -7381,7 +7388,10 @@ export class Factory {
             "and the Agent has no system prompt in its transcript yet",
         );
       }
-      systemPrompt = systemPromptFor(input.definitionBody, environment, input.skillsListing);
+      systemPrompt = systemPromptFor(input.definitionBody, environment, input.skillsListing, {
+        seat: { workflow: workflow.name, slot: slotSpec, controlTools: workflowTools, allowedTools: binding.allowedTools },
+        watch: watchTools.length > 0,
+      });
     }
     const conversation = this.#runtime.open({
       slot,

@@ -158,9 +158,10 @@ type SubagentProposalParse =
   | { ok: false; reason: string };
 
 /**
- * Read the arguments of a `propose_subagent` call (ticket 21): either the
- * single form `{ workflow, brief, tier? }` or the batch form
- * `{ subagents: [{ workflow, brief, tier? }, ...] }` — never both. An empty or
+ * Read the arguments of a `propose_subagent` call:
+ * `{ subagents: [{ workflow, brief, tier? }, ...] }`. The tool offers only this
+ * form; the older single form `{ workflow, brief, tier? }` is still read
+ * because a recovery replays the calls recorded in the transcripts. An empty or
  * oversized batch, an item that is not an object, and a blank workflow or brief
  * come back as a reason for the agent, which the state returns as a
  * `Correction:` (nothing changes).
@@ -196,7 +197,7 @@ export function parseSubagentProposals(params: Record<string, unknown>): Subagen
       return {
         ok: false,
         reason:
-          "give either \`workflow\` and \`brief\` for one Subagent, or \`subagents\` for several at once, not both.",
+          "list every Subagent in \`subagents\`, and give no \`workflow\`, \`brief\` or \`tier\` beside the list; not both.",
       };
     }
     if (!Array.isArray(params.subagents)) {
@@ -223,8 +224,7 @@ export function parseSubagentProposals(params: Record<string, unknown>): Subagen
     return {
       ok: false,
       reason:
-        "say what to delegate: \`workflow\` and \`brief\` for one Subagent, or \`subagents: [{ workflow, brief }, ...]\` " +
-        "for several at once.",
+        "say what to delegate: \`subagents: [{ workflow, brief, tier? }, ...]\`, with one entry per Subagent.",
     };
   }
   const parsed = readOne(params, "");
@@ -245,48 +245,39 @@ const proposeSubagentTool: ControlToolSpec = {
     "with its own Agents, reviewer, Checkpoints and Notes: give the child Workflow's name (`one-shot`, " +
     "`planned-one-shot` or `multi-task`), a clear brief (a goal, the paths it owns and its acceptance criteria), " +
     "and optionally the name of a Tier of this Session instead of the Session's own bindings. " +
-    "Name one Subagent with `workflow` and `brief`; name several with `subagents: [{ workflow, brief, tier? }, " +
-    "…]` (at most 8): they run in parallel, each in its own Overlay over the Sandbox as it is now, and their " +
-    "results come back to you together. When they are all over you get each one's report, its own reviewer's " +
+    "List them in `subagents: [{ workflow, brief, tier? }, …]` (one to 8): several run in parallel, each in its " +
+    "own Overlay over the Sandbox as it is now, and their results come back to you together. When they are all over you get each one's report, its own reviewer's " +
     "verdict and whether its Checkpoints were integrated. Integration is fast-forward only and never merges " +
     `content: a Checkpoint whose paths moved since its base is not applied, and you get those paths with both ` +
     `versions — then propose an integration worker with \`tier: \"${INTEGRATION_TIER_NAME}\"\` whose brief carries ` +
     "both versions and what the combined result must be. A control tool must be the only tool call in its turn.",
   roles: ["orchestrator"],
+  startsSubagents: true,
   parameters: Type.Object({
-    workflow: Type.Optional(
-      Type.String({
-        minLength: 1,
-        description: "one Subagent's child Workflow: `one-shot`, `planned-one-shot` or `multi-task`",
-      }),
-    ),
-    brief: Type.Optional(
-      Type.String({
-        minLength: 1,
-        description: "one Subagent: what it must do — the goal, the paths it owns, its acceptance criteria",
-      }),
-    ),
-    tier: Type.Optional(
-      Type.String({
-        minLength: 1,
-        description:
-          "the name of a Tier from this Session's launch configuration (or the Tier " +
-          `\`${INTEGRATION_TIER_NAME}\` for the bundled integration worker), or omit it for the Session's own bindings`,
-      }),
-    ),
-    subagents: Type.Optional(
-      Type.Array(
-        Type.Object({
-          workflow: Type.String({ minLength: 1, description: "the child Workflow's name" }),
-          brief: Type.String({ minLength: 1, description: "what this Subagent must do" }),
-          tier: Type.Optional(Type.String({ minLength: 1, description: "the Tier to bind this Subagent's Slots with" })),
+    subagents: Type.Array(
+      Type.Object({
+        workflow: Type.String({
+          minLength: 1,
+          description: "the child Workflow: `one-shot`, `planned-one-shot` or `multi-task`",
         }),
-        {
-          description:
-            "several Subagents proposed at once: they run in parallel in separate Overlays and their outcomes come " +
-            `back together. At most ${MAX_SUBAGENTS_PER_BATCH} per call`,
-        },
-      ),
+        brief: Type.String({
+          minLength: 1,
+          description: "what this Subagent must do: the goal, the paths it owns, its acceptance criteria",
+        }),
+        tier: Type.Optional(
+          Type.String({
+            minLength: 1,
+            description:
+              "the name of a Tier from this Session's launch configuration (or the Tier " +
+              `\`${INTEGRATION_TIER_NAME}\` for the bundled integration worker); omit it for the Session's own bindings`,
+          }),
+        ),
+      }),
+      {
+        description:
+          "the Subagents to run, at least one: several run in parallel in separate Overlays and their outcomes " +
+          `come back together. At most ${MAX_SUBAGENTS_PER_BATCH} per call`,
+      },
     ),
     wait: Type.Optional(
       Type.Boolean({
@@ -306,9 +297,8 @@ const reviewerTools = ONE_SHOT_CONTROL_TOOLS.filter(
 
 const MULTI_TASK_CONTROL_TOOLS: readonly ControlToolSpec[] = [
   proposeSubagentTool,
-  // Ticket 33: the epic run's own tool. It is declared for every multi-task
-  // Session (a Workflow's tool list is static) and refused with a Correction
-  // when the Session was not launched on an epic.
+  // The epic run's own tool: declared here (a Workflow's tool list is static)
+  // and offered only in a Session launched on an epic (`needs: "epic"`).
   startIssuesTool,
   submitResultTool,
   ...reviewerTools,
@@ -373,16 +363,16 @@ function orchestratorTaskMessage(prompt: string, writes: boolean, epic: Epic | n
   }
   lines.push(
     "",
-    `- Call ${PROPOSE_SUBAGENT} with a child workflow (\`one-shot\`, \`planned-one-shot\` or \`multi-task\`), a clear ` +
-      "brief (the goal, the paths it owns, its acceptance criteria) and optionally the name of a Tier of this " +
-      "Session. One call may propose several Subagents at once (`subagents: [{ workflow, brief, tier? }, …]`, at " +
-      `most ${MAX_SUBAGENTS_PER_BATCH}): they run in parallel, each in its own Overlay over the Sandbox as it is ` +
-      "now, and their outcomes come back to you together.",
+    `- Call ${PROPOSE_SUBAGENT} { subagents: [{ workflow, brief, tier? }, …] } with, for each Subagent, a child ` +
+      "workflow (`one-shot`, `planned-one-shot` or `multi-task`), a clear brief (the goal, the paths it owns, its " +
+      "acceptance criteria) and optionally the name of a Tier of this Session. One call may propose up to " +
+      `${MAX_SUBAGENTS_PER_BATCH}: they run in parallel, each in its own Overlay over the Sandbox as it is now, ` +
+      "and their outcomes come back to you together.",
     `- Each outcome carries the Subagent's report, its own reviewer's verdict and whether its Checkpoints were ` +
       "integrated. Integration is fast-forward only: a Checkpoint whose changed paths moved in the Sandbox since " +
       `its base is not applied, and you are given those paths with both versions. That is not an error — propose ` +
-      `an integration worker for it: ${PROPOSE_SUBAGENT} { workflow: "one-shot", brief: <both versions and what the ` +
-      `combined result must be>, tier: "${INTEGRATION_TIER_NAME}" } — its worker is the bundled Integration Worker ` +
+      `an integration worker for it: ${PROPOSE_SUBAGENT} { subagents: [{ workflow: "one-shot", brief: <both versions ` +
+      `and what the combined result must be>, tier: "${INTEGRATION_TIER_NAME}" }] } — its worker is the bundled Integration Worker ` +
       "definition and its reviewer is the Session's reviewer.",
     "- Check what each Subagent really produced in /sandbox before you decide what happens next.",
     `- When the whole task is done, call ${MT_SUBMIT_RESULT} with a summary, a report and the artifacts.`,

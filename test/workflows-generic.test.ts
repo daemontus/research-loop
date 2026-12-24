@@ -204,7 +204,7 @@ test("the probe Workflow runs through the Factory: an illegal control tool is co
     JSON.stringify({
       agents: {
         builder: [
-          // Illegal: check_ok belongs to the orchestrator Role, not the worker's.
+          // Not the worker's tool: check_ok is only offered to the orchestrator Role.
           { toolCalls: [{ name: "check_ok", arguments: { verdict: "too early" } }] },
           { toolCalls: [{ name: "build_done", arguments: { note: "v1" } }] },
         ],
@@ -339,22 +339,23 @@ test("the probe Workflow runs through the Factory: an illegal control tool is co
   const builder = entriesOf(sink.entries, "builder");
   const checker = entriesOf(sink.entries, "checker");
   // The builder's system prompt is the bound definition's body plus the Environment.
-  assert.match(textOf(builder[0] as TranscriptEntry), /You are the worker Agent of a one-shot Session/);
+  const builderPrompt = textOf(builder[0] as TranscriptEntry);
+  assert.match(builderPrompt, /You are the worker Agent of a Session/);
+  // The rest is generated from the Workflow: this Slot's own tools, and no other Role's.
+  assert.match(builderPrompt, /You fill the Builder Slot of a `[^`]+` Workflow run/);
+  assert.match(builderPrompt, /\n- build_done: /);
+  assert.equal(builderPrompt.includes("check_ok"), false);
   assert.match(textOf(builder[0] as TranscriptEntry), /## Environment/);
   assert.equal(builder[0]?.source, "system-prompt");
 
-  // The illegal move got a Correction tool result and changed nothing; the
+  // The other Role's tool is not there and calling it changed nothing; the
   // legal call then handed over.
   const illegal = builder.find(
     (entry) => entry.role === "toolResult" && (entry.message as { toolName?: string }).toolName === "check_ok",
   );
   assert.ok(illegal !== undefined, "the illegal call has a tool result");
   assert.equal((illegal.message as { isError?: boolean }).isError, true);
-  assert.match(
-    textOf(illegal),
-    /^Correction: check_ok belongs to the orchestrator Role; you are the worker \(Slot builder\)\./,
-  );
-  assert.match(textOf(illegal), /Legal control tools for you now: build_done\./);
+  assert.match(textOf(illegal), /check_ok not found/);
   const accepted = builder.find(
     (entry) => entry.role === "toolResult" && (entry.message as { toolName?: string }).toolName === "build_done",
   );

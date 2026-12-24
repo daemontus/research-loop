@@ -9,10 +9,10 @@ permissions:
   contents: read
 
 jobs:
-  test:
-    name: pat-a-mat and v1 tests
+  unit:
+    name: typecheck and unit tests
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 15
     steps:
       - name: Check out the repository
         uses: actions/checkout@v4
@@ -22,9 +22,34 @@ jobs:
         with:
           node-version: "26"
           cache: npm
-          cache-dependency-path: |
-            package-lock.json
-            v1/package-lock.json
+
+      - name: Install fuse-overlayfs for the Sandbox views
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends fuse-overlayfs
+
+      - name: Install pat-a-mat dependencies
+        run: npm ci
+
+      - name: Typecheck pat-a-mat
+        run: npm run typecheck
+
+      - name: Run the unit tests
+        run: npm run test:unit
+
+  e2e:
+    name: end-to-end tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+          cache: npm
 
       - name: Install rootless Podman for the end-to-end tests
         # The tests build the default Environment image and run real Containers,
@@ -40,17 +65,26 @@ jobs:
       - name: Install pat-a-mat dependencies
         run: npm ci
 
-      - name: Install the Chromium build the Dashboard test drives
+      - name: Install the Chromium build the Dashboard tests drive
         run: npx playwright install --with-deps chromium
 
-      - name: Build the Dashboard
-        run: npm run build
+      - name: Build the Dashboard and run the end-to-end tests
+        run: npm run test:e2e
 
-      - name: Typecheck pat-a-mat
-        run: npm run typecheck
+  v1:
+    name: frozen v1 tests
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
 
-      - name: Run the pat-a-mat tests
-        run: npm test
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "26"
+          cache: npm
+          cache-dependency-path: v1/package-lock.json
 
       - name: Install v1 dependencies
         working-directory: v1

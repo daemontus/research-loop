@@ -33,8 +33,9 @@
  * `400 invalid_agent_definition`.
  *
  * **Seeding.** The bundled definitions are written when their file is
- * missing, on every start: an existing file — edited by the Operator or not —
- * is never overwritten. A bundled definition can be edited in place and reset
+ * missing, on every start. An existing file is replaced only when it still is
+ * what an earlier version seeded, byte for byte (`superseded.ts`): a file the
+ * Operator edited is never overwritten. A bundled definition can be edited in place and reset
  * to the bundled text (`POST /api/agent-definitions/{id}/reset`); it cannot be
  * deleted (`409 bundled_definition`), while a custom definition can.
  *
@@ -57,6 +58,7 @@ import {
 } from "../schema.ts";
 import { isValidSkillName } from "../skills/skill-files.ts";
 import { BUNDLED_AGENT_DEFINITIONS, type BundledAgentDefinition } from "./bundled.ts";
+import { isSupersededBundledText } from "./superseded.ts";
 
 /** The directory, under the data directory, that holds the definition files. */
 export const AGENT_DEFINITIONS_DIR = "agent-definitions";
@@ -358,6 +360,15 @@ export function renderAgentDefinitionText(definition: {
   return lines.join("\n");
 }
 
+/** A file's text, or empty when it cannot be read: the listing reports that problem. */
+function readTextOrEmpty(file: string): string {
+  try {
+    return fs.readFileSync(file, "utf8");
+  } catch {
+    return "";
+  }
+}
+
 /** Options for `AgentDefinitionService`. */
 export interface AgentDefinitionServiceOptions {
   /** Data directory. */
@@ -389,22 +400,31 @@ export class AgentDefinitionService {
   }
 
   /**
-   * Write every bundled definition whose file is missing. Non-destructive:
-   * an existing file is left exactly as it is (edited by the Operator, or
-   * malformed — a problem the listing reports). Idempotent. Returns the ids
-   * seeded this time.
+   * Write every bundled definition whose file is missing, and bring a file
+   * that still is an earlier version's bundled text, byte for byte, to today's.
+   * Any other existing file is left exactly as it is (edited by the Operator,
+   * or malformed — a problem the listing reports). Idempotent. Returns the ids
+   * seeded or upgraded this time.
    */
   seedBundled(): string[] {
     fs.mkdirSync(this.root, { recursive: true, mode: 0o700 });
     const seeded: string[] = [];
+    const upgraded: string[] = [];
     for (const entry of this.#bundled) {
       const file = agentDefinitionFile(path.dirname(this.root), entry.id);
-      if (fs.existsSync(file)) continue;
-      fs.writeFileSync(file, renderAgentDefinitionText(entry), { mode: 0o600 });
-      seeded.push(entry.id);
+      if (!fs.existsSync(file)) {
+        fs.writeFileSync(file, renderAgentDefinitionText(entry), { mode: 0o600 });
+        seeded.push(entry.id);
+      } else if (isSupersededBundledText(entry.id, readTextOrEmpty(file))) {
+        this.#writeFile(file, renderAgentDefinitionText(entry));
+        upgraded.push(entry.id);
+      }
     }
     if (seeded.length > 0) this.#log(`agent definitions: seeded the bundled definitions ${seeded.join(", ")}`);
-    return seeded;
+    if (upgraded.length > 0) {
+      this.#log(`agent definitions: upgraded the unedited bundled definitions ${upgraded.join(", ")}`);
+    }
+    return [...seeded, ...upgraded];
   }
 
   /** True when `id` names a bundled definition. */
@@ -612,11 +632,14 @@ export class AgentDefinitionService {
 
   #write(id: string, fields: ParsedAgentDefinition, verb: string): void {
     fs.mkdirSync(this.root, { recursive: true, mode: 0o700 });
-    const file = agentDefinitionFile(path.dirname(this.root), id);
-    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
-    fs.writeFileSync(tmp, renderAgentDefinitionText(fields), { mode: 0o600 });
-    fs.renameSync(tmp, file);
+    this.#writeFile(agentDefinitionFile(path.dirname(this.root), id), renderAgentDefinitionText(fields));
     this.#log(`agent definitions: ${verb} ${id}`);
+  }
+
+  #writeFile(file: string, text: string): void {
+    const tmp = `${file}.${process.pid}.${Date.now()}.tmp`;
+    fs.writeFileSync(tmp, text, { mode: 0o600 });
+    fs.renameSync(tmp, file);
   }
 
   #freeId(name: string): string {

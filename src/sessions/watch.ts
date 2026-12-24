@@ -3,7 +3,8 @@
  * issue (ticket 31).
  *
  * A `watch` call is a control tool — it must be the only tool call in its
- * turn, and every Role of every Workflow may call it — but it is **not** a
+ * turn, and every Role of every Workflow may call it when the Session has a Git
+ * identity — but it is **not** a
  * handoff and it does **not** end the turn: the Agent gets the result back and
  * goes on, normally with `wait { "for": ["github_comment", …] }`. It changes
  * nothing of the Workflow's state: no transition runs, the Session's status
@@ -23,7 +24,8 @@ import type { ControlToolSpec } from "./control-tools.ts";
 
 /**
  * The `watch` control tool as every Agent is given it: legal in every state of
- * every Workflow, for every Role, and never declared by a Workflow.
+ * every Workflow, for every Role, and never declared by a Workflow. Only a run
+ * with a Git identity is offered it: without one nothing can be read.
  */
 export function watchControlTool(): ControlToolSpec {
   return {
@@ -53,6 +55,7 @@ export function watchControlTool(): ControlToolSpec {
     accepted: "You are watching it.",
     subscribe: true,
     alwaysLegal: true,
+    needs: "git-identity",
   };
 }
 

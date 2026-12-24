@@ -59,7 +59,7 @@ test("a multi-task Session delegates to a one-shot child and a nested multi-task
           toolCalls: [
             {
               name: "propose_subagent",
-              arguments: { workflow: "one-shot", brief: "Write /sandbox/notes.txt containing one line: one." },
+              arguments: { subagents: [{ workflow: "one-shot", brief: "Write /sandbox/notes.txt containing one line: one." }] },
             },
           ],
         },
@@ -70,10 +70,10 @@ test("a multi-task Session delegates to a one-shot child and a nested multi-task
           toolCalls: [
             {
               name: "propose_subagent",
-              arguments: {
+              arguments: { subagents: [{
                 workflow: "multi-task",
                 brief: "Nested: have a Subagent write /sandbox/extra.txt containing extra.",
-              },
+              }] },
             },
           ],
         },
@@ -127,7 +127,7 @@ test("a multi-task Session delegates to a one-shot child and a nested multi-task
           toolCalls: [
             {
               name: "propose_subagent",
-              arguments: { workflow: "one-shot", brief: "Write /sandbox/extra.txt containing extra." },
+              arguments: { subagents: [{ workflow: "one-shot", brief: "Write /sandbox/extra.txt containing extra." }] },
             },
           ],
         },
@@ -300,7 +300,7 @@ test("a multi-task Session delegates to a one-shot child and a nested multi-task
   for (const key of ["sa-1.reviewer", "sa-2.reviewer", "sa-2-1.reviewer", "reviewer"]) {
     const entries = transcripts.get(key) as TranscriptEntry[];
     assert.equal(entries[0]?.source, "system-prompt");
-    assert.match(textOf(entries[0] as TranscriptEntry), /You are the reviewer Agent of a one-shot Session/);
+    assert.match(textOf(entries[0] as TranscriptEntry), /You are the reviewer Agent of a Session/);
     const accepted = toolResults(entries, "accept_result").filter(
       (entry) => (entry.message as { isError?: boolean }).isError !== true,
     );
@@ -523,7 +523,7 @@ test("a Subagent that fails does not fail the Session: the orchestrator is told 
       orchestrator: [
         {
           toolCalls: [
-            { name: "propose_subagent", arguments: { workflow: "one-shot", brief: "This child will run out of scripted turns." } },
+            { name: "propose_subagent", arguments: { subagents: [{ workflow: "one-shot", brief: "This child will run out of scripted turns." }] } },
           ],
         },
         {
@@ -603,7 +603,7 @@ test("a daemon killed with SIGKILL in the middle of a Subagent resumes the child
       orchestrator: [
         {
           toolCalls: [
-            { name: "propose_subagent", arguments: { workflow: "one-shot", brief: "a child that crashes in review" } },
+            { name: "propose_subagent", arguments: { subagents: [{ workflow: "one-shot", brief: "a child that crashes in review" }] } },
           ],
         },
         {

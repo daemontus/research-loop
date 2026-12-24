@@ -230,7 +230,7 @@ export async function runWorkflow<D>(
     const handoff = await host.runPhase({
       state: stateId,
       slot: state.slot,
-      legal: state.legal,
+      legal: legalHere(workflow, state, host.effects),
       purpose: opening.purpose,
       text: opening.text,
       round: visit,
@@ -271,6 +271,16 @@ export async function runWorkflow<D>(
       host.blockForReviewRejectionLimit({ rejections, limit, tool: handoff.tool });
     }
   }
+}
+
+/**
+ * The state's legal control tools as this run has them: a tool only an epic
+ * run is offered is not named to an Agent whose run has no epic.
+ */
+function legalHere<D>(workflow: WorkflowDefinition<D>, state: AgentState<D>, effects: WorkflowHost): readonly string[] {
+  const epicOnly = new Set(workflow.controlTools.filter((spec) => spec.needs === "epic").map((spec) => spec.name));
+  if (!state.legal.some((name) => epicOnly.has(name)) || effects.epic.graph() !== null) return state.legal;
+  return state.legal.filter((name) => !epicOnly.has(name));
 }
 
 /** True when the handoff is one of the Workflow's review-rejection control tools (ticket 22). */

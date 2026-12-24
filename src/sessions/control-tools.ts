@@ -1,9 +1,10 @@
 /**
  * Control tools: the only way an Agent hands control to the Workflow.
  *
- * A Workflow declares its control tools and validates every call. A legal
- * call records the handoff and ends the Agent's turn; an illegal one — the
- * wrong Role, the wrong state, a second call in the same turn, or a control
+ * A Workflow declares its control tools and validates every call. An Agent is
+ * offered only the tools of its own Role that its run can use
+ * (`offeredControlTools`). A legal call records the handoff and ends the
+ * Agent's turn; an illegal one — the wrong state, a second call in the same turn, or a control
  * tool called alongside other tools — changes nothing at all and returns a
  * correction to the model, which may then call a legal tool on its own.
  *
@@ -72,8 +73,8 @@ export interface ControlToolSpec {
   sleep?: boolean;
   /**
    * True for a control tool that is legal in every state of every Workflow,
-   * whatever the Agent's Role (`wait`): the state's `legal` list and the Role
-   * check do not apply to it. Only the "one control tool call per turn, alone
+   * whatever the Agent's Role (`wait`): the state's `legal` list does not apply
+   * to it. Only the "one control tool call per turn, alone
    * in its turn" rules still do.
    */
   alwaysLegal?: boolean;
@@ -86,6 +87,29 @@ export interface ControlToolSpec {
    * `wait`'s are read by `prepareSleep`.
    */
   subscribe?: boolean;
+  /**
+   * What the run must have for the tool to be offered at all: `epic` for a tool
+   * that only means something in an epic run, `git-identity` for one that needs
+   * the Session's Git identity. An Agent never sees a tool that could only ever
+   * refuse it.
+   */
+  needs?: ControlToolNeed;
+  /** True for a tool that starts Subagents: its Agent is told it can wait for one to finish. */
+  startsSubagents?: boolean;
+}
+
+/** What a run may lack that makes a control tool pointless (see `ControlToolSpec.needs`). */
+export type ControlToolNeed = "epic" | "git-identity";
+
+/** Who the control tools are for: the Agent's Role and what its run has. */
+export interface ControlToolSeat {
+  role: AgentRole;
+  has: Readonly<Record<ControlToolNeed, boolean>>;
+}
+
+/** The control tools one Agent is offered: those of its Role that its run can use. */
+export function offeredControlTools(specs: readonly ControlToolSpec[], seat: ControlToolSeat): ControlToolSpec[] {
+  return specs.filter((spec) => spec.roles.includes(seat.role) && (spec.needs === undefined || seat.has[spec.needs]));
 }
 
 /** What `prepareSleep` came to: the refusal to hand back, or the accepted text. */
@@ -95,8 +119,6 @@ export type SleepPreparation = { reason: string } | { accepted: string };
 export interface BindControlToolsOptions {
   /** The Slot of the Agent that gets the tools. */
   slot: string;
-  /** The Role of the Agent that gets the tools: a control tool whose Roles do not include it is refused. */
-  role: AgentRole;
   /** The live Workflow state, shared with the code that runs the phase. */
   state: ControlState;
   /** How many tool calls the assistant turn being executed holds. */
@@ -105,7 +127,7 @@ export interface BindControlToolsOptions {
   onIllegal?: (detail: { tool: string; reason: string }) => void;
   /**
    * A Workflow's own check of a control tool's arguments, run only when the
-   * call is otherwise legal (right Role, right state, alone in its turn). A
+   * call is otherwise legal (right state, alone in its turn). A
    * returned reason refuses the call with the same `Correction:` tool result an
    * illegal move gets, and changes nothing.
    */
@@ -152,16 +174,8 @@ export function invalidReason(
   if (state.activeSlot !== slot) {
     return `it is not the ${slot}'s turn (${state.activeSlot === null ? "nothing is running" : `${state.activeSlot} is working`}).`;
   }
-  if (spec.alwaysLegal !== true) {
-    if (!spec.roles.includes(options.role)) {
-      return (
-        `${spec.name} belongs to the ${spec.roles.join(" or ")} Role; ` +
-        `you are the ${options.role}${slot !== options.role ? ` (Slot ${slot})` : ""}.`
-      );
-    }
-    if (!state.legal.includes(spec.name)) {
-      return `${spec.name} is not a legal control tool in the state ${state.status}.`;
-    }
+  if (spec.alwaysLegal !== true && !state.legal.includes(spec.name)) {
+    return `${spec.name} is not a legal control tool in the state ${state.status}.`;
   }
   if (options.toolCallsInCurrentTurn() > 1) {
     return `a control tool must be the only tool call in its turn, and this turn calls ${options.toolCallsInCurrentTurn()} tools.`;
@@ -170,7 +184,7 @@ export function invalidReason(
 }
 
 /**
- * Wrap a Workflow's control tools for one Agent: legal calls hand over and
+ * Wrap the control tools one Agent is offered (`offeredControlTools`): legal calls hand over and
  * end the turn, illegal ones return a correction and change nothing.
  */
 export function bindControlTools(specs: readonly ControlToolSpec[], options: BindControlToolsOptions): AgentTool[] {

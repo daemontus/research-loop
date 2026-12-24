@@ -232,7 +232,6 @@ test("a refused proposal batch changes nothing and gets a Correction, and a vali
   const state = newControlState();
   const tools = bindControlTools(MULTI_TASK_DEFINITION.controlTools, {
     slot: "orchestrator",
-    role: "orchestrator",
     state,
     toolCallsInCurrentTurn: () => 1,
     validateTool: (tool, params) => {
@@ -1088,7 +1087,7 @@ test("orchestratorWrites survives a restart: the resumed Session keeps its optio
   const fix = fixture(t, "pat-a-mat-ow-resume-", {
     agents: {
       orchestrator: [
-        { toolCalls: [{ name: "propose_subagent", arguments: { workflow: "one-shot", brief: "write child.txt" } }] },
+        { toolCalls: [{ name: "propose_subagent", arguments: { subagents: [{ workflow: "one-shot", brief: "write child.txt" }] } }] },
         {
           toolCalls: [
             { name: "submit_result", arguments: { summary: "done", report: "The orchestrator wrote orch.txt in its own Overlay." } },
