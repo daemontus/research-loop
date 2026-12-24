@@ -3717,7 +3717,8 @@ main session) and `--max-handoffs` are **not** ported, and neither is
   ends the pause: raising the budget does not resume such a Session.
 - **No Session can be resumed** while its budget is exhausted, whatever it was
   paused for: `POST /api/sessions/{id}/resume` is `409 invalid_state` naming the
-  budget and pointing at `PUT /api/sessions/{id}/budget`.
+  budget and pointing at `PUT /api/sessions/{id}/budget`. The pause is a
+  `token_budget` one from then on, so raising the budget resumes the Session.
 - **Crossing a raised budget blocks again.** Raising the budget above what the
   Session has used clears the block; spending past the new budget blocks it
   again with a second notification.

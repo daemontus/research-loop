@@ -1087,13 +1087,16 @@ test("a budget that runs out during an Operator's pause leaves the pause the Ope
   const tokens = { input: 1000, output: 0, cacheRead: 0, cacheWrite: 0 };
   factory.recordUsage({ requestKey: "aux:1", sessionId: id, providerId: "faux", modelId: "m1", tokens });
   assert.equal(factory.getSession(id).pauseReason, "operator");
+  const raised = factory.setTokenBudget(id, 1500);
+  assert.deepEqual([raised.paused, raised.pauseReason], [true, "operator"], "only the Operator ends their own pause");
+
+  factory.recordUsage({ requestKey: "aux:2", sessionId: id, providerId: "faux", modelId: "m1", tokens });
   await assert.rejects(
     () => factory.resume(id),
     (error: unknown) => error instanceof FactoryError && error.code === "invalid_state" && /token budget/.test(error.message),
   );
-  const raised = factory.setTokenBudget(id, 100_000);
-  assert.deepEqual([raised.paused, raised.pauseReason], [true, "operator"], "only the Operator ends their own pause");
-  assert.equal((await factory.resume(id)).paused, false);
+  assert.equal(factory.getSession(id).pauseReason, "token_budget", "the Operator wants it to run: only the budget holds it");
+  assert.equal(factory.setTokenBudget(id, 100_000).paused, false);
   await completed(fix, fix.store, id);
 });
 

@@ -2270,6 +2270,9 @@ export class Factory {
     if (row.tokenBudget !== null) {
       const used = this.#store.usageTotalsForSession(sessionId).tokens.total;
       if (used >= row.tokenBudget) {
+        // The Operator is done with the first reason: only the budget holds the
+        // Session now, so raising it lets the work go on.
+        if (row.pauseReason !== "token_budget") this.#store.setSessionPaused(sessionId, true, "token_budget");
         throw conflict(
           "invalid_state",
           `the Session ${sessionId} has used up its token budget (${used} of ${row.tokenBudget} tokens used): ` +
